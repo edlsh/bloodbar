@@ -1,0 +1,80 @@
+namespace bloodbar
+
+// Refreshes run in short-lived copies of this program, so the menu never holds answers, pages or parsers.
+// A copy prints one report per line as it goes. When it hangs or breaks down, only the provider it was working on is lost.
+
+/// Longer than this and a copy is stuck: every request in it has its own, much shorter limit.
+pub const REFRESH_LIMIT: f64 = 300000.0
+
+/// Asks these providers, or all that are on when the list is empty. Only `allow` may show a Keychain prompt.
+pub fn start_refresh(program: str, at: Place, allow: bool, ids: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = [if allow { "allow" } else { "usage" }, "--lines"]
+    if ids.len() > 0 { cmd.args.push("--provider"); cmd.args.push(std.text.join(ids, ",")) }
+    cmd.env = .Some(at.env.clone())
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+
+pub enum Heard { More, Done, Stuck }
+/// Takes in what a copy has said since the last look. It started at `since`.
+pub fn hear(mut c: std.sys.IoChild, mut text: std.bytes.Bytes, since: f64, now: f64) -> Heard {
+    match try c.read_stdout_within(mut text, 1000000) {
+        // Zero bytes within the wait means that the copy has finished.
+        .Ok(n) if n == 0 => .Done
+        .Ok(_) => if now - since > REFRESH_LIMIT { .Stuck } else { .More }
+        .Err(e) if e.kind is .TimedOut => if now - since > REFRESH_LIMIT { .Stuck } else { .More }
+        _ => .Done
+    }
+}
+/// Ends a copy. True when it got to its own end; a trap ends with 101.
+pub fn finish_copy(move c: std.sys.IoChild, heard: Heard) -> bool needs { std.sys.Process } {
+    if heard is .Stuck { std.sys.IoChild.abort(move c); return false }
+    match try std.sys.IoChild.close_exit(move c) { .Ok(.Code(x)) => x != 101, _ => false }
+}
+
+/// The reports of a copy. A last line that was cut off is left out.
+pub fn read_reports(text: [u8]) -> Vec<Report> {
+    let out: Vec<Report> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] != '\n' { continue }
+        if (try std.json.decode<Report>(std.text.from_utf8_slice(text[from..i]) ?? "")) is .Ok(r) { out.push(r) }
+        from = i + 1
+    }
+    out
+}
+pub struct Taken {
+    reports: Vec<Report>
+    // Providers that still need an answer, from a new copy.
+    rest: Vec<str> = []
+}
+/// What came of asking these providers in this order.
+pub fn take_reports(text: [u8], asked: Vec<str>, whole: bool, now: f64) -> Taken {
+    let out = Taken { reports: read_reports(text) }
+    if whole { return out }
+    let blamed = false
+    for id in asked {
+        let known = false
+        for r in out.reports { if r.provider == id { known = true } }
+        if known { continue }
+        if blamed { out.rest.push(id.clone()); continue }
+        blamed = true
+        out.reports.push(Report { provider: id.clone(), at: now, kind: "transport", error: "BloodBar could not finish this check. It tries again at the next refresh." })
+    }
+    out
+}
+
+/// Newer figures replace older ones. After a brief trouble the last good figures stay and say how old they are.
+pub fn merge(mut old: Vec<Report>, fresh: Vec<Report>) {
+    for r in fresh {
+        let at = old.len()
+        for i in 0..old.len() { if old[i].provider == r.provider { at = i } }
+        if at == old.len() { old.push(r.clone()) } else if r.usage.is_none() && old[at].usage.is_some() && brief_trouble(r.kind) {
+            old[at].kind = r.kind.clone()
+            old[at].error = r.error.clone()
+            old[at].retry = r.retry
+            old[at].trouble = r.trouble.clone()
+            if r.costs.is_some() { old[at].costs = r.costs.clone(); old[at].activity = r.activity.clone() }
+        } else { old[at] = r.clone() }
+    }
+}

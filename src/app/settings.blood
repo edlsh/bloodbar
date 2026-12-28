@@ -109,9 +109,21 @@ pub fn load_settings(folder: str) -> Option<Settings> needs { std.sys.Fs } {
     let .Ok(s) = try std.json.decode_bytes<Settings>(b) else { return .None }
     if valid_settings(s) { .Some(move s) } else { .None }
 }
+/// Keeps other BloodBar programs from changing the settings between a load and the save that belongs to it.
+/// Never hold it while waiting for a person. After two seconds the change goes ahead without it.
+pub fn hold_settings(folder: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return .None }
+    (try std.sys.Fs.lock_path_within("$folder/config.json", std.time.seconds(2))).ok()
+}
+pub fn free_settings(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lock { .Some(x) => std.sys.Fs.Lock.release(move x), .None => () }
+}
+pub const UNREADABLE: str = "BloodBar could not read config.json in its settings folder, so nothing was changed. Repair or remove the file."
+/// The same for the menu, which has less room.
+pub const DAMAGED: str = "config.json is damaged. Nothing was changed."
 pub fn save_settings(folder: str, s: Settings) -> bool needs { std.sys.Fs } {
     if !valid_settings(s) || folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
-    (try std.sys.Fs.write_atomic("$folder/config.json", std.json.encode_pretty(s))).is_ok()
+    (try write_private("$folder/config.json", std.json.encode_pretty(s))).is_ok()
 }
 /// Whether a change of the settings can change what the providers answer.
 pub fn asks_again(a: Settings, b: Settings) -> bool {
@@ -146,6 +158,8 @@ pub struct Resolved {
     locked: bool = false
     // A value that must not be used, so that no key goes to the wrong place.
     refused: Option<Failure> = .None
+    // The settings whose value came from the environment.
+    shell: Vec<str> = []
 }
 pub fn Resolved.get(r: Resolved, name: str) -> str {
     for s in r.settings { if s.name == name { return s.value.clone() } }
@@ -168,8 +182,8 @@ pub fn Place.first(p: Place, names: Vec<str>) -> str {
 // What the user supplied: saved in the app, or else in the environment.
 priv fn given(id: str, f: Field, s: Settings, at: Place, prompt: bool, mut r: Resolved) -> str needs { Vault } {
     let shell = at.first(f.env)
-    if f.env_first && !shell.is_empty() { return shell }
-    if !f.open() { return shell }
+    if !shell.is_empty() { r.shell.push(f.name.clone()) }
+    if (f.env_first && !shell.is_empty()) || !f.open() { return shell }
     let saved = clean(s.values.lookup(secret_name(id, f.name)) ?? "")
     if f.secret {
         match Keys.password(KEYCHAIN_SERVICE, secret_name(id, f.name), prompt) {
@@ -178,7 +192,9 @@ priv fn given(id: str, f: Field, s: Settings, at: Place, prompt: bool, mut r: Re
             _ => ()
         }
     }
-    if saved.is_empty() { shell } else { saved }
+    if saved.is_empty() { return shell }
+    r.shell.retain { x => x != f.name }
+    saved
 }
 /// A provider's settings: saved by the user first, then the environment, then other programs' files, then the default.
 pub fn resolve(w: Wiring, s: Settings, at: Place, prompt: bool) -> Resolved needs { Vault } {
@@ -193,6 +209,17 @@ pub fn resolve(w: Wiring, s: Settings, at: Place, prompt: bool) -> Resolved need
         }
         if value.is_empty() { value = f.default.replace("$$HOME", at.home) }
         out.put(f.name, value)
+    }
+    // An address from the environment goes only with a key from there. Otherwise a variable could send your saved key or your
+    // browser's cookies to another server. A choice between fixed addresses cannot.
+    let own = cookies_on(w, s)
+    for f in w.fields { if f.secret && !out.shell.contains(f.name) && (!out.get(f.name).is_empty() || !f.from.is_empty()) { own = true } }
+    if own {
+        for f in w.fields {
+            if f.allow.is_empty() || f.allow == "fixed" || !out.shell.contains(f.name) { continue }
+            let saved = if f.open() { clean(s.values.lookup(secret_name(w.id, f.name)) ?? "") } else { "" }
+            out.put(f.name, if saved.is_empty() { f.default.replace("$$HOME", at.home) } else { saved })
+        }
     }
     complete(w.id, mut out, at, prompt)
     for f in w.fields {

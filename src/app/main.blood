@@ -38,7 +38,7 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         }
         let name = a[2..a.len()].clone()
         match name {
-            "json" | "pretty" | "fail-open" => o.flags.insert(name, "1")
+            "json" | "pretty" | "fail-open" | "lines" => o.flags.insert(name, "1")
             "provider" | "min-remaining" | "window" | "set" | "name" | "value" => {
                 if i >= args.len() { return .None }
                 o.flags.insert(name, args[i].clone())
@@ -72,9 +72,28 @@ priv fn list_providers(s: Settings, o: Options) needs { std.sys.Stdio } {
     for p in out { say("${if p.enabled { "●" } else { "○" }} ${p.provider}  ${p.name}${if p.needs.len() > 0 { "  ·  ${std.text.join(p.needs, ", ")}" } else { "" }}") }
 }
 
-priv fn change_settings(folder: str, move s: Settings, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, Security } {
+// Saves or deletes a key. It arrives on standard input, so that it is never in a list of processes.
+priv fn change_key(w: Wiring, o: Options) -> u8 needs { std.sys.Stdio, Security } {
+    let name = o.flag("name")
+    if name.is_empty() { if main_secret(w) is .Some(f) { name = f.name.clone() } }
+    let known = false
+    for f in w.fields { if f.name == name && f.secret && f.open() { known = true } }
+    if !known { return refuse(o, "${w.name} has no key with that name.") }
+    if o.verb == "delete" { return if keychain_delete(KEYCHAIN_SERVICE, secret_name(w.id, name)) { 0 } else { refuse(o, "macOS did not delete the key.") } }
+    if o.verb != "set" { return refuse(o, "Use bloodbar key set or bloodbar key delete.") }
+    let value = ""
+    if (try std.sys.Stdio.read_all_bytes(65536)) is .Ok(b) { value = trim(b.to_str() ?? "") }
+    if value.is_empty() || (value.contains("\n") && name != "COOKIE_HEADER") { return refuse(o, "Send one key on standard input.") }
+    if keychain_set(KEYCHAIN_SERVICE, secret_name(w.id, name), value) { 0 } else { refuse(o, "macOS did not save the key.") }
+}
+priv fn change_settings(folder: str, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Security } {
     let id = o.flag("provider")
     let .Some(w) = wiring(id) else { return refuse(o, "Unknown provider. Run bloodbar providers.") }
+    if o.command == "key" { let code = change_key(w, o); if code != 0 || o.verb == "delete" { return code } }
+    // Read only now: the key may have taken a while to arrive.
+    let held = hold_settings(folder)
+    defer free_settings(move held)
+    let .Some(s) = load_settings(folder) else { return refuse(o, UNREADABLE) }
     match o.command {
         "enable" => set_enabled(mut s, id, true)
         "disable" => set_enabled(mut s, id, false)
@@ -95,20 +114,7 @@ priv fn change_settings(folder: str, move s: Settings, o: Options) -> u8 needs {
             if !known { return refuse(o, "${w.name} has no setting with that name.") }
             if o.flag("value").is_empty() { let _ = s.values.remove(secret_name(id, o.flag("name"))) } else { s.values.insert(secret_name(id, o.flag("name")), o.flag("value")) }
         }
-        _ => {
-            let name = o.flag("name")
-            if name.is_empty() { if main_secret(w) is .Some(f) { name = f.name.clone() } }
-            let known = false
-            for f in w.fields { if f.name == name && f.secret && f.open() { known = true } }
-            if !known { return refuse(o, "${w.name} has no key with that name.") }
-            if o.verb == "delete" { return if keychain_delete(KEYCHAIN_SERVICE, secret_name(id, name)) { 0 } else { refuse(o, "macOS did not delete the key.") } }
-            if o.verb != "set" { return refuse(o, "Use bloodbar key set or bloodbar key delete.") }
-            let value = ""
-            if (try std.sys.Stdio.read_all_bytes(65536)) is .Ok(b) { value = trim(b.to_str() ?? "") }
-            if value.is_empty() || (value.contains("\n") && name != "COOKIE_HEADER") { return refuse(o, "Send one key on standard input.") }
-            if !keychain_set(KEYCHAIN_SERVICE, secret_name(id, name), value) { return refuse(o, "macOS did not save the key.") }
-            set_enabled(mut s, id, true)
-        }
+        _ => set_enabled(mut s, id, true)
     }
     if save_settings(folder, s) { 0 } else { refuse(o, "Could not save the settings.") }
 }
@@ -147,18 +153,24 @@ priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.S
     }
     0
 }
-priv fn feed_command(folder: str, move s: Settings, o: Options) -> u8 needs { std.sys.Stdio, Serving } {
+priv fn feed_command(folder: str, o: Options) -> u8 needs { std.sys.Stdio, Serving } {
+    let digest = ""
     match o.verb {
         "serve" => return serve_feed(folder, FEED_PORT)
-        "off" => s.feedKey = ""
+        "off" => ()
         "set" => {
             let token = ""
             if (try std.sys.Stdio.read_all_bytes(4096)) is .Ok(b) { token = trim(b.to_str() ?? "") }
             if token.len() < 32 || has("[^\x21-\x7e]", token) { return refuse(o, "Send a random token of at least 32 characters on standard input.") }
-            s.feedKey = feed_digest(token)
+            digest = feed_digest(token)
         }
         _ => return refuse(o, "Use bloodbar feed set or bloodbar feed off.")
     }
+    // Read only now: the token may have taken a while to arrive.
+    let held = hold_settings(folder)
+    defer free_settings(move held)
+    let .Some(s) = load_settings(folder) else { return refuse(o, UNREADABLE) }
+    s.feedKey = digest
     if save_settings(folder, s) { 0 } else { refuse(o, "Could not save the settings.") }
 }
 
@@ -167,14 +179,15 @@ priv fn keep_line(folder: str, name: str) -> u8 needs { std.sys.Stdio, std.sys.F
     let .Ok(b) = try std.sys.Stdio.read_all_bytes(262144) else { return 3 }
     let text = b.to_str() ?? ""
     if (try std.json.Doc.parse(text)).is_err() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return 3 }
-    if (try std.sys.Fs.write_atomic("$folder/$name-statusline.json", text)).is_ok() { 0 } else { 3 }
+    if (try write_private("$folder/$name-statusline.json", std.bytes.of_str(text).view_of())).is_ok() { 0 } else { 3 }
 }
 
 priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Vault, Net, Crypt, std.sys.Process, std.sys.Stdio } {
     let id = o.flag("provider")
     let guard_mode = o.command == "guard"
-    let ids: Vec<str> = if id.is_empty() || id == "all" { s.providers.clone() } else { [id.clone()] }
-    if (guard_mode && (id.is_empty() || id == "all")) || (ids.len() == 1 && wiring(ids[0]).is_none()) { return refuse(o, "Choose one provider. Run bloodbar providers.") }
+    let ids: Vec<str> = if id.is_empty() || id == "all" { s.providers.clone() } else { id.split(",") }
+    for x in ids { if wiring(x).is_none() { return refuse(o, "Unknown provider. Run bloodbar providers.") } }
+    if guard_mode && (id.is_empty() || id == "all" || ids.len() != 1) { return refuse(o, "Choose one provider. Run bloodbar providers.") }
     let reports: Vec<Report> = []
     // A refresh from the menu must never raise a prompt; a command typed by a person may, with `allow`.
     let keys = BrowserKeys {}
@@ -184,8 +197,11 @@ priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Vault, Net, Cryp
             scan_costs(mut r, at)
             if s.incidents { provide { Http.Curl(at.folder), Memory.File(at.folder) } { r.trouble = service_trouble(x, r.at) } }
         }
+        // For the menu: what is done is safe, whatever happens to the next provider.
+        if o.on("lines") { say(std.json.encode(r)) }
         reports.push(r)
     }
+    if o.on("lines") { return 0 }
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
     if guard_mode {
         let least_left = if o.on("min-remaining") { to_number(o.flag("min-remaining")) } else { 10.0 }
@@ -230,13 +246,14 @@ pub fn main() -> u8 {
         if o.command == "menu" || (args.is_empty() && program.ends_with(".app/Contents/MacOS/BloodBar")) { return menu_app(at, program, s) }
         match o.command {
             "" | "usage" | "guard" | "allow" => {
+                sweep_requests(at.folder, std.sys.Clock.wall().ns)
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
                 provide { Keys.Login, Http.Curl(at.folder), Tool.Mac(at), Memory.File(at.folder) } { query(s, at, o) }
             }
             "providers" => { list_providers(s, o); 0 }
-            "feed" => feed_command(at.folder, s, o)
+            "feed" => feed_command(at.folder, o)
             "cost" => cost_command(s, at, o)
-            "enable" | "disable" | "source" | "browser" | "set" | "key" => change_settings(at.folder, s, o)
+            "enable" | "disable" | "source" | "browser" | "set" | "key" => change_settings(at.folder, o)
             _ => refuse(o, "Unknown command. Run bloodbar --help.")
         }
     }

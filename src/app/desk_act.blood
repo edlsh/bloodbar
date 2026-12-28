@@ -1,0 +1,195 @@
+namespace bloodbar
+
+// What the settings window does. No AppKit here, so tests run every action in a temporary folder.
+
+/// The parts of macOS that the window changes or opens. A service, so that tests touch none of them.
+pub service Hands {
+    /// A web page or a folder.
+    fn open(what: str) -> bool
+    /// Keys in the login Keychain, by "provider/NAME".
+    fn keep(account: str, value: str) -> bool
+    fn forget(account: str) -> bool
+    /// SMAppService's status: 0 off, 1 on, 2 waits for approval, 3 never registered.
+    fn login() -> i64
+    /// Registers or removes the login item. Returns what macOS said against it, or "".
+    fn set_login(on: bool) -> str
+    fn login_items()
+}
+pub bundle DeskWork = { Hands, Keys, std.sys.Fs }
+
+/// What is left for the window after an action.
+pub enum Step {
+    Done
+    // Runs the program for one provider, or for Keychain access.
+    Ask { id: str, allow: bool }
+    Confirm
+    Find
+    Close
+}
+priv const UNREADABLE: str = "BloodBar could not read config.json in its settings folder, so nothing was changed. Repair or remove the file."
+
+// Changes the file as it is now, not as this window last saw it.
+priv fn edit(mut d: Desk, c: Change) -> bool needs { std.sys.Fs } {
+    d.note = ""
+    let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return false }
+    let before = std.json.encode(s)
+    let problem = apply_change(mut s, c)
+    if c is .Value { id, name, text } {
+        let key = "value/${secret_name(id, name)}"
+        let _ = d.refused.remove(key)
+        if !problem.is_empty() { d.refused.insert(key, (text.clone(), problem.clone())) }
+    } else { d.note = problem.clone() }
+    if !problem.is_empty() { return false }
+    if std.json.encode(s) != before && !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return false }
+    d.settings = s
+    true
+}
+// Writes the file as it is, so that the menu notices a new or removed key.
+priv fn touch(at: Place) needs { std.sys.Fs } { if load_settings(at.folder) is .Some(s) { let _ = save_settings(at.folder, s) } }
+
+/// Why a key cannot be stored, or "".
+pub fn secret_problem(name: str, text: str) -> str {
+    if text.is_empty() { return "Type or paste it first." }
+    if text.len() > 65536 { return "This is too long." }
+    if name != "COOKIE_HEADER" && has(r"[\x00-\x1f\x7f]", text) { return "It must be one line." }
+    ""
+}
+priv fn shown_id(d: Desk, id: str) -> str { if id.is_empty() { d.pane.clone() } else { id.clone() } }
+/// Does what the user wants. `secret` is the text of the secret field that is being saved.
+pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } {
+    match want {
+        .Edit(change) => {
+            let c = match change {
+                .Shift { id, up } => Change.Shift { id: shown_id(d, id), up }
+                other => other
+            }
+            let _ = edit(mut d, c)
+        }
+        .Pane(key) => { if key != d.pane { d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
+        .Search(text) => { d.search = text.clone() }
+        .Check(id) => {
+            let one = shown_id(d, id)
+            if !d.asking.is_empty() || wiring(one).is_none() { return .Done }
+            d.asking = one.clone()
+            d.note = ""
+            return .Ask { id: one, allow: false }
+        }
+        .Allow => {
+            if !d.asking.is_empty() || d.settings.providers.len() == 0 { return .Done }
+            d.asking = "*"
+            d.allowed = ""
+            return .Ask { id: "", allow: true }
+        }
+        .Folder => {
+            let _ = try std.sys.Fs.make_dir_all(d.at.folder)
+            if !Hands.open(d.at.folder) { d.note = "macOS did not open ${d.at.folder}." }
+        }
+        .Page(url) => { if !url.starts_with("https://") || !Hands.open(url) { d.note = "macOS did not open the page." } }
+        .Link => { d.note = make_link(d.at.home, d.program); d.link = link_state(d.at.home, d.program) }
+        .AskReset => return .Confirm
+        .Reset => {
+            d.refused = Map.new()
+            // Also the way out of a file that cannot be read.
+            if save_settings(d.at.folder, Settings {}) { d.settings = Settings {}; d.note = "" } else { d.note = "BloodBar could not save the settings." }
+            look_up(mut d)
+        }
+        .Keep { id, name } => {
+            let place = secret_name(id, name)
+            let f = open_field(wiring(id) ?? return .Done, name) ?? return .Done
+            if !f.secret { return .Done }
+            let value = trim(secret)
+            let problem = secret_problem(name, value)
+            if problem.is_empty() && !Hands.keep(place, value) { problem = "macOS did not save it in the Keychain." }
+            let _ = d.refused.remove("keep/$place")
+            if !problem.is_empty() { d.refused.insert("keep/$place", ("", problem)); return .Done }
+            if !d.stored.contains(name) { d.stored.push(name.clone()) }
+            touch(d.at)
+            // Shows at once whether the new key works.
+            if d.asking.is_empty() { d.asking = id.clone(); return .Ask { id: id.clone(), allow: false } }
+        }
+        .Forget { id, name } => {
+            let place = secret_name(id, name)
+            let _ = d.refused.remove("keep/$place")
+            if Hands.forget(place) { d.stored.retain { x => x != name }; touch(d.at) } else { d.refused.insert("keep/$place", ("", "macOS did not remove it from the Keychain.")) }
+        }
+        .Login(on) => {
+            d.login_problem = Hands.set_login(on)
+            d.login = Hands.login()
+        }
+        .LoginItems => Hands.login_items()
+        .Find => return .Find
+        .Close => return .Close
+    }
+    .Done
+}
+
+/// Reads what the shown pane needs from outside: which keys are stored, the login item, the link.
+pub fn look_up(mut d: Desk) needs { DeskWork } {
+    d.stored = []
+    if wiring(d.pane) is .Some(w) {
+        for f in w.fields {
+            if !f.secret || !f.open() { continue }
+            // The value itself is dropped here. A locked item is there too.
+            match Keys.password(KEYCHAIN_SERVICE, secret_name(w.id, f.name), false) { .Found(_) | .Locked => d.stored.push(f.name.clone()), _ => () }
+        }
+    }
+    if d.pane == "general" { d.login = Hands.login() }
+    if d.pane == "advanced" { d.link = link_state(d.at.home, d.program) }
+}
+/// Reads the files again. True when something changed, by the menu or the command line.
+pub fn reread(mut d: Desk, now: f64) -> bool needs { std.sys.Fs } {
+    let news = false
+    if load_settings(d.at.folder) is .Some(s) { if std.json.encode(s) != std.json.encode(d.settings) { d.settings = s; news = true } }
+    for r in desk_reports(d.at.folder, now) { if put_report(mut d.reports, r) { news = true } }
+    news
+}
+/// The last figures and errors. Unlike the menu, the window also shows a provider that had no figures yet.
+pub fn desk_reports(folder: str, now: f64) -> Vec<Report> needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/reports.json", 4194304) else { return [] }
+    let .Ok(all) = try std.json.decode_bytes<Vec<Report>>(b) else { return [] }
+    all.filter { r => (r.usage.is_some() || !r.error.is_empty()) && r.at <= now + 60000.0 }
+}
+// A newer report of the same provider replaces the old one.
+pub fn put_report(mut list: Vec<Report>, r: Report) -> bool {
+    for i in 0..list.len() {
+        if list[i].provider != r.provider { continue }
+        if list[i].at >= r.at { return false }
+        list[i] = r.clone()
+        return true
+    }
+    list.push(r.clone())
+    true
+}
+/// Takes in what the program printed after `Step.Ask`.
+pub fn answered(mut d: Desk, text: str) {
+    let asked = d.asking.clone()
+    d.asking = ""
+    let fresh: Vec<Report> = std.json.decode<Vec<Report>>(text) ?? []
+    let _ = merge(mut d.reports, text)
+    if asked == "*" { d.allowed = allow_result(fresh); return }
+    if fresh.len() == 0 { d.note = "The check did not finish. Try again." }
+}
+/// What came of asking for Keychain access.
+pub fn allow_result(reports: Vec<Report>) -> str {
+    if reports.len() == 0 { return "That did not finish. Try again." }
+    let shut: Vec<str> = []
+    for r in reports { if r.error.contains("Keychain") { shut.push((wiring(r.provider) ?? continue).name.clone()) } }
+    if shut.len() == 0 { "Done. BloodBar can read every sign-in it found in your Keychain." } else { "Still without access: ${std.text.join(shut, ", ")}. Choose Always Allow when macOS asks." }
+}
+
+priv const LINK: str = ".local/bin/bloodbar"
+pub fn link_state(home: str, program: str) -> LinkState needs { std.sys.Fs } {
+    let path = "$home/$LINK"
+    match try std.sys.Fs.read_link(path) {
+        .Ok(to) => if to == program { .Ours } else { .Other { what: "a link to $to" } }
+        // Not a link: either another file, or nothing.
+        .Err(_) => if (try std.sys.Fs.lstat(path)).is_ok() { .Other { what: "another file" } } else { .Free }
+    }
+}
+/// Links the program for terminals. Returns why not, or "". Creating a link never replaces a file.
+pub fn make_link(home: str, program: str) -> str needs { std.sys.Fs } {
+    if !home.starts_with("/") || !program.starts_with("/") { return "BloodBar does not know where its program is." }
+    if link_state(home, program) is .Ours { return "" }
+    let _ = try std.sys.Fs.make_dir_all("$home/.local/bin")
+    if (try std.sys.Fs.symlink(program, "$home/$LINK")).is_ok() { "" } else { "Could not create ~/$LINK. BloodBar never replaces a file that is already there." }
+}

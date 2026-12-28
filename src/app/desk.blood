@@ -1,0 +1,655 @@
+namespace bloodbar
+
+// The settings window without AppKit: what each pane shows, what a control means, and what a change does to the settings.
+// desk_view.blood draws it, desk_app.blood runs it.
+
+/// A change says what to have, never "the other way round", so one made in the menu meanwhile is not undone.
+pub enum Change {
+    Every { seconds: u64 }
+    Used { on: bool }
+    BarText { on: bool }
+    Extras { on: bool }
+    Notify { on: bool }
+    Incidents { on: bool }
+    Overview { on: bool }
+    Compact { on: bool }
+    // Whether the Overview has the provider, and back to the first ones that are on.
+    Has { id: str, on: bool }
+    HasFirst
+    Enable { id: str, on: bool }
+    // Puts a provider in front of another one, or last.
+    Before { id: str, other: str }
+    Shift { id: str, up: bool }
+    First { id: str }
+    Mode { id: str, mode: str }
+    Cookies { id: str, on: bool }
+    Value { id: str, name: str, text: str }
+}
+/// What the user wants.
+pub enum Want {
+    Edit { change: Change }
+    Pane { key: str }
+    Search { text: str }
+    // An empty ID means the provider that shows.
+    Check { id: str }
+    Allow
+    Folder
+    Link
+    AskReset
+    Reset
+    Page { url: str }
+    Keep { id: str, name: str }
+    Forget { id: str, name: str }
+    Login { on: bool }
+    LoginItems
+    Find
+    Close
+}
+pub const OVERVIEW_MOST: u64 = 6
+
+priv fn put_before(mut list: Vec<str>, id: str, other: str) {
+    if id == other || !list.contains(id) { return }
+    let out: Vec<str> = []
+    for x in list {
+        if x == other { out.push(id.clone()) }
+        if x != id { out.push(x.clone()) }
+    }
+    if !out.contains(id) { out.push(id.clone()) }
+    list = out
+}
+/// Why a text cannot be the value of a field, or "".
+pub fn value_problem(f: Field, text: str) -> str {
+    if text.is_empty() { return "" }
+    if has(r"[\x00-\x1f\x7f]", text) { return "It must be one line." }
+    if f.choices.len() > 0 && f.allow != "fixed" && !f.choices.contains(text) { return "Choose one of the listed values." }
+    if f.allow.is_empty() { return "" }
+    let url = if f.bare_host && !text.contains("://") { "https://$text" } else { text.clone() }
+    if address_fits(url, f.allow, f.choices) { "" } else { address_rule(f) }
+}
+priv fn open_field(w: Wiring, name: str) -> Option<Field> {
+    for f in w.fields { if f.name == name && f.open() { return .Some(f.clone()) } }
+    .None
+}
+/// Changes the settings. Returns why not, or "".
+pub fn apply_change(mut s: Settings, c: Change) -> str {
+    match c {
+        .Every(seconds) => {
+            // 0 follows how much the menu is used.
+            if seconds != 0 && (seconds < 60 || seconds > 3600) { return "Choose between 1 minute and 1 hour." }
+            s.adaptive = seconds == 0
+            if seconds > 0 { s.refreshSeconds = seconds }
+        }
+        .Used(on) => { s.showUsed = on }
+        .BarText(on) => { s.barText = on }
+        .Extras(on) => { s.optionalUsage = on }
+        .Notify(on) => { s.notify = on }
+        .Incidents(on) => { s.incidents = on }
+        .Overview(on) => { s.overview = on }
+        .Compact(on) => { s.overviewCompact = on }
+        .HasFirst => { s.overviewProviders = [] }
+        .Has { id, on } => {
+            let now = overview_ids(s)
+            if on == now.contains(id) || !s.providers.contains(id) { return "" }
+            if on && now.len() >= OVERVIEW_MOST { return "The Overview has room for $OVERVIEW_MOST providers." }
+            if !on && now.len() == 1 { return "The Overview needs a provider. Turn it off instead." }
+            if on { now.push(id.clone()) } else { now.retain { x => x != id } }
+            s.overviewProviders = s.providers.filter { x => now.contains(x) }
+        }
+        .Enable { id, on } => { if wiring(id).is_none() { return "Unknown provider." }; if s.providers.contains(id) != on { set_enabled(mut s, id, on) } }
+        .Before { id, other } => put_before(mut s.providers, id, other)
+        .First(id) => { if s.providers.len() > 0 { let other = s.providers[0].clone(); put_before(mut s.providers, id, other) } }
+        .Shift { id, up } => {
+            let at = s.providers.len()
+            for i in 0..s.providers.len() { if s.providers[i] == id { at = i } }
+            if at == s.providers.len() { return "" }
+            if up { if at > 0 { let other = s.providers[at - 1].clone(); put_before(mut s.providers, id, other) } } else if at + 1 < s.providers.len() {
+                let other = s.providers.get_cloned(at + 2) ?? ""
+                put_before(mut s.providers, id, other)
+            }
+        }
+        .Mode { id, mode } => { if !set_mode(mut s, wiring(id) ?? return "Unknown provider.", mode) { return "This provider has no such source." } }
+        .Cookies { id, on } => { s.cookies.insert(id.clone(), if on { "on" } else { "off" }) }
+        .Value { id, name, text } => {
+            let f = open_field(wiring(id) ?? return "Unknown provider.", name) ?? return "Unknown setting."
+            if f.secret { return "This belongs in the Keychain." }
+            let value = trim(text)
+            let problem = value_problem(f, value)
+            if !problem.is_empty() { return problem }
+            if value.is_empty() { let _ = s.values.remove(secret_name(id, name)) } else { s.values.insert(secret_name(id, name), value) }
+        }
+    }
+    ""
+}
+
+/// Which part of a control's state its key needs.
+pub enum Carries { Nothing, State, Choice, Text }
+pub fn carries(key: str) -> Carries {
+    match key.split("/")[0] {
+        "bar" | "extra" | "notify" | "incidents" | "overview" | "compact" | "has" | "on" | "cookies" | "flag" | "login" => .State
+        "every" | "used" | "mode" | "pick" => .Choice
+        "search" | "value" => .Text
+        // Never the text of a secret field.
+        _ => .Nothing
+    }
+}
+/// What a control means. Its key names it, such as "mode/codex"; `on` and `text` are its state.
+pub fn wanted(key: str, on: bool, text: str) -> Option<Want> {
+    let p = key.split("/")
+    let id = p.get_cloned(1) ?? ""
+    let name = p.get_cloned(2) ?? ""
+    .Some(match p[0] {
+        "pane" => .Pane { key: id }
+        "search" => .Search { text: text.clone() }
+        "every" => .Edit { change: .Every { seconds: std.num.parse_u64(text) ?? return .None } }
+        "used" => .Edit { change: .Used { on: text == "used" } }
+        "bar" => .Edit { change: .BarText { on } }
+        "extra" => .Edit { change: .Extras { on } }
+        "notify" => .Edit { change: .Notify { on } }
+        "incidents" => .Edit { change: .Incidents { on } }
+        "overview" => .Edit { change: .Overview { on } }
+        "compact" => .Edit { change: .Compact { on } }
+        "has" => .Edit { change: .Has { id, on } }
+        "has-first" => .Edit { change: .HasFirst }
+        "on" => .Edit { change: .Enable { id, on } }
+        "drop" => .Edit { change: .Before { id, other: name } }
+        "up" => .Edit { change: .Shift { id, up: true } }
+        "down" => .Edit { change: .Shift { id, up: false } }
+        "first" => .Edit { change: .First { id } }
+        "mode" => .Edit { change: .Mode { id, mode: text.clone() } }
+        "cookies" => .Edit { change: .Cookies { id, on } }
+        "value" | "pick" => .Edit { change: .Value { id, name, text: text.clone() } }
+        // A switch stores the word its provider expects.
+        "flag" => {
+            let f = open_field(wiring(id) ?? return .None, name) ?? return .None
+            let words = switch_words(f) ?? return .None
+            .Edit { change: .Value { id, name, text: if on { words.0 } else { words.1 } } }
+        }
+        "keep" => .Keep { id, name }
+        "forget" => .Forget { id, name }
+        "check" => .Check { id }
+        "page" => .Page { url: (wiring(id) ?? return .None).dashboard.clone() }
+        "status" => .Page { url: look(id).status }
+        "origin" => .Page { url: ORIGIN }
+        "allow" => .Allow
+        "folder" => .Folder
+        "link" => .Link
+        "reset" => .AskReset
+        "reset-now" => .Reset
+        "login" => .Login { on }
+        "login-items" => .LoginItems
+        "find" => .Find
+        "close" => .Close
+        _ => return .None
+    })
+}
+
+/// Whether ~/.local/bin/bloodbar is a link to this program.
+pub enum LinkState { Free, Ours, Other { what: str } }
+/// Everything the window knows.
+pub struct Desk {
+    settings: Settings
+    at: Place
+    program: str = ""
+    reports: Vec<Report> = []
+    // "general", "menu", "advanced", "about" or a provider's ID.
+    pane: str = "general"
+    search: str = ""
+    // The names of the shown provider's secrets that the Keychain has.
+    stored: Vec<str> = []
+    // The provider that is being asked, or "*" while macOS asks for Keychain access.
+    asking: str = ""
+    // What went wrong last, for the top of the pane.
+    note: str = ""
+    // By key: a text that was refused, and why.
+    refused: Map<str, (str, str)> = Map.new()
+    // SMAppService's status: 0 off, 1 on, 2 waits for approval, 3 never registered.
+    login: i64 = 0
+    login_problem: str = ""
+    link: LinkState = .Free
+    allowed: str = ""
+}
+pub fn Desk.report(d: Desk, id: str) -> Option<Report> {
+    for r in d.reports { if r.provider == id { return .Some(r.clone()) } }
+    .None
+}
+
+pub struct Press { key: str, title: str, enabled: bool = true }
+pub enum Control {
+    Plain
+    // A text to read and copy.
+    Value { text: str }
+    Switch { on: bool }
+    // Pairs of value and title.
+    Choice { options: Vec<(str, str)>, now: str }
+    Entry { text: str, hint: str }
+    Secret { stored: bool, hint: str, forget: str }
+    Buttons { list: Vec<Press>, busy: bool }
+    // Percent of a bar, with the figure on the right.
+    Meter { fill: f64, text: str }
+}
+pub struct DeskLine {
+    key: str = ""
+    title: str
+    note: str = ""
+    problem: str = ""
+    icon: str = ""
+    // The first line of a pane, with a larger icon and title.
+    lead: bool = false
+    enabled: bool = true
+    // What VoiceOver says for the control, when the title is not enough.
+    spoken: str = ""
+    control: Control = .Plain
+}
+pub struct DeskGroup { title: str = "", lines: Vec<DeskLine>, foot: str = "" }
+pub struct DeskPage { title: str, groups: Vec<DeskGroup> }
+
+priv fn control_shape(c: Control) -> str {
+    match c {
+        .Plain => "plain", .Value(_) => "value", .Switch(_) => "switch", .Entry { .. } => "entry", .Meter { .. } => "meter"
+        .Choice { options, .. } => { let out = "choice"; for o in options { out.push("|${o.0}|${o.1}") }; out }
+        .Secret { .. } => "secret"
+        .Buttons { list, .. } => { let out = "buttons"; for b in list { out.push("|${b.key}|${b.title}") }; out }
+    }
+}
+/// Pages with the same shape differ only in texts and states, so their views can stay, with the keyboard focus in them.
+pub fn DeskPage.shape(p: DeskPage) -> str {
+    let out = p.title.clone()
+    for g in p.groups {
+        out.push("\n# ${g.title} ${g.foot}")
+        for l in g.lines { out.push("\n${l.key} ${l.icon} ${control_shape(l.control)}") }
+    }
+    out
+}
+
+// ---- Words ----
+
+priv const MODES: [(str, str); 6] = [("auto", "Automatic"), ("api", "API"), ("cli", "Command line tool"), ("oauth", "OAuth sign-in"), ("web", "Browser session"), ("statusline", "Status line")]
+pub fn mode_title(mode: str) -> str {
+    for m in MODES { if m.0 == mode { return m.1.clone() } }
+    capital(mode)
+}
+pub fn choice_title(f: Field, value: str) -> str {
+    if value.starts_with("https://") { return host_of(value) }
+    if f.name == "ACCOUNT_INDEX" && !value.is_empty() { return "Account ${(std.num.parse_u64(value) ?? 0) + 1}" }
+    match value {
+        "" => "Automatic"
+        "cn" => "China"
+        "cn-personal" => "China, personal"
+        "intl" => "International"
+        "intl-personal" => "International, personal"
+        "bigmodel-cn" => "China (bigmodel.cn)"
+        "sgp" => "Singapore"
+        "keys" => "Access keys"
+        "profile" => "AWS profile"
+        "chrome" => "Google Chrome"
+        "edge" => "Microsoft Edge"
+        _ => if value.contains(".") { value.clone() } else { capital(value) }
+    }
+}
+/// The words for on and off when a field is a switch.
+pub fn switch_words(f: Field) -> Option<(str, str)> {
+    if f.choices.len() != 2 { return .None }
+    for (on, off) in [("on", "off"), ("true", "false"), ("1", "0"), ("60", "0")] { if f.choices.contains(on) && f.choices.contains(off) { return .Some((on.clone(), off.clone())) } }
+    .None
+}
+pub fn every_title(seconds: u64) -> str {
+    if seconds == 60 { "Every minute" } else if seconds == 3600 { "Every hour" } else if seconds % 60 == 0 { "Every ${seconds / 60} minutes" } else { "Every $seconds seconds" }
+}
+/// What went wrong, in a few words for the list.
+pub fn trouble_word(kind: str) -> str {
+    match kind {
+        "missing-credential" | "authentication-expired" => "Sign-in needed"
+        "permission-denied" => "No access"
+        "rate-limited" => "Asked too often"
+        "transport" | "network-failure" | "provider-unavailable" => "Not reachable"
+        "" => "No usage reported"
+        _ => "Not available"
+    }
+}
+/// A provider's most important figure.
+pub fn figure(r: Report, now: f64, show_used: bool) -> str {
+    let .Some(u) = r.usage else { return trouble_word(r.kind) }
+    let over = false
+    for slot in [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()] {
+        let .Some(l) = slot else { continue }
+        if (l.resetsAt ?? std.f64.INFINITY) > now { return "${percent_text(l.usedPercent, show_used)} ${if show_used { "used" } else { "left" }}" }
+        over = true
+    }
+    if over { return "Reset since the last check" }
+    if u.cost is .Some(c) { return if c.balance is .Some(b) { "${money_in(b, c.currency)} left" } else { "${money_in(c.used, c.currency)} used" } }
+    for d in u.details { for x in d.rows { return first_chars("${x.label}: ${x.value}", 40) } }
+    "No usage reported"
+}
+priv fn old_after(r: Report, now: f64) -> str { if now - r.at > 900000.0 { " · ${age(now - r.at)}" } else { "" } }
+// How a provider that is off could sign in.
+priv fn way_in(w: Wiring) -> str {
+    let key = ""
+    for f in w.fields { if f.secret && f.open() && f.name != "COOKIE_HEADER" && key.is_empty() { key = "Key" } }
+    if by_browser(w) { return if key.is_empty() { "Browser sign-in" } else { "Key or browser sign-in" } }
+    if key.is_empty() { "Uses its own app" } else { key }
+}
+/// The line under a provider's name in the list.
+pub fn short_state(d: Desk, w: Wiring, now: f64) -> str {
+    if d.asking == w.id { return "Checking…" }
+    let on = d.settings.providers.contains(w.id)
+    if d.report(w.id) is .Some(r) { return "${figure(r, now, d.settings.showUsed)}${old_after(r, now)}" }
+    if on { "No data yet" } else { way_in(w) }
+}
+
+// ---- The list on the left ----
+
+@derive(bind.Pack, Copy)
+pub enum SideKind { Pane, Head, On, Off, Empty }
+@derive(bind.Pack)
+pub struct SideRow { kind: SideKind, key: str = "", title: str, note: str = "", icon: str = "", color: u32 = 0 }
+priv struct PaneRow { key: str, title: str, icon: str, color: u32, words: str }
+priv fn app_panes() -> Vec<PaneRow> {
+    [
+        PaneRow { key: "general", title: "General", icon: "gearshape.fill", color: 0x8E8E93, words: "automatic notifications incidents status refresh interval every minute open at login start extra usage credits spend" }
+        PaneRow { key: "menu", title: "Menu Bar & Menu", icon: "menubar.rectangle", color: 0x0A7AFF, words: "percentage percent used left overview tab compact display icon" }
+        PaneRow { key: "advanced", title: "Advanced", icon: "slider.horizontal.3", color: 0x8944AB, words: "keychain access allow settings folder command line tool terminal cli link reset" }
+        PaneRow { key: "about", title: "About", icon: "info.circle.fill", color: 0x28A745, words: "version licence license credits codexbar mit" }
+    ]
+}
+/// Whether every word of the search is somewhere in the text.
+pub fn search_hit(query: str, text: str) -> bool {
+    let low = text.lower()
+    for word in query.lower().split(" ") { if !word.is_empty() && !low.contains(word) { return false } }
+    true
+}
+priv fn sorted_off(s: Settings) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for id in provider_ids() { if !s.providers.contains(id) { if wiring(id) is .Some(w) { all.push((w.name.clone(), id.clone())) } } }
+    all.sort_by { a, b => by_name(a.0, b.0) }
+    all
+}
+pub fn side_rows(d: Desk, now: f64) -> Vec<SideRow> {
+    let out: Vec<SideRow> = []
+    for p in app_panes() { if search_hit(d.search, "${p.title} ${p.words}") { out.push(SideRow { kind: .Pane, key: p.key.clone(), title: p.title.clone(), icon: p.icon.clone(), color: p.color }) } }
+    let ids = d.settings.providers.clone()
+    let on_count = ids.len()
+    for x in sorted_off(d.settings) { ids.push(x.1.clone()) }
+    let section = ""
+    for i in 0..ids.len() {
+        let w = wiring(ids[i]) ?? continue
+        if !search_hit(d.search, "${w.name} ${w.id} ${look(w.id).short}") { continue }
+        let title = if i < on_count { "On, in menu order" } else { "Off" }
+        if title != section { out.push(SideRow { kind: .Head, title: title.clone() }); section = title }
+        out.push(SideRow { kind: if i < on_count { .On } else { .Off }, key: w.id.clone(), title: w.name.clone(), note: short_state(d, w, now), icon: look(w.id).icon.clone() })
+    }
+    if out.len() == 0 { out.push(SideRow { kind: .Empty, title: "No results for “${first_chars(trim(d.search), 40)}”" }) }
+    out
+}
+/// The one row that went to another place, as (from, to), so that the list can show it moving.
+pub fn moved_row(old: Vec<SideRow>, new: Vec<SideRow>) -> Option<(u64, u64)> {
+    if old.len() != new.len() { return .None }
+    let n = old.len()
+    let first: u64 = 0
+    while first < n && old[first].key == new[first].key && old[first].title == new[first].title { first += 1 }
+    if first == n { return .None }
+    let last = n - 1
+    while old[last].key == new[last].key && old[last].title == new[last].title { last -= 1 }
+    // Either the first one went down or the last one went up. Only rows between them may have shifted.
+    for down in [true, false] {
+        let good = if down { old[first].key == new[last].key } else { old[last].key == new[first].key }
+        for i in first..last { if (if down { old[i + 1].key != new[i].key } else { old[i].key != new[i + 1].key }) { good = false } }
+        if good { return .Some(if down { (first, last) } else { (last, first) }) }
+    }
+    .None
+}
+/// Where a dragged provider may land: the row it goes in front of, given the row under the pointer.
+pub fn drop_row(rows: Vec<SideRow>, row: i64) -> Option<u64> {
+    let first: u64 = 0
+    let count: u64 = 0
+    for i in 0..rows.len() { if rows[i].kind is .On { if count == 0 { first = i }; count += 1 } }
+    if count < 2 { return .None }
+    let at = if row < 0 { rows.len() } else { row.to_u64() }
+    .Some(if at < first { first } else if at > first + count { first + count } else { at })
+}
+/// The pane for the name on the command line.
+pub fn pane_for(name: str, s: Settings) -> str {
+    for p in app_panes() { if p.key == name { return name.clone() } }
+    if wiring(name).is_some() { return name.clone() }
+    if name == "providers" { return s.providers.get_cloned(0) ?? "codex" }
+    "general"
+}
+
+// ---- The panes ----
+
+priv const ORIGIN: str = "https://github.com/steipete/CodexBar/tree/v0.88.2"
+priv const LICENSE: str = """
+MIT License
+
+Copyright (c) 2026 Peter Steinberger
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+"""
+
+priv fn general_page(d: Desk) -> DeskPage {
+    let s = d.settings
+    let every: Vec<(str, str)> = [("0", "Automatic")]
+    let usual_ones: Vec<u64> = [60, 300, 900, 1800, 3600]
+    for n in usual_ones { every.push(("$n", every_title(n))) }
+    // A value from the file that the menu does not offer.
+    if !usual_ones.contains(s.refreshSeconds) { every.push(("${s.refreshSeconds}", every_title(s.refreshSeconds))) }
+    let login = DeskLine { key: "login", title: "Open at login", note: "BloodBar starts when you log in to this Mac.", problem: d.login_problem.clone(), control: .Switch { on: d.login == 1 || d.login == 2 } }
+    let start: Vec<DeskLine> = []
+    if d.login == 2 && login.problem.is_empty() { login.problem = "macOS waits for your approval in System Settings › General › Login Items." }
+    start.push(login)
+    if d.login == 2 { start.push(DeskLine { title: "Approve BloodBar in System Settings", control: .Buttons { list: [Press { key: "login-items", title: "Open Login Items…" }], busy: false } }) }
+    DeskPage { title: "General", groups: [
+        DeskGroup { lines: start }
+        DeskGroup { title: "Usage", lines: [
+            DeskLine { key: "every", title: "Refresh", note: if s.adaptive { "Every 2 minutes while you use the menu, down to every 30 minutes when you don't." } else { "How often BloodBar asks the providers that are on." }, control: .Choice { options: every, now: if s.adaptive { "0" } else { "${s.refreshSeconds}" } } }
+            DeskLine { key: "extra", title: "Show extra usage", note: "Credits, spending and other optional figures, where a provider has them.", control: .Switch { on: s.optionalUsage } }
+            DeskLine { key: "incidents", title: "Show service incidents", note: "What a provider's own status page reports, under its name in the menu.", control: .Switch { on: s.incidents } }
+        ] }
+        DeskGroup { title: "Notifications", lines: [
+            DeskLine { key: "notify", title: "Session used up or back", note: "macOS asks once whether BloodBar may notify you.", control: .Switch { on: s.notify } }
+        ] }
+    ] }
+}
+priv fn menu_page(d: Desk) -> DeskPage {
+    let s = d.settings
+    let first = if s.providers.len() > 0 { (wiring(s.providers[0]) ?? Wiring { id: "", name: "", labels: [] }).name } else { "" }
+    let chosen = overview_ids(s)
+    let has: Vec<DeskLine> = []
+    for id in s.providers {
+        let w = wiring(id) ?? continue
+        let on = chosen.contains(id)
+        has.push(DeskLine { key: "has/$id", title: w.name.clone(), icon: look(id).icon.clone(), enabled: s.overview && (if on { chosen.len() > 1 } else { chosen.len() < OVERVIEW_MOST }), spoken: "${w.name} in the Overview", control: .Switch { on } })
+    }
+    let own = s.overviewProviders.filter { x => s.providers.contains(x) }.len() > 0
+    let groups: Vec<DeskGroup> = [
+        DeskGroup { title: "Menu bar", lines: [
+            DeskLine { key: "bar", title: "Show percentage", note: if first.is_empty() { "The figure next to the icon. Turn on a provider first." } else { "The figure of $first next to the icon. The first provider in the list is the one in the menu bar." }, control: .Switch { on: s.barText } }
+            DeskLine { key: "used", title: "Percentages show", note: "In the menu bar, the menu and this window.", control: .Choice { options: [("left", "What is left"), ("used", "What is used")], now: if s.showUsed { "used" } else { "left" } } }
+        ] }
+        DeskGroup { title: "Overview", lines: [
+            DeskLine { key: "overview", title: "Show the Overview", note: "A first tab in the menu with several providers at once.", control: .Switch { on: s.overview } }
+            DeskLine { key: "compact", title: "Bars only", note: "A shorter Overview without reset times and details.", enabled: s.overview, control: .Switch { on: s.overviewCompact } }
+        ] }
+    ]
+    if has.len() > 0 {
+        has.push(DeskLine { title: if own { "${chosen.len()} of $OVERVIEW_MOST chosen" } else { "Now: the first ones in the list" }, control: .Buttons { list: [Press { key: "has-first", title: "Use the First $OVERVIEW_MOST", enabled: s.overview && own }], busy: false } })
+        groups.push(DeskGroup { title: "Providers in the Overview", lines: has, foot: "Up to $OVERVIEW_MOST, always in the order of the list." })
+    }
+    DeskPage { title: "Menu Bar & Menu", groups }
+}
+priv fn advanced_page(d: Desk) -> DeskPage {
+    let busy = !d.asking.is_empty()
+    let path = "~/.local/bin/bloodbar"
+    let (note, problem, can) = match d.link {
+        .Free => ("Links it as $path, so “bloodbar usage” works in a terminal that has that folder in its PATH.", "", true)
+        .Ours => ("$path is a link to this copy of BloodBar.", "", false)
+        .Other(what) => ("Links it as $path, so “bloodbar usage” works in a terminal.", "$path is already $what. BloodBar does not replace it; move it away first.", false)
+    }
+    DeskPage { title: "Advanced", groups: [
+        DeskGroup { title: "Privacy", lines: [
+            DeskLine { key: "allow", title: "Keychain access", note: if d.asking == "*" { "macOS may show a question for each sign-in. Choose Always Allow to be asked only once." } else if d.allowed.is_empty() { "Some sign-ins of other apps and browsers are in your Keychain. This asks macOS for them once, for the providers that are on. A normal refresh never asks." } else { d.allowed.clone() }
+                control: .Buttons { list: [Press { key: "allow", title: "Allow Keychain Access…", enabled: !busy && d.settings.providers.len() > 0 }], busy: d.asking == "*" } }
+        ] }
+        DeskGroup { title: "Files", lines: [
+            DeskLine { key: "folder", title: "Settings folder", note: short_path(d.at, d.at.folder), control: .Buttons { list: [Press { key: "folder", title: "Open in Finder" }], busy: false } }
+        ], foot: "Settings and the last figures are files there. Keys are only in your login Keychain." }
+        DeskGroup { title: "Command line tool", lines: [
+            DeskLine { title: "Program", note: short_path(d.at, d.program) }
+            DeskLine { key: "link", title: "Use it in a terminal", note, problem, control: .Buttons { list: [Press { key: "link", title: if d.link is .Ours { "Linked" } else { "Create Link" }, enabled: can }], busy: false } }
+        ] }
+        DeskGroup { title: "Reset", lines: [
+            DeskLine { key: "reset", title: "Reset all settings", note: "Only Codex stays on; sources, options and display go back to the start. Your keys stay in the Keychain.", control: .Buttons { list: [Press { key: "reset", title: "Reset…" }], busy: false } }
+        ] }
+    ] }
+}
+priv fn about_page() -> DeskPage {
+    DeskPage { title: "About", groups: [
+        DeskGroup { lines: [
+            DeskLine { key: "name", lead: true, title: "BloodBar", icon: "*", note: "Version $VERSION. AI quotas in the menu bar, written in Blood." }
+        ] }
+        DeskGroup { title: "Credits", lines: [
+            DeskLine { key: "origin", title: "CodexBar 0.88.2 by Peter Steinberger", note: "BloodBar is a rewrite of it. Provider names, IDs, source labels, icons and colours are from CodexBar, and its docs and source also inform how providers are asked.", control: .Buttons { list: [Press { key: "origin", title: "Open on GitHub" }], busy: false } }
+        ] }
+        DeskGroup { title: "CodexBar’s licence", lines: [DeskLine { key: "license", title: "", note: trim(LICENSE) }] }
+    ] }
+}
+
+priv fn limit_line(l: Limit, label: str, show: bool, now: f64) -> DeskLine {
+    let parts: Vec<str> = ["${percent_text(l.usedPercent, show)} ${if show { "used" } else { "left" }}"]
+    if l.resetsAt is .Some(t) { parts.push(if t > now { "resets ${countdown(t - now)}" } else { "reset due" }) } else if l.resetDescription is .Some(x) { parts.push(x.clone()) }
+    DeskLine { key: "meter", title: window_title(l, label), control: .Meter { fill: clamp(if show { l.usedPercent } else { 100.0 - l.usedPercent }, 0.0, 100.0), text: std.text.join(parts, " · ") } }
+}
+/// The windows, amounts and troubles of the last check, short.
+priv fn usage_lines(d: Desk, w: Wiring, now: f64) -> Vec<DeskLine> {
+    let out: Vec<DeskLine> = []
+    let .Some(r) = d.report(w.id) else { return out }
+    let show = d.settings.showUsed
+    if !r.error.is_empty() {
+        let next = if r.retry is .Some(t) { if t > now { " Next try ${countdown(t - now)}." } else { "" } } else { "" }
+        out.push(DeskLine { key: "error", title: trouble_word(r.kind), problem: "${r.error}$next" })
+    }
+    let .Some(u) = r.usage else { return out }
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    for i in 0..3 { if slots[i] is .Some(l) { out.push(limit_line(l, w.labels.get_cloned(i) ?? "", show, now)) } }
+    for e in u.extraWindows { if e.usageKnown { out.push(limit_line(e.window, e.title, show, now)) } else { out.push(DeskLine { key: "figure", title: e.title.clone(), control: .Value { text: e.window.resetDescription.clone() ?? "Unavailable" } }) } }
+    if u.cost is .Some(c) {
+        let line = cost_line(c)
+        let title = c.period ?? "Spend"
+        out.push(DeskLine { key: "figure", title: title.clone(), control: .Value { text: trim(line[title.len()..line.len()]) } })
+    }
+    for s in u.details { for x in s.rows { if out.len() < 3 { out.push(DeskLine { key: "figure", title: x.label.clone(), control: .Value { text: x.value.clone() } }) } } }
+    if u.identity is .Some(i) {
+        if or_text(i.email, i.organization) is .Some(who) { out.push(DeskLine { key: "figure", title: "Account", control: .Value { text: who } }) }
+        if i.loginMethod is .Some(plan) { out.push(DeskLine { key: "figure", title: "Plan", control: .Value { text: plan } }) }
+    }
+    out
+}
+/// A field as a control. `at` has the environment, which can hold a value too.
+priv fn field_line(d: Desk, w: Wiring, f: Field) -> DeskLine {
+    let place = secret_name(w.id, f.name)
+    let shell_name = ""
+    for e in f.env { if shell_name.is_empty() && !clean(d.at.var(e)).is_empty() { shell_name = e.clone() } }
+    let shell = if shell_name.is_empty() { "" } else { clean(d.at.var(shell_name)) }
+    let line = DeskLine { key: "value/$place", title: f.label.clone() }
+    if f.secret {
+        let stored = d.stored.contains(f.name)
+        line.key = "keep/$place"
+        line.note = if stored { "Stored in your login Keychain." } else if !shell.is_empty() { "Comes from $shell_name in the environment." } else { "" }
+        line.control = .Secret { stored, hint: if stored { "Stored" } else { "Not set" }, forget: "forget/$place" }
+        if d.refused.lookup(line.key) is .Some(x) { line.problem = x.1.clone() }
+        return line
+    }
+    let saved = clean(d.settings.values.lookup(place) ?? "")
+    let from_shell = !shell.is_empty() && (f.env_first || saved.is_empty())
+    let now = if from_shell { shell.clone() } else { saved.clone() }
+    if from_shell { line.note = "Comes from $shell_name in the environment." }
+    // The environment wins for some, so a value saved here would do nothing.
+    if from_shell && f.env_first { line.enabled = false }
+    if switch_words(f) is .Some(words) {
+        line.key = "flag/$place"
+        line.control = .Switch { on: (if now.is_empty() { f.default.clone() } else { now }) == words.0 }
+    } else if f.choices.len() > 0 {
+        let pick_now = if now.is_empty() { f.default.clone() } else { now }
+        let options: Vec<(str, str)> = []
+        for c in f.choices { options.push((c.clone(), choice_title(f, c))) }
+        if !f.choices.contains(pick_now) { options.push((pick_now.clone(), pick_now.clone())) }
+        line.key = "pick/$place"
+        line.control = .Choice { options, now: pick_now }
+    } else {
+        line.control = .Entry { text: saved, hint: if from_shell { shell } else if !f.default.is_empty() { f.default.replace("$$HOME", "~") } else { "Not set" } }
+        if d.refused.lookup(line.key) is .Some(x) { line.problem = x.1.clone(); line.control = .Entry { text: x.0.clone(), hint: "" } }
+    }
+    line
+}
+// `like this` in the wiring's texts becomes “like this”.
+priv fn quoted(text: str) -> str {
+    let out = ""
+    let parts = text.split("`")
+    for i in 0..parts.len() { if i > 0 { out.push(if i % 2 == 1 { "“" } else { "”" }) }; out.push(parts[i]) }
+    out
+}
+priv fn short_path(at: Place, path: str) -> str { if at.home.len() > 1 && path.starts_with("${at.home}/") { "~${path[at.home.len()..path.len()]}" } else { path.clone() } }
+priv fn provider_page(d: Desk, w: Wiring, now: f64) -> DeskPage {
+    let id = w.id.clone()
+    let place = d.settings.providers.len()
+    for i in 0..d.settings.providers.len() { if d.settings.providers[i] == id { place = i } }
+    let count = d.settings.providers.len()
+    let on = place < count
+    let report = d.report(id)
+    let busy = d.asking == id
+    let top: Vec<DeskLine> = [DeskLine { key: "on/$id", lead: true, title: w.name.clone(), icon: look(id).icon.clone(), note: "${if on { "On" } else { "Off" }} · ${short_state(d, w, now)}", spoken: "Show ${w.name}", control: .Switch { on } }]
+    if on {
+        top.push(DeskLine {
+            title: if place == 0 { "In the menu bar" } else { "Place ${place + 1} of $count" }, note: if place == 0 { "The first provider is the menu bar icon." } else { "" }
+            control: .Buttons { list: [
+                Press { key: "up/$id", title: "Move Up", enabled: place > 0 }, Press { key: "down/$id", title: "Move Down", enabled: place + 1 < count }
+                Press { key: "first/$id", title: "Show in Menu Bar", enabled: place > 0 }
+            ], busy: false }
+        })
+    }
+    let usage = usage_lines(d, w, now)
+    usage.push(DeskLine {
+        title: if busy { "Checking…" } else if report is .Some(r) { if r.usage.is_some() || !r.error.is_empty() { "Checked ${age(now - r.at)}" } else { "No data yet" } } else { "No data yet" }
+        control: .Buttons { list: [Press { key: "check/$id", title: "Check Now", enabled: d.asking.is_empty() }], busy }
+    })
+    let pages: Vec<Press> = []
+    if w.dashboard.starts_with("https://") { pages.push(Press { key: "page/$id", title: "Usage Dashboard" }) }
+    if look(id).status.starts_with("https://") { pages.push(Press { key: "status/$id", title: "Status Page" }) }
+    if pages.len() > 0 { usage.push(DeskLine { title: "On the web", control: .Buttons { list: pages, busy: false } }) }
+    let sign: Vec<DeskLine> = []
+    if !w.sign_in.is_empty() { sign.push(DeskLine { key: "how", title: "", note: quoted(w.sign_in) }) }
+    if w.modes.len() > 1 {
+        let options: Vec<(str, str)> = []
+        for m in w.modes { options.push((m.clone(), mode_title(m))) }
+        sign.push(DeskLine { key: "mode/$id", title: "Source", note: "Where the figures come from.", control: .Choice { options, now: d.settings.modes.lookup(id) ?? "auto" } })
+    }
+    if by_browser(w) {
+        let pages = if w.site is .Some(site) { std.text.join(site.pages, " or ") } else { w.name.clone() }
+        sign.push(DeskLine { key: "cookies/$id", title: "Use browser sign-in", note: "Reads your session for $pages from the browsers on this Mac.", control: .Switch { on: cookies_on(w, d.settings) } })
+    }
+    let more: Vec<DeskLine> = []
+    for f in w.fields { if f.open() { if f.secret { sign.push(field_line(d, w, f)) } else { more.push(field_line(d, w, f)) } } }
+    let groups: Vec<DeskGroup> = [DeskGroup { lines: top }, DeskGroup { title: "Usage", lines: usage }]
+    if sign.len() > 0 { groups.push(DeskGroup { title: "Sign-in", lines: sign }) }
+    if more.len() > 0 { groups.push(DeskGroup { title: "Options", lines: more }) }
+    DeskPage { title: w.name.clone(), groups }
+}
+/// The pane that shows.
+pub fn desk_page(d: Desk, now: f64) -> DeskPage {
+    let out = match d.pane {
+        "general" => general_page(d)
+        "menu" => menu_page(d)
+        "advanced" => advanced_page(d)
+        "about" => about_page()
+        _ => if wiring(d.pane) is .Some(w) { provider_page(d, w, now) } else { general_page(d) }
+    }
+    if !d.note.is_empty() {
+        let groups: Vec<DeskGroup> = [DeskGroup { lines: [DeskLine { key: "note", title: "", problem: d.note.clone() }] }]
+        for g in out.groups { groups.push(g.clone()) }
+        out.groups = groups
+    }
+    out
+}

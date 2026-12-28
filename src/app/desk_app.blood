@@ -91,6 +91,7 @@ priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, Desk
     let v = build_desk(app) ?? return 1
     listen(v, at)
     let d = first_desk(at, program, pane, wall())
+    if pane == "updates" { d.update.begin(wall()) }
     show_desk(mut v, d, wall())
     Kit.center(v.window)
     let _ = Kit.remember(v.window, ns("BloodBarSettings"))
@@ -115,6 +116,9 @@ pub fn leave(v: DeskView, mut d: Desk) needs { DeskKit, DeskWork } {
 pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork } {
     // At most one check runs at a time.
     let running = Vec.new_linear<std.sys.IoChild>()
+    let updater = Vec.new_linear<std.sys.IoChild>()
+    let next_frame: f64 = 0.0
+    let motion = Kit.workspace(Kit.workspace_class())
     let since: f64 = 0.0
     let text = std.bytes.Bytes.new()
     let look_again: f64 = 0.0
@@ -126,20 +130,55 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
         let now = wall()
         for (key, on, words) in taken(v.target) {
             redraw = 0.0
+            if d.update.swapped && d.update.phase is .Restarting { continue }
             if key == "fresh" { look_up(mut d); continue }
             if key == "summon" {
                 if visible { raise(v) }
                 if !words.is_empty() { let _ = perform(mut d, .Pane { key: pane_for(words, d.settings) }, "") }
+                if visible && words == "updates" {
+                    if d.update.phase is .Idle || d.update.phase is .Current || d.update.phase is .Failed { d.update.begin(now) }
+                    show_desk(mut v, d, now)
+                    if Kit.document_of(v.scroll) is .Some(page) { Kit.scroll_to(page, Spot { x: 0.0, y: 0.0 }) }
+                }
                 if words.starts_with("add/") { show_desk(mut v, d, now); focus_add(v, d.pane) }
                 continue
             }
-            let want = wanted(key, on, words) ?? continue
+            if key.starts_with("actions/") {
+                let id = key[8..key.len()].clone()
+                if visible { open_row_menu(v, d, id) }
+                continue
+            }
+            let action = key.clone()
+            if key.starts_with("quick/") {
+                action = key[6..key.len()].clone()
+                let id = action.split("/").get_cloned(1) ?? continue
+                if !d.settings.providers.contains(id) || !is_known(id, d.settings) { continue }
+                let _ = perform(mut d, .Pane { key: id.clone() }, "")
+                if action.starts_with("focus/") {
+                    show_desk(mut v, d, now)
+                    focus_sign_in(v, id, action.split("/").get_cloned(2) ?? "")
+                    continue
+                }
+                if action.starts_with("pane/") { continue }
+            }
+            let want = wanted(action, on, words) ?? continue
             let types = want is .Keep { .. } || want is .Add { .. }
             let secret = if types { v.typed(key) } else { "" }
             let step = perform(mut d, want, secret)
             if types { if !d.refused.contains(key) { v.empty(key) } }
             match step {
                 .Done => ()
+                .UpdateNow => {
+                    if !visible { continue }
+                    if d.update.phase is .Checking || d.update.phase is .Downloading {
+                        if (try updater.pop_linear()) is .Ok(c) { std.sys.IoChild.abort(move c) }
+                        d.update.discard()
+                        d.update = Update {}
+                    } else if !d.update.busy() && !d.update.swapped {
+                        d.update.begin(now)
+                        next_frame = 0.0
+                    }
+                }
                 .Ask { id, approval } => {
                     text.clear()
                     since = now
@@ -161,6 +200,10 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
                 let whole = finish_copy(move c, heard)
                 let waiting = !d.waiting.is_empty()
                 let approving = !d.approving.is_empty()
+                if whole {
+                    let one = read_reports(text.view_of()).filter { r => r.provider == d.asking }
+                    if one.len() == 1 { let _ = publish_reports(d.at.folder, one) }
+                }
                 answered(mut d, if whole { text.to_str() ?? "" } else { "" })
                 if (waiting && d.waiting.is_empty()) || approving { look_up(mut d); touch(d.at) }
                 text = std.bytes.Bytes.new()
@@ -175,11 +218,41 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
                 if start_refresh(d.program, d.at, "", [id]) is .Some(c) { running.push_linear(move c) } else { answered(mut d, "") }
             }
         }
+        if (try updater.pop_linear()) is .Ok(job) {
+            d.update.measure()
+            let status = try job.try_wait()
+            let limit: f64 = if d.update.phase is .Checking { 30000.0 } else { 180000.0 }
+            if status is .Ok(.None) && now - d.update.since < limit {
+                updater.push_linear(move job)
+            } else {
+                let code: u8 = match status { .Ok(.Some(.Code(n))) => n, _ => 1 }
+                std.sys.IoChild.abort(move job)
+                if d.update.finished(code, d.program, now, d.at.home) { open = false }
+                redraw = 0.0
+                next_frame = 0.0
+            }
+        }
+        if !open && d.update.swapped && d.update.phase is .Restarting { open = true }
+        if open && d.update.busy() && updater.len() == 0 {
+            if d.update.start(d.program, d.at.home) is .Some(job) { updater.push_linear(move job) }
+            else { d.update.rollback(); redraw = 0.0 }
+        }
         // The menu and the command line change the same files.
         if now >= look_again { if reread(mut d, now) { redraw = 0.0 }; look_again = now + 2000.0 }
         if now >= redraw && open { show_desk(mut v, d, now); redraw = now + 30000.0 }
         if until > 0.0 && now >= until { open = false }
-        if open { let _ = pump(v.app, if running.len() > 0 { 0.1 } else { 2.0 }) }
+        let animate = d.pane == "general" && (d.update.phase is .Downloading || d.update.phase is .Verifying)
+        let still = animate && Kit.reduce_motion(motion)
+        if open && animate && now >= next_frame {
+            animate_software(v, d.update, now, still)
+            next_frame = now + (if still { 160.0 } else { 32.0 })
+        }
+        if open {
+            let pause = if animate && !still { 0.032 } else if running.len() > 0 || updater.len() > 0 { 0.1 } else { 2.0 }
+            let _ = pump(v.app, pause)
+        }
     }
+    updater.drain_with { move job => std.sys.IoChild.abort(move job) }
+    d.update.discard()
     running.drain_with { move c => std.sys.IoChild.abort(move c) }
 }

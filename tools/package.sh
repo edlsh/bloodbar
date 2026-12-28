@@ -11,7 +11,7 @@ sh tools/memory.sh
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R assets/icons "$app/Contents/Resources/"
-cp assets/BloodBar.icns "$app/Contents/Resources/"
+cp assets/BloodBar.icns tools/verify-app.sh tools/update.sh "$app/Contents/Resources/"
 blood build -o "$app/Contents/MacOS/BloodBar"
 # Xcode 16 consumes every argument after -verify_arch as an architecture.
 lipo "$app/Contents/MacOS/BloodBar" -verify_arch arm64

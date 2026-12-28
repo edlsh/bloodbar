@@ -39,6 +39,19 @@ Download the Apple silicon ZIP from [Releases](https://github.com/edlsh/bloodbar
 **BloodBar.app** into Applications. Releases are signed with Developer ID and notarized by Apple. For the command line,
 open **Settings → Advanced** and link the CLI.
 
+With GitHub CLI already signed in and the macOS command line tools installed, you can also run
+`tools/deploy.sh` in this checkout. It downloads and verifies the latest stable release, refuses
+downgrades and moves the previous app to the Trash only after the new one starts.
+
+### Update from BloodBar
+
+In 0.6.0 and later, choose **Check for Updates…** in the menu or **Settings → General → Check**.
+The private repository requires [GitHub CLI](https://cli.github.com/) in `/opt/homebrew/bin` or `/usr/local/bin`,
+signed in with `gh auth login` and permission to read this repository. Click **Update** to download.
+You can cancel before verification. **Restart** appears only when the download matches GitHub’s SHA-256,
+the app is signed by BloodBar’s Apple team, and macOS accepts its notarization. The updater only replaces
+`/Applications/BloodBar.app`. Closing Settings before restarting discards the download.
+
 ### Build locally for development
 
 You need macOS 15 or later on Apple silicon, [Blood](https://blood-lang.org) 0.0.25, Node, and the Xcode command line tools.
@@ -57,6 +70,10 @@ This builds the app, puts it in `/Applications`, links the `bloodbar` command in
 ## Several accounts
 
 <img src="docs/images/settings.png" alt="The settings window with a second Droid account">
+
+Click **⋯** beside an enabled account in the Settings sidebar to refresh just that account, sign in,
+edit a key or open its dashboard. A locked Keychain item has its own named action; opening the menu
+doesn’t ask for access.
 
 1. Choose **Add Account…** from a provider’s menu, or go to **Settings → Droid → Accounts**.
 2. Enter a name such as *Work* and click **Add**. Settings opens **Sign-in** for that account.

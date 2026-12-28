@@ -1,0 +1,177 @@
+namespace bloodbar
+
+// The update belongs to Settings, never the resident menu. A private directory on the
+// startup disk holds one candidate. Separate, cancellable children do the slow work.
+pub const INSTALLED_APP: str = "/Applications/BloodBar.app"
+@derive(Copy)
+pub enum UpdatePhase { Idle, Checking, Current, Offered, Downloading, Verifying, Ready, Installing, Restarting, Failed }
+@derive(std.Json)
+pub struct ReleaseFile { name: str, size: u64, digest: Option<str> = .None, id: u64 }
+@derive(std.Json)
+pub struct ReleaseInfo { tag: str, draft: bool, preview: bool, assets: Vec<ReleaseFile> }
+pub struct Update {
+    phase: UpdatePhase = .Idle
+    version: str = ""
+    digest: str = ""
+    asset: u64 = 0
+    size: u64 = 0
+    received: u64 = 0
+    folder: str = ""
+    problem: str = ""
+    since: f64 = 0.0
+    // Never delete the backup. A failed rollback leaves it in the staging directory.
+    swapped: bool = false
+}
+priv fn release_number(s: str) -> Option<u64> {
+    if !has(r"^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$", s) { return .None }
+    let n: u64 = 0
+    for x in s.split(".") { n = 10000 * n + (std.num.parse_u64(x) ?? return .None) }
+    .Some(n)
+}
+pub fn Update.fail_with(mut u: Update, words: str) { u.phase = .Failed; u.problem = words.clone() }
+
+/// Check the exact stable tag, architecture, size and digest before requesting an asset.
+pub fn Update.offer(mut u: Update, manifest: str, current: str) {
+    u.version = ""
+    u.size = 0
+    u.digest = ""
+    u.asset = 0
+    u.fail_with("No valid Apple silicon release was found.")
+    let .Ok(r) = try std.json.decode<ReleaseInfo>(manifest) else { return }
+    if r.draft || r.preview || !r.tag.starts_with("v") { return }
+    let version = r.tag[1..r.tag.len()].clone()
+    let n = release_number(version) ?? return
+    let installed = release_number(current) ?? return
+    if n <= installed { u.phase = .Current; u.problem = ""; return }
+    let files = r.assets.filter { a => a.name == "BloodBar-$version-macos-arm64.zip" }
+    if files.len() != 1 { return }
+    let a = files[0]
+    let hash = a.digest ?? return
+    if a.size == 0 || a.size > 67108864 || a.id == 0 || a.id > 999999999999999999 || hash.len() != 71 || !has("^sha256:[a-f0-9]{64}$", hash) { return }
+    u.version = version
+    u.size = a.size
+    u.asset = a.id
+    u.digest = hash[7..hash.len()].clone()
+    u.problem = ""
+    u.phase = .Offered
+}
+pub fn Update.busy(u: Update) -> bool {
+    match u.phase { .Checking | .Downloading | .Verifying | .Installing | .Restarting => true, _ => false }
+}
+pub fn Update.caption(u: Update) -> (str, str, str) {
+    match u.phase {
+        .Idle => ("BloodBar $VERSION", "Software update", "Check")
+        .Checking => ("Checking for updates…", "GitHub Releases", "Cancel")
+        .Current => ("BloodBar $VERSION", "You’re up to date.", "Check")
+        .Offered => ("BloodBar ${u.version}", "New version available", "Update")
+        .Downloading => ("Downloading", "", "Cancel")
+        .Verifying => ("Checking update…", "", "")
+        .Ready => ("Update ready", "Restart BloodBar to finish.", "Restart")
+        .Installing | .Restarting => ("Restarting BloodBar…", "", "")
+        .Failed => ("Couldn’t update", u.problem.clone(), if u.swapped { "" } else { "Retry" })
+    }
+}
+pub fn Update.discard(mut u: Update) needs { std.sys.Fs } {
+    if !u.folder.is_empty() && !u.swapped {
+        let _ = try std.sys.Fs.remove_tree(u.folder)
+        u.folder = ""
+    }
+}
+pub fn Update.rollback(mut u: Update) needs { std.sys.Fs, std.sys.Process } {
+    if !u.swapped { return }
+    if (try std.sys.Fs.exchange("${u.folder}/BloodBar.app", INSTALLED_APP)).is_err() {
+        u.fail_with("Reopen BloodBar manually. Backup in ${u.folder}")
+        return
+    }
+    u.swapped = false
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-g", "-n", INSTALLED_APP.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+    u.fail_with("Restart failed. The previous version was restored.")
+}
+/// Select an operation. Verification runs again on Restart because the staged files may have changed.
+pub fn Update.begin(mut u: Update, now: f64) needs { Machine } {
+    if u.swapped { return }
+    match u.phase {
+        .Idle | .Failed | .Current => {
+            u.discard()
+            let dir = "/private/tmp/bloodbar-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+            if (try std.sys.Fs.create_dir_mode(dir, 448)).is_err() { u.fail_with("Couldn’t make a private download folder."); return }
+            u = Update { phase: .Checking, folder: dir, since: now }
+        }
+        .Offered => { u.phase = .Downloading; u.since = now }
+        .Ready => { u.phase = .Installing; u.since = now }
+        _ => ()
+    }
+}
+pub fn Update.command(u: Update, program: str, home: str) -> Option<std.sys.Command> {
+    let suffix = "/MacOS/BloodBar"
+    if !program.ends_with(suffix) { return .None }
+    let script = if u.swapped { "${u.folder}/BloodBar.app/Contents/Resources/update.sh" } else { "${program[0..program.len() - suffix.len()]}/Resources/update.sh" }
+    let cmd = std.sys.command("/bin/bash")
+    cmd.cwd = u.folder.clone()
+    cmd.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8"])
+    cmd.args = match u.phase {
+        .Checking => [script, "check"]
+        .Downloading => [script, "download", "${u.asset}"]
+        .Verifying => [script, "verify", u.version.clone(), u.digest.clone()]
+        .Installing => [script, "recheck", u.version.clone()]
+        .Restarting => [script, "restart"]
+        _ => return .None
+    }
+    .Some(cmd)
+}
+pub fn Update.start(mut u: Update, program: str, home: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if u.command(program, home) is .Some(cmd) {
+        if (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })) is .Ok(child) { return .Some(move child) }
+    }
+    u.fail_with("Open the installed BloodBar app and try again.")
+    .None
+}
+pub fn Update.measure(mut u: Update) needs { std.sys.Fs } {
+    if u.phase is .Downloading {
+        if (try std.sys.Fs.stat("${u.folder}/update.zip")) is .Ok(stat) { u.received = stat.len }
+    }
+}
+/// Return true only once the replacement is running.
+pub fn Update.finished(mut u: Update, code: u8, program: str, now: f64, home: str) -> bool needs { Machine } {
+    u.since = now
+    if code != 0 {
+        u.fail_with(match u.phase {
+            .Checking => if code == 20 { "Install GitHub CLI (gh) to check private releases." } else { "Check your connection and gh auth login for github.com." }
+            .Downloading => "The download failed. Check GitHub access and try again."
+            _ => "Verification failed. Your installed app hasn’t changed."
+        })
+        u.rollback()
+        return false
+    }
+    match u.phase {
+        .Checking => {
+            let text = match try std.sys.Fs.read_regular_bounded_nofollow("${u.folder}/manifest.json", 65536) { .Ok(b) => b.to_str() ?? "", _ => "" }
+            u.offer(text, VERSION)
+        }
+        .Downloading => {
+            u.measure()
+            if u.received == u.size && u.size > 0 { u.phase = .Verifying } else { u.fail_with("The download was incomplete.") }
+        }
+        .Verifying => { u.phase = .Ready }
+        .Installing => {
+            if program != "$INSTALLED_APP/Contents/MacOS/BloodBar" { u.fail_with("Move BloodBar to Applications first."); return false }
+            let candidate = "${u.folder}/BloodBar.app"
+            if (try std.sys.Fs.exchange(candidate, INSTALLED_APP)).is_err() { u.fail_with("BloodBar needs write access to Applications."); return false }
+            u.swapped = true
+            u.phase = .Restarting
+        }
+        .Restarting => {
+            let backup = "$home/.Trash/BloodBar-${std.sys.Process.pid()}-${std.sys.Clock.now()}.app"
+            if !home.starts_with("/") || (try std.sys.Fs.rename("${u.folder}/BloodBar.app", backup)).is_err() {
+                // Recovery is still possible from the private staging directory.
+                u.folder = ""
+            }
+            u.swapped = false
+            return true
+        }
+        _ => ()
+    }
+    false
+}

@@ -10,7 +10,7 @@
   </p>
 </div>
 
-<img src="docs/images/menu.png" alt="Three BloodBar menus: the overview, a Droid plan with its computer hours, and Codex with daily costs">
+<img src="docs/images/menu.png" alt="Three BloodBar menus: the overview with the most urgent quota on top, Codex with a chart of when its week runs out, and Claude in the Color theme">
 
 BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 115 other AI quotas is left, when they
 reset, and what you spend. It is a rewrite of [CodexBar](https://github.com/steipete/CodexBar) in
@@ -21,9 +21,10 @@ The settings window, refresh worker and optional T3 Code feed run separately. Th
 
 ## What it does
 
-- **Overview:** your most important plans at a glance. A plan that is nearly used up turns red.
-- **Pace:** a mark on each bar shows where even use would be, and whether you will run out before the reset.
-- **Several accounts:** up to 100 additional accounts across providers, with separate sign-ins and usage history. Switch accounts at the bottom of a provider’s card.
+- **Overview:** the quota that needs attention first on top, then every other plan on a line. Red means that a quota is nearly used up or runs out before its reset.
+- **Pace:** a chart shows what is left, where even use would be, and when you will run out at this speed.
+- **Two themes:** Blood is neutral and red. Color gives every provider its own colour. Choose in **Settings → Menu Bar & Menu → Theme**.
+- **Several accounts:** up to 100 additional accounts across providers, with separate sign-ins and usage history. Switch accounts at the top of a provider’s page.
 - **Costs:** spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
 - **Droid plans:** which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit
   your company set for you.
@@ -89,7 +90,7 @@ doesn’t ask for access.
 | Status line | For Claude or Antigravity, select **Source → Status line** and configure the agent to run the command shown for that account. |
 | GitHub Copilot | Save a GitHub token, or supply your OAuth app's client ID with device flow enabled. The browser session for budgets is separate. |
 
-Overview shows one card per provider. Select **Main** or an account name at the bottom to change the figures in place. Click the card to open that account’s details. Switching accounts doesn’t change your menu bar order or stop the others from refreshing.
+The rail on the left has one icon per provider. The button at the top right of a provider’s page lists its accounts and what each has left. The Overview shows the account you chose last, and any other one that runs out early. Switching accounts doesn’t change your menu bar order or stop the others from refreshing.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching

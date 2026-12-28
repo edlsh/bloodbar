@@ -1,7 +1,7 @@
 namespace bloodbar
 
 // Page numbers also index the account-specific native menu commands. Only one account per
-// provider appears in the top switcher. Account choices belong to the view, not to the config.
+// provider appears in the rail. Account choices belong to the view, not to the config.
 @derive(std.Json)
 pub struct Deck {
     pages: Vec<str>
@@ -11,10 +11,30 @@ pub struct Deck {
     compact: bool
     used: bool
     busy: bool
+    tone: Tone = Tone {}
+    // How the windows of these reports were used.
+    tracks: Vec<Track> = []
+    // The costs of today, 7 and 30 days.
+    spent: Option<Lately> = .None
 }
-pub fn menu_deck(pages: Vec<str>, reports: Vec<Report>, now: f64, settings: Settings, busy: bool) -> Deck {
-    Deck { pages: pages.clone(), reports: reports.filter { r => pages.contains(r.provider) },
-        overview: overview_ids(settings), now, compact: settings.overviewCompact, used: settings.showUsed, busy }
+/// What the user chose in the menu. It outlives a refresh.
+@derive(std.Json)
+pub struct View {
+    page: u64 = 1
+    selected: Vec<str> = []
+    // The first account in the open list, counted from 1. 0 when it is closed.
+    list: u64 = 0
+    // The first provider in the rail, when they do not all fit.
+    rail: u64 = 0
+    // The last days that count in the spending, 0 for all.
+    span: u64 = 0
+}
+pub fn menu_deck(pages: Vec<str>, reports: Vec<Report>, history: Vec<Track>, now: f64, settings: Settings, busy: bool) -> Deck {
+    let mine = reports.filter { r => pages.contains(r.provider) }
+    let tracks: Vec<Track> = []
+    for r in mine { for t in tracks_of(history, r) { tracks.push(t.clone()) } }
+    Deck { pages: pages.clone(), overview: overview_ids(settings), now, compact: settings.overviewCompact, used: settings.showUsed, busy, tone: tone(settings)
+        tracks, spent: spent_lately(settings.providers, mine), reports: mine }
 }
 pub fn Deck.active(d: Deck, kind: str, selected: Vec<str>) -> u64 {
     let first: u64 = 0
@@ -29,84 +49,225 @@ pub fn Deck.report(d: Deck, page: u64) -> Option<Report> {
     for r in d.reports { if r.provider == d.pages[page - 1] { return .Some(r.clone()) } }
     .None
 }
-/// A bottom tab keeps Overview open. A card or top tab opens the selected account's page.
-pub fn Deck.navigate(d: Deck, mut selected: Vec<str>, current: u64, hit: Zone) -> u64 {
-    if hit.page == 0 || hit.page > d.pages.len() { return current }
-    let id = d.pages[hit.page - 1].clone()
-    if hit.account {
-        let kind = kind_of(id)
-        selected.retain { x => kind_of(x) != kind }
-        selected.push(id)
-        if d.pages[current - 1] == OVERVIEW { return current }
-    }
-    hit.page
-}
-pub fn Deck.scene(d: Deck, page: u64, selected: Vec<str>) -> Scene needs { Ruler } {
-    let s = Scene { width: CARD }
-    let kind = kind_of(d.pages[page - 1])
-    let chips: Vec<Chip> = []
-    for k in provider_groups(d.pages) {
-        let n = if k == kind { page } else { d.active(k, selected) }
-        let name = if wiring(k) is .Some(w) { w.name.clone() } else { "Overview" }
-        chips.push(Chip { name, look: look(k), percent: chip_percent(d.report(n), d.now, d.used), page: n, plain: k == OVERVIEW })
-    }
-    s.switcher(chips, page)
-    if kind == OVERVIEW { s.overview(d, selected); return s }
-    let w = wiring(kind) ?? return s
-    let r = d.report(page)
-    if r is .Some(x) {
-        let twin = twin_of(x, d.reports)
-        if !twin.is_empty() && x.trouble.is_none() {
-            let copy = x.clone()
-            copy.trouble = .Some(Trouble { level: "minor", words: "The same account as $twin" })
-            r = .Some(copy)
+/// What the view shows after a click. Opening an account's page also chooses that account.
+pub fn Deck.turn(d: Deck, v: View, hit: Zone) -> View {
+    let next = v.clone()
+    match hit.turn {
+        .Open => {
+            if hit.page == 0 || hit.page > d.pages.len() { return next }
+            let id = d.pages[hit.page - 1].clone()
+            let kind = kind_of(id)
+            if id != OVERVIEW { next.selected.retain { x => kind_of(x) != kind }; next.selected.push(id) }
+            next.page = hit.page
+            next.list = 0
+            // The rail moves only when the provider is out of sight.
+            let kinds = provider_groups(d.pages).filter { x => x != OVERVIEW }
+            for i in 0..kinds.len() { if kinds[i] == kind { if i < next.rail { next.rail = i } else if i >= next.rail + RAILED { next.rail = i + 1 - RAILED } } }
         }
+        .List(from) => { next.list = from }
+        .Rail(from) => { next.rail = from }
+        .Span(days) => { next.span = days }
+        .Do(_) => ()
     }
-    s.card(w, look(kind), r, d.busy, d.now, d.used)
-    if s.account_tabs(d.pages, page) { s.height += 8.0 }
+    next
+}
+pub fn Deck.scene(d: Deck, v: View) -> Scene needs { Ruler } {
+    let page = if v.page == 0 || v.page > d.pages.len() { 1 } else { v.page }
+    let kind = kind_of(d.pages[page - 1])
+    let s = Scene { width: CARD, height: 16.0, tone: d.tone.brand(kind) }
+    let r = d.report(page)
+    if kind == OVERVIEW { s.overview(d, v.selected) } else if wiring(kind) is .Some(w) {
+        if r is .Some(x) {
+            let twin = twin_of(x, d.reports)
+            if !twin.is_empty() && x.trouble.is_none() {
+                let copy = x.clone()
+                copy.trouble = .Some(Trouble { level: "minor", words: "The same account as $twin" })
+                r = .Some(copy)
+            }
+        }
+        s.header(d, w, r, page, v.list)
+        let mine: Vec<Track> = []
+        if r is .Some(x) { mine = tracks_of(d.tracks, x) }
+        s.card(w, r, mine, d.now, d.used, v.span)
+    }
+    let kinds = provider_groups(d.pages)
+    let need = rail_height(kinds.len())
+    if s.height + 45.0 < need { s.height = need - 45.0 }
+    s.footer(d, r)
+    s.shift(RAIL)
+    s.width = CARD + RAIL
+    s.rail(d, v, page, kinds)
     s
 }
-
-priv fn Scene.segment(mut s: Scene, x: f64, width: f64, name: str, page: u64, on: bool) {
-    let at = Box { x, y: s.height + 2.0, w: width, h: 21.0 }
-    let zone = s.zone(Zone { at, page, account: true })
-    if on { s.fill(at, 5.0, .Chosen, 1.0) }
-    else { s.items.push(Item { shape: .Fill { at, round: 5.0, ink: .Track, alpha: 1.0 }, zone }) }
-    s.words(Box { x: x + 4.0, y: at.y + 3.0, w: width - 8.0, h: 15.0 }, name, 11.0,
-        if on { SEMIBOLD } else { MEDIUM }, if on { .OnChosen } else { .Label }, .Middle)
+/// Previews draw all pages; the actual menu draws just the page in view.
+pub fn menu_scenes(pages: Vec<str>, reports: Vec<Report>, history: Vec<Track>, now: f64, settings: Settings, busy: bool) -> Vec<Scene> needs { Ruler } {
+    let deck = menu_deck(pages, reports, history, now, settings, busy)
+    let out: Vec<Scene> = []
+    for i in 0..pages.len() { out.push(deck.scene(View { page: i + 1 })) }
+    out
 }
-/// At most three names across. Arrows reach the next hidden account without growing the menu.
-pub fn Scene.account_tabs(mut s: Scene, pages: Vec<str>, page: u64) -> bool {
-    let kind = kind_of(pages[page - 1])
+
+priv fn Scene.arrow(mut s: Scene, x: f64, y: f64, up: bool, ink: Ink) { let d = if up { -3.0 } else { 3.0 }; s.add(.Path { points: [x - 3.5, y - d / 2.0, x, y + d / 2.0, x + 3.5, y - d / 2.0], width: 1.4, ink, alpha: 1.0 }) }
+/// The name, the plan and who is signed in. With several accounts a button opens their list right here.
+priv fn Scene.header(mut s: Scene, d: Deck, w: Wiring, r: Option<Report>, page: u64, list: u64) needs { Ruler } {
+    let kind = kind_of(d.pages[page - 1])
     let group: Vec<u64> = []
-    let at: u64 = 0
-    for i in 0..pages.len() {
-        if kind_of(pages[i]) != kind { continue }
-        if i + 1 == page { at = group.len() }
-        group.push(i + 1)
+    for i in 0..d.pages.len() { if kind_of(d.pages[i]) == kind { group.push(i + 1) } }
+    let label = d.account_label(page)
+    let room = if group.len() > 1 { clamp(std.f64.ceil(Ruler.width(label, 12.0, MEDIUM)) + 34.0, 60.0, 130.0) } else { 0.0 }
+    let wide = CARD - 2.0 * PAD
+    if room > 0.0 {
+        let at = Box { x: CARD - PAD - room, y: s.height + 1.0, w: room, h: 25.0 }
+        let zone = s.zone(Zone { at, turn: .List { from: if list == 0 { 1 } else { 0 } } })
+        s.fill(at, 7.0, .Track, 1.0)
+        s.items.push(Item { shape: .Fill { at, round: 7.0, ink: .Track, alpha: 0.8 }, zone })
+        s.words(Box { x: at.x + 9.0, y: at.y + 5.0, w: room - 29.0, h: 15.0 }, label, 12.0, MEDIUM, .Label, .Left)
+        s.arrow(at.x + room - 12.0, at.y + 8.5, true, .Faint)
+        s.arrow(at.x + room - 12.0, at.y + 16.5, false, .Faint)
+        s.spoken = "Account: $label. "
     }
-    if group.len() < 2 { return false }
-    s.height += 7.0
-    let full = CARD - 2.0 * PAD
-    s.fill(Box { x: PAD, y: s.height, w: full, h: 25.0 }, 7.0, .Track, 1.0)
-    let start: u64 = 0
-    let end = group.len()
-    let left = PAD + 2.0
-    let right = CARD - PAD - 2.0
-    if end > 3 {
-        if at > 1 { start = if at + 1 == end { end - 3 } else { at - 1 } }
-        end = start + 3
-        if start > 0 { s.segment(left, 22.0, "‹", group[start - 1], false); left += 23.0 }
-        if end < group.len() { right -= 23.0; s.segment(right + 1.0, 22.0, "›", group[end], false) }
-    }
-    let width = (right - left) / (end - start).to_f64()
+    s.words(Box { x: PAD, y: s.height, w: wide - room - 6.0, h: 23.0 }, w.name, 18.0, SEMIBOLD, .Label, .Left)
+    s.height += 24.0
+    let parts: Vec<str> = []
+    if r is .Some(x) { if x.usage is .Some(u) { if u.identity is .Some(i) {
+        if i.loginMethod is .Some(t) { if !t.is_empty() { parts.push(t.clone()) } }
+        let who = "${i.email ?? i.organization ?? ""}"
+        if !who.is_empty() { parts.push(who) }
+    } } }
+    if parts.len() > 0 { s.words(Box { x: PAD, y: s.height, w: wide - room - 6.0, h: 15.0 }, std.text.join(parts, "  ·  "), 11.0, REGULAR, .Faint, .Left); s.height += 15.0 }
+    if list == 0 || group.len() < 2 { return }
+    // The list pushes the page down, because a menu cannot open another one from a drawing.
+    s.height += 8.0
+    let start = if list > group.len() { 0 } else { list - 1 }
+    let end = if group.len() - start > LISTED { start + LISTED } else { group.len() }
+    if start > 0 { s.list_more(true, if start > LISTED { start - LISTED + 1 } else { 1 }) }
     for i in start..end {
-        let id = pages[group[i] - 1].clone()
-        let label = if id == kind { "Main" } else { account_of(id) }
-        if id == kind && pages.contains("$kind@Main") { label = "Main account" }
-        s.segment(left + width * (i - start).to_f64(), width, label, group[i], i == at)
-        if i == at { s.spoken.push(" Account: $label. ") }
+        let at = Box { x: PAD - 6.0, y: s.height, w: wide + 12.0, h: 26.0 }
+        let zone = s.zone(Zone { at, page: group[i] })
+        if group[i] == page { s.fill(at, 7.0, .Label, 0.14) } else { s.items.push(Item { shape: .Fill { at, round: 7.0, ink: .Track, alpha: 1.0 }, zone }) }
+        let q = report_quota(d.report(group[i]), d.now)
+        s.words(Box { x: PAD + 2.0, y: s.height + 5.0, w: wide - 90.0, h: 16.0 }, d.account_label(group[i]), 12.0, if group[i] == page { MEDIUM } else { REGULAR }, .Label, .Left)
+        if q is .Some(x) { s.words(Box { x: CARD - PAD - 82.0, y: s.height + 6.0, w: 80.0, h: 15.0 }, x.figure(d.used), 11.0, REGULAR, if x.late { .Red } else { .Faint }, .Right) }
+        s.height += 27.0
     }
-    s.height += 25.0
-    true
+    if end < group.len() { s.list_more(false, end + 1) }
+}
+priv const LISTED: u64 = 6
+priv fn Scene.list_more(mut s: Scene, up: bool, from: u64) {
+    let at = Box { x: PAD - 6.0, y: s.height, w: CARD - 2.0 * PAD + 12.0, h: 16.0 }
+    let zone = s.zone(Zone { at, turn: .List { from } })
+    s.items.push(Item { shape: .Fill { at, round: 6.0, ink: .Track, alpha: 1.0 }, zone })
+    s.arrow(CARD / 2.0, s.height + 8.0, up, .Faint)
+    s.height += 17.0
+}
+pub fn Deck.account_label(d: Deck, page: u64) -> str {
+    let id = d.pages[page - 1].clone()
+    if id != kind_of(id) { return account_of(id) }
+    if d.pages.contains("$id@Main") { "Main account" } else { "Main" }
+}
+
+// The circle of an arrow or a gear, from an angle over a part of the turn. 0 is at the top, clockwise.
+priv fn arc(x: f64, y: f64, r: f64, from: f64, part: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let steps = most(2.0, std.f64.ceil(48.0 * part)).to_u64()
+    for i in 0..steps + 1 { let a = (from + part * i.to_f64() / steps.to_f64()) * 6.283185307179586; out.push(x + r * std.f64.sin(a)); out.push(y - r * std.f64.cos(a)) }
+    out
+}
+// The gear and the round arrow do the same as the menu's own items below.
+priv fn Scene.gear(mut s: Scene, x: f64, y: f64, ink: Ink) {
+    let edge: Vec<f64> = []
+    for i in 0..8 { for (turn, r) in [(-0.036f64, 6.0f64), (-0.024, 8.0), (0.024, 8.0), (0.036, 6.0)] {
+        let a = (i.to_f64() / 8.0 + turn) * 6.283185307179586
+        edge.push(x + r * std.f64.sin(a))
+        edge.push(y - r * std.f64.cos(a))
+    } }
+    edge.push(edge[0])
+    edge.push(edge[1])
+    s.add(.Path { points: edge, width: 1.3, ink, alpha: 1.0 })
+    s.add(.Ring { at: Box { x: x - 2.4, y: y - 2.4, w: 4.8, h: 4.8 }, round: 2.4, width: 1.3, ink, alpha: 1.0 })
+}
+priv fn Scene.footer(mut s: Scene, d: Deck, r: Option<Report>) {
+    s.height += 13.0
+    s.fill(Box { x: PAD, y: s.height, w: CARD - 2.0 * PAD, h: 1.0 }, 0.0, .Line, 1.0)
+    let at = 0.0
+    if r is .Some(x) { at = x.at } else { for x in d.reports { at = most(at, x.at) } }
+    let text = if d.busy { "Refreshing…" } else if at > 0.0 { "Updated ${age(d.now - at)}" } else { "Not updated yet" }
+    s.words(Box { x: PAD, y: s.height + 9.0, w: 200.0, h: 15.0 }, text, 11.0, REGULAR, .Faint, .Left)
+    if !d.busy {
+        let spot = Box { x: CARD - PAD - 19.0, y: s.height + 5.0, w: 24.0, h: 24.0 }
+        let zone = s.zone(Zone { at: spot, turn: .Do { act: DO_REFRESH } })
+        s.items.push(Item { shape: .Fill { at: spot, round: 7.0, ink: .Track, alpha: 1.0 }, zone })
+        let x = spot.x + 12.0
+        let y = spot.y + 12.0
+        s.add(.Path { points: arc(x, y, 5.2, 0.12, 0.8), width: 1.4, ink: .Faint, alpha: 1.0 })
+        s.add(.Path { points: [x + 0.2, y - 5.2, x + 3.7, y - 3.9, x + 3.9, y - 7.6], width: 1.4, ink: .Faint, alpha: 1.0 })
+    }
+    s.height += 32.0
+}
+
+pub const RAIL: f64 = 44.0
+pub const DO_REFRESH: u64 = 1
+pub const DO_SETTINGS: u64 = 2
+priv const SLOT: f64 = 40.0
+// Providers in the rail at once. The Overview and the gear always stay.
+pub const RAILED: u64 = 9
+priv fn rail_height(kinds: u64) -> f64 { let n = if kinds > RAILED + 1 { RAILED + 1 } else { kinds }; 14.0 + SLOT * n.to_f64() + (if kinds > RAILED + 1 { 32.0 } else { 0.0 }) + 50.0 }
+/// The providers on the left, each in a ring that shows what is left of its most urgent quota.
+priv fn Scene.rail(mut s: Scene, d: Deck, v: View, page: u64, kinds: Vec<str>) {
+    s.fill(Box { x: RAIL - 1.0, y: 0.0, w: 1.0, h: s.height }, 0.0, .Line, 1.0)
+    let here = kind_of(d.pages[page - 1])
+    let y = 10.0
+    let rest = kinds.clone()
+    if rest[0] == OVERVIEW {
+        s.slot(y, page_of(d, v, here, page, OVERVIEW), here == OVERVIEW)
+        for (dx, dy) in [(-6.5f64, -6.5f64), (1.0, -6.5), (-6.5, 1.0), (1.0, 1.0)] {
+            s.add(.Ring { at: Box { x: RAIL / 2.0 + dx + 0.0, y: y + 18.0 + dy, w: 5.5, h: 5.5 }, round: 1.5, width: 1.4, ink: if here == OVERVIEW { .Label } else { .Faint }, alpha: 1.0 })
+        }
+        y += SLOT
+        rest = rest.slice(1, rest.len())
+    }
+    let start: u64 = 0
+    let end = rest.len()
+    if end > RAILED {
+        start = if v.rail + RAILED > end { end - RAILED } else { v.rail }
+        end = start + RAILED
+        s.rail_arrow(y, true, start > 0, if start > RAILED { start - RAILED } else { 0 })
+        y += 16.0
+    }
+    for i in start..end {
+        let n = page_of(d, v, here, page, rest[i])
+        s.slot(y, n, rest[i] == here)
+        let mid = y + 18.0
+        let r = d.report(n)
+        let own = d.tone.brand(rest[i])
+        if report_quota(r, d.now) is .Some(q) {
+            let p = clamp(if d.used { q.limit.usedPercent } else { 100.0 - q.limit.usedPercent }, 0.0, 100.0)
+            s.add(.Ring { at: Box { x: RAIL / 2.0 - 13.5, y: mid - 13.5, w: 27.0, h: 27.0 }, round: 13.5, width: 2.0, ink: .Track, alpha: 1.4 })
+            if p >= 0.5 { s.add(.Path { points: arc(RAIL / 2.0, mid, 13.5, 0.0, p / 100.0), width: 2.0, ink: if q.late { .Red } else { own.ink() }, alpha: if q.late || own.color { 1.0 } else { 0.6 } }) }
+        }
+        s.add(.Icon { at: Box { x: RAIL / 2.0 - 7.5, y: mid - 7.5, w: 15.0, h: 15.0 }, name: look(rest[i]).icon.clone(), ink: own.ink() })
+        // A dot for a provider that has trouble or did not answer.
+        let ink: Option<Ink> = if r is .Some(x) { if x.trouble is .Some(t) { .Some(trouble_ink(t.level)) } else if !x.error.is_empty() { .Some(.Orange) } else { .None } } else { .None }
+        if ink is .Some(c) { s.fill(Box { x: RAIL / 2.0 + 7.0, y: mid - 14.0, w: 9.0, h: 9.0 }, 4.5, .Clear, 1.0); s.fill(Box { x: RAIL / 2.0 + 8.0, y: mid - 13.0, w: 7.0, h: 7.0 }, 3.5, c, 1.0) }
+        y += SLOT
+    }
+    if rest.len() > RAILED { s.rail_arrow(y, false, end < rest.len(), end) }
+    let at = Box { x: RAIL / 2.0 - 15.0, y: s.height - 38.0, w: 30.0, h: 30.0 }
+    let zone = s.zone(Zone { at, turn: .Do { act: DO_SETTINGS } })
+    s.items.push(Item { shape: .Fill { at, round: 8.0, ink: .Track, alpha: 1.0 }, zone })
+    s.gear(RAIL / 2.0, s.height - 23.0, .Faint)
+}
+priv fn page_of(d: Deck, v: View, here: str, page: u64, kind: str) -> u64 { if kind == here { page } else { d.active(kind, v.selected) } }
+priv fn Scene.slot(mut s: Scene, y: f64, page: u64, on: bool) {
+    let at = Box { x: RAIL / 2.0 - 18.0, y, w: 36.0, h: 36.0 }
+    let zone = s.zone(Zone { at, page })
+    if on { s.fill(at, 9.0, .Label, 0.12) } else { s.items.push(Item { shape: .Fill { at, round: 9.0, ink: .Track, alpha: 0.7 }, zone }) }
+}
+priv fn Scene.rail_arrow(mut s: Scene, y: f64, up: bool, on: bool, from: u64) {
+    if on {
+        let at = Box { x: RAIL / 2.0 - 15.0, y, w: 30.0, h: 14.0 }
+        let zone = s.zone(Zone { at, turn: .Rail { from } })
+        s.items.push(Item { shape: .Fill { at, round: 5.0, ink: .Track, alpha: 1.0 }, zone })
+    }
+    s.arrow(RAIL / 2.0, y + 7.0, up, if on { .Faint } else { .Track })
 }

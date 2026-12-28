@@ -39,6 +39,10 @@ Download the Apple silicon ZIP from [Releases](https://github.com/edlsh/bloodbar
 **BloodBar.app** into Applications. Releases are signed with Developer ID and notarized by Apple. For the command line,
 open **Settings → Advanced** and link the CLI.
 
+With GitHub CLI already signed in and the macOS command line tools installed, you can also run
+`tools/deploy.sh` in this checkout. It downloads and verifies the latest stable release, refuses
+downgrades and moves the previous app to the Trash only after the new one starts.
+
 ### Update from BloodBar
 
 In 0.6.0 and later, choose **Check for Updates…** in the menu or **Settings → General → Check**.

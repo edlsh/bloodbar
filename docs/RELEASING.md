@@ -14,6 +14,14 @@
 The CLI, Info.plist, tag and ZIP all use the same version. The build number is the commit count with full history.
 An ad-hoc build from `tools/package.sh` is for local development only. Never publish one.
 
+## Deployment to a Mac
+
+Use `tools/deploy.sh` from a trusted checkout, or the signed app's **Check for Updates…** command.
+Both use the private GitHub release and its digest, not a fresh build of the current branch.
+A machine needs access via GitHub CLI, command line tools (for stapler) and write access to Applications.
+The first switch from ad-hoc to Developer ID signing may require fresh Keychain authorization.
+GitHub never gets remote control of a user's Mac.
+
 ## Provisioning and rotation
 
 Use an environment named **release** with a deployment branch rule allowing **only the main branch**, no tags.

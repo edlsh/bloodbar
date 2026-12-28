@@ -42,7 +42,7 @@ random token, of which BloodBar keeps only the SHA-256; it answers from the last
   `assets/icons`: loading the SVG files in the app cost 3 MB.
 - `src/preview`: saves any card as a picture without opening a menu, for checking the design.
 - `tools/wiring/*.json`: names, settings, pages and routes of every provider. Edit these, then run `bun tools/generate.mjs`,
-  which prints how many of the 120 providers are ported and which are missing.
+  which fails when a provider has no code or no label.
 - `tools/abi.mjs`: fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it.
 - `tools/memory.sh`: fails when an open menu piles up memory. `package.sh` runs it.
 - `tools/compare`: runs a port and CodexBar's own code on the same recorded and damaged answers. It needs
@@ -55,7 +55,8 @@ and abliteration.ai.
 
 ## Not ported
 
-In progress: the settings window. Missing: one icon per provider, widget, multiple accounts, provider incident status, notifications, updates, and the `cost`, `serve`, `cards`, `dashboard`, `sessions`, `hooks` and `plugins` commands.
+All 120 providers are ported. Missing: one icon per provider, widget, multiple accounts, updates, cost scans other than
+Codex and Claude, and the `serve`, `cards`, `dashboard`, `sessions`, `hooks` and `plugins` commands.
 
 ## Memory
 

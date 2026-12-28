@@ -1,0 +1,346 @@
+namespace bloodbar
+
+// Kiro: the service behind its CLI, with the CLI's saved sign-in, then the CLI's own usage report.
+
+priv const KIRO_SIGN_IN: str = "Kiro is not signed in. Run 'kiro-cli login' first."
+
+priv struct KiroGrant { source: str, used: f64, total: f64, expires: Option<f64> }
+priv struct KiroLimits {
+    limit: f64, used: f64, over: f64, cap: Option<f64>, enabled: Option<bool>, charges: Option<f64>, rate: Option<f64>
+    currency: str, reset: f64, mixed: bool, grants: Vec<KiroGrant>
+}
+// Bonus spending is part of the total, so the plan's own share is unknown when there is a bonus.
+priv fn KiroLimits.sure(l: KiroLimits) -> bool { !l.mixed && l.limit > 0.0 }
+priv fn KiroLimits.budget(l: KiroLimits) -> Option<f64> {
+    let cap = l.cap ?? 0.0
+    let rate = l.rate ?? 0.0
+    if cap > 0.0 && rate > 0.0 { .Some(cap * rate) } else { .None }
+}
+priv struct KiroReport {
+    plan: str = "Kiro", metered: bool = false, used: f64 = 0.0, total: f64 = 0.0, percent: f64 = 0.0, reset: Option<f64> = .None
+    bonus: bool = false, bonus_used: f64 = 0.0, bonus_total: f64 = 0.0, bonus_days: Option<f64> = .None
+    overages: str = "", over: Option<f64> = .None, cost: Option<f64> = .None, manage: str = "", context: Vec<Row> = []
+}
+
+// --- the service ---
+
+priv struct KiroLogin { token: str, arn: str, url: str }
+priv fn kiro_login(ctx: Ctx) -> Option<KiroLogin> needs { Net } {
+    let own = trim(ctx.setting("KIRO_DATA_DIR"))
+    let path = "${if own.is_empty() { "${ctx.setting("HOME")}/Library/Application Support/kiro-cli" } else { own }}/data.sqlite3"
+    let query = "SELECT key, value FROM auth_kv WHERE key IN ('kirocli:odic:token', 'kirocli:social:token') UNION ALL SELECT key, value FROM state WHERE key = 'api.codewhisperer.profile'"
+    let ran = Tool.run("/usr/bin/sqlite3", ["-readonly", "-json", path, query], 5, 1048576)
+    if ran.code != 0 { return .None }
+    let d = std.json.Doc.parse(ran.out) catch { _ => return .None }
+    let saved: Map<str, str> = Map.new()
+    for x in J.of(d).list() { saved.insert(x.get("key").str() ?? "", x.get("value").str() ?? "") }
+    let text = saved.lookup("kirocli:odic:token") ?? saved.lookup("kirocli:social:token") ?? return .None
+    let token = kiro_part(text, "access_token")
+    if token.is_empty() { return .None }
+    let .Some(profile) = saved.lookup("api.codewhisperer.profile") else { return .Some(KiroLogin { token, arn: "", url: "https://codewhisperer.us-east-1.amazonaws.com/" }) }
+    // A profile names its region. An unknown one must not send the token somewhere else.
+    let arn = kiro_part(profile, "arn")
+    let url = match pick(r"^arn:aws:codewhisperer:([^:]*):[^:]*:profile/[^\s\x00-\x1f\x7f]+$", arn) ?? "" {
+        "us-east-1" => "https://codewhisperer.us-east-1.amazonaws.com/"
+        "eu-central-1" => "https://q.eu-central-1.amazonaws.com/"
+        _ => return .None
+    }
+    .Some(KiroLogin { token, arn, url })
+}
+priv fn kiro_part(text: str, key: str) -> str {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return "" }
+    J.of(d).get(key).str() ?? ""
+}
+priv fn kiro_fits(j: J, texts: [str], numbers: [str]) -> bool {
+    for k in texts { if !j.get(k).absent() && !j.get(k).is_str() { return false } }
+    for k in numbers { if !j.get(k).absent() && !j.get(k).is_num() { return false } }
+    j.is_obj()
+}
+priv fn kiro_time(j: J) -> Option<f64> {
+    let x = j.num() ?? return .None
+    if x >= 1000000000.0 && x <= 4102444800.0 { .Some(x * 1000.0) } else { .None }
+}
+/// Nothing when any part of the answer does not add up: the CLI's report is better than a wrong number.
+priv fn kiro_limits(ctx: Ctx) -> Option<KiroLimits> needs { Net } {
+    let who = kiro_login(ctx) ?? return .None
+    let body = if who.arn.is_empty() { "{}" } else { "{\"profileArn\":${std.json.encode(who.arn)}}" }
+    let a = post_json(who.url, body).within(10).with("Content-Type", "application/x-amz-json-1.0").with("X-Amz-Target", "AmazonCodeWhispererService.GetUsageLimits")
+    let .Ok(r) = try ctx.send(a.with("Authorization", "Bearer ${who.token}")) else { return .None }
+    let d = r.doc() ?? return .None
+    let j = J.of(d)
+    if !r.ok() || !j.get("usageBreakdownList").is_list() || !kiro_fits(j, [], ["nextDateReset"]) { return .None }
+    let over = j.get("overageConfiguration")
+    if !over.absent() && !over.get("overageStatus").is_str() { return .None }
+    let out: Option<KiroLimits> = .None
+    for c in j.get("usageBreakdownList").list() {
+        if !c.get("resourceType").is_str() || !c.get("currentUsageWithPrecision").is_num() || !c.get("usageLimitWithPrecision").is_num() { return .None }
+        if !kiro_fits(c, ["currency"], ["currentOveragesWithPrecision", "overageCapWithPrecision", "overageCharges", "overageRate", "nextDateReset"]) || (!c.get("bonuses").absent() && !c.get("bonuses").is_list()) { return .None }
+        for b in c.get("bonuses").list() { if !kiro_fits(b, ["displayName", "description", "bonusCode"], ["currentUsage", "currentUsageWithPrecision", "usageLimit", "usageLimitWithPrecision", "expiresAt"]) { return .None } }
+        if c.get("resourceType").str() != .Some("CREDIT") { continue }
+        if out.is_some() { return .None }
+        let limit = c.get("usageLimitWithPrecision").amount() ?? return .None
+        let total = c.get("currentUsageWithPrecision").amount() ?? return .None
+        let beyond = c.get("currentOveragesWithPrecision").num() ?? 0.0
+        let mixed = c.get("bonuses").list().len() > 0
+        if beyond < 0.0 || beyond > total || (!mixed && total - beyond > limit) { return .None }
+        let grants: Vec<KiroGrant> = []
+        for b in c.get("bonuses").list() {
+            let used = b.either("currentUsageWithPrecision", "currentUsage").amount() ?? continue
+            let most = b.either("usageLimitWithPrecision", "usageLimit").amount() ?? continue
+            if most <= 0.0 { continue }
+            let source = b.get("displayName").text() ?? b.get("bonusCode").text() ?? b.get("description").text() ?? "Bonus"
+            grants.push(KiroGrant { source, used, total: most, expires: kiro_time(b.get("expiresAt")) })
+        }
+        let cap: Option<f64> = .None
+        let enabled: Option<bool> = .None
+        match (over.get("overageStatus").str() ?? "").upper() {
+            "ENABLED" => { if c.get("overageCapWithPrecision").num() is .Some(x) { if x < 0.0 { return .None }; cap = .Some(x); enabled = .Some(true) } }
+            "DISABLED" => { enabled = .Some(false) }
+            _ => ()
+        }
+        let reset = kiro_time(if c.get("nextDateReset").absent() { j.get("nextDateReset") } else { c.get("nextDateReset") }) ?? return .None
+        let rate = c.get("overageRate").amount() ?? 0.0
+        let price: Option<f64> = if rate > 0.0 { .Some(rate) } else { .None }
+        out = .Some(KiroLimits { limit, used: total - beyond, over: beyond, cap, enabled, charges: c.get("overageCharges").amount(), rate: price, currency: c.get("currency").str() ?? "USD", reset, mixed, grants })
+    }
+    out
+}
+
+// --- the CLI's report ---
+
+priv fn kiro_signed_out(s: str) -> bool {
+    let low = s.lower()
+    for x in ["not logged in", "login required", "failed to initialize auth portal", "kiro-cli login", "oauth error"] { if low.contains(x) { return true } }
+    false
+}
+priv fn kiro_said(r: Ran) -> str { trim(plain_text("${trim(r.out)}\n${trim(r.err)}")).replace("\r\n", "\n").replace("\r", "\n") }
+priv fn kiro_chat(what: str, seconds: u64) -> (str, u8) needs { Net } {
+    // Newer versions take a plain "/usage" as a question for the model.
+    let ran = Tool.run("kiro-cli", ["chat", "--no-interactive", "/$what", "--v2"], seconds, 1048576)
+    if has(r#"(?m)^error: (?:unexpected argument|unrecognized option|unknown option) ['"]?--v2(?:['"\s]|$)"#, kiro_said(ran)) { ran = Tool.run("kiro-cli", ["chat", "--no-interactive", "/$what"], seconds, 1048576) }
+    (kiro_said(ran), ran.code)
+}
+priv fn kiro_number(pattern: str, s: str) -> Option<f64> { if pick(pattern, s) is .Some(x) { .Some(to_number(x)) } else { .None } }
+priv fn kiro_context() -> Vec<Row> needs { Net } {
+    let (text, code) = kiro_chat("context", 8)
+    let out: Vec<Row> = []
+    if code != 0 || !has(r"(?i)Context window:\s*(\d+\.?\d*)%\s+used", text) { return out }
+    for (label, pattern) in [("Context used", r"(?i)Context window:\s*(\d+\.?\d*)%\s+used"), ("Context files", r"(?i)Context files\s+(\d+\.?\d*)%"), ("Tools", r"(?i)Tools\s+(\d+\.?\d*)%"), ("Kiro responses", r"(?i)Kiro responses\s+(\d+\.?\d*)%"), ("Prompts", r"(?i)Your prompts\s+(\d+\.?\d*)%")] {
+        if kiro_number(pattern, text) is .Some(x) { out.push(row(label, "${printf(x, 1)}%")) }
+    }
+    out
+}
+/// "resets on 2027-01-01" or "resets on 01/15", at midnight on this Mac.
+priv fn kiro_reset(text: str, now: f64) -> Option<f64> needs { std.sys.Clock } {
+    let s = pick(r"resets on (\d{4}-\d{2}-\d{2}|\d{2}/\d{2})", text) ?? return .None
+    if s.len() == 10 {
+        let t = parse_date(s, 0.0) ?? return .None
+        return .Some(t - offset(t))
+    }
+    let month = to_number(s[0..2]).to_i64()
+    let day = to_number(s[3..5]).to_i64()
+    let year = civil(now + offset(now)).year
+    let t = utc(year, month, day)
+    t -= offset(t)
+    if t <= now { t = utc(year + 1, month, day); t -= offset(t) }
+    .Some(t)
+}
+priv const KIRO_GRANT: str = r"^(?:(?:🎁[ \t]*)?(.+?):[ \t]*)?(\d+(?:,\d{3})*(?:\.\d*)?)/(\d+(?:,\d{3})*(?:\.\d*)?)([ \t]+credits[ \t]+used)?(?:,?[ \t]+expires[ \t]+in[ \t]+(\d+)[ \t]+days?)?$"
+priv fn kiro_bonus(text: str, mut out: KiroReport) {
+    let lines: Vec<str> = []
+    for raw in text.split("\n") {
+        if raw.is_empty() { continue }
+        let line = (pick(r"^[\s┃│|]*(.*?)[\s┃│|]*$", raw) ?? "").clone()
+        // A narrow terminal moves the end of a grant to the next line.
+        if lines.len() > 0 && has(r"^expires in \d+ days?$", line) { lines[lines.len() - 1] = trim("${lines[lines.len() - 1]} $line") } else { lines.push(line) }
+    }
+    let inside = false
+    for line in lines {
+        if line.is_empty() { continue }
+        if has(r"(?i)^(?:🎁[ \t]*)?Bonus credits:?$", line) { inside = true; continue }
+        let g = groups(KIRO_GRANT, line)
+        if g.len() < 6 { inside = false; continue }
+        if !g[1].lower().ends_with("bonus credits") && !(inside && !g[4].is_empty()) { inside = false; continue }
+        out.bonus = true
+        out.bonus_used += to_number(g[2].replace(",", ""))
+        out.bonus_total += to_number(g[3].replace(",", ""))
+        if !g[5].is_empty() { out.bonus_days = .Some(least(to_number(g[5]), out.bonus_days ?? std.f64.INFINITY)) }
+    }
+}
+priv fn kiro_report(text: str, now: f64) -> KiroReport needs { std.sys.Clock } fails { Failure } {
+    let low = text.lower()
+    if text.is_empty() || low.contains("could not retrieve usage information") { fail api("Kiro CLI could not get usage information. Try again later.") }
+    let out = KiroReport {}
+    let summary = pick(r"(?m)^[ \t]*Plan:[ \t]*([^|\n]+?)[ \t]*\|[ \t]*[0-9]+[ \t]+usage breakdowns?[ \t]*$", text) ?? ""
+    let named = trim((pick(r"Plan:[ \t]*(.+)", text) ?? "").replace("Plan:", ""))
+    if !summary.is_empty() { out.plan = summary.clone() } else if !named.is_empty() { out.plan = named.clone() } else {
+        out.plan = pick(r"Estimated Usage[ \t]*\|[^\n|]*\|[ \t]*([A-Z][A-Z0-9 +]+)", text) ?? pick(r"\|[ \t]*(KIRO[ \t]+[\w+]+)", text) ?? "Kiro"
+    }
+    let percent = kiro_number(r"█+\s*(\d+)%", text)
+    let credits = groups(r"\((\d+\.?\d*)\s+of\s+(\d+)\s+covered", text)
+    out.metered = percent.is_some() || credits.len() == 3
+    let managed = !named.is_empty() && (low.contains("managed by admin") || low.contains("managed by organization"))
+    if !out.metered && summary.is_empty() && !managed { fail garbled("Kiro CLI's usage report could not be read. Update BloodBar and try again.") }
+    out.used = if credits.len() == 3 { to_number(credits[1]) } else { 0.0 }
+    if out.metered { out.total = if credits.len() == 3 { to_number(credits[2]) } else { 50.0 } }
+    // The CLI's own percentage wins over its credits.
+    out.percent = percent ?? (if out.total > 0.0 { out.used / out.total * 100.0 } else { 0.0 })
+    if out.metered { out.reset = kiro_reset(text, now) }
+    kiro_bonus(text, mut out)
+    out.overages = pick(r"(?i)Overages:\s*([^\n]+)", text) ?? ""
+    out.over = kiro_number(r"(?i)Credits used:\s*(\d+\.?\d*)", text)
+    out.cost = kiro_number(r"(?i)Est\.\s*cost:\s*\$?(\d+\.?\d*)\s*USD", text)
+    out.manage = pick(r"(https://app\.kiro\.dev/account/usage)", text) ?? ""
+    out
+}
+
+// --- result ---
+
+priv fn kiro_credit(x: f64) -> str {
+    let whole = std.f64.trunc(x + (if x < 0.0 { -0.5 } else { 0.5 }))
+    if std.f64.abs(x - whole) < 0.005 { printf(whole, 0) } else { printf(x, 2) }
+}
+priv fn kiro_plan(raw: str) -> str {
+    let words: Vec<str> = []
+    for g in all_groups(r"\S+", raw) { words.push(g[0].clone()) }
+    let plain = std.text.join(words, " ")
+    if !plain.lower().contains("kiro") { return plain }
+    let out: Vec<str> = []
+    for w in words { out.push(capital(w.lower())) }
+    std.text.join(out, " ")
+}
+/// "in 3d 4h", "in 5h 30m", "in 12m" or "now".
+pub fn agent_countdown(t: f64, now: f64) -> str {
+    let minutes = std.f64.ceil((t - now) / 60000.0)
+    if t - now < 1000.0 { return "now" }
+    let days = std.f64.floor(minutes / 1440.0)
+    let hours = std.f64.floor(minutes / 60.0) % 24.0
+    let rest = minutes % 60.0
+    let out: Vec<str> = []
+    if days > 0.0 { out.push("${printf(days, 0)}d") }
+    if hours > 0.0 { out.push("${printf(hours, 0)}h") }
+    if rest > 0.0 && (days == 0.0 || hours == 0.0) { out.push("${printf(rest, 0)}m") }
+    "in ${std.text.join(out, " ")}"
+}
+priv fn kiro_grants(l: KiroLimits, now: f64, mut out: Snapshot, mut rows: Vec<Row>) {
+    for g in l.grants {
+        let left = most(0.0, g.total - g.used)
+        let line = row(g.source, kiro_credit(left))
+        let parts: Vec<str> = ["of ${kiro_credit(g.total)}"]
+        let live = true
+        if g.expires is .Some(t) {
+            live = t > now
+            parts.push(if live { "Expires ${agent_countdown(t, now)}" } else { "Expired" })
+            if t - now >= 1000.0 { parts.push("≈ ${kiro_credit(left / ((t - now) / DAY))} credits/day") }
+        }
+        if live && out.secondary.is_none() { out.secondary = .Some(Limit { usedPercent: least(100.0, g.used / g.total * 100.0), resetsAt: g.expires }) }
+        line.secondaryValue = .Some(std.text.join(parts, " · "))
+        rows.push(line)
+    }
+}
+priv fn kiro_result(ctx: Ctx, report: KiroReport, limits: Option<KiroLimits>, email: str, method: str) -> Snapshot needs { std.sys.Clock } {
+    let p = report.clone()
+    let enabled = p.overages.lower().starts_with("enabled")
+    let cap: Option<f64> = .None
+    let code = "USD"
+    let budget: Option<f64> = .None
+    let out = Snapshot { dataConfidence: EXACT, identity: .Some(Identity { email: some(email), loginMethod: some(method) }) }
+    if limits is .Some(l) {
+        p.reset = .Some(l.reset)
+        if l.sure() { p.metered = true; p.used = l.used; p.total = l.limit; p.percent = l.used / l.limit * 100.0 }
+        if l.enabled is .Some(on) { enabled = on; if !on { p.overages = "Disabled" } else if p.overages.is_empty() { p.overages = "Enabled" } }
+        p.over = .Some(l.over)
+        // An amount without a real currency would mislead, so it is left out.
+        let money = has(r"^[A-Za-z]{3}$", l.currency)
+        let charges: Option<f64> = if money { l.charges } else { .None }
+        p.cost = or(charges, if l.currency.upper() == "USD" { p.cost } else { .None })
+        cap = l.cap
+        code = l.currency.upper()
+        budget = l.budget()
+        if (cap ?? 0.0) > 0.0 { out.extraWindows.push(Extra { id: "kiro-overage", title: "Overage", window: Limit { usedPercent: least(100.0, l.over / (cap ?? 1.0) * 100.0), resetsAt: .Some(l.reset) } }) }
+        if charges is .Some(x) { if budget is .Some(top) { out.cost = .Some(Cost { used: x, limit: top, currency: code.clone(), period: .Some("Overage"), resetsAt: .Some(l.reset) }) } }
+    }
+    let rows: Vec<Row> = [row("Plan", kiro_plan(p.plan))]
+    if p.metered {
+        out.primary = .Some(Limit { usedPercent: p.percent, windowMinutes: if p.reset.is_some() { .Some(43200.0) } else { .None }, resetsAt: p.reset })
+        rows.push(row("Credits left", kiro_credit(most(0.0, p.total - p.used))))
+        rows.push(row("Credits used", kiro_credit(p.used)))
+        rows.push(row("Credits total", kiro_credit(p.total)))
+    }
+    let granted = false
+    if limits is .Some(l) { if l.grants.len() > 0 { granted = true; kiro_grants(l, ctx.now, mut out, mut rows) } }
+    if !granted && p.bonus {
+        let line = row("Bonus credits left", kiro_credit(most(0.0, p.bonus_total - p.bonus_used)))
+        let text = "of ${kiro_credit(p.bonus_total)}"
+        let one = Limit { usedPercent: if p.bonus_total > 0.0 { p.bonus_used / p.bonus_total * 100.0 } else { 0.0 } }
+        if p.bonus_days is .Some(n) {
+            text = "$text · expires in ${printf(n, 0)}d"
+            let t = ctx.now + n * DAY
+            one.resetsAt = .Some(t + offset(ctx.now) - offset(t))
+            one.resetDescription = .Some("expires in ${printf(n, 0)}d")
+        }
+        line.secondaryValue = .Some(text)
+        rows.push(line)
+        if p.bonus_total > 0.0 { out.secondary = .Some(one) }
+    }
+    if !p.overages.is_empty() { rows.push(row("Overages", p.overages)) }
+    if enabled {
+        if p.over is .Some(x) {
+            let line = row("Overage usage", "${kiro_credit(x)} credits")
+            if cap is .Some(top) { line.secondaryValue = .Some("of ${kiro_credit(top)}") }
+            rows.push(line)
+            if cap is .Some(top) { rows.push(row("Overage credits left", kiro_credit(most(0.0, top - x)))) }
+        }
+        if p.cost is .Some(x) {
+            let line = row("Overage cost", currency(x, code))
+            if budget is .Some(top) { line.secondaryValue = .Some("of ${currency(top, code)}") }
+            rows.push(line)
+        }
+    }
+    for c in p.context { rows.push(c.clone()) }
+    if !p.manage.is_empty() { rows.push(row("Manage", p.manage)) }
+    out.details = [section("Usage", rows)]
+    out
+}
+pub fn kiro(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    // Without a network, kiro-cli may open its sign-in page. Any answer at all means there is one.
+    let place = "https://codewhisperer.us-east-1.amazonaws.com/"
+    if kiro_login(ctx) is .Some(l) { place = l.url }
+    let check = ask(place).within(4)
+    check.method = "HEAD"
+    check.again = false
+    if (try ctx.send(check)) is .Err(f) { fail offline("Could not reach Kiro: ${f.message}") }
+    let who = Tool.run("kiro-cli", ["whoami"], 3, 65536)
+    if !who.found { fail missing("Kiro CLI not found. Install it from kiro.dev, then run 'kiro-cli login'.") }
+    let said = kiro_said(who)
+    let signed_out = kiro_signed_out(said)
+    let email = ""
+    let method = ""
+    if !signed_out && who.code == 0 {
+        for raw in said.split("\n") {
+            let line = trim(raw)
+            let low = line.lower()
+            if low.contains("logged in with") { method = pick(r"(?i)^logged in with\s+(.*)$", line) ?? line.clone() }
+            else if low.contains("email:") { email = if low.starts_with("email:") { trim(line[6..line.len()]) } else { line.clone() } }
+            else if email.is_empty() && !line.contains(" ") && line.contains("@") { email = line.clone() }
+        }
+    }
+    let limits: Option<KiroLimits> = if signed_out { .None } else { kiro_limits(ctx) }
+    if limits is .Some(l) { if l.sure() { return kiro_result(ctx, KiroReport {}, limits, email, method) } }
+    let (text, code) = kiro_chat("usage", 20)
+    if kiro_signed_out(text) { fail missing(KIRO_SIGN_IN) }
+    let bad: Option<Failure> = .None
+    let report = KiroReport {}
+    if code != 0 { bad = .Some(api(if text.is_empty() { "Kiro CLI failed (exit $code)." } else { first_chars(text, 200) })) } else {
+        let context = kiro_context()
+        match try kiro_report(text, ctx.now) { .Ok(r) => { report = r; report.context = context }, .Err(f) => { bad = .Some(f) } }
+    }
+    if bad.is_some() && signed_out { fail missing(KIRO_SIGN_IN) }
+    // The CLI may have renewed its sign-in just now.
+    if limits.is_none() { limits = kiro_limits(ctx) }
+    if bad is .Some(f) {
+        if limits is .Some(l) { if l.sure() { return kiro_result(ctx, KiroReport {}, limits, email, method) } }
+        fail f
+    }
+    kiro_result(ctx, report, limits, email, method)
+}

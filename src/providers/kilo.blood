@@ -1,0 +1,245 @@
+namespace bloodbar
+
+// Kilo: credits, Kilo Pass and automatic top-up in one answer, with an API key or the CLI's saved sign-in.
+
+priv const KILO_URL: str = "https://app.kilo.ai/api/trpc/user.getCreditBlocks,kiloPass.getState,user.getAutoTopUpPaymentMethod?batch=1&input=%7B%220%22:%7B%22json%22:null%7D,%221%22:%7B%22json%22:null%7D,%222%22:%7B%22json%22:null%7D%7D"
+priv const KILO_ODD: str = "Kilo's answer could not be read. Update BloodBar and try again."
+
+priv fn kilo_text_of(j: J) -> str { if j.exists() { j.json() } else { "null" } }
+priv fn kilo_level(j: J, down: u64, mut out: Vec<str>) {
+    if !j.is_obj() { return }
+    if down == 0 { out.push(kilo_text_of(j)); return }
+    for v in j.values() {
+        kilo_level(v, down - 1, mut out)
+        for x in v.list() { kilo_level(x, down - 1, mut out) }
+    }
+}
+/// The answer's own object, then what it holds up to two levels down.
+priv fn kilo_places(entry: J) -> Vec<str> {
+    let text = kilo_payload(entry)
+    let .Ok(d) = try std.json.Doc.parse(text) else { return [] }
+    kilo_around(J.of(d))
+}
+priv fn kilo_around(j: J) -> Vec<str> {
+    let out: Vec<str> = []
+    for down in 0..3 { kilo_level(j, down, mut out) }
+    out
+}
+priv fn kilo_number(places: [str], names: [str]) -> Option<f64> {
+    for p in places { let .Ok(d) = try std.json.Doc.parse(p) else { continue }; for n in names { if J.of(d).get(n).loose() is .Some(x) { return .Some(x) } } }
+    .None
+}
+priv fn kilo_text(places: [str], names: [str]) -> str {
+    for p in places { let .Ok(d) = try std.json.Doc.parse(p) else { continue }; for n in names { if J.of(d).get(n).str() is .Some(s) { return s } } }
+    ""
+}
+priv fn kilo_flag(places: [str], names: [str]) -> Option<bool> {
+    for p in places { let .Ok(d) = try std.json.Doc.parse(p) else { continue }; for n in names {
+        let v = J.of(d).get(n)
+        if v.is_bool() || v.is_num() { return .Some(v.truthy()) }
+        match trim(v.str() ?? "").lower() {
+            "true" | "1" | "yes" | "enabled" | "on" => return .Some(true)
+            "false" | "0" | "no" | "disabled" | "off" => return .Some(false)
+            _ => ()
+        }
+    } }
+    .None
+}
+priv fn kilo_date(j: J) -> Option<f64> {
+    if j.loose() is .Some(x) { return .Some(if std.f64.abs(x) > 10000000000.0 { x } else { x * 1000.0 }) }
+    timestamp(j.text() ?? "")
+}
+/// Money in cents, millionths of a dollar, or dollars.
+priv fn kilo_money(places: [str], cents: [str], micros: [str], plain: [str]) -> Option<f64> {
+    if kilo_number(places, cents) is .Some(x) { return .Some(x / 100.0) }
+    if kilo_number(places, micros) is .Some(x) { return .Some(x / 1000000.0) }
+    kilo_number(places, plain)
+}
+
+@derive(Copy)
+priv struct KiloUse { used: Option<f64> = .None, total: Option<f64> = .None, left: Option<f64> = .None }
+priv fn KiloUse.top(u: KiloUse) -> Option<f64> {
+    if u.total is .Some(t) { return .Some(most(0.0, t)) }
+    if u.used is .Some(a) { if u.left is .Some(b) { return .Some(most(0.0, a + b)) } }
+    .None
+}
+priv fn KiloUse.spent(u: KiloUse) -> f64 {
+    if u.used is .Some(x) { return most(0.0, x) }
+    if u.top() is .Some(t) { if u.left is .Some(l) { return most(0.0, t - l) } }
+    0.0
+}
+priv fn kilo_share(used: f64, total: f64) -> f64 { if total > 0.0 { share_of(used, total) } else { 100.0 } }
+priv fn kilo_short(x: f64) -> str { printf(x, if std.f64.trunc(x) == x { 0 } else { 2 }) }
+
+priv fn kilo_credits(places: [str]) -> KiloUse {
+    for p in places {
+        let .Ok(d) = try std.json.Doc.parse(p) else { continue }
+        if !J.of(d).get("creditBlocks").is_list() { continue }
+        let total: Option<f64> = .None
+        let left: Option<f64> = .None
+        for b in J.of(d).get("creditBlocks").list() {
+            if b.get("amount_mUsd").loose() is .Some(x) { total = .Some((total ?? 0.0) + x / 1000000.0) }
+            if b.get("balance_mUsd").loose() is .Some(x) { left = .Some((left ?? 0.0) + x / 1000000.0) }
+        }
+        if total.is_none() && left.is_none() { break }
+        if total is .Some(x) { total = .Some(most(0.0, x)) }
+        if left is .Some(x) { left = .Some(most(0.0, x)) }
+        let used: Option<f64> = if total.is_some() && left.is_some() { .Some(most(0.0, (total ?? 0.0) - (left ?? 0.0))) } else { .None }
+        return KiloUse { used, total, left }
+    }
+    let blocks: Vec<str> = []
+    for p in places {
+        let .Ok(d) = try std.json.Doc.parse(p) else { continue }
+        if !J.of(d).get("blocks").is_list() { continue }
+        for b in J.of(d).get("blocks").list() { if b.is_obj() { blocks.push(kilo_text_of(b)) } }
+        break
+    }
+    let used = or(kilo_number(blocks, ["used", "usedCredits", "consumed", "spent", "creditsUsed"]), kilo_number(places, ["used", "usedCredits", "creditsUsed", "consumed", "spent"]))
+    let total_names: [str] = ["total", "totalCredits", "creditsTotal", "limit"]
+    let left_names: [str] = ["remaining", "remainingCredits", "creditsRemaining"]
+    let out = KiloUse { used, total: or(kilo_number(blocks, total_names), kilo_number(places, total_names)), left: or(kilo_number(blocks, left_names), kilo_number(places, left_names)) }
+    if out.used.is_some() || out.total.is_some() || out.left.is_some() { return out }
+    let balance = kilo_number(places, ["totalBalance_mUsd"]) ?? return out
+    balance = most(0.0, balance / 1000000.0)
+    KiloUse { used: .Some(0.0), total: .Some(balance), left: .Some(balance) }
+}
+
+priv struct KiloPass { use: KiloUse = KiloUse {}, bonus: f64 = 0.0, reset: Option<f64> = .None, name: str = "" }
+priv fn kilo_first_date(places: [str], names: [str]) -> Option<f64> {
+    for p in places { let .Ok(d) = try std.json.Doc.parse(p) else { continue }; for n in names { if kilo_date(J.of(d).get(n)) is .Some(t) { return .Some(t) } } }
+    .None
+}
+priv fn kilo_deep(j: J, keys: [str], i: u64) -> Option<str> { if i == keys.len() { j.str() } else { kilo_deep(j.get(keys[i]), keys, i + 1) } }
+priv fn kilo_plan(places: [str]) -> str {
+    let name = trim(kilo_text(places, ["planName", "tier", "tierName", "passName", "subscriptionName"]))
+    if !name.is_empty() { return name }
+    for path in ["plan.name", "subscription.plan.name", "subscription.name", "pass.name", "state.name", "state"] {
+        for p in places {
+            let .Ok(d) = try std.json.Doc.parse(p) else { continue }
+            let .Some(s) = kilo_deep(J.of(d), path.split("."), 0) else { continue }
+            if !trim(s).is_empty() { return trim(s) }
+            break
+        }
+    }
+    let last = kilo_text(places, ["name"])
+    if last.lower().contains("pass") { last } else { "" }
+}
+priv fn kilo_pass(j: J) -> KiloPass {
+    let sub = j.get("subscription")
+    if !sub.is_obj() && !sub.is_null() {
+        for k in ["currentPeriodUsageUsd", "currentPeriodBaseCreditsUsd", "currentPeriodBonusCreditsUsd", "tier"] { if j.get(k).exists() { sub = j } }
+    }
+    if sub.is_obj() {
+        let bonus = most(0.0, sub.get("currentPeriodBonusCreditsUsd").loose() ?? 0.0)
+        let out = KiloPass { bonus, reset: kilo_first_date([kilo_text_of(sub)], ["nextBillingAt", "nextRenewalAt", "renewsAt", "renewAt"]) }
+        if sub.get("currentPeriodUsageUsd").loose() is .Some(x) { out.use.used = .Some(most(0.0, x)) }
+        if sub.get("currentPeriodBaseCreditsUsd").loose() is .Some(x) { out.use.total = .Some(most(0.0, x) + bonus) }
+        let tier = sub.get("tier").text() ?? "Kilo Pass"
+        out.name = match tier { "tier_19" => "Starter", "tier_49" => "Pro", "tier_199" => "Expert", _ => tier.clone() }
+        return out
+    }
+    let places = kilo_around(j)
+    KiloPass {
+        use: KiloUse {
+            total: kilo_money(places, ["amountCents", "totalCents", "planAmountCents", "monthlyAmountCents", "limitCents", "includedCents", "valueCents"]
+                , ["amount_mUsd", "total_mUsd", "planAmount_mUsd", "limit_mUsd", "included_mUsd", "value_mUsd"], ["amount", "total", "limit", "included", "value", "creditsTotal", "totalCredits", "planAmount"])
+            used: kilo_money(places, ["usedCents", "spentCents", "consumedCents", "usedAmountCents", "consumedAmountCents"]
+                , ["used_mUsd", "spent_mUsd", "consumed_mUsd", "usedAmount_mUsd"], ["used", "spent", "consumed", "usage", "creditsUsed", "usedAmount", "consumedAmount"])
+            left: kilo_money(places, ["remainingCents", "remainingAmountCents", "availableCents", "leftCents", "balanceCents"]
+                , ["remaining_mUsd", "available_mUsd", "left_mUsd", "balance_mUsd"], ["remaining", "available", "left", "balance", "creditsRemaining", "remainingAmount", "availableAmount"])
+        }
+        bonus: most(0.0, kilo_money(places, ["bonusCents", "bonusAmountCents", "includedBonusCents", "bonusRemainingCents"], ["bonus_mUsd", "bonusAmount_mUsd"], ["bonus", "bonusAmount", "bonusCredits", "includedBonus"]) ?? 0.0)
+        reset: kilo_first_date(places, ["resetAt", "resetsAt", "nextResetAt", "renewAt", "renewsAt", "nextRenewalAt", "currentPeriodEnd", "periodEndsAt", "expiresAt", "expiryAt"])
+        name: kilo_plan(places)
+    }
+}
+
+priv fn kilo_denied() -> Failure { expired("Kilo rejected this sign-in. Update the API key in BloodBar, or run `kilo auth login`.") }
+priv fn kilo_error(entry: J) -> Option<Failure> {
+    let e = entry.get("error")
+    if !e.is_obj() { return .None }
+    let code = or_text(or_text(e.get("json").get("data").get("code").str(), e.get("data").get("code").str()), e.get("code").str()) ?? ""
+    let message = or_text(e.get("json").get("message").str(), e.get("message").str()) ?? ""
+    let all = "$code $message".lower()
+    .Some(if all.contains("unauthorized") || all.contains("forbidden") { kilo_denied() } else if all.contains("not_found") || all.contains("not found") { api("Kilo's usage address has moved. Update BloodBar.") } else { garbled(KILO_ODD) })
+}
+priv fn kilo_payload(entry: J) -> str {
+    let result = entry.get("result")
+    let data = result.get("data")
+    if !data.is_obj() { return kilo_text_of(result.get("json")) }
+    kilo_text_of(if data.get("json").exists() { data.get("json") } else { data })
+}
+priv fn kilo_usage(ctx: Ctx, token: str) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.reach(ask(KILO_URL).within(15).with("Authorization", "Bearer $token"), "Kilo")?
+    if r.status == 404 { fail api("Kilo's usage address has moved. Update BloodBar.") }
+    if r.status == 401 || r.status == 403 { fail kilo_denied() }
+    if r.status != 200 { fail usual(r, "Kilo returned HTTP ${r.status}. Try again later.") ?? api("Kilo returned HTTP ${r.status}.") }
+    let d = r.json(garbled(KILO_ODD))?
+    let root = J.of(d)
+    let entries: Vec<J> = [root.get("0"), root.get("1"), root.get("2")]
+    if root.is_list() {
+        for x in root.list() { if !x.is_obj() { fail garbled(KILO_ODD) } }
+        entries = [root.at(0), root.at(1), root.at(2)]
+    } else if root.get("result").exists() || root.get("error").exists() {
+        entries = [root, root.at(0), root.at(0)]
+    } else {
+        let known = false
+        for k in root.keys() { if has(r"^[+-]?\d+$", k) && root.get(k).is_obj() { known = true } }
+        if !known { fail garbled(KILO_ODD) }
+    }
+    if kilo_error(entries[0]) is .Some(f) { fail f }
+    if kilo_error(entries[1]) is .Some(f) { fail f }
+    let account = kilo_places(entries[0])
+    let credits = kilo_credits(account)
+    let state_text = kilo_payload(entries[1])
+    let state = read(state_text, garbled(KILO_ODD))?
+    let pass = kilo_pass(J.of(state))
+    let top_up: Vec<str> = if kilo_error(entries[2]).is_some() { [] } else { kilo_places(entries[2]) }
+
+    // An account with neither credits nor a pass is an answer too.
+    let out = Snapshot { dataConfidence: EXACT, empty: true }
+    if credits.top() is .Some(total) {
+        out.primary = .Some(Limit { usedPercent: kilo_share(credits.spent(), total), resetDescription: .Some("${kilo_short(credits.spent())}/${kilo_short(total)} credits") })
+    }
+    if pass.use.top() is .Some(total) {
+        let used = pass.use.spent()
+        let extra = if pass.bonus > 0.0 { " (+ $$${printf(pass.bonus, 2)} bonus)" } else { "" }
+        out.secondary = .Some(Limit { usedPercent: kilo_share(used, total), resetsAt: pass.reset, resetDescription: .Some("$$${printf(used, 2)} / $$${printf(most(0.0, total - pass.bonus), 2)}$extra") })
+    }
+    let enabled = kilo_flag(top_up, ["enabled", "isEnabled", "active"])
+    if enabled.is_none() {
+        match trim(kilo_text(top_up, ["status"])).lower() { "enabled" | "active" | "on" => { enabled = .Some(true) }, "disabled" | "inactive" | "off" | "none" => { enabled = .Some(false) }, _ => () }
+    }
+    if enabled.is_none() { enabled = kilo_flag(account, ["autoTopUpEnabled"]) }
+    let method = pass.name.clone()
+    if enabled is .Some(on) {
+        let how = trim(kilo_text(top_up, ["paymentMethod", "paymentMethodType", "method", "cardBrand"]))
+        let amount = kilo_money(top_up, ["amountCents"], [], ["amount", "topUpAmount", "amountUsd"]) ?? 0.0
+        if how.is_empty() { how = if amount > 0.0 { "$$${kilo_short(amount)}" } else { "enabled" } }
+        method = "${if method.is_empty() { "" } else { "$method · " }}Auto top-up: ${if on { how } else { "off" }}"
+    }
+    out.identity = login(method)
+    out
+}
+pub fn kilo(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let key = ctx.setting("KILO_API_KEY")
+    let first = missing("Add a Kilo API key in BloodBar, or run `kilo auth login`.")
+    if mode != "cli" {
+        if !key.is_empty() {
+            match try kilo_usage(ctx, key) { .Ok(s) => return s, .Err(f) => { if mode == "api" || f.kind != "authentication-expired" { fail f }; first = f } }
+        }
+        if mode == "api" { fail first }
+    }
+    let text = Tool.read("${ctx.setting("HOME")}/.local/share/kilo/auth.json", 1048576)
+    if text.is_empty() { fail first }
+    let d = read(text, missing("Kilo's saved sign-in could not be read. Run `kilo auth login`."))?
+    let token = plain_secret(J.of(d).get("kilo").get("access").str() ?? "")
+    if token.is_empty() { fail missing("Kilo's saved sign-in could not be read. Run `kilo auth login`.") }
+    kilo_usage(ctx, token)?
+}
+/// A key as people paste it: without outer spaces or quotes.
+pub fn plain_secret(raw: str) -> str {
+    let s = trim(raw)
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) { trim(s[1..s.len() - 1]) } else { s }
+}

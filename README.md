@@ -67,6 +67,10 @@ This builds the app, puts it in `/Applications`, links the `bloodbar` command in
 
 <img src="docs/images/settings.png" alt="The settings window with a second Droid account">
 
+Click **⋯** beside an enabled account in the Settings sidebar to refresh just that account, sign in,
+edit a key or open its dashboard. A locked Keychain item has its own named action; opening the menu
+doesn’t ask for access.
+
 1. Choose **Add Account…** from a provider’s menu, or go to **Settings → Droid → Accounts**.
 2. Enter a name such as *Work* and click **Add**. Settings opens **Sign-in** for that account.
 3. Pick a method below. For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and

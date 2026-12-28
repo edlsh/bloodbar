@@ -11,5 +11,8 @@ mv build/New.app "$target"
 mkdir -p "$HOME/.local/bin"
 link="$HOME/.local/bin/bloodbar"
 if [ ! -e "$link" ] || [ -L "$link" ]; then ln -sfn "$target/Contents/MacOS/BloodBar" "$link"; fi
-open -g "$target"
+# A new instance: an open settings window counts as the app, and macOS would bring that forward instead.
+open -g -n "$target"
+sleep 1
+pgrep -f "^$target/Contents/MacOS/BloodBar$" >/dev/null || { echo "BloodBar did not start." >&2; exit 1; }
 echo "$target"

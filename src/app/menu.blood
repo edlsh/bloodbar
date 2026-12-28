@@ -365,8 +365,27 @@ priv fn start_feed(program: str, at: Place) -> Option<std.sys.IoChild> needs { s
 // When the settings were last written, by the settings window, the command line or this menu.
 priv fn settings_stamp(folder: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat("$folder/config.json")) is .Ok(s) { s.modified.ns.to_u64() } else { 0 } }
 // The last figures and troubles, for the feed and so that a restart does not begin with nothing. No keys or cookies are in them.
-priv fn keep_reports(folder: str, reports: Vec<Report>) needs { std.sys.Fs } {
-    if reports.len() > 0 { let _ = try write_private("$folder/reports.json", std.json.encode(reports)) }
+// A one-account check in Settings and a longer menu refresh can overlap. Only
+// merge what each one checked, and never replace a later result with an earlier one.
+pub fn publish_reports(folder: str, fresh: Vec<Report>) -> Option<Vec<Report>> needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$folder/reports.json"
+    let .Ok(lock) = try std.sys.Fs.lock_path_within(path, std.time.seconds(1)) else { return .None }
+    defer std.sys.Fs.Lock.release(move lock)
+    let s = load_settings(folder) ?? return .None
+    let reports = all_reports(folder)
+    reports.retain { r => s.providers.contains(r.provider) }
+    for r in fresh {
+        if !s.providers.contains(r.provider) { continue }
+        let later = false
+        for old in reports { if old.provider == r.provider && old.at > r.at { later = true } }
+        if !later { merge(mut reports, [r.clone()]) }
+    }
+    let body = std.json.encode(reports)
+    if body.len() > 4194304 || (try write_private(path, body)).is_err() { return .None }
+    .Some(reports)
+}
+priv fn report_stamp(folder: str) -> i64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat("$folder/reports.json")) is .Ok(st) { st.modified.ns } else { 0 }
 }
 pub fn all_reports(folder: str) -> Vec<Report> needs { std.sys.Fs } {
     let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/reports.json", 4194304) else { return [] }
@@ -409,6 +428,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let feed = Vec.new_linear<std.sys.IoChild>()
     let feed_due: f64 = 0.0
     let stamp = settings_stamp(at.folder)
+    let observed = report_stamp(at.folder)
     let due: f64 = 0.0
     let redraw: f64 = 0.0
     let windows: u64 = 0
@@ -439,9 +459,16 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 state.settings = s
                 let before = state.reports.len()
                 forget_strangers(mut state.reports, mut state.history, state.settings)
-                if state.reports.len() != before { keep_reports(at.folder, state.reports); save_history(at.folder, state.history) }
+                if state.reports.len() != before { let _ = publish_reports(at.folder, []); save_history(at.folder, state.history) }
                 redraw = 0.0
             } else { state.note = DAMAGED; redraw = 0.0 }
+        }
+        let update = report_stamp(at.folder)
+        if update != observed {
+            observed = update
+            for r in desk_reports(at.folder, now) {
+                if state.settings.providers.contains(r.provider) && put_report(mut state.reports, r) { redraw = 0.0 }
+            }
         }
         if (try feed.pop_linear()) is .Ok(c) {
             let over = match try c.try_wait() { .Ok(.None) => false, _ => true }
@@ -479,10 +506,10 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 state.note = if taken.reports.len() == 0 { "The last refresh did not finish" } else { "" }
                 if taken.reports.len() > 0 {
                     let before = state.reports.clone()
-                    merge(mut state.reports, taken.reports)
+                    if publish_reports(at.folder, taken.reports) is .Some(latest) { state.reports = latest }
+                    else { merge(mut state.reports, taken.reports) }
                     // An account may have been removed while it was being asked.
                     forget_strangers(mut state.reports, mut state.history, state.settings)
-                    keep_reports(at.folder, state.reports)
                     note_reports(mut state.history, state.reports)
                     save_history(at.folder, state.history)
                     if state.settings.notify { for (title, words) in session_news(before, state.reports, state.settings.providers) { if start_copy(program, at, ["notify", title.clone(), words.clone()]) is .Some(n) { copies.push_linear(move n) } } }

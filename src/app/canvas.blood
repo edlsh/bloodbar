@@ -8,6 +8,13 @@ pub struct Spot { x: f64, y: f64 }
 
 pub extern service Canvas {
     @c_symbol("bloodbar_draw") fn draw_fn() -> std.ffi.CFn<fn(Obj, Obj, move Rect) -> ()>
+    @c_symbol("bloodbar_update") fn update_fn() -> std.ffi.CFn<fn(Obj, Obj) -> ()>
+    fn update_method(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @objc("setWantsLayer:") fn layered(v: Obj, on: bool)
+    @objc("layer") fn layer(v: Obj) -> Option<Obj>
+    @objc("setContents:") fn contents(layer: Obj, image: Option<Obj>)
+    @objc("setContentsScale:") fn contents_scale(layer: Obj, scale: f64)
+    @objc("CGImage") fn finished(rep: Obj) -> Option<Obj>
     @c_symbol("bloodbar_flipped") fn flipped_fn() -> std.ffi.CFn<fn(Obj, Obj) -> bool>
     @c_symbol("bloodbar_first_click") fn first_fn() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>
     @c_symbol("bloodbar_moved") fn moved_fn() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
@@ -88,6 +95,7 @@ pub extern service Canvas {
     @objc_class("NSBitmapImageRep") fn bitmap_class() -> Obj
     @objc("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:") fn bitmap(rep: Obj, planes: Option<Obj>, wide: i64, high: i64, bits: i64, samples: i64, alpha: bool, planar: bool, space: Obj, row: i64, pixel: i64) -> Option<Obj>
     @objc("graphicsContextWithBitmapImageRep:") fn bitmap_context(cls: Obj, rep: Obj) -> Option<Obj>
+    @objc("graphicsContextWithCGContext:flipped:") fn flipped_context(cls: Obj, core: Obj, flipped: bool) -> Obj
     @objc("setCurrentContext:") fn use_context(cls: Obj, context: Option<Obj>)
     @objc("setSize:") fn rep_size(rep: Obj, move size: Spot)
     @objc("addRepresentation:") fn add_rep(image: Obj, rep: Obj)
@@ -273,6 +281,35 @@ pub fn draw_view(v: Obj, _cmd: Obj, move _dirty: Rect) {
 priv fn draw_now(v: Obj) needs { Cocoa, Canvas } {
     if scene_of(v, get_number(v, PAGE)) is .Some(s) { paint(s, get_number(v, HOVER)) }
 }
+/// Paints a scene into a picture of two pixels per point.
+priv fn scene_picture(s: Scene, hover_zone: u64) -> Option<Obj> needs { Cocoa, Canvas } {
+    let rep = Canvas.bitmap(Cocoa.alloc(Canvas.bitmap_class()), .None, (s.width * 2.0).to_i64(), (s.height * 2.0).to_i64(), 8, 4, true, false, ns("NSDeviceRGBColorSpace"), 0, 0) ?? return .None
+    let graphics = Canvas.graphics_class()
+    let core = Canvas.core_context(Canvas.bitmap_context(graphics, rep) ?? return .Some(rep))
+    let before = Canvas.current_context(graphics)
+    // Text needs to know that y grows downwards.
+    Canvas.use_context(graphics, .Some(Canvas.flipped_context(graphics, core, true)))
+    Canvas.context_move(core, 0.0, s.height * 2.0)
+    Canvas.context_scale(core, 2.0, -2.0)
+    paint(s, hover_zone)
+    Canvas.use_context(graphics, before)
+    Canvas.rep_size(rep, Spot { x: s.width, y: s.height })
+    .Some(rep)
+}
+/// Gives macOS a finished picture. When a view draws in a window by itself, macOS uses the graphics card for it and loads
+/// 300 MB of shaders into this process.
+@c_fn("bloodbar_update")
+pub fn update_view(v: Obj, _cmd: Obj) {
+    provide { Cocoa, Canvas } {
+        tidily() {
+            if Canvas.layer(v) is .Some(layer) { if scene_of(v, get_number(v, PAGE)) is .Some(s) { if scene_picture(s, get_number(v, HOVER)) is .Some(rep) {
+                Canvas.contents_scale(layer, 2.0)
+                Canvas.contents(layer, Canvas.finished(rep))
+                Cocoa.release(rep)
+            } } }
+        }
+    }
+}
 @c_fn("bloodbar_flipped")
 pub fn flipped_view(_v: Obj, _cmd: Obj) -> bool { true }
 @c_fn("bloodbar_first_click")
@@ -283,16 +320,6 @@ priv fn zone_of(v: Obj, event: Obj) -> u64 needs { Cocoa, Canvas } {
     s.zone_at(p.x, p.y)
 }
 priv fn hover(v: Obj, zone: u64) needs { Cocoa, Canvas } { if zone != get_number(v, HOVER) { set_number(v, HOVER, zone); Canvas.redraw(v, true) } }
-/// Draws once into the current context, as macOS does after a move. For src/preview.
-pub fn sweep(v: Obj) needs { Cocoa, Canvas } {
-    let rep = Canvas.bitmap(Cocoa.alloc(Canvas.bitmap_class()), .None, 620, 1500, 8, 4, true, false, ns("NSDeviceRGBColorSpace"), 0, 0) ?? return
-    defer Cocoa.release(rep)
-    tidily() {
-        Canvas.use_context(Canvas.graphics_class(), Canvas.bitmap_context(Canvas.graphics_class(), rep))
-        draw_now(v)
-        Canvas.use_context(Canvas.graphics_class(), .None)
-    }
-}
 /// Acts as if the pointer were at a point of the view.
 pub fn hover_at(v: Obj, x: f64, y: f64) needs { Cocoa, Canvas } {
     tidily() { if scene_of(v, get_number(v, PAGE)) is .Some(s) { hover(v, s.zone_at(x, y)) } }
@@ -334,6 +361,9 @@ pub fn canvas_class() -> Option<Obj> needs { Cocoa, Canvas } {
     let cls = Cocoa.subclass(Canvas.view_class(), c"BloodBarCanvas", 0) ?? return .None
     let ok = Canvas.draw_method(cls, Cocoa.selector(c"drawRect:"), Canvas.draw_fn(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
         && Canvas.flag_method(cls, Cocoa.selector(c"isFlipped"), Canvas.flipped_fn(), c"B@:")
+        // The same function: always true.
+        && Canvas.flag_method(cls, Cocoa.selector(c"wantsUpdateLayer"), Canvas.flipped_fn(), c"B@:")
+        && Canvas.update_method(cls, Cocoa.selector(c"updateLayer"), Canvas.update_fn(), c"v@:")
         && Canvas.first_method(cls, Cocoa.selector(c"acceptsFirstMouse:"), Canvas.first_fn(), c"B@:@")
         && Cocoa.method(cls, Cocoa.selector(c"mouseMoved:"), Canvas.moved_fn(), c"v@:@")
         && Cocoa.method(cls, Cocoa.selector(c"mouseEntered:"), Canvas.moved_fn(), c"v@:@")
@@ -354,6 +384,7 @@ pub fn canvas_view(cls: Obj, scenes: Vec<Scene>, page: u64) -> Obj needs { Cocoa
     }
     // Enter and leave, moves, always active, the visible part.
     let area = Canvas.tracking(Cocoa.alloc(Canvas.tracking_class()), Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 0x283, v, .None)
+    Canvas.layered(v, true)
     Canvas.track(v, area)
     Cocoa.release(area)
     Canvas.spoken_element(v, true)
@@ -374,18 +405,8 @@ pub fn template_image(s: Scene) -> Obj needs { Cocoa, Canvas } {
     // A finished bitmap. For a recorded drawing macOS keeps colour tables of 272 KB per shape colour and screen.
     let image = Canvas.image_size(Cocoa.alloc(Canvas.image_class()), Spot { x: s.width, y: s.height })
     Canvas.template(image, true)
-    let rep = Canvas.bitmap(Cocoa.alloc(Canvas.bitmap_class()), .None, (s.width * 2.0).to_i64(), (s.height * 2.0).to_i64(), 8, 4, true, false, ns("NSDeviceRGBColorSpace"), 0, 0) ?? return image
-    defer Cocoa.release(rep)
-    let context = Canvas.bitmap_context(Canvas.graphics_class(), rep) ?? return image
-    let graphics = Canvas.graphics_class()
-    let before = Canvas.current_context(graphics)
-    Canvas.use_context(graphics, .Some(context))
-    let core = Canvas.core_context(context)
-    Canvas.context_move(core, 0.0, s.height * 2.0)
-    Canvas.context_scale(core, 2.0, -2.0)
-    paint(s, 0)
-    Canvas.use_context(graphics, before)
-    Canvas.rep_size(rep, Spot { x: s.width, y: s.height })
+    let rep = scene_picture(s, 0) ?? return image
     Canvas.add_rep(image, rep)
+    Cocoa.release(rep)
     image
 }

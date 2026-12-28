@@ -16,7 +16,7 @@ BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini an
 reset, and what you spend. It is a rewrite of [CodexBar](https://github.com/steipete/CodexBar) in
 [Blood](https://blood-lang.org), made to find out how small such an app can be.
 
-**@MEMORY@ of memory with nine providers on, where CodexBar 0.88.2 used 81 MB**, and 8 MB on disk. Measured on one Mac with three screens. Each refresh runs in a small separate process that ends by itself, so answers and
+**About 20 MB of memory at rest with nine providers on, where CodexBar 0.88.2 used 81 MB**, and 8 MB on disk. Measured on one Mac with three screens. Each refresh runs in a small separate process that ends by itself, so answers and
 web pages never pile up in the menu bar app.
 
 ## What it does

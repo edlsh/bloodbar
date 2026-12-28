@@ -75,5 +75,11 @@ BloodBar keeps only the SHA-256. Of an account it shows only the name you gave i
 ## Memory
 
 Measure after at least three minutes: macOS adds colour tables for the menu bar item as each screen redraws it.
-`plain_colors` in `canvas.blood` keeps them small. `leaks` reports blocks held by Blood's allocator cache; they level off
+`plain_colors` in `canvas.blood` keeps them small.
+
+The card is painted into a picture and handed to macOS through `updateLayer`. When a view draws itself in a window, macOS uses
+the graphics card and loads about 300 MB of shaders into the process for a moment; the menu then peaked at 350 to 400 MB.
+`tools/memory.sh` checks this with a real window behind the wallpaper.
+
+`leaks` reports blocks held by Blood's allocator cache; they level off
 (145 blocks, 74 KB, after three minutes of refreshing every second).

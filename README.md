@@ -23,7 +23,7 @@ The settings window, refresh worker and optional T3 Code feed run separately. Th
 
 - **Overview:** your most important plans at a glance. A plan that is nearly used up turns red.
 - **Pace:** a mark on each bar shows where even use would be, and whether you will run out before the reset.
-- **Several accounts:** up to 100 additional accounts across providers, with separate tabs, sign-ins and usage history.
+- **Several accounts:** up to 100 additional accounts across providers, with separate sign-ins and usage history. Switch accounts at the bottom of a provider’s card.
 - **Costs:** spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
 - **Droid plans:** which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit
   your company set for you.
@@ -34,6 +34,12 @@ The settings window, refresh worker and optional T3 Code feed run separately. Th
 <img src="docs/images/charts.png" alt="Cloudflare AI Gateway with a spend cap, combined spending with an activity map, and the usage history of a plan">
 
 ## Install
+
+Download the Apple silicon ZIP from [Releases](https://github.com/edlsh/bloodbar/releases/latest), unzip it and drag
+**BloodBar.app** into Applications. Releases are signed with Developer ID and notarized by Apple. For the command line,
+open **Settings → Advanced** and link the CLI.
+
+### Build locally for development
 
 You need macOS 15 or later on Apple silicon, [Blood](https://blood-lang.org) 0.0.25, Node, and the Xcode command line tools.
 
@@ -53,7 +59,7 @@ This builds the app, puts it in `/Applications`, links the `bloodbar` command in
 <img src="docs/images/settings.png" alt="The settings window with a second Droid account">
 
 1. Choose **Add Account…** from a provider’s menu, or go to **Settings → Droid → Accounts**.
-2. Enter a name such as *Work* and click **Add**. The new tab opens at **Sign-in**.
+2. Enter a name such as *Work* and click **Add**. Settings opens **Sign-in** for that account.
 3. Pick a method below. For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and
    **Automatic** tries the key first. Check the account and plan after signing in.
 
@@ -65,6 +71,8 @@ This builds the app, puts it in `/Applications`, links the `bloodbar` command in
 | Desktop app | Cursor, Windsurf, Devin and Kimi can open with a separate data directory. Some app versions may ignore profile switches. |
 | Status line | For Claude or Antigravity, select **Source → Status line** and configure the agent to run the command shown for that account. |
 | GitHub Copilot | Save a GitHub token, or supply your OAuth app's client ID with device flow enabled. The browser session for budgets is separate. |
+
+Overview shows one card per provider. Select **Main** or an account name at the bottom to change the figures in place. Click the card to open that account’s details. Switching accounts doesn’t change your menu bar order or stop the others from refreshing.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching
@@ -124,6 +132,8 @@ Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba T
 </details>
 
 ## Development
+
+See [Releasing BloodBar](docs/RELEASING.md) for the version, tag and signing workflow.
 
 `blood test` runs the tests. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) explains the layout, how ports are compared with
 CodexBar, how to add a provider, and how memory is kept low.

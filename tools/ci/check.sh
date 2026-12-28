@@ -8,6 +8,7 @@ blood check
 blood lint
 blood test
 tools/package.sh
+build/Preview.app/Contents/MacOS/preview tools/samples.json tabs
 tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT

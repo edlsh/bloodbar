@@ -43,11 +43,10 @@ tools/install.sh
 ```
 
 This builds the app, puts it in `/Applications`, links the `bloodbar` command into `~/.local/bin` and starts it. Then open
-**Settings** from the menu, turn on your providers, and choose **Allow Keychain Access** if one of them asks for it.
+**Settings** from the menu and turn on your providers. If an item is locked, use **Settings → Advanced → Keychain Access**.
 
 > [!NOTE]
-> The app is signed for your Mac only, so macOS sees every new build as a different app and asks for Keychain access again
-> after each update.
+> The local build uses an ad-hoc signature. macOS may ask again after an update. BloodBar never starts a batch of prompts.
 
 ## Several accounts
 
@@ -74,10 +73,17 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 
 ## Your keys
 
-- Keys you save go into your login Keychain and nowhere else.
+- BloodBar stores new keys together in one login Keychain item, **BloodBar · Saved keys**. One approval for that item
+  covers all the keys in it. BloodBar selects the named account and field for each request.
+- **Upgrading from 0.4.0 or earlier?** Click **Import…** next to one old key to copy it into Saved keys. The original stays
+  in Keychain. Existing items have their own macOS permissions, so importing them may require one approval apiece.
+- Claude Code, browsers and other apps control their own items. Their credentials are not imported into Saved keys.
+  If you decline, BloodBar stops. It does not ask for the next item.
 - A provider's sign-in comes from what you saved, then your environment, then the files of tools such as Codex or Claude
   Code, then a browser that is signed in. BloodBar reads other tools' sign-ins and never renews or changes them.
-- Background checks don't request Keychain access. Use **Allow Keychain Access** if an item is locked.
+- Background reads are noninteractive. **Keychain Access…** opens a list, not a password prompt. Only the named
+  **Allow…** or **Import…** action can request an interactive read. For the CLI, use
+  `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide
   how they store their own sessions. Treat the whole folder as sensitive.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable

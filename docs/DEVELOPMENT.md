@@ -5,8 +5,8 @@ blood test && blood lint
 tools/install.sh          # builds, replaces /Applications/BloodBar.app and starts it; the old one goes to the Trash
 ```
 
-One test writes, reads and deletes an item named "BloodBar tests" in the login Keychain. All others use invented data in
-temporary folders. To try the app without touching your settings:
+One test creates a unique "BloodBar tests" service in the login Keychain, exercises migration and updates with
+invented keys, then removes the test items. Denial and prompt counts use a fake Keychain. No real approval is needed. To try the app without touching your settings:
 
 ```sh
 node tools/samples.mjs /tmp/bloodbar-sample
@@ -16,6 +16,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 ## Layout
 
 - `src/host`: HTTP through the system's curl, JSON, dates, numbers.
+- `src/keychain.blood` and `src/saved.blood`: noninteractive reads and updates of the shared item. Only an explicit named
+  approval can allow interaction. Never retry a denial with a different item. Use the per-user write lock across programs,
+  preserve the old item on errors, and do not put credential values in reports or settings.
 - `src/providers`: one function per provider. `registry.blood` is generated.
 - `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
   - `logins`: account-specific sign-in actions. For an added account, never inherit the main account's provider keys.

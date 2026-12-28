@@ -136,21 +136,32 @@ pub extern service Canvas {
     @objc("setAccessibilityLabel:") fn spoken_label(view_obj: Obj, text: Obj)
 }
 
-// The number of pages. Each page is packed by itself, under its own name.
-priv const PAGES: std.ffi.CStr = c"bloodbarPages"
+// Keep only one drawing, not one per combination of accounts.
+priv const DRAWING: std.ffi.CStr = c"bloodbarDrawing"
+priv const DECK: std.ffi.CStr = c"bloodbarDeck"
+priv const CHOICES: std.ffi.CStr = c"bloodbarChoices"
 priv const PAGE: std.ffi.CStr = c"bloodbarPage"
 priv const HOVER: std.ffi.CStr = c"bloodbarHover"
 
 priv fn set_number(v: Obj, name: std.ffi.CStr, n: u64) needs { Cocoa, Canvas } { Canvas.attach(v, Cocoa.selector(name), .Some(Canvas.number(Canvas.number_class(), n)), 1) }
 priv fn get_number(v: Obj, name: std.ffi.CStr) -> u64 needs { Cocoa, Canvas } { if Canvas.attached(v, Cocoa.selector(name)) is .Some(n) { Canvas.number_value(n) } else { 0 } }
-priv fn page_key(page: u64) -> Obj needs { Cocoa } { provide { std.mem.Arena } { Cocoa.selector(std.ffi.CStr.from_str("bloodbarPage$page") ?? PAGES) } }
-priv fn scene_of(v: Obj, page: u64) -> Option<Scene> needs { Cocoa, Canvas } {
-    if page < 1 || page > get_number(v, PAGES) { return .None }
-    let data = Canvas.attached(v, page_key(page)) ?? return .None
+priv fn view_bytes(v: Obj, key: std.ffi.CStr) -> Option<Vec<u8>> needs { Cocoa, Canvas } {
+    let data = Canvas.attached(v, Cocoa.selector(key)) ?? return .None
     let bytes = Vec.filled<u8>(Canvas.length(data), 0u8)
     Canvas.copy_bytes(data, mut bytes)
+    .Some(bytes)
+}
+priv fn attach_bytes(v: Obj, key: std.ffi.CStr, bytes: [u8]) needs { Cocoa, Canvas } {
+    Canvas.attach(v, Cocoa.selector(key), .Some(Canvas.data(Canvas.data_class(), bytes)), 1)
+}
+priv fn shown_scene(v: Obj) -> Option<Scene> needs { Cocoa, Canvas } {
+    let bytes = view_bytes(v, DRAWING) ?? return .None
     let r = bind.reader(bytes) ?? return .None
     (try bind.Pack.unpack<Scene>(bytes, mut r)).ok()
+}
+pub fn menu_choices(v: Obj) -> Vec<str> needs { Cocoa, Canvas } {
+    let bytes = view_bytes(v, CHOICES) ?? return []
+    std.json.decode_bytes<Vec<str>>(bytes) ?? []
 }
 // What macOS calls while the menu is open. Without a pool of its own, each call's objects stay until the menu closes: 1.2 MB for
 // every move of the pointer.
@@ -277,7 +288,7 @@ pub fn draw_view(v: Obj, _cmd: Obj, move _dirty: Rect) {
     provide { Cocoa, Canvas } { tidily() { draw_now(v) } }
 }
 priv fn draw_now(v: Obj) needs { Cocoa, Canvas } {
-    if scene_of(v, get_number(v, PAGE)) is .Some(s) { paint(s, get_number(v, HOVER)) }
+    if shown_scene(v) is .Some(s) { paint(s, get_number(v, HOVER)) }
 }
 /// Paints a scene into a picture of two pixels per point.
 priv fn scene_picture(s: Scene, hover_zone: u64) -> Option<Obj> needs { Cocoa, Canvas } {
@@ -300,7 +311,7 @@ priv fn scene_picture(s: Scene, hover_zone: u64) -> Option<Obj> needs { Cocoa, C
 pub fn update_view(v: Obj, _cmd: Obj) {
     provide { Cocoa, Canvas } {
         tidily() {
-            if Canvas.layer(v) is .Some(layer) { if scene_of(v, get_number(v, PAGE)) is .Some(s) { if scene_picture(s, get_number(v, HOVER)) is .Some(rep) {
+            if Canvas.layer(v) is .Some(layer) { if shown_scene(v) is .Some(s) { if scene_picture(s, get_number(v, HOVER)) is .Some(rep) {
                 Canvas.contents_scale(layer, 2.0)
                 Canvas.contents(layer, Canvas.finished(rep))
                 Cocoa.release(rep)
@@ -313,14 +324,14 @@ pub fn flipped_view(_v: Obj, _cmd: Obj) -> bool { true }
 @c_fn("bloodbar_first_click")
 pub fn first_click(_v: Obj, _cmd: Obj, _event: Option<Obj>) -> bool { true }
 priv fn zone_of(v: Obj, event: Obj) -> u64 needs { Cocoa, Canvas } {
-    let s = scene_of(v, get_number(v, PAGE)) ?? return 0
+    let s = shown_scene(v) ?? return 0
     let p = Canvas.local(v, Canvas.location(event), .None)
     s.zone_at(p.x, p.y)
 }
 priv fn hover(v: Obj, zone: u64) needs { Cocoa, Canvas } { if zone != get_number(v, HOVER) { set_number(v, HOVER, zone); Canvas.redraw(v, true) } }
 /// Acts as if the pointer were at a point of the view.
 pub fn hover_at(v: Obj, x: f64, y: f64) needs { Cocoa, Canvas } {
-    tidily() { if scene_of(v, get_number(v, PAGE)) is .Some(s) { hover(v, s.zone_at(x, y)) } }
+    tidily() { if shown_scene(v) is .Some(s) { hover(v, s.zone_at(x, y)) } }
 }
 @c_fn("bloodbar_moved")
 pub fn mouse_moved(v: Obj, _cmd: Obj, event: Obj) { provide { Cocoa, Canvas } { tidily() { hover(v, zone_of(v, event)) } } }
@@ -330,15 +341,32 @@ pub fn mouse_left(v: Obj, _cmd: Obj, _event: Obj) { provide { Cocoa, Canvas } { 
 pub fn mouse_clicked(v: Obj, _cmd: Obj, event: Obj) {
     provide { Cocoa, Canvas } {
         tidily() {
-            let zone = zone_of(v, event)
-            if zone > 0 { if scene_of(v, get_number(v, PAGE)) is .Some(s) { if s.zones[zone - 1].page > 0 { show_page(v, s.zones[zone - 1].page) } } }
+            let p = Canvas.local(v, Canvas.location(event), .None)
+            click_at(v, p.x, p.y)
         }
     }
 }
-
-/// Shows a page and the menu items that belong to it.
-pub fn show_page(v: Obj, page: u64) needs { Cocoa, Canvas } {
-    let s = scene_of(v, page) ?? return
+/// The view owns the menu snapshot until AppKit returns control to the main loop.
+pub fn click_at(v: Obj, x: f64, y: f64) needs { Cocoa, Canvas } {
+    let current = shown_scene(v) ?? return
+    let zone = current.zone_at(x, y)
+    if zone == 0 || current.zones[zone - 1].page == 0 { return }
+    let bytes = view_bytes(v, DECK) ?? return
+    let deck = std.json.decode_bytes<Deck>(bytes) ?? return
+    let selected = menu_choices(v)
+    let page = deck.navigate(mut selected, shown_page(v), current.zones[zone - 1])
+    show_account(v, deck, page, selected)
+}
+pub fn show_account(v: Obj, deck: Deck, page: u64, selected: Vec<str>) needs { Cocoa, Canvas } {
+    attach_bytes(v, CHOICES, std.json.encode(selected))
+    let s = provide { Ruler.System } { deck.scene(page, selected) }
+    show_scene(v, page, s)
+}
+priv fn show_scene(v: Obj, page: u64, s: Scene) needs { Cocoa, Canvas } {
+    let packed = std.buf.new<u8>()
+    s.pack(mut packed)
+    attach_bytes(v, DRAWING, packed.view_of())
+    set_number(v, HOVER, 0)
     set_number(v, PAGE, page)
     Canvas.resize(v, Spot { x: s.width, y: s.height })
     Canvas.spoken_label(v, ns(s.spoken))
@@ -371,15 +399,19 @@ pub fn canvas_class() -> Option<Obj> needs { Cocoa, Canvas } {
     Cocoa.register(cls)
     .Some(cls)
 }
-/// A view with the scenes. The caller releases it.
-pub fn canvas_view(cls: Obj, scenes: Vec<Scene>, page: u64) -> Obj needs { Cocoa, Canvas } {
+/// The caller releases the view. Chart submenus have a drawing but no navigation.
+pub fn canvas_view(cls: Obj, scene: Scene) -> Obj needs { Cocoa, Canvas } {
+    let v = new_canvas(cls)
+    show_scene(v, 1, scene)
+    v
+}
+pub fn menu_view(cls: Obj, deck: Deck) -> Obj needs { Cocoa, Canvas } {
+    let v = new_canvas(cls)
+    attach_bytes(v, DECK, std.json.encode(deck))
+    v
+}
+priv fn new_canvas(cls: Obj) -> Obj needs { Cocoa, Canvas } {
     let v = Canvas.frame(Cocoa.alloc(cls), Rect { x: 0.0, y: 0.0, width: CARD, height: 10.0 })
-    set_number(v, PAGES, scenes.len())
-    for i in 0..scenes.len() {
-        let packed = std.buf.new<u8>()
-        scenes[i].pack(mut packed)
-        Canvas.attach(v, page_key(i + 1), .Some(Canvas.data(Canvas.data_class(), packed.view_of())), 1)
-    }
     // Enter and leave, moves, always active, the visible part.
     let area = Canvas.tracking(Cocoa.alloc(Canvas.tracking_class()), Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 0x283, v, .None)
     Canvas.layered(v, true)
@@ -387,7 +419,6 @@ pub fn canvas_view(cls: Obj, scenes: Vec<Scene>, page: u64) -> Obj needs { Cocoa
     Cocoa.release(area)
     Canvas.spoken_element(v, true)
     Canvas.spoken_role(v, ns("AXStaticText"))
-    show_page(v, page)
     v
 }
 /// Lets the window server match colours to each screen. Otherwise macOS keeps up to 12 MB of colour tables for the menu bar

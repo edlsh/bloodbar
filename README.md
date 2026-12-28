@@ -44,6 +44,7 @@ random token, of which BloodBar keeps only the SHA-256; it answers from the last
 - `tools/wiring/*.json`: names, settings, pages and routes of every provider. Edit these, then run `bun tools/generate.mjs`,
   which prints how many of the 120 providers are ported and which are missing.
 - `tools/abi.mjs`: fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it.
+- `tools/memory.sh`: fails when an open menu piles up memory. `package.sh` runs it.
 - `tools/compare`: runs a port and CodexBar's own code on the same recorded and damaged answers. It needs
   `CODEXBAR_SOURCE` (a CodexBar 0.88.2 checkout) and `CODEXBAR_ORACLE` (the built checker). Accepted differences are
   listed with their reason in `tools/compare/cases`.

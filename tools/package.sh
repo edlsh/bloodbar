@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 # Another name builds a copy next to the app in use.
 app=${1:-build/BloodBar.app}
 node tools/abi.mjs
+sh tools/memory.sh
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R assets/icons "$app/Contents/Resources/"

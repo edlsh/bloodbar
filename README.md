@@ -10,7 +10,7 @@
   </p>
 </div>
 
-<img src="docs/images/menu.png" alt="Three BloodBar menus: the overview with the most urgent quota on top, Codex with a chart of when its week runs out, and Claude in the Color theme">
+<img src="docs/images/menu.png" alt="Three BloodBar menus: a tile for every provider, the same with Codex open, and Claude open in the Color theme">
 
 BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 115 other AI quotas is left, when they
 reset, and what you spend. It is a rewrite of [CodexBar](https://github.com/steipete/CodexBar) in
@@ -21,10 +21,11 @@ The settings window, refresh worker and optional T3 Code feed run separately. Th
 
 ## What it does
 
-- **Overview:** the quota that needs attention first on top, then every other plan on a line. Red means that a quota is nearly used up or runs out before its reset.
-- **Pace:** a chart shows what is left, where even use would be, and when you will run out at this speed.
+- **Overview:** a tile for every provider with all its limits. Click one to open it, click again to close it. Red means that a quota is nearly used up or runs out before its reset.
+- **Pace:** a mark on each bar shows where even use would be, and a line says when you will run out at this speed. The chart icon shows it over time.
+- **Fast refresh:** providers are asked at the same time, and each one’s figures show as soon as they arrive.
 - **Two themes:** Blood is neutral and red. Color gives every provider its own colour. Choose in **Settings → Menu Bar & Menu → Theme**.
-- **Several accounts:** up to 100 additional accounts across providers, with separate sign-ins and usage history. Switch accounts at the top of a provider’s page.
+- **Several accounts:** up to 100 additional accounts across providers, with separate sign-ins and usage history. Switch accounts in the provider’s open tile.
 - **Costs:** spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
 - **Droid plans:** which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit
   your company set for you.
@@ -32,7 +33,7 @@ The settings window, refresh worker and optional T3 Code feed run separately. Th
 - **Your settings, properly:** a native window with search, a switch for every provider, and drag to reorder.
 - **For scripts:** everything as JSON, and `bloodbar guard` to stop a job before a quota runs dry.
 
-<img src="docs/images/charts.png" alt="Cloudflare AI Gateway with a spend cap, combined spending with an activity map, and the usage history of a plan">
+<img src="docs/images/charts.png" alt="A Droid plan with its computer hours, the usage history of a Claude plan, and combined spending with an activity map">
 
 ## Install
 
@@ -90,7 +91,7 @@ doesn’t ask for access.
 | Status line | For Claude or Antigravity, select **Source → Status line** and configure the agent to run the command shown for that account. |
 | GitHub Copilot | Save a GitHub token, or supply your OAuth app's client ID with device flow enabled. The browser session for budgets is separate. |
 
-The rail on the left has one icon per provider. The button at the top right of a provider’s page lists its accounts and what each has left. The Overview shows the account you chose last, and any other one that runs out early. Switching accounts doesn’t change your menu bar order or stop the others from refreshing.
+A provider with several accounts has one tile. Open it and use the button at the right to choose an account. The tile shows the account you chose last, and any other one that runs out early. Switching accounts doesn’t change your menu bar order or stop the others from refreshing.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching
@@ -107,7 +108,7 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   If you decline, BloodBar stops. It does not ask for the next item.
 - A provider's sign-in comes from what you saved, then your environment, then the files of tools such as Codex or Claude
   Code, then a browser that is signed in. BloodBar reads other tools' sign-ins and never renews or changes them.
-- Background reads are noninteractive. **Keychain Access…** opens a list, not a password prompt. Only the named
+- Background reads are noninteractive. **Allow Keychain Access…** in the menu has macOS ask at once, for that one item. Only the named
   **Allow…** or **Import…** action can request an interactive read. For the CLI, use
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide

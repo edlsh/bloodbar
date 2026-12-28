@@ -13,6 +13,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R assets/icons "$app/Contents/Resources/"
 cp assets/BloodBar.icns "$app/Contents/Resources/"
 blood build -o "$app/Contents/MacOS/BloodBar"
+# Xcode 16 consumes every argument after -verify_arch as an architecture.
+lipo "$app/Contents/MacOS/BloodBar" -verify_arch arm64
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

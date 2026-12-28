@@ -8,6 +8,6 @@ requirement='anchor apple generic and identifier "sh.edl.bloodbar" and certifica
 codesign --verify --deep --strict -R="$requirement" "$app"
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist") == "$version" ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist") == BloodBar ]]
-lipo -verify_arch arm64 "$app/Contents/MacOS/BloodBar"
+lipo "$app/Contents/MacOS/BloodBar" -verify_arch arm64
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose=2 "$app"

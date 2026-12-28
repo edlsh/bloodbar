@@ -63,20 +63,20 @@ tools/install.sh
 ```
 
 This builds the app, puts it in `/Applications`, links the `bloodbar` command into `~/.local/bin` and starts it. Then open
-**Settings** from the menu and turn on your providers. If an item is locked, use **Settings → Advanced → Keychain Access**.
+**Settings** from the menu, choose **Add Provider…** in the list and turn on yours. If an item is locked, use **Settings → Advanced → Keychain Access**.
 
 > [!NOTE]
 > The local build uses an ad-hoc signature. macOS may ask again after an update. BloodBar never starts a batch of prompts.
 
 ## Several accounts
 
-<img src="docs/images/settings.png" alt="The settings window with a second Droid account">
+<img src="docs/images/settings.png" alt="The settings window with the two accounts of Droid">
 
-Click **⋯** beside an enabled account in the Settings sidebar to refresh just that account, sign in,
+Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in,
 edit a key or open its dashboard. A locked Keychain item has its own named action; opening the menu
 doesn’t ask for access.
 
-1. Choose **Add Account…** from a provider’s menu, or go to **Settings → Droid → Accounts**.
+1. Choose **Add Account…** from a provider’s menu, or click **+** beside the accounts in **Settings → Droid**.
 2. Enter a name such as *Work* and click **Add**. Settings opens **Sign-in** for that account.
 3. Pick a method below. For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and
    **Automatic** tries the key first. Check the account and plan after signing in.

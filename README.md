@@ -39,6 +39,15 @@ Download the Apple silicon ZIP from [Releases](https://github.com/edlsh/bloodbar
 **BloodBar.app** into Applications. Releases are signed with Developer ID and notarized by Apple. For the command line,
 open **Settings → Advanced** and link the CLI.
 
+### Update from BloodBar
+
+In 0.6.0 and later, choose **Check for Updates…** in the menu or **Settings → General → Check**.
+The private repository requires [GitHub CLI](https://cli.github.com/) in `/opt/homebrew/bin` or `/usr/local/bin`,
+signed in with `gh auth login` and permission to read this repository. Click **Update** to download.
+You can cancel before verification. **Restart** appears only when the download matches GitHub’s SHA-256,
+the app is signed by BloodBar’s Apple team, and macOS accepts its notarization. The updater only replaces
+`/Applications/BloodBar.app`. Closing Settings before restarting discards the download.
+
 ### Build locally for development
 
 You need macOS 15 or later on Apple silicon, [Blood](https://blood-lang.org) 0.0.25, Node, and the Xcode command line tools.

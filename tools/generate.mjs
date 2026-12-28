@@ -36,10 +36,6 @@ const routeRules = {
 };
 // Settings that only BloodBar has.
 const extra = {
-  langdock: [
-    { name: "BROWSER", label: "Browser", choices: [{ value: "edge" }, { value: "chrome" }, { value: "safari" }], default: "chrome" },
-    { name: "PROFILE", label: "Browser profile, such as Default" },
-  ],
   helmcode: [{ name: "PASTED_SITE", label: "Site of the pasted header", choices: [{ value: "cloud-api.helmcode.com" }, { value: "cloud-api.nan.builders" }], default: "cloud-api.helmcode.com" }],
 };
 
@@ -47,6 +43,8 @@ function field(id, f) {
   const settable = !["mode", "home", "constant", "app_version", "chrome_version", "optional_usage"].includes(f.from) && !computed(id, f);
   if (settable && !f.label && f.from !== "file") problems.push(id + ": " + f.name + " needs a label");
   if (f.allow && !RULES[f.allow]) problems.push(id + ": " + f.name + " has an unknown address rule");
+  // Otherwise a variable could send a saved key to any server. The Kimi host only says that the CLI's sign-in is for elsewhere.
+  if (settable && !f.secret && f.env?.length && !f.allow && /(URL|HOST|ENDPOINT)$/.test(f.name) && f.name !== "KIMI_CODE_OAUTH_HOST") problems.push(id + ": " + f.name + " needs an address rule");
   const choices = f.values ? [f.values.on, f.values.off] : (f.choices ?? []).map((c) => c.value);
   if (id === "zoommate" && f.name === "HOST") choices.push("ai.zoom.us", "zoommate.zoom.us");
   if (f.allow === "fixed" && !choices.length) problems.push(id + ": " + f.name + " needs its choices");

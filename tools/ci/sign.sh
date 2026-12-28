@@ -33,12 +33,15 @@ security set-keychain-settings -lut 900 "$chain"
 curl -fsSL --retry 3 --max-time 60 --proto '=https' --proto-redir '=https' \
     https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$tmp/g2.cer"
 printf '%s  %s\n' f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a "$tmp/g2.cer" | shasum -a 256 -c -
-security list-keychains -d user -s "$chain"
+security list-keychains -d user -s "$chain" /Library/Keychains/System.keychain
 security import "$tmp/g2.cer" -k "$chain" -t cert
 # This file lives only in the runner's 0700 directory. Use macOS's own PKCS#12 encoder.
 echo "Importing certificate and key as one identity"
-/usr/bin/openssl pkcs12 -export -in "$tmp/cert.pem" -inkey "$tmp/key.pem" -out "$tmp/identity.p12" -passout pass:
-security import "$tmp/identity.p12" -k "$chain" -f pkcs12 -P "" -T /usr/bin/codesign
+# Some runner versions reject an empty PKCS#12 passphrase. Feed a random one to both tools via stdin.
+printf '%s\n' "$password" | /usr/bin/openssl pkcs12 -export -in "$tmp/cert.pem" -inkey "$tmp/key.pem" -out "$tmp/identity.p12" -passout stdin
+printf 'import "%s" -k "%s" -f pkcs12 -P %s -T /usr/bin/codesign\n' \
+    "$tmp/identity.p12" "$chain" "$password" | security -i >/dev/null 2>&1
+security find-identity -v -p codesigning "$chain" | grep -Fi "$identity" >/dev/null
 rm "$tmp/key.pem" "$tmp/identity.p12"
 printf 'set-key-partition-list -S apple-tool:,apple: -s -k %s "%s"\n' \
     "$password" "$chain" | security -i >/dev/null 2>&1

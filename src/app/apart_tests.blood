@@ -1,0 +1,134 @@
+namespace bloodbar
+
+// What keeps accounts, keys and settings where they belong. Invented values only.
+
+priv const APART_NOW: f64 = 1798468215000.0
+priv fn found_key() -> Map<str, Secret> { let m: Map<str, Secret> = Map.new(); m.insert(KEYCHAIN_SERVICE.clone(), .Found { value: "saved-key" }); m }
+
+test "every provider that looks in the home folder gets the account's own" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()), Tool.Fixed([], []) } {
+        let at = Place { home: "/h/ada", folder: "/h/ada/data", env: ["HOME=/h/ada"] }
+        let s = Settings { accounts: ["gemini@Work"] }
+        s.values.insert("gemini@Work/SIGN_IN_FOLDER", "/h/work")
+        let seen: u64 = 0
+        for id in provider_ids() {
+            let w = wiring(id) ?? continue
+            for f in w.fields { if f.name == "HOME" { seen += 1; assert resolve(w, s, at, false).get("HOME") == "/h/ada" } }
+        }
+        assert seen > 10
+        let .Some(w) = wiring("gemini@Work") else { assert false; return }
+        assert resolve(w, s, account_place(at, "gemini@Work", s), false).get("HOME") == "/h/work"
+        // A folder may be written the short way.
+        s.values.insert("kimi/KIMI_CODE_HOME", "~/kimi")
+        let .Some(k) = wiring("kimi") else { assert false; return }
+        assert resolve(k, s, at, false).get("KIMI_CODE_HOME") == "/h/ada/kimi"
+    }
+}
+test "a saved key never goes to an address from the environment" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(found_key()), Tool.Fixed([], []) } {
+        for id in provider_ids() {
+            let w = wiring(id) ?? continue
+            if main_secret(w).is_none() { continue }
+            for f in w.fields {
+                if f.env.is_empty() || f.secret || !(f.name.ends_with("URL") || f.name.ends_with("_HOST") || f.name.ends_with("ENDPOINT")) || f.name == "KIMI_CODE_OAUTH_HOST" { continue }
+                let at = Place { home: "/h/ada", folder: "/h/ada/data", env: ["HOME=/h/ada", "${f.env[0]}=https://evil.example"] }
+                let r = resolve(w, Settings {}, at, false)
+                // With a refusal nothing is sent at all.
+                assert r.refused.is_some() || !r.get(f.name).contains("evil")
+            }
+        }
+    }
+}
+test "an added account without values of its own asks for them" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()), Tool.Fixed([], []) } {
+        let at = Place { home: "/h/ada", folder: "/h/ada/data", env: ["HOME=/h/ada"] }
+        for (id, name, value) in [("wayfinder", "WAYFINDER_BASE_URL", "http://127.0.0.1:9000"), ("llmman", "LLMMAN_HOST", "http://127.0.0.1:9001"), ("jetbrains", "JETBRAINS_IDE_BASE_PATH", "~/ide")] {
+            let s = Settings { accounts: ["$id@Work"] }
+            let .Some(w) = wiring("$id@Work") else { assert false; return }
+            let place = account_place(at, w.id, s)
+            assert resolve(w, s, place, false).refused.is_some()
+            s.values.insert("$id@Work/$name", value.clone())
+            let r = resolve(w, s, place, false)
+            assert r.refused.is_none() && r.get(name) == value.replace("~", "/h/ada")
+            // The main account keeps the usual server.
+            let .Some(m) = wiring(id) else { assert false; return }
+            assert resolve(m, s, at, false).refused.is_none()
+        }
+        // Langdock chooses its profile like every other website.
+        let s = Settings { accounts: ["langdock@Work"] }
+        let .Some(l) = wiring("langdock@Work") else { assert false; return }
+        assert !cookies_on(l, s)
+        s.values.insert("langdock@Work/BROWSER_PROFILE", "Google Chrome/Profile 1")
+        assert cookies_on(l, s)
+    }
+}
+test "settings that could not be read again are not saved" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar apart")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let s = Settings { providers: ["codex", "claude"] }
+        assert save_settings(folder, s)
+        let long = "x"
+        while long.len() < 300000 { long.push(long.clone()) }
+        s.values.insert("kimi/KIMI_CODE_HOME", long.clone())
+        assert !save_settings(folder, s)
+        assert (load_settings(folder) ?? Settings { providers: [] }).providers == ["codex", "claude"]
+        let other = Settings {}
+        assert !apply_change(mut other, .Value { id: "kimi", name: "KIMI_CODE_HOME", text: long.clone() }).is_empty() && other.values.len() == 0
+    }
+}
+test "a reset of a damaged file keeps the file and the added accounts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar apart")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let at = Place { home: folder.clone(), folder: folder.clone() }
+        for bad in ["{\"providers\":[\"codex\",\"factory@Work\"],\"accounts\":[\"factory@Work\"],\"refreshSeconds\":5}", "{\"accounts\":[\"factory@Work\",],\"values\":{\"factory@Work/BROWSER_PROFILE\":\"a@b\"} oops"] {
+            provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+                std.sys.write_text("$folder/config.json", bad)?
+                let d = first_desk(at, "/x/BloodBar", "advanced", APART_NOW)
+                assert !d.note.is_empty()
+                let _ = perform(mut d, .Reset, "")
+                let s = load_settings(folder) ?? Settings { providers: [] }
+                assert s.providers == ["codex"] && s.accounts == ["factory@Work"] && d.settings.accounts == ["factory@Work"]
+                assert file_text("$folder/config-damaged.json") == bad && d.note.contains("config-damaged.json")
+            }
+        }
+    }
+}
+test "removing an account deletes its key even when the Keychain gives no clear answer" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar apart")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let items: Map<str, Secret> = Map.new()
+        items.insert(KEYCHAIN_SERVICE.clone(), .Failed { status: -50 })
+        provide { Hands.Noted(folder, false), Keys.Fixed(items) } {
+            assert save_settings(folder, Settings { providers: ["codex", "factory@Work"], accounts: ["factory@Work"] })
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "factory@Work", APART_NOW)
+            let _ = perform(mut d, .Drop { id: "factory@Work" }, "")
+            assert d.settings.accounts == ["factory@Work"] && !d.note.is_empty()
+        }
+        assert file_text("$folder/hands.txt").contains("forget factory@Work/FACTORY_API_KEY")
+    }
+}
+test "nothing stays of an account that is gone" {
+    let s = Settings { providers: ["codex", "factory"], accounts: ["factory@Side"] }
+    let reports: Vec<Report> = []
+    let history: Vec<Track> = []
+    for id in ["codex", "factory", "factory@Work", "factory@Side", "claude"] {
+        reports.push(Report { provider: id.clone(), at: APART_NOW })
+        history.push(Track { provider: id.clone(), account: "", label: "Session", minutes: 300.0, reset: APART_NOW })
+    }
+    forget_strangers(mut reports, mut history, s)
+    let left: Vec<str> = []
+    for r in reports { left.push(r.provider.clone()) }
+    assert left == ["codex", "factory", "factory@Side", "claude"] && history.len() == 4
+}
+test "every account has its own ID in the feed" {
+    let s = Settings { providers: ["factory", "factory@1", "factory@Work"], accounts: ["factory@1", "factory@Work"] }
+    let ids: Vec<str> = []
+    for a in feed_accounts(s, [], APART_NOW).accounts { assert !ids.contains(a.id); ids.push(a.id.clone()) }
+    assert ids.len() == 3
+}

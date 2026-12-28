@@ -90,7 +90,7 @@ pub fn pasted_session(w: Wiring, site: Site, raw: str, mut r: Resolved) -> Optio
     let captured = curl_headers(raw)
     let text = cookie_text(raw)
     r.put("COOKIE_MODE", "manual")
-    match w.id {
+    match w.kind() {
         "zoommate" => {
             text = named_header(captured, "cookie")
             let auth = named_header(captured, "authorization")
@@ -126,10 +126,10 @@ pub fn pasted_session(w: Wiring, site: Site, raw: str, mut r: Resolved) -> Optio
         }
         _ => ()
     }
-    let name = bare_cookie(w.id)
+    let name = bare_cookie(w.kind())
     if !name.is_empty() && !text.is_empty() && !text.contains("=") && !text.contains(";") { text = "$name=$text" }
     if has(r"[\r\n\x00]", text) { r.refuse("${w.name}: the pasted text is not one Cookie header."); return .None }
-    if text.is_empty() && w.id != "zoommate" { return .None }
+    if text.is_empty() && w.kind() != "zoommate" { return .None }
     .Some(Session { id: "pasted", header: text, domain: page.clone(), source: "Manual", origin: "https://$page" })
 }
 
@@ -186,14 +186,15 @@ pub fn fitting_sessions(id: str, site: Site, move all: Vec<Session>) -> Vec<Sess
 
 pub struct Found { sessions: Vec<Session> = [], hint: str = "" }
 /// Whether a browser can hold the provider's sign-in, as cookies or in its local storage.
-pub fn by_browser(w: Wiring) -> bool { w.site.is_some() || storage_need(w.id, "").is_some() }
+pub fn by_browser(w: Wiring) -> bool { w.site.is_some() || storage_need(w.kind(), "").is_some() }
 // Adds the sign-ins that a site keeps in local storage. No Keychain is involved.
 priv fn with_stored(w: Wiring, s: Settings, mut r: Resolved, at: Place, move out: Found) -> Found needs { std.sys.Fs, std.sys.Clock } {
     let area = r.get("KIMI_REGION")
-    if !cookies_on(w, s) || storage_need(w.id, area).is_none() { return out }
-    if w.id == "deepseek" && !r.get("DEEPSEEK_PLATFORM_TOKEN").is_empty() { return out }
-    let scan = storage_for(w.id, area, at.home, ["/Applications", "${at.home}/Applications"])
-    if w.id == "deepseek" {
+    if !cookies_on(w, s) || storage_need(w.kind(), area).is_none() { return out }
+    if w.kind() == "deepseek" && !r.get("DEEPSEEK_PLATFORM_TOKEN").is_empty() { return out }
+    let scan = storage_for(w.kind(), area, at.person(), ["/Applications", "${at.person()}/Applications"])
+    scan.entries.retain { e => profile_fits("${e.browser}/${e.profile}", w.id, s) }
+    if w.kind() == "deepseek" {
         let choice = stored_deepseek(scan, r.get("DEEPSEEK_PROFILE"))
         r.put("DEEPSEEK_PLATFORM_TOKEN", choice.token)
         if choice.token.is_empty() && choice.choices.len() > 0 {
@@ -201,7 +202,7 @@ priv fn with_stored(w: Wiring, s: Settings, mut r: Resolved, at: Place, move out
             for c in choice.choices { names.push(c.id.clone()) }
             out.hint = "DeepSeek is signed in under several browser profiles. Set Browser Profile to one of: ${std.text.join(names, ", ")}."
         }
-    } else { out.sessions = stored_sessions(w.id, scan, out.sessions, now_ms()) }
+    } else { out.sessions = stored_sessions(w.kind(), scan, out.sessions, now_ms()) }
     if out.sessions.len() == 0 && out.hint.is_empty() && scan.refused.len() > 0 {
         out.hint = "macOS did not let BloodBar read ${std.text.join(scan.refused, ", ")}. Allow Full Disk Access for BloodBar in System Settings, Privacy & Security."
     }
@@ -210,6 +211,8 @@ priv fn with_stored(w: Wiring, s: Settings, mut r: Resolved, at: Place, move out
 /// Whether browser sign-ins may be read for the provider.
 pub fn cookies_on(w: Wiring, s: Settings) -> bool {
     if !by_browser(w) { return false }
+    // An added account is one browser profile, so nothing is read before the user has chosen it.
+    if w.added() { return !profile_choice(w.id, s).is_empty() }
     match s.cookies.lookup(w.id) { .Some(x) => x == "on", .None => if w.site is .Some(site) { !site.off } else { true } }
 }
 /// Pasted text wins, then the environment, then the browsers.
@@ -219,36 +222,31 @@ pub fn find_sessions(w: Wiring, s: Settings, mut r: Resolved, at: Place, prompt:
     r.put("COOKIE_HEADER", "")
     if raw.is_empty() { raw = at.first(site.env) }
     if !raw.is_empty() {
-        if w.id == "zed" { r.put("SOURCE", "web") }
+        if w.kind() == "zed" { r.put("SOURCE", "web") }
         let one = pasted_session(w, site, raw, mut r)
         return Found { sessions: if one is .Some(x) { [x] } else { [] } }
     }
     if !cookies_on(w, s) { return Found {} }
-    if w.id == "zed" { r.put("SOURCE", "web") }
+    if w.kind() == "zed" { r.put("SOURCE", "web") }
     let only = site.browsers.clone()
-    if w.id == "langdock" {
-        // The user picks the profile, because each can belong to another workspace.
-        if r.get("PROFILE").is_empty() { r.refuse("Choose the browser and its profile (such as Default) for Langdock in BloodBar."); return Found {} }
-        only = [r.get("BROWSER")]
-    }
+    let mine = profile_choice(w.id, s)
+    // The user picks the profile, because each can belong to another workspace.
+    if w.kind() == "langdock" && mine.is_empty() { r.refuse("Choose the browser profile that is signed in to Langdock in BloodBar."); return Found {} }
+    if !mine.is_empty() { only = [mine[0..mine.find("/") ?? mine.len()].clone()] }
     // A key makes the browser an extra, which is not worth a question from macOS.
     let keyed = false
     for f in w.fields { if f.secret && f.name != "COOKIE_HEADER" && !r.get(f.name).is_empty() { keyed = true } }
-    let scan = browser_scan(at.home, CookieWant {
+    let scan = browser_scan(at.person(), CookieWant {
         domains: if site.joined.len() > 0 { site.joined.clone() } else { site.pages.clone() }, names: site.names.clone()
         required: if site.joined.len() > 0 { [] } else { site.required.clone() }, prompt: prompt && !keyed, now: now_ms()
-        only, path: if w.id == "typesafe" { "/api/billing/overview" } else { "" }
+        only, path: if w.kind() == "typesafe" { "/api/billing/overview" } else { "" }
     }, mut keys)
-    let out = Found { sessions: fitting_sessions(w.id, site, move scan.sessions) }
-    if w.id == "langdock" {
-        let profile = "/${r.get("PROFILE")}/"
-        let others: Vec<str> = []
-        for x in out.sessions { let parts = x.id.split("/"); if !x.id.contains(profile) && parts.len() > 1 { others.push(parts[1].clone()) } }
-        out.sessions.retain { x => x.id.contains(profile) }
-        if out.sessions.len() == 0 && others.len() > 0 { out.hint = "Langdock is signed in under another profile: ${std.text.join(others, ", ")}." }
-    }
+    scan.sessions.retain { x => profile_fits(profile_of(x), w.id, s) }
+    let out = Found { sessions: fitting_sessions(w.kind(), site, move scan.sessions) }
     if out.sessions.len() == 0 {
         for state in [BrowserState.Locked, .Unreadable] { for b in scan.reports { if out.hint.is_empty() && b.state == state { out.hint = b.hint.clone() } } }
     }
-    with_stored(w, s, mut r, at, move out)
+    let all = with_stored(w, s, mut r, at, move out)
+    if all.sessions.len() == 0 && all.hint.is_empty() && !mine.is_empty() { all.hint = "$mine has no sign-in for ${w.name}. Sign in there and refresh, or choose another browser profile." }
+    all
 }

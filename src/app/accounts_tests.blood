@@ -1,0 +1,218 @@
+namespace bloodbar
+
+// Invented accounts, keys and answers. No network, no Keychain, no real profile.
+
+// Monday, 28 December 2026, 14:30:15 UTC.
+priv const ACC_NOW: f64 = 1798468215000.0
+
+/// Answers by a part of the request, and fails for anything else. `key` must be in the request for the answer to come.
+layer Http.Script(replies: Vec<CaseReply>, key: str): Http {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        let sent = ""
+        for h in a.headers { sent.push("${h.value}\n") }
+        if !key.is_empty() && !sent.contains(key) { return Reply { status: 401, headers: [], body: "{}", url: a.url.clone() } }
+        for r in replies {
+            if !"${a.method} ${a.url} ${a.body}".contains(r.matches) { continue }
+            return Reply { status: r.status, headers: [], body: r.body.clone(), url: a.url.clone() }
+        }
+        Reply { status: 404, headers: [], body: "{}", url: a.url.clone() }
+    }
+}
+priv fn reply_to(matches: str, body: str) -> CaseReply { CaseReply { matches: matches.clone(), body: body.clone() } }
+priv fn set_of(all: Vec<(str, str)>) -> Vec<Setting> { let out: Vec<Setting> = []; for x in all { out.push(Setting { name: x.0.clone(), value: x.1.clone() }) }; out }
+priv fn run_case(id: str, settings: Vec<(str, str)>, replies: Vec<CaseReply>) -> Snapshot needs { std.sys.Clock } fails { Failure } {
+    provide { Http.Script(replies.clone(), ""), Tool.Fixed([], []), Memory.Fixed([]) } { run_provider(id, ACC_NOW, "UTC", set_of(settings), [])? }
+}
+priv fn acc_me(who: str) -> CaseReply { reply_to("/api/app/auth/me", "{\"userProfile\":{\"id\":\"u-$who\"},\"organization\":{\"name\":\"$who\",\"subscription\":{\"factoryTier\":\"max\"}}}") }
+priv fn acc_me_plan(tier: str, plan: str) -> CaseReply { reply_to("/api/app/auth/me", "{\"userProfile\":{\"id\":\"u\",\"email\":\"a@x.test\"},\"organization\":{\"name\":\"Org\",\"subscription\":{\"factoryTier\":\"$tier\",\"orbSubscription\":{\"status\":\"active\",\"plan\":{\"name\":\"$plan\"},\"current_billing_period_end_date\":\"2027-01-08T08:00:00+00:00\"}}}}") }
+priv fn acc_of(id: str, who: str, group: str) -> Report { Report { provider: id.clone(), at: ACC_NOW, usage: .Some(Snapshot { identity: .Some(Identity { email: .Some(who.clone()), organization: .Some(group.clone()) }) }) } }
+priv fn acc_cap(actor: str) -> str { "{\"id\":\"p1\",\"name\":\"Daily cap\",\"enabled\":true,\"actor\":\"$actor\",\"action\":{\"type\":\"limit\",\"amount\":20,\"period\":\"daily\"}}" }
+priv fn acc_kind(r: Result<Snapshot, Failure>) -> str { match r { .Ok(_) => "ok", .Err(f) => f.kind.clone() } }
+priv fn extra_of(s: Snapshot, id: str) -> Option<Limit> { for e in s.extraWindows { if e.id == id { return .Some(e.window.clone()) } }; .None }
+priv fn row_of(s: Snapshot, label: str) -> str { for d in s.details { for r in d.rows { if r.label == label { return r.value.clone() } } }; "" }
+
+test "an account has its provider's look and its own name, settings and keys" {
+    let .Some(w) = wiring("factory@Work") else { assert false; return }
+    assert w.id == "factory@Work" && w.kind() == "factory" && w.name == "Droid (Work)"
+    assert look("factory@Work").color == look("factory").color
+    assert secret_name(w.id, "FACTORY_API_KEY") == "factory@Work/FACTORY_API_KEY"
+    // Nothing from the environment can fill in an added account.
+    for id in provider_ids() {
+        let .Some(x) = wiring("$id@Work") else { assert false; return }
+        for f in x.fields { if f.open() { assert f.env.is_empty() } }
+        if x.site is .Some(site) { assert site.env.is_empty() }
+        assert takes_accounts(id)
+    }
+    for bad in ["factory@", "factory@a/b", "factory@ Work", "factory@a@b", "nothing@Work", "factory@..", "factory@a\nb"] { assert wiring(bad).is_none() }
+}
+test "adding and removing an account keeps the others" {
+    let s = Settings { providers: ["codex", "factory", "claude"], overviewProviders: ["factory"] }
+    assert add_account(mut s, "factory", " Work ") == ""
+    assert s.providers == ["codex", "factory", "factory@Work", "claude"] && s.accounts == ["factory@Work"]
+    // The same name in other letters would be hard to tell apart.
+    assert !add_account(mut s, "factory", "work").is_empty() && !add_account(mut s, "factory", "").is_empty() && !add_account(mut s, "factory@Work", "x").is_empty()
+    assert add_account(mut s, "factory", "Side") == ""
+    assert s.providers == ["codex", "factory", "factory@Work", "factory@Side", "claude"] && valid_settings(s)
+    s.values.insert("factory@Work/BROWSER_PROFILE", "Chrome/Default")
+    s.values.insert("factory/BROWSER_PROFILE", "Chrome/Profile 1")
+    s.modes.insert("factory@Work", "auto")
+    remove_account(mut s, "factory@Work")
+    assert s.providers == ["codex", "factory", "factory@Side", "claude"] && s.accounts == ["factory@Side"]
+    assert s.values.len() == 1 && s.modes.len() == 0 && valid_settings(s)
+    remove_account(mut s, "factory")
+    assert s.providers.contains("factory")
+    // An account that nobody added cannot be turned on, by hand or by a change.
+    assert !valid_settings(Settings { providers: ["codex", "factory@Ghost"] })
+    assert !apply_change(mut s, .Enable { id: "factory@Ghost", on: true }).is_empty()
+}
+test "a browser profile belongs to one account" {
+    let s = Settings { accounts: ["factory@Work"] }
+    // Until a profile is chosen, the added account reads no browser at all.
+    let .Some(w) = wiring("factory@Work") else { assert false; return }
+    assert !cookies_on(w, s) && !profile_fits("Helium/Default", "factory@Work", s) && profile_fits("Helium/Default", "factory", s)
+    s.values.insert("factory@Work/BROWSER_PROFILE", "Helium/Profile 1")
+    assert cookies_on(w, s)
+    assert profile_fits("Helium/Profile 1", "factory@Work", s) && !profile_fits("Helium/Default", "factory@Work", s)
+    // The main account keeps every profile but that one, for this provider only.
+    assert !profile_fits("Helium/Profile 1", "factory", s) && profile_fits("Helium/Default", "factory", s) && profile_fits("Helium/Profile 1", "claude", s)
+}
+test "an added account cannot see the main one's sign-ins" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar accounts")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let at = Place { home: home.clone(), folder: "$home/data", env: ["HOME=$home", "PATH=/usr/bin", "FACTORY_API_KEY=main-key", "CODEX_HOME=$home/.codex", "OPENAI_API_KEY=x"] }
+        let s = Settings { providers: ["factory", "factory@Work", "codex@Work"], accounts: ["factory@Work", "codex@Work"] }
+        assert account_place(at, "factory", s).env == at.env
+        let there = account_place(at, "factory@Work", s)
+        assert there.home != home && there.person() == home && there.var("FACTORY_API_KEY").is_empty() && there.var("OPENAI_API_KEY").is_empty() && there.var("PATH") == "/usr/bin" && there.var("HOME") == there.home
+        // Codex follows its own variable, to the folder itself or to the one inside a home folder.
+        s.values.insert("codex@Work/SIGN_IN_FOLDER", "~/.codex-work")
+        assert account_place(at, "codex@Work", s).var("CODEX_HOME") == "$home/.codex-work"
+        std.sys.Fs.make_dir_all("$home/second/.codex")?
+        s.values.insert("codex@Work/SIGN_IN_FOLDER", "$home/second")
+        assert account_place(at, "codex@Work", s).var("CODEX_HOME") == "$home/second/.codex"
+    }
+}
+test "each account asks with its own key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar accounts")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        // The main account's key is in its own tool's file, where the added one must not find it.
+        std.sys.Fs.make_dir_all("$home/.factory")?
+        std.sys.write_text("$home/.factory/.env", "FACTORY_API_KEY=main-key\n")?
+        let at = Place { home: home.clone(), folder: "$home/data", env: ["HOME=$home"] }
+        let s = Settings { providers: ["factory", "factory@Work"], accounts: ["factory@Work"] }
+        let limits = reply_to("/billing/limits", "{\"usesTokenRateLimitsBilling\":true,\"limits\":{\"standard\":{\"fiveHour\":{\"usedPercent\":1,\"secondsRemaining\":60},\"weekly\":{\"usedPercent\":7,\"secondsRemaining\":60}}}}")
+        for (id, key, saved) in [("factory", "main-key", false), ("factory@Work", "work-key", true), ("factory@Work", "main-key", false)] {
+            let items: Map<str, Secret> = Map.new()
+            if saved { items.insert(KEYCHAIN_SERVICE.clone(), .Found { value: "work-key" }) }
+            let place = account_place(at, id, s)
+            let r = provide { Http.Script([acc_me(id), limits.clone()], key), Keys.Fixed(items), Tool.Mac(place), Memory.Fixed([]), Crypt } { let k = BrowserKeys {}; fetch_report(id, s, place, false, mut k) }
+            assert r.provider == id
+            // The last one has no key of its own, so it must fail and not show the main account.
+            if key == "main-key" && id != "factory" { assert r.usage.is_none() && r.kind == "missing-credential" } else { assert r.usage.is_some() }
+        }
+    }
+}
+test "the same account in two places is noticed" {
+    let all: Vec<Report> = [acc_of("factory", "a@x.test", "One"), acc_of("factory@Same", "A@x.test", "One"), acc_of("factory@Team", "a@x.test", "Two"), acc_of("codex", "a@x.test", "One"), Report { provider: "factory@Empty", at: ACC_NOW }]
+    assert twin_of(all[0], all).is_empty() && twin_of(all[1], all) == "Droid"
+    for i in 2..5 { assert twin_of(all[i], all).is_empty() }
+}
+test "removing an account in the settings window deletes its keys first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar accounts")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let items: Map<str, Secret> = Map.new()
+        items.insert(KEYCHAIN_SERVICE.clone(), .Locked)
+        for works in [true, false] {
+            provide { Hands.Noted(folder, works), Keys.Fixed(items.clone()) } {
+                let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "factory", ACC_NOW)
+                let _ = perform(mut d, .Add { kind: "factory" }, " no/slash ")
+                assert d.refused.contains("add/factory") && d.pane == "factory"
+                let _ = perform(mut d, .Add { kind: "factory" }, "Work")
+                assert d.pane == "factory@Work" && d.settings.providers.contains("factory@Work") && d.refused.len() == 0
+                assert perform(mut d, .AskDrop { id: "factory@Work" }, "") is .ConfirmDrop { .. }
+                let _ = perform(mut d, .Drop { id: "factory@Work" }, "")
+                // When macOS keeps the key, the account stays, so the key can still be found and removed.
+                assert d.settings.accounts.contains("factory@Work") == !works
+                assert (d.pane == "factory") == works && d.note.is_empty() == works
+            }
+        }
+        assert file_text("$folder/hands.txt").contains("forget factory@Work/FACTORY_API_KEY")
+    }
+}
+
+test "Droid shows the plan, the runtime of its computers and an organization's own limit" {
+    provide { std.sys.Host } {
+        let limits = reply_to("/billing/limits", "{\"usesTokenRateLimitsBilling\":true,\"overagePreference\":\"droidCore\",\"limits\":{\"standard\":{\"fiveHour\":{\"usedPercent\":1,\"secondsRemaining\":60},\"weekly\":{\"usedPercent\":16,\"secondsRemaining\":3600}}}}")
+        let hours = reply_to("/computers/free-allowance", "{\"eligible\":true,\"paid\":true,\"admitted\":false,\"grantedMs\":54000000,\"usedMs\":13500000,\"resetsAt\":1798761600000}")
+        let list = reply_to("/computers?limit", "{\"computers\":[{\"name\":\"upkeep\",\"providerStatus\":\"paused\"}]}")
+        let key: Vec<(str, str)> = [("FACTORY_API_KEY", "k")]
+        let max = run_case("factory", key, [acc_me_plan("max", "Factory Max Plan"), limits.clone(), hours.clone(), list.clone()])?
+        assert (max.identity ?? Identity {}).loginMethod == .Some("Max $$200")
+        let run = extra_of(max, "factory-computers") ?? Limit { usedPercent: -1.0 }
+        assert run.usedPercent == 25.0 && run.resetsAt == .Some(1798761600000.0) && run.resetDescription == .Some("3.8 of 15 hours of runtime")
+        assert row_of(max, "upkeep") == "Paused" && row_of(max, "When a limit is used up") == "Droid Core"
+        assert (max.cost ?? Cost { used: 1.0 }).used == 0.0
+        // A company's plan shows what this person may spend, in dollars or in credits.
+        let dollars = reply_to("/shared-usage-limits/self/dollars", "{\"spendCents\":4210,\"limitCents\":20000,\"windowEnd\":1798761600000}")
+        let firm = run_case("factory", key, [acc_me_plan("enterprise", "PAYG Enterprise"), limits.clone(), dollars])?
+        assert (firm.identity ?? Identity {}).loginMethod == .Some("Enterprise, pay as you go")
+        let cost = firm.cost ?? Cost { used: 0.0 }
+        assert cost.used == 42.1 && cost.limit == 200.0 && extra_of(firm, "factory-computers").is_none()
+        let credits = reply_to("/shared-usage-limits/self", "{\"used\":300,\"limit\":1200}")
+        let team = run_case("factory", key, [acc_me_plan("business", "Business"), limits.clone(), credits])?
+        assert (extra_of(team, "factory-share") ?? Limit { usedPercent: -1.0 }).usedPercent == 25.0
+        // A plan without free runtime has no such bar.
+        let none = reply_to("/computers/free-allowance", "{\"eligible\":true,\"paid\":false,\"admitted\":false,\"grantedMs\":54000000,\"usedMs\":0}")
+        assert extra_of(run_case("factory", key, [acc_me_plan("team", ""), limits, none])?, "factory-computers").is_none()
+    }
+}
+
+priv const ACC_CLOUD: str = "0123456789abcdef0123456789abcdef"
+priv fn spend(rows: str) -> CaseReply { reply_to("/graphql", "{\"data\":{\"viewer\":{\"accounts\":[{\"aiGatewayRequestsAdaptiveGroups\":[$rows]}]}},\"errors\":null}") }
+priv fn spend_row(day: str, model: str, cost: str) -> str { "{\"count\":3,\"sum\":{\"cost\":$cost,\"tokensIn\":1000,\"tokensOut\":50},\"dimensions\":{\"date\":\"$day\",\"model\":\"$model\",\"provider\":\"p\"}}" }
+test "Cloudflare shows spend by day and model, caps and credits" {
+    provide { std.sys.Host } {
+        let days = spend("${spend_row("2026-12-28", "gpt-6.3-astra", "1.25")},${spend_row("2026-12-27", "claude-opus-5-6", "2.5")},${spend_row("bad", "x", "9")}")
+        let account = reply_to("/accounts?per_page", "{\"result\":[{\"id\":\"$ACC_CLOUD\"}]}")
+        let gateways = reply_to("/ai-gateway/gateways?per_page", "{\"result\":[{\"id\":\"main\"},{\"id\":\"side\"}]}")
+        let policies = reply_to("/gateways/main/policies?", "{\"result\":[${acc_cap("")},{\"id\":\"p2\",\"enabled\":true,\"action\":{\"type\":\"block\"}},{\"id\":\"p3\",\"enabled\":false,\"action\":{\"type\":\"limit\",\"amount\":1,\"period\":\"daily\"}}]}")
+        let use = reply_to("/policies/p1/usage", "{\"result\":{\"total_cost\":15.5,\"usage_by_dimension\":{\"user\":[{\"cost\":4},{\"cost\":11}]}}}")
+        let credits = reply_to("/billing/credit-balance", "{\"result\":{\"balance\":1234,\"first_topup_success\":true}}")
+        let token: Vec<(str, str)> = [("CLOUDFLARE_API_TOKEN", "t")]
+        let all = run_case("cloudflare", token, [account.clone(), days.clone(), gateways, policies, use, credits])?
+        let h = all.costUsage ?? History { historyDays: 0.0, historyLabel: "", windowEnd: "" }
+        assert h.entries.len() == 2 && h.windowEnd == "2026-12-28" && h.entries[0].cost == 1.25 && h.entries[0].requests == 3.0
+        let bar = extra_of(all, "cap-p1") ?? Limit { usedPercent: -1.0 }
+        assert bar.usedPercent == 77.5 && bar.windowMinutes == .Some(1440.0) && bar.resetsAt == .Some(1798502400000.0) && all.extraWindows.len() == 1
+        assert (all.cost ?? Cost { used: 0.0 }).balance == .Some(12.34)
+        // Without credits, caps or their permission, the spend still shows.
+        let plain = run_case("cloudflare", token, [account, days])?
+        assert (plain.cost ?? Cost { used: 0.0 }).used == 3.75 && plain.extraWindows.is_empty()
+    }
+}
+test "Cloudflare says which ID or permission is missing" {
+    provide { std.sys.Host } {
+        let token: Vec<(str, str)> = [("CLOUDFLARE_API_TOKEN", "t")]
+        let two = reply_to("/accounts?per_page", "{\"result\":[{\"id\":\"$ACC_CLOUD\"},{\"id\":\"${ACC_CLOUD.replace("0", "1")}\"}]}")
+        assert acc_kind(try run_case("cloudflare", token, [two])) == "missing-credential"
+        let one: Vec<(str, str)> = [("CLOUDFLARE_API_TOKEN", "t"), ("CLOUDFLARE_ACCOUNT_ID", ACC_CLOUD.clone())]
+        assert acc_kind(try run_case("cloudflare", one, [reply_to("/graphql", "{\"data\":null,\"errors\":[{\"message\":\"not authorized for that account\"}]}")])) == "permission-denied"
+        // An ID from the settings never becomes a part of another address.
+        for bad in ["../../user", "abc", "$ACC_CLOUD/x"] { assert acc_kind(try run_case("cloudflare", [("CLOUDFLARE_API_TOKEN", "t"), ("CLOUDFLARE_ACCOUNT_ID", bad.clone())], [spend("")])) == "missing-credential" }
+        assert acc_kind(try run_case("cloudflare", [("CLOUDFLARE_API_TOKEN", "t"), ("CLOUDFLARE_ACCOUNT_ID", ACC_CLOUD.clone()), ("CLOUDFLARE_GATEWAY_ID", "a b")], [spend("")])) == "missing-credential"
+    }
+}
+test "spend caps start again by the calendar in UTC" {
+    assert cap_period("hourly", ACC_NOW) == .Some((60.0, 1798470000000.0))
+    assert cap_period("daily", ACC_NOW) == .Some((1440.0, 1798502400000.0))
+    // Monday, 4 January 2027, and 1 January 2027.
+    assert cap_period("weekly", ACC_NOW) == .Some((10080.0, 1799020800000.0))
+    assert cap_period("monthly", ACC_NOW) == .Some((44640.0, 1798761600000.0))
+    assert cap_period("yearly", ACC_NOW).is_none()
+}

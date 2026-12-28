@@ -501,17 +501,77 @@ priv fn factory_get(ctx: Ctx, url: str, cookies: str, token: str, first: bool) -
     }
     r
 }
+/// A plan by Factory's own name for it, with the monthly price it lists for the plans of one person.
+pub fn factory_plan(tier: str, plan: str) -> str {
+    let metered = if plan.contains("PAYG") || tier == "payg" { ", pay as you go" } else { "" }
+    match tier {
+        "" => plan.clone()
+        "team" => "Pro $$20"
+        "team_annual" => "Pro, yearly"
+        "pro_plus" => "Plus $$100"
+        "max" => "Max $$200"
+        "enterprise" | "payg" => "Enterprise$metered"
+        "business" => "Business$metered"
+        _ => title_words(tier)
+    }
+}
+// Runtime of Droid Computers that the plan includes, and the computers there are.
+priv fn factory_computers(ctx: Ctx, cookies: str, token: str, mut out: Snapshot) needs { Net } {
+    let .Ok(r) = try factory_get(ctx, "https://api.factory.ai/api/v0/computers/free-allowance", cookies, token, false) else { return }
+    let d = r.doc() ?? return
+    let j = J.of(d)
+    let all = j.get("grantedMs").num() ?? 0.0
+    let used = j.get("usedMs").num() ?? 0.0
+    if all <= 0.0 || used < 0.0 || j.get("eligible").is_false() || !(j.get("paid").is_true() || j.get("admitted").is_true()) { return }
+    let end = j.get("resetsAt").num()
+    if (end ?? 0.0) <= ctx.now || !valid_date(end ?? 0.0) { end = .None }
+    out.extraWindows.push(Extra { id: "factory-computers", title: "Droid Computers", window: Limit {
+        usedPercent: clamp(used / all * 100.0, 0.0, 100.0), resetsAt: end, resetDescription: .Some("${number_in(used / 3600000.0, 0, 1)} of ${number_in(all / 3600000.0, 0, 1)} hours of runtime")
+    } })
+    let .Ok(lr) = try factory_get(ctx, "https://api.factory.ai/api/v0/computers?limit=20", cookies, token, false) else { return }
+    let ld = lr.doc() ?? return
+    let rows: Vec<Row> = []
+    for x in J.of(ld).get("computers").list() {
+        let name = first_chars(x.get("name").str() ?? "", 40)
+        let state = x.get("providerStatus").str() ?? x.get("status").str() ?? ""
+        if name.is_empty() || state.is_empty() || rows.len() >= 6 { continue }
+        rows.push(Row { label: name, value: title_words(state) })
+    }
+    if rows.len() > 0 { out.details.push(section("Droid Computers", rows)) }
+}
+// What an organization lets this person spend. The paths and fields are those of the Factory app.
+priv fn factory_share_limits(ctx: Ctx, cookies: str, token: str, mut out: Snapshot) needs { Net } {
+    let path = "https://api.factory.ai/api/organization/shared-usage-limits/self"
+    if (try factory_get(ctx, "$path/dollars", cookies, token, false)) is .Ok(r) { if r.doc() is .Some(d) {
+        let j = J.of(d)
+        if j.get("spendCents").num() is .Some(spent) {
+            let cap = most(0.0, j.get("limitCents").num() ?? 0.0) / 100.0
+            let end = j.get("windowEnd").num()
+            if (end ?? 0.0) <= ctx.now || !valid_date(end ?? 0.0) { end = .None }
+            out.cost = .Some(Cost { used: most(0.0, spent) / 100.0, limit: cap, period: .Some(if cap > 0.0 { "Your spending limit" } else { "Your spend" }), resetsAt: end })
+            return
+        }
+    } }
+    if (try factory_get(ctx, path, cookies, token, false)) is .Ok(r) { if r.doc() is .Some(d) {
+        let j = J.of(d)
+        let used = j.get("used").num() ?? return
+        let cap = j.get("limit").num() ?? 0.0
+        let end = j.get("windowEnd").num()
+        if (end ?? 0.0) <= ctx.now || !valid_date(end ?? 0.0) { end = .None }
+        if cap > 0.0 { out.extraWindows.push(Extra { id: "factory-share", title: "Your usage limit", window: Limit { usedPercent: clamp(used / cap * 100.0, 0.0, 100.0), resetsAt: end, resetDescription: .Some("${compact(used)} of ${compact(cap)} credits") } }) }
+    } }
+}
 priv fn factory_one(ctx: Ctx, base: str, cookies: str, token: str) -> Snapshot needs { Net } fails { Failure } {
     let ar = factory_get(ctx, "$base/api/app/auth/me", cookies, token, true)?
     let auth_doc = ar.json(garbled("Could not parse Factory usage: Auth decode failed."))?
     if !J.of(auth_doc).is_obj() { fail garbled("Could not parse Factory usage: Auth decode failed.") }
     let organization = J.of(auth_doc).get("organization")
     let user = J.of(auth_doc).get("userProfile").get("id").text() ?? ""
-    let parts: Vec<str> = []
-    let tier = organization.get("subscription").get("factoryTier").str() ?? ""
-    let plan = organization.get("subscription").get("orbSubscription").get("plan").get("name").str() ?? ""
-    if !tier.is_empty() { parts.push("Factory ${title_words(tier)}") }
-    if !plan.is_empty() && !plan.lower().contains("factory") { parts.push(plan) }
+    let deal = organization.get("subscription")
+    let tier = trim(deal.get("factoryTier").str() ?? "").lower()
+    let plan = factory_plan(tier, trim(deal.get("orbSubscription").get("plan").get("name").str() ?? ""))
+    let facts: Vec<Row> = []
+    if !deal.get("overdueAt").absent() { facts.push(Row { label: "Payment", value: "Overdue" }) }
     let out = Snapshot { dataConfidence: EXACT }
     if (try factory_get(ctx, "https://api.factory.ai/api/billing/limits", cookies, token, false)) is .Ok(b) { if b.doc() is .Some(bd) {
         let j = J.of(bd)
@@ -532,19 +592,24 @@ priv fn factory_one(ctx: Ctx, base: str, cookies: str, token: str) -> Snapshot n
             let left = (j.get("extraUsageBalanceCents").int64() ?? 0.0) / 100.0
             out.cost = .Some(Cost { used: left, period: .Some("Extra usage balance"), balance: .Some(left) })
             let fallback = j.get("overagePreference").str() ?? ""
-            if !fallback.is_empty() { parts.push("Fallback: $fallback") }
+            if !fallback.is_empty() { facts.push(Row { label: "When a limit is used up", value: match fallback { "droidCore" => "Droid Core", "extraUsage" => "Extra Usage", _ => title_words(fallback) } }) }
         }
     } }
     if out.primary.is_none() {
         let r = factory_get(ctx, "$base/api/organization/subscription/usage?useCache=true${if user.is_empty() { "" } else { "&userId=${encode(user)}" }}", cookies, token, false)?
         let d = r.json(garbled("Could not parse Factory usage: Usage decode failed."))?
         if !J.of(d).is_obj() { fail garbled("Could not parse Factory usage: Usage decode failed.") }
-    let u = J.of(d).get("usage")
+        let u = J.of(d).get("usage")
         let end: Option<f64> = u.get("endDate").int64()
         out.primary = .Some(Limit { usedPercent: factory_share(u.get("standard")), resetsAt: end })
         out.secondary = .Some(Limit { usedPercent: factory_share(u.get("premium")), resetsAt: end })
     }
-    out.identity = .Some(Identity { organization: organization.get("name").str(), loginMethod: some(std.text.join(parts, " - ")) })
+    if tier == "business" || tier == "enterprise" || tier == "payg" { factory_share_limits(ctx, cookies, token, mut out) }
+    factory_computers(ctx, cookies, token, mut out)
+    if facts.len() > 0 { out.details.push(section("Plan", facts)) }
+    let paid = deal.get("orbSubscription")
+    if paid.get("status").str() == .Some("active") && paid.get("end_date").absent() { out.subscriptionRenewsAt = timestamp(paid.get("current_billing_period_end_date").str() ?? "") }
+    out.identity = .Some(Identity { email: J.of(auth_doc).get("userProfile").get("email").str(), organization: organization.get("name").str(), loginMethod: some(plan) })
     out
 }
 pub fn factory(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {

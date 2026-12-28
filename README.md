@@ -1,72 +1,118 @@
-# BloodBar
+<div align="center">
+  <img src="docs/images/icon.png" alt="BloodBar icon: two quota bars, the lower one dripping" width="160" height="160">
+  <h1>BloodBar</h1>
+  <p><strong>What is left of every AI plan you pay for, in your menu bar, in about 20 MB of memory.</strong></p>
+  <p>
+    <img alt="macOS 15 or later" src="https://img.shields.io/badge/macOS-15%2B-111?style=flat-square&logo=apple">
+    <img alt="Apple silicon" src="https://img.shields.io/badge/Apple%20silicon-arm64-111?style=flat-square">
+    <img alt="121 providers" src="https://img.shields.io/badge/providers-121-a3162b?style=flat-square">
+    <img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-a3162b?style=flat-square">
+  </p>
+</div>
 
-Experimental standalone rewrite of [CodexBar](https://github.com/steipete/CodexBar) 0.88.2 (MIT) in Blood, to see how
-little memory a menu bar quota app needs. macOS 15+ on Apple silicon. It never calls or changes CodexBar.
+<img src="docs/images/menu.png" alt="Three BloodBar menus: the overview, a Droid plan with its computer hours, and Codex with daily costs">
 
-## Run
+BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 115 other AI quotas is left, when they
+reset, and what you spend. It is a rewrite of [CodexBar](https://github.com/steipete/CodexBar) in
+[Blood](https://blood-lang.org), made to find out how small such an app can be.
+
+**About 20 MB of memory at rest with nine providers on, where CodexBar 0.88.2 used 81 MB**, and 8 MB on disk. Measured on one Mac with three screens. Each refresh runs in a small separate process that ends by itself, so answers and
+web pages never pile up in the menu bar app.
+
+## What it does
+
+- **Overview:** your most important plans at a glance. A plan that is nearly used up turns red.
+- **Pace:** a mark on each bar shows where even use would be, and whether you will run out before the reset.
+- **Several accounts:** as many as you like for every provider, each with its own sign-in, tab and figures.
+- **Costs:** spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
+- **Droid plans:** which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit
+  your company set for you.
+- **Notices:** when a session runs out or is back, and when a service reports an outage.
+- **Your settings, properly:** a native window with search, a switch for every provider, and drag to reorder.
+- **For scripts:** everything as JSON, and `bloodbar guard` to stop a job before a quota runs dry.
+
+<img src="docs/images/charts.png" alt="Cloudflare AI Gateway with a spend cap, combined spending with an activity map, and the usage history of a plan">
+
+## Install
+
+You need macOS 15 or later on Apple silicon, [Blood](https://blood-lang.org) 0.0.25, Node, and the Xcode command line tools.
 
 ```sh
-blood test && blood lint
-tools/install.sh                 # builds, replaces /Applications/BloodBar.app, links ~/.local/bin/bloodbar, starts it
+git clone https://github.com/edlsh/bloodbar && cd bloodbar
+tools/install.sh
+```
+
+This builds the app, puts it in `/Applications`, links the `bloodbar` command into `~/.local/bin` and starts it. Then open
+**Settings** from the menu, turn on your providers, and choose **Allow Keychain Access** if one of them asks for it.
+
+> [!NOTE]
+> The app is signed for your Mac only, so macOS sees every new build as a different app and asks for Keychain access again
+> after each update.
+
+## Several accounts
+
+<img src="docs/images/settings.png" alt="The settings window with a second Droid account">
+
+Open a provider in Settings, type a name such as *Work* under **Accounts** and choose **Add**. Then give it its own sign-in:
+
+| Kind of provider | What to give the new account |
+| --- | --- |
+| API key (LiteLLM, OpenRouter, Cloudflare, Droid…) | its own key |
+| Website (Cursor, Droid, Perplexity…) | the browser profile that is signed in to it |
+| Command line tool (Codex, Claude Code, Gemini, Grok…) | a folder with its own sign-in; Settings shows the command to make one |
+
+An added account never uses your main account's environment, files, cookies or keys. If it has no sign-in of its own, it says
+so. If two tabs turn out to be the same account, the second one tells you.
+
+## Your keys
+
+- Keys you save go into your login Keychain and nowhere else.
+- A provider's sign-in comes from what you saved, then your environment, then the files of tools such as Codex or Claude
+  Code, then a browser that is signed in. BloodBar reads other tools' sign-ins and never renews or changes them.
+- A refresh never shows a password prompt. Only **Allow Keychain Access** can.
+- A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
+  counts only with a key from the environment.
+- There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for
+  prices once a day.
+
+## Command line
+
+```sh
+bloodbar usage                                   # everything that is on; add --json for scripts
+bloodbar usage --provider factory@Work
+bloodbar cost                                    # Codex and Claude, last 30 days
+bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
+bloodbar account add --provider factory --name Work
+bloodbar key set --provider factory@Work < key.txt
 bloodbar help
 ```
 
-Settings live in `~/.config/bloodbar/config.json` (`BLOODBAR_HOME` overrides the folder). Keys live in the login Keychain.
-Ad-hoc signing makes every build a new app to macOS, so it can ask for Keychain access again after a rebuild.
+**T3 Code:** `node --experimental-import-meta-resolve tools/t3-connect.mjs` adds BloodBar's figures to Usage → Limits.
 
-## Where a provider's sign-in comes from
+## Good to know
 
-First what you saved in BloodBar, then the environment, then the files or Keychain items of other tools (read only, never
-renewed), then a signed-in browser. A refresh never shows a Keychain prompt; only "Allow Keychain Access" in the menu or
-`bloodbar allow` can.
+- This is an experiment. Blood itself is pre-alpha.
+- Every provider that CodexBar has gives the same result here for the same answer from its service, apart from a few
+  differences that are listed with their reasons in [`tools/compare/cases`](tools/compare/cases). Most providers have not
+  been tried with a real account yet. Checked live: Codex, Claude, Droid, Grok, z.ai, LiteLLM, Nous and abliteration.ai.
+- Costs are estimates at list prices, not your bill.
+- Not here (yet): a widget, one icon per provider, automatic updates, and CodexBar's `serve`, `cards`, `dashboard`,
+  `sessions`, `hooks` and `plugins` commands.
 
-Most providers have one fixed address. Where you can set another one, a key goes to the address you saved: any https host, or
-plain http on this Mac or a private network where the provider runs there. An address from the environment counts only with
-a key from the environment, so a variable cannot send a saved key or a browser's cookies elsewhere.
+<details>
+<summary><strong>All 121 providers</strong></summary>
 
-## Costs
+Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba Token Plan · Amp · Antigravity · Atlas Cloud · Augment · AWS Bedrock · Azure OpenAI · Bifrost · Charm Hyper · Chatbox AI · Chutes · Claude · Claude Platform · ClawRouter · ClinePass · Cloudflare AI Gateway · Codebuff · CodeRabbit · Codex · Command Code · Copilot · Cosmic AI · Deepgram · DeepInfra · DeepSeek · Devin · DevPass · Doubao · Droid · ElevenLabs · Exa · fal · Fireworks · FLORA · Future AGI · Gemini · GitKraken AI · Google AI Ultra · Google Developer Program · Grok · Grok Build · Groq · Helmcode · Higgsfield · Hugging Face · IBM Bob · JetBrains AI · Kilo · Kimi Code · Kiro · Langdock · Linkup · LiteLLM · LithosAI · LLM Proxy · llmman · LongCat · Manus · Meshy · MiniMax · Mistral · Moonshot / Kimi Open Platform · Morse · Munito · Muse (muse.ai) · Muse Code · Neuralwatt · Notion AI · Nous Portal · Ollama · OpenAI · OpenCode · OpenCode Go · OpenDesign · OpenRouter · Parallel · Perplexity · Pi · Poe · Proton Lumo · Qoder · Qwen Cloud · Raycast · Replicate · Sail Research · Sakana AI · SiliconFlow · Sofya · Soniox · StepFun · sub2api · Synthetic · T3 Chat · Tavily · TinyApi · Trae CN · Tripo · TrustedRouter · TypeSafe · v0 · Venice · Vercel AI Gateway · Vertex AI · Warp · Wayfinder · Windsurf · WorkBuddy · X API · xAI · Xiaomi MiMo · xKiro · z.ai / GLM · Zed · ZenMux · ZoomMate
 
-The Codex and Claude cards, and Spending in the menu, add up the session logs that both tools keep on this Mac, at list
-prices. Prices come from <https://models.dev/api.json>, fetched at most once a day; without it, built-in prices apply. After
-the first scan only new lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens.
+</details>
 
-## Quotas in T3 Code
+## Development
 
-`node --experimental-import-meta-resolve tools/t3-connect.mjs` turns on a feed at `http://127.0.0.1:59744/limits` and adds it
-to Usage → Limits (`--check` shows the source, `--off` removes it). The menu bar app must be running. The feed needs a
-random token, of which BloodBar keeps only the SHA-256; it answers from the last refresh and holds no account names.
+`blood test` runs the tests. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) explains the layout, how ports are compared with
+CodexBar, how to add a provider, and how memory is kept low.
 
-## Layout
+## Thanks
 
-- `src/host`: HTTP through the system's curl, JSON, dates, numbers.
-- `src/providers`: one function per provider. `registry.blood` is generated.
-- `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage. `copies` runs each refresh in a
-  short-lived process that reports provider by provider, so a hang or a trap costs one provider. `wiring_data.blood` and
-  `looks_data.blood` are generated. `scene`, `charts`, `card`, `overview`, `history` and `meter` lay out what the menu shows
-  without AppKit; `canvas` draws it with Core Graphics. Icons are 32 x 32 shapes that `swift tools/masks.swift` makes from
-  `assets/icons`: loading the SVG files in the app cost 3 MB.
-- `src/preview`: saves any card as a picture without opening a menu, for checking the design.
-- `tools/wiring/*.json`: names, settings, pages and routes of every provider. Edit these, then run `bun tools/generate.mjs`,
-  which fails when a provider has no code or no label.
-- `tools/abi.mjs`: fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it.
-- `tools/memory.sh`: fails when an open menu piles up memory. `package.sh` runs it.
-- `tools/compare`: runs a port and CodexBar's own code on the same recorded and damaged answers. It needs
-  `CODEXBAR_SOURCE` (a CodexBar 0.88.2 checkout) and `CODEXBAR_ORACLE` (the built checker). Accepted differences are
-  listed with their reason in `tools/compare/cases`.
-
-A match there means "same result as CodexBar for the same answer". It does not prove that a provider's live service still
-answers that way, or that BloodBar finds your sign-in. Checked with real accounts so far: Codex, Nous, Droid, z.ai, LiteLLM
-and abliteration.ai.
-
-## Not ported
-
-All 120 providers are ported. Missing: one icon per provider, widget, multiple accounts, updates, cost scans other than
-Codex and Claude, and the `serve`, `cards`, `dashboard`, `sessions`, `hooks` and `plugins` commands.
-
-## Memory
-
-Measure after at least three minutes: macOS adds colour tables for the menu bar item as each screen redraws it. `plain_colors`
-keeps them small. With three screens and one provider loading: 17.5 MB after five minutes.
-
-The menu bar process does no fetching: each refresh runs in a short-lived copy that exits. `leaks` reports blocks held by
-Blood's allocator cache; they level off (145 blocks, 74 KB, after three minutes of refreshing every second).
+To [Peter Steinberger](https://github.com/steipete) and CodexBar's contributors, whose work this is built on. Provider
+names, icons and protocol details come from CodexBar under the MIT licence; see [THIRD_PARTY.md](THIRD_PARTY.md). BloodBar
+is not affiliated with CodexBar or with any of the providers.

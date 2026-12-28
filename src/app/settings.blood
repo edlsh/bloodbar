@@ -20,6 +20,8 @@ pub struct Field {
     bare_host: bool = false
     // Values to choose from. A switch has "on" first.
     choices: Vec<str> = []
+    // An added account needs a value of its own, because the usual one leads to the main account.
+    own: bool = false
 }
 /// A page to be signed in at. Cookies of its parent domain count when the site shares them.
 pub struct Site {
@@ -68,6 +70,8 @@ pub fn Field.open(f: Field) -> bool { !f.label.is_empty() }
 pub struct Settings {
     // Enabled providers, in menu order. The first one shows in the menu bar.
     providers: Vec<str> = ["codex"]
+    // Accounts that the user added, on or off, such as "factory@Work".
+    accounts: Vec<str> = []
     refreshSeconds: u64 = 300
     showUsed: bool = false
     // The percentage next to the menu bar icon.
@@ -92,20 +96,26 @@ pub struct Settings {
     values: Map<str, str> = Map.new()
 }
 pub fn valid_settings(s: Settings) -> bool {
-    if s.refreshSeconds < 60 || s.refreshSeconds > 3600 || s.providers.len() > 200 { return false }
+    if s.refreshSeconds < 60 || s.refreshSeconds > 3600 || s.providers.len() > 300 || s.accounts.len() > 100 { return false }
     let seen: Vec<str> = []
     for id in s.providers {
-        if wiring(id).is_none() || seen.contains(id) { return false }
+        if !is_known(id, s) || seen.contains(id) { return false }
+        seen.push(id.clone())
+    }
+    seen = []
+    for id in s.accounts {
+        if !id.contains("@") || wiring(id).is_none() || seen.contains(id) { return false }
         seen.push(id.clone())
     }
     true
 }
 pub fn settings_folder(home: str, custom: str) -> str { if custom.starts_with("/") { custom.clone() } else if home.starts_with("/") { "$home/.config/bloodbar" } else { "" } }
+priv const SETTINGS_ROOM: u64 = 262144
 pub fn load_settings(folder: str) -> Option<Settings> needs { std.sys.Fs } {
     if folder.is_empty() { return .None }
     let path = "$folder/config.json"
     if !(std.sys.Fs.exists(path) ?? true) { return .Some(Settings {}) }
-    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow(path, 262144) else { return .None }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow(path, SETTINGS_ROOM) else { return .None }
     let .Ok(s) = try std.json.decode_bytes<Settings>(b) else { return .None }
     if valid_settings(s) { .Some(move s) } else { .None }
 }
@@ -123,7 +133,23 @@ pub const UNREADABLE: str = "BloodBar could not read config.json in its settings
 pub const DAMAGED: str = "config.json is damaged. Nothing was changed."
 pub fn save_settings(folder: str, s: Settings) -> bool needs { std.sys.Fs } {
     if !valid_settings(s) || folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
-    (try write_private("$folder/config.json", std.json.encode_pretty(s))).is_ok()
+    let text = std.json.encode_pretty(s)
+    // What is too long to be read again must not replace settings that work.
+    text.len() <= SETTINGS_ROOM && (try write_private("$folder/config.json", text)).is_ok()
+}
+/// Starts again with the settings of a new install, also when the file cannot be read; that file is then kept next to it.
+/// Added accounts stay, or nothing could remove their keys any more. Returns what to tell the user, or why it did not work.
+pub fn reset_settings(folder: str) -> (Option<Settings>, str) needs { std.sys.Fs } {
+    let fresh = Settings {}
+    let note = ""
+    if load_settings(folder) is .Some(s) { fresh.accounts = s.accounts.clone() } else {
+        if (try std.sys.Fs.read_regular_bounded_nofollow("$folder/config.json", 16777216)) is .Ok(b) {
+            for word in (b.to_str() ?? "").split("\"") { if word.contains("@") && word.len() < 80 && wiring(word).is_some() && !fresh.accounts.contains(word) && fresh.accounts.len() < 100 { fresh.accounts.push(word.clone()) } }
+        }
+        if (try std.sys.Fs.rename("$folder/config.json", "$folder/config-damaged.json")).is_err() { return (.None, "BloodBar could not set the damaged settings aside.") }
+        note = "The settings that could not be read are now in config-damaged.json."
+    }
+    if save_settings(folder, fresh) { (.Some(fresh), note) } else { (.None, "BloodBar could not save the settings.") }
 }
 /// Whether a change of the settings can change what the providers answer.
 pub fn asks_again(a: Settings, b: Settings) -> bool {
@@ -204,10 +230,14 @@ pub fn resolve(w: Wiring, s: Settings, at: Place, prompt: bool) -> Resolved need
             "mode" => s.modes.lookup(w.id) ?? "auto"
             "constant" => ""
             "app_version" => VERSION
+            "home" if f.name == "HOME" => at.home.clone()
             "optional_usage" => f.choices.get_cloned(if s.optionalUsage { 0 } else { 1 }) ?? ""
             _ => given(w.id, f, s, at, prompt, mut out)
         }
         if value.is_empty() { value = f.default.replace("$$HOME", at.home) }
+        // A folder that the user typed the short way is in the real home folder, also for an added account.
+        if !f.secret && value.starts_with("~/") { value = "${at.person()}${value[1..value.len()]}" }
+        if f.own && value.is_empty() { out.refuse("Enter the ${f.label} of this account.") }
         out.put(f.name, value)
     }
     // An address from the environment goes only with a key from there. Otherwise a variable could send your saved key or your
@@ -221,7 +251,7 @@ pub fn resolve(w: Wiring, s: Settings, at: Place, prompt: bool) -> Resolved need
             out.put(f.name, if saved.is_empty() { f.default.replace("$$HOME", at.home) } else { saved })
         }
     }
-    complete(w.id, mut out, at, prompt)
+    complete(w.kind(), mut out, at, prompt)
     for f in w.fields {
         if f.allow.is_empty() { continue }
         let value = out.get(f.name)

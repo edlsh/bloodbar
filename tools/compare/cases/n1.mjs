@@ -26,7 +26,18 @@ export default {
     accept: /(name|Tier|Preference) = "( |20\S*)?"|1e\+21/,
     settings: { FACTORY_API_KEY: "fk-test" },
     oracle: (s) => ({ mode: "api", config: '{"id":"factory"}', env: [{ name: "FACTORY_API_KEY", value: s.FACTORY_API_KEY ?? "" }] }),
-    tidy: (s) => { noAgent(s); if (s.out?.snapshot?.cost) delete s.out.snapshot.cost.balance; },
+    // The port adds Droid Computers, an organization's own limits, the renewal date and clearer plan names.
+    tidy: (s) => {
+      noAgent(s);
+      if (s.seen) s.seen = s.seen.filter((r) => !/v0\/computers|shared-usage-limits/.test(r.url));
+      const x = s.out?.snapshot;
+      if (!x) return;
+      if (x.cost) delete x.cost.balance;
+      delete x.details;
+      delete x.subscriptionRenewsAt;
+      if (x.identity) { delete x.identity.loginMethod; delete x.identity.email; }
+      if (x.extraWindows) x.extraWindows = x.extraWindows.filter((w) => !["factory-computers", "factory-share"].includes(w.id));
+    },
     cases: (now) => {
       const me = { matches: "/api/app/auth/me", data: { userProfile: { id: "u1" }, organization: { id: "o1", name: "Org", subscription: { factoryTier: "team", orbSubscription: { plan: { name: "Growth" }, status: "active" } } } } };
       const w = (usedPercent, secondsRemaining) => ({ usedPercent, secondsRemaining, windowEnd: null });

@@ -1,0 +1,251 @@
+namespace bloodbar
+
+// Signing in to added accounts. Invented values, temporary folders, and no real app, browser, Keychain or network.
+
+priv fn ways_of(id: str) -> Vec<SignIn> {
+    let w = wiring(id) ?? return []
+    let tools: Vec<str> = if login_tool(w.kind()) is .Some((t, _)) { [t] } else { [] }
+    let apps: Vec<str> = if login_app(w.kind()) is .Some((a, _)) { [a] } else { [] }
+    let s = Settings {}
+    s.values.insert(secret_name(id, GITHUB_CLIENT), "sample-client")
+    sign_ins(w, tools, apps, "Helium", s)
+}
+priv fn own_place(folder: str, id: str) -> Place needs { std.sys.Fs } {
+    account_place(Place { home: "$folder/home", folder: folder.clone(), env: ["HOME=$folder/home", "PATH=/usr/bin", "TERM=xterm", "ANTHROPIC_API_KEY=main-key", "CLAUDE_CONFIG_DIR=/main/claude", "XDG_DATA_HOME=/main/data"] }, id, Settings { accounts: [id.clone()] })
+}
+priv const SOON: f64 = 1798468215000.0
+
+test "an added account can sign in in every way its provider has" {
+    for id in provider_ids() {
+        let .Some(main) = wiring(id) else { assert false; return }
+        let .Some(more) = wiring("$id@Work") else { assert false; return }
+        let there = ways_of("$id@Work")
+        for x in ways_of(id) {
+            let same = false
+            for y in there { if x.way == y.way { same = y.ready } }
+            assert same
+        }
+        // Every key and pasted value too.
+        for f in main.fields {
+            if !f.secret || !f.open() { continue }
+            let same = false
+            for g in more.fields { if g.name == f.name && g.open() { same = true } }
+            assert same
+        }
+        // Whatever a browser holds, a separate window or one of the user's profiles can supply.
+        if by_browser(main) {
+            let choice = false
+            for g in more.fields { if g.name == PROFILE { choice = true } }
+            let web = false
+            for y in there { if y.way == "web" { web = true } }
+            assert choice && web
+        }
+        // Nobody is left without a way.
+        let open = there.len() > 0
+        for g in more.fields { if g.open() && (g.secret || g.own) { open = true } }
+        assert open || id == "pi" || id == "jetbrains"
+        for y in there { assert !y.title.is_empty() && !y.note.is_empty() }
+        if ways_of(id).len() > 0 { for x in ways_of(id) { if x.way == "web" { assert allowed_url(sign_in_page(main, Settings {})) } } }
+    }
+}
+test "Droid shows Add first, then opens a fresh sign-in page with all methods" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar settings")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings { providers: ["factory"], accounts: ["factory@Other"] })
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/test/BloodBar", "factory", SOON)
+            let main = desk_page(d, SOON)
+            assert main.groups[1].lines[0].key == "add/factory"
+            let _ = perform(mut d, .Add { kind: "factory" }, "Work")
+            let page = desk_page(d, SOON)
+            assert page.groups[1].title == "Sign-in"
+            for name in ["way/factory@Work/web", "keep/factory@Work/FACTORY_API_KEY", "keep/factory@Work/COOKIE_HEADER", "pick/factory@Work/BROWSER_PROFILE", "mode/factory@Work"] {
+                assert line_of(page, name).is_some()
+            }
+        }
+    }
+}
+test "a way that this Mac lacks says what to install" {
+    let .Some(w) = wiring("cursor@Work") else { assert false; return }
+    for x in sign_ins(w, [], [], "", Settings {}) { assert !x.ready && (x.note.contains("Install") || x.note.contains("Needs")) }
+}
+test "a folder that the user chose is left to the user" {
+    let .Some(w) = wiring("claude@Work") else { assert false; return }
+    let s = Settings {}
+    s.values.insert("claude@Work/SIGN_IN_FOLDER", "~/.claude-work")
+    for x in sign_ins(w, ["claude"], [], "Helium", s) { assert !x.ready && x.note.contains("~/.claude-work") }
+}
+test "a separate window opens in the account's own folder and becomes its browser" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        jar_folder("$folder/home/Applications/Helium.app")
+        jar_folder("$folder/home/Library/Application Support/net.imput.helium")
+        std.sys.write_text("$folder/home/Library/Application Support/net.imput.helium/Local State", "{}")?
+        assert save_settings(folder, Settings { providers: ["factory", "factory@Work"], accounts: ["factory@Work"] })
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: "$folder/home", folder: folder.clone() }, "/x/BloodBar", "factory@Work", SOON)
+            let _ = perform(mut d, desk_need(wanted("sign/factory@Work/web", false, ""))?, "")
+            assert d.note.is_empty() && d.waiting == "factory@Work"
+            let done = file_text("$folder/hands.txt")
+            assert done.contains("launch ") && done.contains("--user-data-dir=$folder/accounts/factory@Work/Library/Application Support/") && done.contains("https://app.factory.ai")
+            let s = load_settings(folder) ?? Settings {}
+            assert s.values.lookup("factory@Work/BROWSER_PROFILE") == .Some("own") && s.values.len() == 1
+            // The main account uses the browser as it is.
+            let _ = perform(mut d, desk_need(wanted("sign/factory/web", false, ""))?, "")
+            assert file_text("$folder/hands.txt").contains("open https://app.factory.ai")
+        }
+        // Nobody else on this Mac may look inside.
+        let .Ok(st) = try std.sys.Fs.stat("$folder/accounts/factory@Work") else { assert false; return }
+        assert st.mode % 512 == 448
+    }
+}
+test "a second profile's own session survives duplicate filtering" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()), Tool.Fixed([], []) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar profiles")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let at = Place { home: "$folder/home", folder: folder.clone() }
+        let s = Settings { accounts: ["factory@Side"] }
+        s.values.insert("factory@Side/BROWSER_PROFILE", "Chrome/Profile 1")
+        for x in ["Default", "Profile 1"] {
+            let _ = jar_chromium(at.home, "Google Chrome", "Google/Chrome/$x", 20, jar_plain("app.factory.ai", "session", "shared"))
+        }
+        let w = desk_need(wiring("factory@Side"))?
+        let r = Resolved {}
+        let keys = BrowserKeys {}
+        let got = find_sessions(w, s, mut r, account_place(at, w.id, s), false, mut keys)
+        assert got.sessions.len() == 1 && got.sessions[0].id.starts_with("Chrome/Profile 1")
+    }
+}
+test "choosing an account window supersedes its pasted session and skips the old key" {
+    let items: Map<str, Secret> = Map.new()
+    items.insert(KEYCHAIN_SERVICE.clone(), .Found { value: "old" })
+    provide { std.sys.Host, Keys.Fixed(items), Tool.Fixed([], []) } {
+        let w = desk_need(wiring("factory@Work"))?
+        let s = Settings { accounts: ["factory@Work"] }
+        let place = account_place(Place { folder: "/sample", home: "/sample/user" }, w.id, s)
+        assert select_login(mut s, w.id, "web")
+        let fresh = resolve(w, s, place, false)
+        assert fresh.get("SOURCE_MODE") == "web" && fresh.get("FACTORY_API_KEY").is_empty() && fresh.get("COOKIE_HEADER").is_empty()
+        select_saved(mut s, w.id, "FACTORY_API_KEY")
+        assert s.modes.lookup(w.id) == .Some("api")
+        let key = resolve(w, s, place, false)
+        assert key.get("FACTORY_API_KEY") == "old" && key.get("COOKIE_HEADER").is_empty()
+        select_saved(mut s, w.id, "COOKIE_HEADER")
+        let pasted = resolve(w, s, place, false)
+        assert pasted.get("SOURCE_MODE") == "web" && pasted.get("COOKIE_HEADER") == "old" && profile_choice(w.id, s).is_empty()
+        assert s.modes.lookup("factory").is_none() && s.values.len() == 0
+    }
+}
+test "cookies of the separate window belong to that account alone" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()), Tool.Fixed([], []) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let at = Place { home: "$folder/home", folder: folder.clone() }
+        let s = Settings { providers: ["factory", "factory@My Work"], accounts: ["factory@My Work"] }
+        s.values.insert("factory@My Work/BROWSER_PROFILE", "own")
+        let place = account_place(at, "factory@My Work", s)
+        assert place.own() && !place.home.contains(" Work")
+        // Rows with an expiry far ahead, so the real clock may be used.
+        let _ = jar_chromium(at.home, "Vivaldi", "Vivaldi/Default", 20, jar_plain("app.factory.ai", "session", "main"))
+        let _ = jar_chromium(place.home, "Vivaldi", "Vivaldi/Default", 20, jar_plain("app.factory.ai", "session", "second"))
+        for (id, where, want, not) in [("factory", at.clone(), "main", "second"), ("factory@My Work", place.clone(), "second", "main")] {
+            let .Some(w) = wiring(id) else { assert false; return }
+            let r = resolve(w, s, where, false)
+            let keys = BrowserKeys {}
+            let found = find_sessions(w, s, mut r, where, false, mut keys)
+            assert found.sessions.len() == 1 && found.sessions[0].header.contains("session=$want") && !found.sessions[0].header.contains(not)
+        }
+    }
+}
+test "a tool signs in with the account's folder and nothing of the main account" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        for (id, name) in [("claude@Work", "CLAUDE_CONFIG_DIR"), ("codex@Work", "CODEX_HOME"), ("grok@Work", "HOME"), ("vertexai@Work", "CLOUDSDK_CONFIG")] {
+            let place = own_place(folder, id)
+            let all = login_env(Place { home: "$folder/home", folder: folder.clone(), env: ["TERM=xterm", "PATH=/usr/bin"] }, place)
+            let term = false
+            for (k, v) in all {
+                assert !v.contains("main") && k != "ANTHROPIC_API_KEY" && k != "XDG_DATA_HOME"
+                if k == "HOME" || k == name { assert v.starts_with("$folder/accounts/$id") }
+                if k == "TERM" { term = true }
+            }
+            assert term
+        }
+        // The folder a tool uses must not change once it has files.
+        let before = own_place(folder, "claude@Work").var("CLAUDE_CONFIG_DIR")
+        jar_folder("$folder/accounts/claude@Work/.claude")
+        assert before == own_place(folder, "claude@Work").var("CLAUDE_CONFIG_DIR") && before.ends_with("/.claude")
+    }
+}
+test "names cannot get out of the script that Terminal runs" {
+    let text = terminal_script("/Applications/It's here/BloodBar", "factory@My Work", "tool", "/tmp/a'b; rm -rf x")
+    assert text.contains("exec '/Applications/It'\\''s here/BloodBar' login --provider 'factory@My Work' --with 'tool'")
+    assert text.contains("BLOODBAR_HOME='/tmp/a'\\''b; rm -rf x' ")
+}
+test "a removed account takes only its own folder along" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        for x in ["accounts/factory@Work/.factory", "accounts/factory@Side", "outside"] { jar_folder("$folder/$x") }
+        std.sys.write_text("$folder/outside/keep.txt", "x")?
+        for id in ["factory", "", "..", "factory@..", "nothing@Work"] { assert !drop_own_folder(folder, id) }
+        assert std.sys.Fs.exists("$folder/accounts/factory@Work/.factory")?
+        assert drop_own_folder(folder, "factory@Work")
+        assert !(std.sys.Fs.exists("$folder/accounts/factory@Work")?) && std.sys.Fs.exists("$folder/accounts/factory@Side")?
+        jar_run("/bin/ln", ["-s", "$folder/outside", "$folder/accounts/claude@Work"])
+        assert !drop_own_folder(folder, "claude@Work")
+        assert std.sys.Fs.exists("$folder/outside/keep.txt")?
+    }
+}
+test "BloodBar looks for a started sign-in, and stops after ten minutes" {
+    let d = desk_with(["codex"])
+    assert sign_in_check(mut d, 0.0, SOON) == ""
+    d.waiting = "codex"
+    d.waiting_since = SOON
+    assert sign_in_check(mut d, 0.0, SOON + 1000.0) == ""
+    assert sign_in_check(mut d, 0.0, SOON + 9000.0) == "codex" && d.asking == "codex"
+    assert sign_in_check(mut d, 0.0, SOON + 20000.0) == ""
+    d.asking = ""
+    assert sign_in_check(mut d, SOON + 19000.0, SOON + 20000.0) == ""
+    assert sign_in_check(mut d, SOON + 19000.0, SOON + 700000.0) == "" && d.waiting.is_empty()
+}
+
+test "links cannot redirect account setup or account removal to another directory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar profiles")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        jar_folder("$folder/other/factory@Work")
+        jar_run("/bin/ln", ["-s", "$folder/other", "$folder/accounts"])
+        assert !make_own_folder(folder, "factory@Work")
+        assert !drop_own_folder(folder, "factory@Work")
+        assert std.sys.Fs.exists("$folder/other/factory@Work")?
+    }
+}
+test "GitHub's code leads to GitHub only, and gives a token once it is entered" {
+    provide { Http.Script([github_page("https://github.com/login/device"), reply_to("device_code=d1", "{\"error\":\"authorization_pending\"}")], "") } {
+        assert (try github_code("", "", SOON)).is_err()
+        let c = github_code("", "sample-app", SOON)?
+        assert c.code == "AB12-CD34" && c.host == "github.com" && c.until == SOON + 900000.0
+        assert github_token(mut c)? == ""
+    }
+    provide { Http.Script([github_page("https://evil.example/login/device")], "") } { assert (try github_code("", "sample-app", SOON)).is_err() }
+    provide { Http.Script([github_page("https://ghe.example.com/login/device"), reply_to("device_code=d1", "{\"access_token\":\"ghu_0123456789abcdefghij\"}")], "") } {
+        let c = github_code("ghe.example.com", "sample-app", SOON)?
+        assert github_token(mut c)? == "ghu_0123456789abcdefghij"
+    }
+    provide { Http.Script([github_page("https://github.com/login/device"), reply_to("device_code=d1", "{\"error\":\"access_denied\"}")], "") } {
+        let c = github_code("", "sample-app", SOON)?
+        assert (try github_token(mut c)).is_err()
+    }
+}
+priv fn github_page(page: str) -> CaseReply { reply_to("/login/device/code", "{\"device_code\":\"d1\",\"user_code\":\"AB12-CD34\",\"verification_uri\":\"$page\",\"expires_in\":900,\"interval\":5}") }

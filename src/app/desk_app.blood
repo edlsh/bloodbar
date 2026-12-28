@@ -10,6 +10,13 @@ pub layer Hands.Mac: Hands needs { Cocoa, Kit, Security, std.sys.Process } {
         cmd.timeout_ns = 5000000000
         match try std.sys.Process.run_status(cmd) { .Ok(out) => match out.status { .Code(c) => c == 0, _ => false }, .Err(_) => false }
     }
+    fn launch(app: str, args: Vec<str>) -> bool {
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args = ["-n", "-a", app.clone(), "--args"]
+        for x in args { cmd.args.push(x.clone()) }
+        cmd.timeout_ns = 10000000000
+        match try std.sys.Process.run_status(cmd) { .Ok(out) => match out.status { .Code(c) => c == 0, _ => false }, .Err(_) => false }
+    }
     fn keep(account: str, value: str) -> bool { keychain_set(KEYCHAIN_SERVICE, account, value) }
     fn forget(account: str) -> bool { keychain_delete(KEYCHAIN_SERVICE, account) }
     fn login() -> i64 { Kit.login_status(Kit.login_item(Kit.login_class())) }
@@ -27,7 +34,7 @@ pub fn first_desk(at: Place, program: str, pane: str, now: f64) -> Desk needs { 
     let d = Desk { settings: Settings {}, at: at.clone(), program: program.clone() }
     if load_settings(at.folder) is .Some(s) { d.settings = s } else { d.note = UNREADABLE }
     d.pane = pane_for(pane, d.settings)
-    d.reports = desk_reports(at.folder, now)
+    d.reports = desk_reports(at.folder, now).filter { r => is_known(r.provider, d.settings) }
     look_up(mut d)
     d
 }
@@ -74,7 +81,7 @@ pub fn settings_app(at: Place, program: str, pane: str) -> u8 needs { DeskKit, S
         .Err(_) => provide { Keys.Login, Hands.Mac } { run_desk(at, program, pane) }
     }
 }
-priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, DeskWork, std.sys.Process, std.sys.Clock } {
+priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, DeskWork } {
     let outer = Cocoa.pool()
     defer Cocoa.drain(outer)
     let app = Cocoa.shared(Cocoa.application())
@@ -88,8 +95,16 @@ priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, Desk
     Kit.center(v.window)
     let _ = Kit.remember(v.window, ns("BloodBarSettings"))
     raise(v)
+    if pane.starts_with("add/") { focus_add(v, d.pane) }
     desk_loop(mut v, mut d, true, 0.0)
     0
+}
+/// The menu's Add Account action also works when the window is already open and scrolled down.
+pub fn focus_add(v: DeskView, pane: str) needs { DeskKit } {
+    let field = v.control("add/$pane") ?? return
+    Kit.lay_out(v.scroll)
+    if Kit.document_of(v.scroll) is .Some(page) { Kit.scroll_to(page, Spot { x: 0.0, y: 0.0 }) }
+    let _ = Kit.focus(v.window, .Some(field))
 }
 /// Saves the text the user is still typing when the window closes. A secret needs Return or Save.
 pub fn leave(v: DeskView, mut d: Desk) needs { DeskKit, DeskWork } {
@@ -97,7 +112,7 @@ pub fn leave(v: DeskView, mut d: Desk) needs { DeskKit, DeskWork } {
     for (key, on, words) in taken(v.target) { if wanted(key, on, words) is .Some(.Edit(c)) { let _ = perform(mut d, .Edit { change: c.clone() }, "") } }
 }
 /// Works until the window closes. Checks run it with `visible` off, and until a time in milliseconds.
-pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork, std.sys.Process, std.sys.Clock } {
+pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork } {
     // At most one check runs at a time.
     let running = Vec.new_linear<std.sys.IoChild>()
     let since: f64 = 0.0
@@ -115,6 +130,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             if key == "summon" {
                 if visible { raise(v) }
                 if !words.is_empty() { let _ = perform(mut d, .Pane { key: pane_for(words, d.settings) }, "") }
+                if words.starts_with("add/") { show_desk(mut v, d, now); focus_add(v, d.pane) }
                 continue
             }
             let want = wanted(key, on, words) ?? continue
@@ -133,7 +149,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
                 .Confirm => { if Cocoa.run_modal(reset_alert()) == 1000 { let _ = perform(mut d, .Reset, "") } }
                 .ConfirmDrop(id) => {
                     let name = if wiring(id) is .Some(w) { w.name.clone() } else { id.clone() }
-                    if Cocoa.run_modal(question("Remove $name?", "Its settings and the keys you saved for it are deleted. The account itself does not change.", "Remove")) == 1000 { let _ = perform(mut d, .Drop { id }, "") }
+                    if Cocoa.run_modal(question("Remove $name?", "Its settings, the keys you saved for it and the sign-ins BloodBar made for it are deleted. The account itself does not change.", "Remove")) == 1000 { let _ = perform(mut d, .Drop { id }, "") }
                 }
                 .Find => { let _ = Kit.focus(v.window, .Some(v.search)); Kit.select_text(v.search, .None) }
                 .Close => { leave(v, mut d); open = false }
@@ -143,9 +159,19 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             let heard = hear(mut c, mut text, since, now)
             if heard is .More { running.push_linear(move c) } else {
                 let whole = finish_copy(move c, heard)
+                let waiting = !d.waiting.is_empty()
                 answered(mut d, if whole { text.to_str() ?? "" } else { "" })
+                if waiting && d.waiting.is_empty() { look_up(mut d); touch(d.at) }
                 text = std.bytes.Bytes.new()
                 redraw = 0.0
+            }
+        }
+        if running.len() == 0 {
+            let id = sign_in_check(mut d, since, now)
+            if !id.is_empty() {
+                text.clear()
+                since = now
+                if start_refresh(d.program, d.at, false, [id]) is .Some(c) { running.push_linear(move c) } else { answered(mut d, "") }
             }
         }
         // The menu and the command line change the same files.

@@ -6,6 +6,8 @@ namespace bloodbar
 pub service Hands {
     /// A web page or a folder.
     fn open(what: str) -> bool
+    /// Another copy of an app, by its path.
+    fn launch(app: str, args: Vec<str>) -> bool
     /// Keys in the login Keychain, by "provider/NAME".
     fn keep(account: str, value: str) -> bool
     fn forget(account: str) -> bool
@@ -15,7 +17,7 @@ pub service Hands {
     fn set_login(on: bool) -> str
     fn login_items()
 }
-pub bundle DeskWork = { Hands, Keys, std.sys.Fs, std.sys.Clock }
+pub bundle DeskWork = { Hands, Keys, std.sys.Fs, std.sys.Clock, std.sys.Process }
 
 /// What is left for the window after an action.
 pub enum Step {
@@ -69,9 +71,9 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
                 .Shift { id, up } => Change.Shift { id: shown_id(d, id), up }
                 other => other
             }
-            let _ = edit(mut d, c)
+            if edit(mut d, c) { if c is .Value { name, .. } { if name == FOLDER || name == GITHUB_CLIENT { look_up(mut d) } } }
         }
-        .Pane(key) => { if key != d.pane { d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
+        .Pane(key) => { if key != d.pane && (!key.contains("@") || is_known(key, d.settings)) { d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
         .Search(text) => { d.search = text.clone() }
         .Check(id) => {
             let one = shown_id(d, id)
@@ -112,7 +114,14 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             let _ = d.refused.remove("keep/$place")
             if !problem.is_empty() { d.refused.insert("keep/$place", ("", problem)); return .Done }
             if !d.stored.contains(name) { d.stored.push(name.clone()) }
-            touch(d.at)
+            let held = hold_settings(d.at.folder)
+            defer free_settings(move held)
+            let .Some(latest) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
+            if !is_known(id, latest) { d.note = "This account no longer exists."; return .Done }
+            select_saved(mut latest, id, name)
+            if !save_settings(d.at.folder, latest) { d.note = "Key saved, but check the source in Settings."; return .Done }
+            d.settings = latest
+            if d.waiting == id { d.waiting = "" }
             // Shows at once whether the new key works.
             if d.asking.is_empty() { d.asking = id.clone(); return .Ask { id: id.clone(), allow: false } }
         }
@@ -120,6 +129,19 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             let place = secret_name(id, name)
             let _ = d.refused.remove("keep/$place")
             if Hands.forget(place) { d.stored.retain { x => x != name }; touch(d.at) } else { d.refused.insert("keep/$place", ("", "macOS did not remove it from the Keychain.")) }
+        }
+        .Sign { id, way } => {
+            if d.waiting == id && d.waiting_way == way { d.waiting = ""; return .Done }
+            let .Some(latest) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
+            d.note = start_sign_in(d.at, d.program, latest, id, way)
+            if !d.note.is_empty() { return .Done }
+            if way == "web" || way == "app" {
+                let .Some(s) = save_login(d.at.folder, id, way) else { d.note = "Could not save the sign-in choice."; return .Done }
+                d.settings = s
+            }
+            d.waiting = id.clone()
+            d.waiting_way = way.clone()
+            d.waiting_since = now_ms()
         }
         .Add(kind) => {
             let key = "add/$kind"
@@ -139,7 +161,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
         .AskDrop(id) => return .ConfirmDrop { id: id.clone() }
         .Drop(id) => {
             let w = wiring(id) ?? return .Done
-            if !w.added() { return .Done }
+            if !w.added() || !d.settings.accounts.contains(id) || !direct_home(d.at.folder, id) { d.note = "No matching account, or its folder is a link."; return .Done }
             for f in w.fields {
                 if !f.secret || !f.open() { continue }
                 let place = secret_name(id, f.name)
@@ -151,10 +173,12 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
             remove_account(mut s, id)
             if !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return .Done }
+            let removed = drop_own_folder(d.at.folder, id)
+            if d.waiting == id { d.waiting = "" }
             d.settings = s
             d.reports.retain { r => r.provider != id }
             d.pane = w.kind()
-            d.note = ""
+            d.note = if removed { "" } else { "The account was removed, but its private folder could not be deleted." }
             d.refused = Map.new()
             look_up(mut d)
         }
@@ -172,7 +196,9 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
 /// Reads what the shown pane needs from outside: which keys are stored, the login item, the link.
 pub fn look_up(mut d: Desk) needs { DeskWork } {
     d.stored = []
+    d.ways = []
     if wiring(d.pane) is .Some(w) {
+        d.ways = sign_ins_here(w, d.at, d.settings)
         if by_browser(w) { d.profiles = browser_profiles(d.at.home, ["/Applications", "${d.at.home}/Applications"]) }
         for f in w.fields {
             if !f.secret || !f.open() { continue }
@@ -184,12 +210,16 @@ pub fn look_up(mut d: Desk) needs { DeskWork } {
     if d.pane == "advanced" { d.link = link_state(d.at.home, d.program) }
 }
 /// Reads the files again. True when something changed, by the menu or the command line.
-pub fn reread(mut d: Desk, now: f64) -> bool needs { std.sys.Fs } {
+pub fn reread(mut d: Desk, now: f64) -> bool needs { DeskWork } {
     let news = false
     if load_settings(d.at.folder) is .Some(s) { if std.json.encode(s) != std.json.encode(d.settings) { d.settings = s; news = true } }
     // The account that shows may have been removed on the command line.
     if d.pane.contains("@") && !is_known(d.pane, d.settings) { d.pane = kind_of(d.pane); news = true }
-    for r in desk_reports(d.at.folder, now) { if put_report(mut d.reports, r) { news = true } }
+    if news {
+        d.reports.retain { r => is_known(r.provider, d.settings) }
+        look_up(mut d)
+    }
+    for r in desk_reports(d.at.folder, now) { if is_known(r.provider, d.settings) && put_report(mut d.reports, r) { news = true } }
     news
 }
 /// The last figures and errors. Unlike the menu, the window also shows a provider that had no figures yet.
@@ -215,8 +245,22 @@ pub fn answered(mut d: Desk, text: str) {
     d.asking = ""
     let fresh = read_reports(std.bytes.of_str(text).view_of())
     merge(mut d.reports, fresh)
+    for r in fresh { if r.provider == d.waiting && (r.usage.is_some() || r.kind == "rate-limited" || r.error.contains("Keychain")) { d.waiting = "" } }
     if asked == "*" { d.allowed = allow_result(fresh); return }
     if fresh.len() == 0 { d.note = "The check did not finish. Try again." }
+}
+priv const SIGN_IN_WAIT: f64 = 600000.0
+priv const SIGN_IN_PAUSE: f64 = 8000.0
+/// The provider to ask now, because its sign-in was started. It gives up after ten minutes.
+pub fn sign_in_check(mut d: Desk, last: f64, now: f64) -> str {
+    if d.waiting.is_empty() || !d.asking.is_empty() || now - most(last, d.waiting_since) < SIGN_IN_PAUSE { return "" }
+    if now - d.waiting_since > SIGN_IN_WAIT || !is_known(d.waiting, d.settings) {
+        if d.waiting == d.pane { d.note = "Stopped checking. Choose Check Now once you have signed in." }
+        d.waiting = ""
+        return ""
+    }
+    d.asking = d.waiting.clone()
+    d.waiting.clone()
 }
 /// What came of asking for Keychain access.
 pub fn allow_result(reports: Vec<Report>) -> str {

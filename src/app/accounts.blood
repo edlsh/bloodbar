@@ -35,30 +35,17 @@ priv fn folder_variable(kind: str) -> Option<(str, str)> {
         _ => .None
     }
 }
-/// Whether the provider's sign-in can come from files that a command line tool keeps in a home folder.
-priv fn by_folder(kind: str) -> bool {
-    match kind {
-        "codex" | "claude" | "vertexai" | "gemini" | "grok" | "kimi" | "kilo" | "kiro" | "amp" | "opencodego" | "codebuff" | "clinepass" | "nous" | "higgsfield" | "lumo" | "muse" | "huggingface" | "pi" | "antigravity" | "googleaiultra" | "augment" | "coderabbit" => true
-        _ => false
-    }
-}
-// How to sign in an added account, with commands that can be copied.
-priv fn account_sign_in(w: Wiring, name: str) -> str {
-    let ways: Vec<str> = []
-    if main_secret(w) is .Some(f) { ways.push("Save this account's own ${f.label}.") }
-    if by_browser(w) { ways.push("Choose the browser profile that is signed in to it.") }
-    let kind = w.kind()
-    if by_folder(kind) {
-        let slug = name.lower().replace(" ", "-")
-        let tool = pick("`([^`]+)`", w.sign_in) ?? ""
-        let (variable, folder) = if folder_variable(kind) is .Some(v) { (v.0.clone(), "~/${v.1.replace(".config/", ".")}-$slug") } else { ("HOME", "~/Accounts/$slug") }
-        if !tool.is_empty() { ways.push("Run `mkdir -p $folder && $variable=$folder $tool` in a terminal and enter $folder as the sign-in folder.") }
-    }
-    for f in w.fields { if f.own { ways.push("Enter its ${f.label.replace(" (optional)", "")}.") } }
-    if ways.len() == 0 { return "Fill in this account's own values." }
-    let out = ways[0].clone()
-    for i in 1..ways.len() { out.push(" Or: ${ways[i][0..1].clone().lower()}${ways[i][1..ways[i].len()]}") }
-    out
+/// The choice of the window that BloodBar opened for an added account, instead of one of the user's own browser profiles.
+pub const OWN_WINDOW: str = "own"
+priv fn account_sign_in(w: Wiring) -> str {
+    if w.kind() == "factory" { return "Sign in at Factory, choose a browser profile, or save this account’s API key. Choose a source to use just that method." }
+    if w.kind() == "zed" { return "Use this account’s own editor authorization or sign in on the web. Zed’s shared Keychain item is used only for the main account." }
+    if w.kind() == "muse" { return "Sign in with Muse or provide this account’s device token. Connecting the browser adds team usage." }
+    if w.kind() == "pi" { return "Set the sign-in folder to a home folder containing this account’s Pi sessions." }
+    let own: Vec<str> = []
+    for f in w.fields { if f.own { own.push(f.label.replace(" (optional)", "")) } }
+    if own.len() > 0 { return "Enter this account's own ${std.text.join(own, " and ")}." }
+    "Choose one of these ways. This account never uses your main account's sign-ins."
 }
 /// What a provider or one of its added accounts needs.
 pub fn wiring(id: str) -> Option<Wiring> {
@@ -79,7 +66,12 @@ pub fn wiring(id: str) -> Option<Wiring> {
         w.site = .Some(own)
     }
     if by_folder(w.id) { w.fields.push(Field { name: FOLDER.clone(), label: "Sign-in folder" }) }
-    w.sign_in = account_sign_in(w, name)
+    // A Mac-wide editor item can only identify the main account. An added one needs an explicit value.
+    for i in 0..w.fields.len() {
+        if w.fields[i].name == "EDITOR_AUTH" { w.fields[i].label = "Editor authorization" }
+        if w.fields[i].name == "MUSE_DEVICE_TOKEN" { w.fields[i].label = "Muse device token" }
+    }
+    w.sign_in = account_sign_in(w)
     w.name = "${w.name} ($name)"
     w.id = id.clone()
     .Some(w)
@@ -140,29 +132,40 @@ priv fn neutral(name: str) -> bool {
         _ => name.starts_with("LC_") || name.starts_with("__CF")
     }
 }
-/// Where an account's sign-ins are. An added one sees only its own folder, or one that does not exist.
+/// Where an account's sign-ins are. An added one sees only its own folder, which may not exist yet.
 pub fn account_place(at: Place, id: str, s: Settings) -> Place needs { std.sys.Fs } {
     if account_of(id).is_empty() { return at.clone() }
     let kind = kind_of(id)
     let given = at.path(clean(s.values.lookup(secret_name(id, FOLDER)) ?? ""))
-    let folder = if given.starts_with("/") { given } else { "${at.folder}/accounts/none" }
+    let folder = if given.starts_with("/") { given } else { own_folder(at.folder, id) }
     // AWS keeps all its accounts in one place and tells them apart by the profile's name.
-    let out = Place { home: if kind == "bedrock" { at.home.clone() } else { folder.clone() }, folder: at.folder.clone(), user: at.home.clone() }
+    let out = Place {
+        home: if kind == "bedrock" { at.home.clone() } else { folder.clone() }, folder: at.folder.clone(), user: at.home.clone()
+        account: id.clone(), managed: given.is_empty() && kind != "bedrock"
+    }
     for e in at.env { if neutral(e[0..e.find("=") ?? 0]) { out.env.push(e.clone()) } }
     out.env.push("HOME=${out.home}")
     if folder_variable(kind) is .Some((variable, inside)) {
         // The user may name the tool's own folder or the home folder around it.
-        out.env.push("$variable=${if std.sys.Fs.exists("$folder/$inside") ?? false { "$folder/$inside" } else { folder }}")
+        out.env.push("$variable=${if out.own() || (std.sys.Fs.exists("$folder/$inside") ?? false) { "$folder/$inside" } else { folder }}")
     }
     out
 }
-/// Whether a browser profile may be used for the account: its own, or for a main account without a choice any that no other
-/// account has.
-pub fn profile_fits(profile: str, id: str, s: Settings) -> bool {
+// Apply this before reading or deduplicating profiles: a matching cookie in another
+// profile must not displace the one this account explicitly chose.
+pub struct Profiles { one: str = "", except: Vec<str> = [] }
+pub fn Profiles.allows(scope: Profiles, browser: str, name: str) -> bool {
+    let key = "$browser/$name"
+    if !scope.one.is_empty() { scope.one == key } else { !scope.except.contains(key) }
+}
+pub fn profiles_for(id: str, s: Settings) -> Profiles {
     let mine = profile_choice(id, s)
-    if !mine.is_empty() { return profile == mine }
-    for a in s.accounts { if a != id && kind_of(a) == kind_of(id) && profile_choice(a, s) == profile { return false } }
-    !id.contains("@")
+    if mine == OWN_WINDOW && id.contains("@") { return Profiles {} }
+    if !mine.is_empty() { return Profiles { one: mine } }
+    if id.contains("@") { return Profiles { one: "none" } }
+    let scope = Profiles {}
+    for a in s.accounts { if kind_of(a) == id { scope.except.push(profile_choice(a, s)) } }
+    scope
 }
 /// The other account of the same provider that a report belongs to as well, or "".
 pub fn twin_of(r: Report, reports: Vec<Report>) -> str {

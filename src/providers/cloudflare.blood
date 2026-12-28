@@ -1,0 +1,158 @@
+namespace bloodbar
+
+// Cloudflare AI Gateway: spend and tokens per day and model, spend caps, and prepaid credits. CodexBar has no such provider.
+// The figures are Cloudflare's own estimates. API: developers.cloudflare.com/ai-gateway
+
+priv const CLOUDFLARE: str = "https://api.cloudflare.com/client/v4"
+priv const CLOUDFLARE_NEEDS: str = "Its token needs the account permissions AI Gateway: Read and Account Analytics: Read."
+// Most gateways and caps to ask for in one refresh.
+priv const CLOUDFLARE_GATEWAYS: u64 = 10
+priv const CLOUDFLARE_CAPS: u64 = 6
+
+priv fn cloudflare_words(r: Reply) -> str {
+    let d = r.doc() ?? return ""
+    let errors = J.of(d).get("errors")
+    first_chars(errors.at(0).get("message").str() ?? "", 200)
+}
+priv fn cloudflare_check(r: Reply, now: f64) fails { Failure } {
+    if r.ok() { return }
+    let words = cloudflare_words(r)
+    let more = if words.is_empty() { "" } else { ": $words" }
+    if r.status == 401 || (r.status == 400 && words.lower().contains("header")) { fail expired("Cloudflare did not accept the API token. $CLOUDFLARE_NEEDS") }
+    if r.status == 403 { fail denied("Cloudflare refused$more. $CLOUDFLARE_NEEDS") }
+    if r.status == 404 { fail api("Cloudflare does not know this account or gateway. Check both IDs.") }
+    if r.status == 429 {
+        let f = limited("Cloudflare is limiting requests.")
+        fail match r.wait(now) { .Some(seconds) => f.after(seconds), .None => f }
+    }
+    if r.status >= 500 { fail down("Cloudflare is not available (HTTP ${r.status}).") }
+    fail api("Cloudflare API error: HTTP ${r.status}$more")
+}
+// The account the token belongs to, when the user has not named one.
+priv fn cloudflare_account(ctx: Ctx) -> str needs { Net } fails { Failure } {
+    let given = trim(ctx.setting("CLOUDFLARE_ACCOUNT_ID")).lower()
+    if !given.is_empty() {
+        if !has("^[0-9a-f]{32}$", given) { fail missing("The Cloudflare account ID must be 32 letters and digits. It is in the address of your Cloudflare dashboard.") }
+        return given
+    }
+    let r = ctx.get("$CLOUDFLARE/accounts?per_page=5")?
+    cloudflare_check(r, ctx.now)?
+    let d = r.json(unrecognized("Cloudflare"))?
+    let all = J.of(d).get("result")
+    let id = all.at(0).get("id").str() ?? ""
+    if all.len() == 1 && has("^[0-9a-f]{32}$", id) { return id }
+    fail missing(if all.len() > 1 { "This token can see several Cloudflare accounts. Enter the account ID of the one to show." } else { "Enter your Cloudflare account ID. It is in the address of your Cloudflare dashboard." })
+}
+// Spend and tokens for each day, model and provider of the last 30 days.
+priv fn cloudflare_history(ctx: Ctx, account: str, gateway: str, start: f64) -> History needs { Net } fails { Failure } {
+    let pick_one = if gateway.is_empty() { "" } else { ",gateway:$$g" }
+    let query = "query($$a:string!,$$s:Time!,$$e:Time!${if gateway.is_empty() { "" } else { ",$$g:string!" }}){viewer{accounts(filter:{accountTag:$$a}){aiGatewayRequestsAdaptiveGroups(limit:5000,filter:{datetime_geq:$$s,datetime_leq:$$e$pick_one},orderBy:[date_DESC]){count sum{cost tokensIn tokensOut} dimensions{date model provider}}}}}"
+    let a = ask("$CLOUDFLARE/graphql").within(20).with("Content-Type", "application/json")
+    a.method = "POST"
+    a.body = "{\"query\":${std.json.encode(query)},\"variables\":{\"a\":${std.json.encode(account)},\"s\":${std.json.encode(iso(start))},\"e\":${std.json.encode(iso(ctx.now))}${if gateway.is_empty() { "" } else { ",\"g\":${std.json.encode(gateway)}" }}}}"
+    let r = ctx.send(a)?
+    cloudflare_check(r, ctx.now)?
+    let d = r.json(unrecognized("Cloudflare"))?
+    // GraphQL reports a missing permission with status 200.
+    let trouble = J.of(d).get("errors").at(0).get("message").str() ?? ""
+    if !trouble.is_empty() {
+        let low = trouble.lower()
+        if low.contains("auth") || low.contains("access") || low.contains("permission") { fail denied("Cloudflare refused to show the spend. $CLOUDFLARE_NEEDS") }
+        fail api("Cloudflare API error: ${first_chars(trouble, 200)}")
+    }
+    let rows = J.of(d).get("data").get("viewer").get("accounts").at(0).get("aiGatewayRequestsAdaptiveGroups")
+    if !rows.is_list() { fail unrecognized("Cloudflare") }
+    let out = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: iso(ctx.now)[0..10].clone() }
+    for x in rows.list() {
+        let day = x.get("dimensions").get("date").str() ?? continue
+        if !has("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", day) { continue }
+        let sum = x.get("sum")
+        let model = x.get("dimensions").get("model").str() ?? ""
+        out.entries.push(Entry {
+            date: day, model: some(if model.is_empty() { "unknown" } else { model })
+            inputTokens: most(0.0, sum.get("tokensIn").num() ?? 0.0), outputTokens: most(0.0, sum.get("tokensOut").num() ?? 0.0)
+            requests: most(0.0, x.get("count").num() ?? 0.0), cost: most(0.0, sum.get("cost").num() ?? 0.0)
+        })
+    }
+    out
+}
+
+/// The length in minutes and the end of a spend cap's period. Periods follow the calendar in UTC, and weeks begin on Monday.
+pub fn cap_period(period: str, now: f64) -> Option<(f64, f64)> {
+    let c = civil(now)
+    match period {
+        "hourly" => .Some((60.0, (std.f64.floor(now / 3600000.0) + 1.0) * 3600000.0))
+        "daily" => .Some((1440.0, (std.f64.floor(now / DAY) + 1.0) * DAY))
+        // 5 January 1970 was a Monday.
+        "weekly" => .Some((10080.0, (std.f64.floor((now / DAY - 4.0) / 7.0) + 1.0) * 7.0 * DAY + 4.0 * DAY))
+        "monthly" => .Some((month_days(c.year, c.month).to_f64() * 1440.0, utc(c.year, c.month + 1, 1)))
+        _ => .None
+    }
+}
+// One spend cap with what was used of it. A cap for each user shows the user who has used most.
+priv fn cloudflare_cap(ctx: Ctx, base: str, gateway: str, policy: J, named: bool) -> Option<Extra> needs { Net } {
+    let action = policy.get("action")
+    let id = policy.get("id").str() ?? return .None
+    let amount = action.get("amount").num() ?? return .None
+    if policy.get("enabled").is_false() || action.get("type").str() != .Some("limit") || amount <= 0.0 || !has("^[A-Za-z0-9-]{1,64}$", id) { return .None }
+    let (minutes, end) = cap_period(action.get("period").str() ?? "", ctx.now) ?? return .None
+    let r = ctx.extra(ask("$base/gateways/$gateway/policies/$id/usage").within(15)) ?? return .None
+    if !r.ok() { return .None }
+    let d = r.doc() ?? return .None
+    let use = J.of(d).get("result")
+    let spent = use.get("total_cost").num() ?? return .None
+    let whose = ""
+    if (policy.get("actor").str() ?? "").contains("{") {
+        spent = 0.0
+        for kind in use.get("usage_by_dimension").values() { for x in kind.list() { spent = most(spent, x.get("cost").num() ?? 0.0) } }
+        whose = ", highest user"
+    }
+    let name = first_chars(policy.get("name").str() ?? "Spend cap", 40)
+    .Some(Extra { id: "cap-$id", title: if named { "$name ($gateway)" } else { name }, window: Limit {
+        usedPercent: clamp(spent / amount * 100.0, 0.0, 100.0), windowMinutes: .Some(minutes), resetsAt: .Some(end)
+        resetDescription: .Some("${currency(spent, "USD")} of ${currency(amount, "USD")}$whose")
+    } })
+}
+priv fn cloudflare_caps(ctx: Ctx, base: str, chosen: str) -> Vec<Extra> needs { Net } {
+    let out: Vec<Extra> = []
+    let gateways: Vec<str> = []
+    if !chosen.is_empty() { gateways.push(chosen.clone()) } else {
+        let r = ctx.extra(ask("$base/gateways?per_page=50").within(15)) ?? return out
+        let d = r.doc() ?? return out
+        for x in J.of(d).get("result").list() {
+            let id = x.get("id").str() ?? continue
+            if has("^[A-Za-z0-9_-]{1,64}$", id) && gateways.len() < CLOUDFLARE_GATEWAYS { gateways.push(id) }
+        }
+    }
+    for g in gateways {
+        let r = ctx.extra(ask("$base/gateways/$g/policies?per_page=100").within(15)) ?? continue
+        if !r.ok() { continue }
+        let d = r.doc() ?? continue
+        for p in J.of(d).get("result").list() {
+            if out.len() >= CLOUDFLARE_CAPS { return out }
+            if cloudflare_cap(ctx, base, g, p, gateways.len() > 1) is .Some(x) { out.push(x) }
+        }
+    }
+    out
+}
+pub fn cloudflare(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let gateway = trim(ctx.setting("CLOUDFLARE_GATEWAY_ID"))
+    if !gateway.is_empty() && !has("^[A-Za-z0-9_-]{1,64}$", gateway) { fail missing("The gateway ID may have letters, digits, dashes and underscores only.") }
+    let account = cloudflare_account(ctx)?
+    let base = "$CLOUDFLARE/accounts/$account/ai-gateway"
+    let start = (std.f64.floor(ctx.now / DAY) - 29.0) * DAY
+    let history = cloudflare_history(ctx, account, gateway, start)?
+    let total = 0.0
+    for e in history.entries { total += e.cost }
+    let out = Snapshot { costUsage: .Some(history), cost: .Some(Cost { used: total, period: .Some("Last 30 days") }) }
+    out.extraWindows = cloudflare_caps(ctx, base, gateway)
+    // Prepaid credits count only for accounts that have ever bought some. The balance is in cents.
+    if ctx.extra(ask("$base/billing/credit-balance").within(15)) is .Some(r) { if r.ok() { if r.doc() is .Some(d) {
+        let j = J.of(d).get("result")
+        if j.get("balance").num() is .Some(cents) { if cents != 0.0 || j.get("first_topup_success").is_true() {
+            out.cost = .Some(Cost { used: cents / 100.0, period: .Some("Credits"), balance: .Some(cents / 100.0) })
+        } }
+    } } }
+    out.identity = .Some(Identity { loginMethod: .Some(if gateway.is_empty() { "All gateways" } else { gateway.clone() }), accountID: .Some("$account/$gateway") })
+    out
+}

@@ -29,16 +29,27 @@ password=$(openssl rand -hex 32)
 printf 'create-keychain -p %s "%s"\nunlock-keychain -p %s "%s"\n' \
     "$password" "$chain" "$password" "$chain" | security -i >/dev/null 2>&1
 security set-keychain-settings -lut 900 "$chain"
-security import "$tmp/cert.pem" -k "$chain" -t cert
-security import "$tmp/key.pem" -k "$chain" -t priv -f openssl -x -T /usr/bin/codesign
-rm "$tmp/key.pem"
+# Hosted machines need the G2 intermediate and a matched identity in their search list.
+curl -fsSL --retry 3 --max-time 60 --proto '=https' --proto-redir '=https' \
+    https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$tmp/g2.cer"
+printf '%s  %s\n' f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a "$tmp/g2.cer" | shasum -a 256 -c -
+security list-keychains -d user -s "$chain"
+security import "$tmp/g2.cer" -k "$chain" -t cert
+# This file lives only in the runner's 0700 directory. Use macOS's own PKCS#12 encoder.
+echo "Importing certificate and key as one identity"
+/usr/bin/openssl pkcs12 -export -in "$tmp/cert.pem" -inkey "$tmp/key.pem" -out "$tmp/identity.p12" -passout pass:
+security import "$tmp/identity.p12" -k "$chain" -f pkcs12 -P "" -T /usr/bin/codesign
+rm "$tmp/key.pem" "$tmp/identity.p12"
 printf 'set-key-partition-list -S apple-tool:,apple: -s -k %s "%s"\n' \
     "$password" "$chain" | security -i >/dev/null 2>&1
 unset password
-security find-identity -v -p codesigning "$chain" | grep -F "$identity" | grep -F 'Developer ID Application:' | grep -F "(${APPLE_TEAM_ID:?})" >/dev/null
-codesign --force --keychain "$chain" --sign "$identity" --timestamp --options runtime "$app"
+echo "Checking trust, team and signing identity"
+security find-identity -v -p codesigning | grep -Fi "$identity" | grep -F 'Developer ID Application:' | grep -F "(${APPLE_TEAM_ID:?})" >/dev/null
+echo "Signing $app with a secure timestamp"
+/usr/bin/codesign --force --sign "$identity" --timestamp --options runtime "$app"
 codesign --verify --strict --deep "$app"
 security delete-keychain "$chain"
+echo "Submitting to Apple"
 ditto -c -k --keepParent "$app" "$tmp/submission.zip"
 
 # The API key file is private; the identifiers are public metadata.

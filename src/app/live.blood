@@ -98,44 +98,77 @@ priv fn hidden_file(folder: str, bytes: [u8]) -> str needs { Machine } fails { s
     wrote?
     path
 }
+// A request on its way.
+priv linear struct Call { child: std.sys.IoChild, out: std.bytes.Bytes, file: str, limit: u64, head: bool, place: u64 }
+priv fn start_call(a: Ask, folder: str, place: u64) -> Call needs { Machine } fails { Failure } {
+    let gone = Failure { kind: "transport", message: "the request could not be started" }
+    let file = ""
+    if a.binary {
+        let bytes = std.enc.base64_decode_vec(a.body, .Standard) catch { _ => fail gone }
+        file = hidden_file(folder, bytes) catch { _ => fail gone }
+    }
+    errdefer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
+    let config = curl_config(a, file)?
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "--silent", "--globoff", "--compressed", "--proto", "=http,https", "--max-redirs", "0", "--max-filesize", "${a.limit}", "--dump-header", "-", "--write-out", "\n%{http_code} %{url_effective}", "--config", "-"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = (a.seconds + 3) * 1000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail gone }
+    if (try child.write_all(config)).is_err() { std.sys.IoChild.abort(move child); fail gone }
+    child.close_stdin()
+    Call { child: move child, out: std.bytes.Bytes.new(), file, limit: a.limit, head: a.method == "HEAD", place }
+}
+// Reads for at most this long. False when nothing more comes, or too much did.
+priv fn Call.read(mut c: Call, ns: u64) -> bool {
+    if c.out.len() > c.limit + 262144 { return false }
+    match try c.child.read_stdout_within(mut c.out, ns) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
+}
+priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
+    let Call { child, out, file, limit, head, .. } = move c
+    defer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
+    let much = Failure { kind: "transport", message: "$TOO_LARGE the ${limit / 1048576} MB limit" }
+    if out.len() > limit + 262144 { std.sys.IoChild.abort(move child); fail much }
+    let status = std.sys.IoChild.close_exit(move child) catch { _ => fail Failure { kind: "transport", message: "the request could not be started" } }
+    let code: u8 = match status { .Code(x) => x, _ => 28 }
+    if code == 28 { fail Failure { kind: "transport", message: "the request timed out" } }
+    if code == 63 { fail much }
+    if code != 0 {
+        fail Failure { kind: "transport", message: match code {
+            5 | 6 => "the server's address was not found"
+            7 => "the server did not accept the connection"
+            35 | 51 | 58 | 60 | 77 => "a secure connection was not possible"
+            _ => "the connection failed (curl $code)"
+        } }
+    }
+    let r = curl_reply(out)?
+    // curl writes the headers of a HEAD answer twice.
+    if head { r.body = ""; r.bytes = "" }
+    r
+}
 /// macOS's own curl: the system's certificates, no redirects, no curlrc, no environment.
 pub layer Http.Curl(folder: str): Http needs { Machine } {
     fn send(a: Ask) -> Reply fails { Failure } {
-        let gone = Failure { kind: "transport", message: "the request could not be started" }
-        let file = ""
-        if a.binary {
-            let bytes = std.enc.base64_decode_vec(a.body, .Standard) catch { _ => fail gone }
-            file = hidden_file(folder, bytes) catch { _ => fail gone }
+        let c = start_call(a, folder, 0)?
+        while c.read(1000000000) {}
+        finish_call(move c)?
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> {
+        let out: Vec<Result<Reply, Failure>> = []
+        let calls = Vec.new_linear<Call>()
+        for i in 0..all.len() {
+            out.push(.Err(Failure { kind: "transport", message: "the request could not be started" }))
+            match try start_call(all[i], folder, i) { .Ok(c) => calls.push_linear(move c), .Err(f) => { out[i] = .Err(f) } }
         }
-        defer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
-        let config = curl_config(a, file)?
-        let cmd = std.sys.command("/usr/bin/curl")
-        cmd.args = ["-q", "--silent", "--globoff", "--compressed", "--proto", "=http,https", "--max-redirs", "0", "--max-filesize", "${a.limit}", "--dump-header", "-", "--write-out", "\n%{http_code} %{url_effective}", "--config", "-"]
-        cmd.env = .Some([])
-        cmd.timeout_ns = (a.seconds + 3) * 1000000000
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail gone }
-        if (try child.write_all(config)).is_err() { std.sys.IoChild.abort(move child); fail gone }
-        child.close_stdin()
-        let out = std.bytes.Bytes.new()
-        let more = true
-        while more && out.len() <= a.limit + 262144 { more = (child.read_stdout_some(mut out) ?? 0) > 0 }
-        if more { std.sys.IoChild.abort(move child); fail Failure { kind: "transport", message: "$TOO_LARGE the ${a.limit / 1048576} MB limit" } }
-        let status = std.sys.IoChild.close_exit(move child) catch { _ => fail gone }
-        let code: u8 = match status { .Code(c) => c, _ => 28 }
-        if code == 28 { fail Failure { kind: "transport", message: "the request timed out" } }
-        if code == 63 { fail Failure { kind: "transport", message: "$TOO_LARGE the ${a.limit / 1048576} MB limit" } }
-        if code != 0 {
-            fail Failure { kind: "transport", message: match code {
-                5 | 6 => "the server's address was not found"
-                7 => "the server did not accept the connection"
-                35 | 51 | 58 | 60 | 77 => "a secure connection was not possible"
-                _ => "the connection failed (curl $code)"
-            } }
+        // In turns, so that a long answer never waits for a slow one.
+        while calls.len() > 0 {
+            let open = Vec.new_linear<Call>()
+            calls.drain_with { move c =>
+                if c.read(5000000) { open.push_linear(move c) } else { let i = c.place; out[i] = try finish_call(move c) }
+            }
+            calls = move open
         }
-        let r = curl_reply(out)?
-        // curl writes the headers of a HEAD answer twice.
-        if a.method == "HEAD" { r.body = ""; r.bytes = "" }
-        r
+        calls.drain_with { move c => let _ = try finish_call(move c) }
+        out
     }
 }
 
@@ -198,7 +231,7 @@ pub layer Tool.Mac(at: Place): Tool needs { Machine } {
 }
 
 /// Small facts in a file next to the settings. `who` keeps an added account's facts apart.
-pub layer Memory.File(folder: str, who: str): Memory needs { std.sys.Fs } {
+pub layer Memory.File(folder: str, who: str): Memory needs { std.sys.Fs, std.sys.Clock } {
     fn recall(key: str) -> str {
         let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 65536) else { return "" }
         let .Ok(m) = try std.json.decode_bytes<Map<str, str>>(b) else { return "" }
@@ -206,6 +239,9 @@ pub layer Memory.File(folder: str, who: str): Memory needs { std.sys.Fs } {
     }
     fn keep(name: str, value: str) {
         let key = if who.is_empty() { name.clone() } else { "$who/$name" }
+        // Several copies run at once, and each may change its own facts.
+        let .Ok(lock) = try std.sys.Fs.lock_path_within("$folder/state.json", std.time.seconds(1)) else { return }
+        defer std.sys.Fs.Lock.release(move lock)
         let m: Map<str, str> = Map.new()
         if (try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 65536)) is .Ok(b) { m = std.json.decode_bytes<Map<str, str>>(b) ?? Map.new() }
         if m.lookup(key) == .Some(value.clone()) || (value.is_empty() && !m.contains(key)) { return }

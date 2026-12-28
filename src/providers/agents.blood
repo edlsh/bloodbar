@@ -459,7 +459,7 @@ pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         if scopes.is_empty() { scopes.push("\"user:profile\"") }
         text = "{\"claudeAiOauth\":{\"accessToken\":${std.json.encode(own)},\"expiresAt\":8640000000000000,\"scopes\":[${std.text.join(scopes, ",")}]}}"
     }
-    let first = missing(if ctx.setting("KEYCHAIN_LOCKED").is_empty() { "Claude Code is not signed in. Run `claude` in a terminal." } else { "Open Keychain Access in BloodBar and choose Claude Code." })
+    let first = missing(if ctx.setting("KEYCHAIN_LOCKED").is_empty() { "Claude Code is not signed in. Run `claude` in a terminal." } else { "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code." })
     if !text.is_empty() {
         match try claude_oauth(ctx, text) { .Ok(s) => return s, .Err(f) => { first = f } }
     }
@@ -488,11 +488,14 @@ priv fn factory_window(j: J, minutes: Option<f64>, now: f64) -> Option<Limit> {
     if !valid_date(reset ?? 0.0) { reset = .None }
     .Some(Limit { usedPercent: if reset.is_none() && at.is_some() && left.is_none() { 0.0 } else { clamp(used, 0.0, 100.0) }, windowMinutes: minutes, resetsAt: reset })
 }
-priv fn factory_get(ctx: Ctx, url: str, cookies: str, token: str, first: bool) -> Reply needs { Net } fails { Failure } {
+priv fn factory_ask(url: str, cookies: str, token: str) -> Ask {
     let a = ask(url).within(15).with("Content-Type", "application/json").with("Origin", "https://app.factory.ai").with("Referer", "https://app.factory.ai/").with("x-factory-client", "web-app")
     if !cookies.is_empty() { a.headers.push(header("Cookie", cookies)) }
     if !token.is_empty() { a.headers.push(header("Authorization", "Bearer $token")) }
-    let r = ctx.send(a)?
+    a
+}
+priv fn factory_check(r: Result<Reply, Failure>, first: bool) -> Reply fails { Failure } {
+    let r = r.clone()?
     if r.status == 401 || (r.status == 403 && !first) { fail expired("No usable Droid session found. Log in to app.factory.ai, then refresh Droid.") }
     if r.status != 200 {
         let body = trim(r.body)
@@ -500,6 +503,7 @@ priv fn factory_get(ctx: Ctx, url: str, cookies: str, token: str, first: bool) -
     }
     r
 }
+priv fn factory_get(ctx: Ctx, url: str, cookies: str, token: str, first: bool) -> Reply needs { Net } fails { Failure } { factory_check(try ctx.send(factory_ask(url, cookies, token)), first)? }
 /// A plan by Factory's own name for it, with the monthly price it lists for the plans of one person.
 pub fn factory_plan(tier: str, plan: str) -> str {
     let metered = if plan.contains("PAYG") || tier == "payg" { ", pay as you go" } else { "" }
@@ -515,8 +519,8 @@ pub fn factory_plan(tier: str, plan: str) -> str {
     }
 }
 // Runtime of Droid Computers that the plan includes, and the computers there are.
-priv fn factory_computers(ctx: Ctx, cookies: str, token: str, mut out: Snapshot) needs { Net } {
-    let .Ok(r) = try factory_get(ctx, "https://api.factory.ai/api/v0/computers/free-allowance", cookies, token, false) else { return }
+priv fn factory_computers(ctx: Ctx, allowance: Result<Reply, Failure>, computers: Result<Reply, Failure>, mut out: Snapshot) {
+    let .Ok(r) = try factory_check(allowance, false) else { return }
     let d = r.doc() ?? return
     let j = J.of(d)
     let all = j.get("grantedMs").num() ?? 0.0
@@ -527,7 +531,7 @@ priv fn factory_computers(ctx: Ctx, cookies: str, token: str, mut out: Snapshot)
     out.extraWindows.push(Extra { id: "factory-computers", title: "Droid Computers", window: Limit {
         usedPercent: clamp(used / all * 100.0, 0.0, 100.0), resetsAt: end, resetDescription: .Some("${number_in(used / 3600000.0, 0, 1)} of ${number_in(all / 3600000.0, 0, 1)} hours of runtime")
     } })
-    let .Ok(lr) = try factory_get(ctx, "https://api.factory.ai/api/v0/computers?limit=20", cookies, token, false) else { return }
+    let .Ok(lr) = try factory_check(computers, false) else { return }
     let ld = lr.doc() ?? return
     let rows: Vec<Row> = []
     for x in J.of(ld).get("computers").list() {
@@ -541,7 +545,8 @@ priv fn factory_computers(ctx: Ctx, cookies: str, token: str, mut out: Snapshot)
 // What an organization lets this person spend. The paths and fields are those of the Factory app.
 priv fn factory_share_limits(ctx: Ctx, cookies: str, token: str, mut out: Snapshot) needs { Net } {
     let path = "https://api.factory.ai/api/organization/shared-usage-limits/self"
-    if (try factory_get(ctx, "$path/dollars", cookies, token, false)) is .Ok(r) { if r.doc() is .Some(d) {
+    let all = ctx.send_all([factory_ask("$path/dollars", cookies, token), factory_ask(path, cookies, token)])
+    if (try factory_check(all[0], false)) is .Ok(r) { if r.doc() is .Some(d) {
         let j = J.of(d)
         if j.get("spendCents").num() is .Some(spent) {
             let cap = most(0.0, j.get("limitCents").num() ?? 0.0) / 100.0
@@ -551,7 +556,7 @@ priv fn factory_share_limits(ctx: Ctx, cookies: str, token: str, mut out: Snapsh
             return
         }
     } }
-    if (try factory_get(ctx, path, cookies, token, false)) is .Ok(r) { if r.doc() is .Some(d) {
+    if (try factory_check(all[1], false)) is .Ok(r) { if r.doc() is .Some(d) {
         let j = J.of(d)
         let used = j.get("used").num() ?? return
         let cap = j.get("limit").num() ?? 0.0
@@ -561,7 +566,11 @@ priv fn factory_share_limits(ctx: Ctx, cookies: str, token: str, mut out: Snapsh
     } }
 }
 priv fn factory_one(ctx: Ctx, base: str, cookies: str, token: str) -> Snapshot needs { Net } fails { Failure } {
-    let ar = factory_get(ctx, "$base/api/app/auth/me", cookies, token, true)?
+    let all = ctx.send_all([
+        factory_ask("$base/api/app/auth/me", cookies, token), factory_ask("https://api.factory.ai/api/billing/limits", cookies, token)
+        factory_ask("https://api.factory.ai/api/v0/computers/free-allowance", cookies, token), factory_ask("https://api.factory.ai/api/v0/computers?limit=20", cookies, token)
+    ])
+    let ar = factory_check(all[0], true)?
     let auth_doc = ar.json(garbled("Could not parse Factory usage: Auth decode failed."))?
     if !J.of(auth_doc).is_obj() { fail garbled("Could not parse Factory usage: Auth decode failed.") }
     let organization = J.of(auth_doc).get("organization")
@@ -572,7 +581,7 @@ priv fn factory_one(ctx: Ctx, base: str, cookies: str, token: str) -> Snapshot n
     let facts: Vec<Row> = []
     if !deal.get("overdueAt").absent() { facts.push(Row { label: "Payment", value: "Overdue" }) }
     let out = Snapshot { dataConfidence: EXACT }
-    if (try factory_get(ctx, "https://api.factory.ai/api/billing/limits", cookies, token, false)) is .Ok(b) { if b.doc() is .Some(bd) {
+    if (try factory_check(all[1], false)) is .Ok(b) { if b.doc() is .Some(bd) {
         let j = J.of(bd)
         let pool = j.get("limits").get("standard")
         if j.get("usesTokenRateLimitsBilling").is_true() && pool.is_obj() {
@@ -604,7 +613,7 @@ priv fn factory_one(ctx: Ctx, base: str, cookies: str, token: str) -> Snapshot n
         out.secondary = .Some(Limit { usedPercent: factory_share(u.get("premium")), resetsAt: end })
     }
     if tier == "business" || tier == "enterprise" || tier == "payg" { factory_share_limits(ctx, cookies, token, mut out) }
-    factory_computers(ctx, cookies, token, mut out)
+    factory_computers(ctx, all[2], all[3], mut out)
     if facts.len() > 0 { out.details.push(section("Plan", facts)) }
     let paid = deal.get("orbSubscription")
     if paid.get("status").str() == .Some("active") && paid.get("end_date").absent() { out.subscriptionRenewsAt = timestamp(paid.get("current_billing_period_end_date").str() ?? "") }

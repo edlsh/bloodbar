@@ -7,6 +7,12 @@ cd "$(dirname "$0")/.."
 app=build/Preview.app/Contents
 mkdir -p "$app/MacOS"
 blood build preview.main -o "$app/MacOS/preview" >/dev/null
-peak=$(/usr/bin/time -l "$app/MacOS/preview" tools/samples.json window 300 no keep 2>&1 | awk '/peak memory/{print int($1 / 1048576)}')
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+if ! /usr/bin/time -l "$app/MacOS/preview" tools/samples.json window 300 no keep >"$log" 2>&1; then
+    tail -30 "$log" >&2
+    exit 1
+fi
+peak=$(awk '/peak memory/{print int($1 / 1048576)}' "$log")
 echo "300 moves: $peak MB at most"
 [ "$peak" -gt 0 ] && [ "$peak" -lt 45 ]

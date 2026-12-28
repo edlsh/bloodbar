@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 // Writes src/app/wiring_data.blood and src/providers/registry.blood from tools/wiring/*.json.
 //   catalog.json   names, window labels and pages of all providers, printed by tools/compare/oracle/Catalog.swift
 //   wiring.json    what each provider needs: settings, environment names, browser sites, sources
@@ -7,7 +7,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const here = dirname(Bun.main);
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
 const load = (name) => JSON.parse(readFileSync(join(here, "wiring", name), "utf8"));
 const catalog = load("catalog.json");
 const wiring = load("wiring.json");

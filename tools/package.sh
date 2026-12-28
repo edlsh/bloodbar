@@ -1,9 +1,11 @@
 #!/bin/sh
-# Builds build/BloodBar.app. Ad-hoc signed for local use only.
+# Build and smoke-test a development bundle. Only the signing job may turn it into a release.
 set -eu
 cd "$(dirname "$0")/.."
 # Another name builds a copy next to the app in use.
 app=${1:-build/BloodBar.app}
+version=$(node tools/version.mjs)
+build=$(git rev-list --count HEAD)
 node tools/abi.mjs
 sh tools/memory.sh
 rm -rf "$app"
@@ -11,7 +13,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R assets/icons "$app/Contents/Resources/"
 cp assets/BloodBar.icns "$app/Contents/Resources/"
 blood build -o "$app/Contents/MacOS/BloodBar"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -20,12 +22,14 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>BloodBar</string>
 <key>CFBundleIconFile</key><string>BloodBar</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.1</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>$build</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
+plutil -lint "$app/Contents/Info.plist" >/dev/null
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
+test "$("$app/Contents/MacOS/BloodBar" --version)" = "BloodBar $version"
 echo "$app"

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/images/icon.png" alt="BloodBar icon: two quota bars, the lower one dripping" width="160" height="160">
   <h1>BloodBar</h1>
-  <p><strong>What is left of every AI plan you pay for, in your menu bar, in about 20 MB of memory.</strong></p>
+  <p><strong>See your AI quotas, reset times and spending in the macOS menu bar.</strong></p>
   <p>
     <img alt="macOS 15 or later" src="https://img.shields.io/badge/macOS-15%2B-111?style=flat-square&logo=apple">
     <img alt="Apple silicon" src="https://img.shields.io/badge/Apple%20silicon-arm64-111?style=flat-square">
@@ -16,14 +16,14 @@ BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini an
 reset, and what you spend. It is a rewrite of [CodexBar](https://github.com/steipete/CodexBar) in
 [Blood](https://blood-lang.org), made to find out how small such an app can be.
 
-**About 20 MB of memory at rest with nine providers on, where CodexBar 0.88.2 used 81 MB**, and 8 MB on disk. Measured on one Mac with three screens. Each refresh runs in a small separate process that ends by itself, so answers and
-web pages never pile up in the menu bar app.
+On one Mac with three screens, the menu process used about **20–31 MiB at rest** with nine providers enabled.
+The settings window, refresh worker and optional T3 Code feed run separately. They aren't included in that figure.
 
 ## What it does
 
 - **Overview:** your most important plans at a glance. A plan that is nearly used up turns red.
 - **Pace:** a mark on each bar shows where even use would be, and whether you will run out before the reset.
-- **Several accounts:** as many as you like for every provider, each with its own sign-in, tab and figures.
+- **Several accounts:** up to 100 additional accounts across providers, with separate tabs, sign-ins and usage history.
 - **Costs:** spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
 - **Droid plans:** which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit
   your company set for you.
@@ -53,23 +53,33 @@ This builds the app, puts it in `/Applications`, links the `bloodbar` command in
 
 <img src="docs/images/settings.png" alt="The settings window with a second Droid account">
 
-Open a provider in Settings, type a name such as *Work* under **Accounts** and choose **Add**. Then give it its own sign-in:
+1. Choose **Add Account…** from a provider’s menu, or go to **Settings → Droid → Accounts**.
+2. Enter a name such as *Work* and click **Add**. The new tab opens at **Sign-in**.
+3. Pick a method below. For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and
+   **Automatic** tries the key first. Check the account and plan after signing in.
 
-| Kind of provider | What to give the new account |
+| Method | How it works |
 | --- | --- |
-| API key (LiteLLM, OpenRouter, Cloudflare, Droid…) | its own key |
-| Website (Cursor, Droid, Perplexity…) | the browser profile that is signed in to it |
-| Command line tool (Codex, Claude Code, Gemini, Grok…) | a folder with its own sign-in; Settings shows the command to make one |
+| Sign in on the web | On a second account, **Sign In…** opens a private profile in a supported Chromium browser. You can instead select an existing **Browser profile**. |
+| Key or pasted session | Save the second account’s own key or header in its secure field. Never put a key in a command argument. |
+| Command line tool | **Sign In…** starts the installed provider tool in Terminal with a separate home for an added account. To reuse an existing sign-in instead, set **Options → Sign-in folder**. |
+| Desktop app | Cursor, Windsurf, Devin and Kimi can open with a separate data directory. Some app versions may ignore profile switches. |
+| Status line | For Claude or Antigravity, select **Source → Status line** and configure the agent to run the command shown for that account. |
+| GitHub Copilot | Save a GitHub token, or supply your OAuth app's client ID with device flow enabled. The browser session for budgets is separate. |
 
-An added account never uses your main account's environment, files, cookies or keys. If it has no sign-in of its own, it says
-so. If two tabs turn out to be the same account, the second one tells you.
+BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
+already signed in to another account. Verify the identity before granting access. If the service reports matching
+identities, BloodBar flags the duplicate. Close the account’s sign-in windows before removing it. Removal deletes
+its BloodBar keys and private profile, not an existing profile or custom folder that you selected.
 
 ## Your keys
 
 - Keys you save go into your login Keychain and nowhere else.
 - A provider's sign-in comes from what you saved, then your environment, then the files of tools such as Codex or Claude
   Code, then a browser that is signed in. BloodBar reads other tools' sign-ins and never renews or changes them.
-- A refresh never shows a password prompt. Only **Allow Keychain Access** can.
+- Background checks don't request Keychain access. Use **Allow Keychain Access** if an item is locked.
+- Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide
+  how they store their own sessions. Treat the whole folder as sensitive.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
   counts only with a key from the environment.
 - There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for
@@ -79,11 +89,12 @@ so. If two tabs turn out to be the same account, the second one tells you.
 
 ```sh
 bloodbar usage                                   # everything that is on; add --json for scripts
-bloodbar usage --provider factory@Work
 bloodbar cost                                    # Codex and Claude, last 30 days
 bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
 bloodbar account add --provider factory --name Work
-bloodbar key set --provider factory@Work < key.txt
+bloodbar login --provider factory@Work --with web   # or save the key in Settings
+bloodbar usage --provider factory@Work
+bloodbar profiles                                 # available browser profiles
 bloodbar help
 ```
 
@@ -92,8 +103,8 @@ bloodbar help
 ## Good to know
 
 - This is an experiment. Blood itself is pre-alpha.
-- Every provider that CodexBar has gives the same result here for the same answer from its service, apart from a few
-  differences that are listed with their reasons in [`tools/compare/cases`](tools/compare/cases). Most providers have not
+- The comparison suite replays recorded answers, with exceptions listed in [`tools/compare/cases`](tools/compare/cases).
+  It does not test every login method against a live service. Most providers have not
   been tried with a real account yet. Checked live: Codex, Claude, Droid, Grok, z.ai, LiteLLM, Nous and abliteration.ai.
 - Costs are estimates at list prices, not your bill.
 - Not here (yet): a widget, one icon per provider, automatic updates, and CodexBar's `serve`, `cards`, `dashboard`,

@@ -40,6 +40,8 @@ pub enum Want {
     Page { url: str }
     Keep { id: str, name: str }
     Forget { id: str, name: str }
+    // Starts one of the ways in logins.blood.
+    Sign { id: str, way: str }
     // Another account of a provider, whose name is in the field, and an added account to remove.
     Add { kind: str }
     AskDrop { id: str }
@@ -67,6 +69,7 @@ pub fn value_problem(f: Field, text: str) -> str {
     if text.len() > 4096 { return "It is too long." }
     if has(r"[\x00-\x1f\x7f]", text) { return "It must be one line." }
     if f.choices.len() > 0 && f.allow != "fixed" && !f.choices.contains(text) { return "Choose one of the listed values." }
+    if f.name == FOLDER && !(text.starts_with("/") || text.starts_with("~/")) { return "Choose an absolute path or a path starting with ~/." }
     if f.allow.is_empty() { return "" }
     let url = if f.bare_host && !text.contains("://") { "https://$text" } else { text.clone() }
     if address_fits(url, f.allow, f.choices) { "" } else { address_rule(f) }
@@ -115,12 +118,16 @@ pub fn apply_change(mut s: Settings, c: Change) -> str {
         .Mode { id, mode } => { if !set_mode(mut s, wiring(id) ?? return "Unknown provider.", mode) { return "This provider has no such source." } }
         .Cookies { id, on } => { s.cookies.insert(id.clone(), if on { "on" } else { "off" }) }
         .Value { id, name, text } => {
-            let f = open_field(wiring(id) ?? return "Unknown provider.", name) ?? return "Unknown setting."
+            if !is_known(id, s) { return "Unknown account." }
+            let w = wiring(id) ?? return "Unknown provider."
+            let f = open_field(w, name) ?? return "Unknown setting."
             if f.secret { return "This belongs in the Keychain." }
             let value = trim(text)
             let problem = value_problem(f, value)
             if !problem.is_empty() { return problem }
-            if value.is_empty() { let _ = s.values.remove(secret_name(id, name)) } else { s.values.insert(secret_name(id, name), value) }
+            if name == PROFILE { select_profile(mut s, w, value) }
+            else if value.is_empty() { let _ = s.values.remove(secret_name(id, name)) }
+            else { s.values.insert(secret_name(id, name), value) }
         }
     }
     ""
@@ -171,6 +178,7 @@ pub fn wanted(key: str, on: bool, text: str) -> Option<Want> {
         }
         "keep" => .Keep { id, name }
         "forget" => .Forget { id, name }
+        "sign" => .Sign { id, way: name }
         "add" => .Add { kind: id }
         "drop-account" => .AskDrop { id }
         "check" => .Check { id }
@@ -205,6 +213,12 @@ pub struct Desk {
     stored: Vec<str> = []
     // The browser profiles on this Mac, as pairs of ID and title.
     profiles: Vec<(str, str)> = []
+    // The ways to sign in to the shown provider that BloodBar can start.
+    ways: Vec<SignIn> = []
+    // The provider whose sign-in was started, and when. BloodBar looks for it until it is there.
+    waiting: str = ""
+    waiting_way: str = ""
+    waiting_since: f64 = 0.0
     // The provider that is being asked, or "*" while macOS asks for Keychain access.
     asking: str = ""
     // What went wrong last, for the top of the pane.
@@ -384,7 +398,7 @@ pub fn side_rows(d: Desk, now: f64) -> Vec<SideRow> {
     let section = ""
     for i in 0..ids.len() {
         let w = wiring(ids[i]) ?? continue
-        if !search_hit(d.search, "${w.name} ${w.id} ${look(w.id).short}") { continue }
+        if !search_hit(d.search, "${w.name} ${w.id} ${look(w.id).short} add account sign in") { continue }
         let title = if i < on_count { "On, in menu order" } else { "Off" }
         if title != section { out.push(SideRow { kind: .Head, title: title.clone() }); section = title }
         out.push(SideRow { kind: if i < on_count { .On } else { .Off }, key: w.id.clone(), title: w.name.clone(), note: short_state(d, w, now), icon: look(w.id).icon.clone() })
@@ -421,6 +435,7 @@ pub fn drop_row(rows: Vec<SideRow>, row: i64) -> Option<u64> {
 /// The pane for the name on the command line.
 pub fn pane_for(name: str, s: Settings) -> str {
     for p in app_panes() { if p.key == name { return name.clone() } }
+    if name.starts_with("add/") && takes_accounts(name[4..name.len()]) { return name[4..name.len()].clone() }
     if is_known(name, s) { return name.clone() }
     if name == "providers" { return s.providers.get_cloned(0) ?? "codex" }
     "general"
@@ -545,7 +560,8 @@ priv fn usage_lines(d: Desk, w: Wiring, now: f64) -> Vec<DeskLine> {
     }
     let .Some(u) = r.usage else { return out }
     let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
-    for i in 0..3 { if slots[i] is .Some(l) { out.push(limit_line(l, w.labels.get_cloned(i) ?? "", show, now)) } }
+    let names = window_labels(w, u, r.at)
+    for i in 0..3 { if slots[i] is .Some(l) { out.push(limit_line(l, names[i], show, now)) } }
     for e in u.extraWindows { if e.usageKnown { out.push(limit_line(e.window, e.title, show, now)) } else { out.push(DeskLine { key: "figure", title: e.title.clone(), control: .Value { text: e.window.resetDescription.clone() ?? "Unavailable" } }) } }
     if u.cost is .Some(c) {
         let line = cost_line(c)
@@ -582,16 +598,17 @@ priv fn field_line(d: Desk, w: Wiring, f: Field) -> DeskLine {
     if from_shell && f.env_first { line.enabled = false }
     if f.name == PROFILE {
         let options: Vec<(str, str)> = [("", if w.added() { "Not chosen" } else { "Automatic" })]
+        if w.added() && saved == OWN_WINDOW { options.push((OWN_WINDOW.clone(), "Private profile")) }
         for p in d.profiles { options.push(p.clone()) }
-        let there = saved.is_empty()
+        let there = saved.is_empty() || (w.added() && saved == OWN_WINDOW)
         for p in d.profiles { if p.0 == saved { there = true } }
         if !there { options.push((saved.clone(), "$saved (not on this Mac)")) }
         line.key = "pick/$place"
-        line.note = if w.added() { "The one that is signed in to this account." } else { "Automatic uses every profile that no other account has." }
+        line.note = if w.added() { "Choose a profile that’s already signed in, or use Sign In above." } else { "Automatic skips profiles assigned to other accounts." }
         line.control = .Choice { options, now: saved }
         return line
     }
-    if f.name == FOLDER { line.note = "Where a command line tool keeps this account." }
+    if f.name == FOLDER { line.note = "Optional. Use a folder that already holds this account’s sign-in." }
     if switch_words(f) is .Some(words) {
         line.key = "flag/$place"
         line.control = .Switch { on: (if now.is_empty() { f.default.clone() } else { now }) == words.0 }
@@ -603,7 +620,7 @@ priv fn field_line(d: Desk, w: Wiring, f: Field) -> DeskLine {
         line.key = "pick/$place"
         line.control = .Choice { options, now: pick_now }
     } else {
-        line.control = .Entry { text: saved, hint: if from_shell { shell } else if !f.default.is_empty() { f.default.replace("$$HOME", "~") } else { "Not set" } }
+        line.control = .Entry { text: saved, hint: if from_shell { shell } else if f.name == FOLDER { "BloodBar's own" } else if !f.default.is_empty() { f.default.replace("$$HOME", "~") } else { "Not set" } }
         if d.refused.lookup(line.key) is .Some(x) { line.problem = x.1.clone(); line.control = .Entry { text: x.0.clone(), hint: "" } }
     }
     line
@@ -619,12 +636,12 @@ priv fn short_path(at: Place, path: str) -> str { if at.home.len() > 1 && path.s
 priv fn accounts_group(d: Desk, w: Wiring, now: f64) -> DeskGroup {
     let kind = w.kind()
     let lines: Vec<DeskLine> = []
+    lines.push(DeskLine { key: "add/$kind", title: "Add an account", note: "A name to tell it apart, such as Work.", problem: if d.refused.lookup("add/$kind") is .Some(x) { x.1.clone() } else { "" }, control: .Add { hint: "Name", button: "Add" } })
     for id in accounts_of(kind, d.settings) {
         let x = wiring(id) ?? continue
         if id != w.id { lines.push(DeskLine { key: "account/$id", title: if x.added() { account_of(id) } else { "Main account" }, note: short_state(d, x, now), control: .Buttons { list: [Press { key: "pane/$id", title: "Show" }], busy: false } }) }
     }
-    if w.added() { lines.push(DeskLine { title: "Remove ${account_of(w.id)}", note: "Also deletes the keys you saved for it.", control: .Buttons { list: [Press { key: "drop-account/${w.id}", title: "Remove…" }], busy: false } }) }
-    lines.push(DeskLine { key: "add/$kind", title: "Add an account", note: "A name to tell it apart, such as Work.", problem: if d.refused.lookup("add/$kind") is .Some(x) { x.1.clone() } else { "" }, control: .Add { hint: "Name", button: "Add" } })
+    if w.added() { lines.push(DeskLine { title: "Remove ${account_of(w.id)}", note: "Also removes its saved keys and private sign-in folder.", control: .Buttons { list: [Press { key: "drop-account/${w.id}", title: "Remove…" }], busy: false } }) }
     DeskGroup { title: "Accounts", lines, foot: "Each account has its own sign-in, its own tab in the menu and its own figures." }
 }
 priv fn provider_page(d: Desk, w: Wiring, now: f64) -> DeskPage {
@@ -656,21 +673,34 @@ priv fn provider_page(d: Desk, w: Wiring, now: f64) -> DeskPage {
     if pages.len() > 0 { usage.push(DeskLine { title: "On the web", control: .Buttons { list: pages, busy: false } }) }
     let sign: Vec<DeskLine> = []
     if !w.sign_in.is_empty() { sign.push(DeskLine { key: "how", title: "", note: quoted(w.sign_in) }) }
+    for x in d.ways {
+        let waits = d.waiting == id && d.waiting_way == x.way
+        let button = if waits { "Stop Checking" } else { "Sign In…" }
+        sign.push(DeskLine { key: "way/$id/${x.way}", title: x.title.clone(), note: if waits { "Waiting for you to sign in…" } else { x.note.clone() }, control: .Buttons { list: [Press { key: "sign/$id/${x.way}", title: button, enabled: x.ready || waits }], busy: waits } })
+    }
     if w.modes.len() > 1 {
         let options: Vec<(str, str)> = []
         for m in w.modes { options.push((m.clone(), mode_title(m))) }
         sign.push(DeskLine { key: "mode/$id", title: "Source", note: "Where the figures come from.", control: .Choice { options, now: d.settings.modes.lookup(id) ?? "auto" } })
+    }
+    if w.modes.contains("statusline") && d.settings.modes.lookup(id) == .Some("statusline") {
+        sign.push(DeskLine { key: "status-command/$id", title: "Status line command", note: "bloodbar ${w.kind()}-statusline --provider '$id'" })
     }
     if by_browser(w) && !w.added() {
         let pages = if w.site is .Some(site) { std.text.join(site.pages, " or ") } else { w.name.clone() }
         sign.push(DeskLine { key: "cookies/$id", title: "Use browser sign-in", note: "Reads your session for $pages from the browsers on this Mac.", control: .Switch { on: cookies_on(w, d.settings) } })
     }
     let more: Vec<DeskLine> = []
-    for f in w.fields { if f.open() { if f.secret || f.name == PROFILE || f.name == FOLDER { sign.push(field_line(d, w, f)) } else { more.push(field_line(d, w, f)) } } }
-    let groups: Vec<DeskGroup> = [DeskGroup { lines: top }, DeskGroup { title: "Usage", lines: usage }]
-    if sign.len() > 0 { groups.push(DeskGroup { title: "Sign-in", lines: sign }) }
-    if more.len() > 0 { groups.push(DeskGroup { title: "Options", lines: more }) }
+    for f in w.fields { if f.open() { if f.secret || f.name == PROFILE || f.name == GITHUB_CLIENT { sign.push(field_line(d, w, f)) } else { more.push(field_line(d, w, f)) } } }
+    let groups: Vec<DeskGroup> = [DeskGroup { lines: top }]
+    let known = if report is .Some(r) { r.usage.is_some() } else { false }
+    let sign_in = DeskGroup { title: "Sign-in", lines: sign }
+    // A new account needs its sign-in before anything else.
+    if w.added() && !known && sign_in.lines.len() > 0 { groups.push(sign_in.clone()) }
     if takes_accounts(w.kind()) { groups.push(accounts_group(d, w, now)) }
+    groups.push(DeskGroup { title: "Usage", lines: usage })
+    if (!w.added() || known) && sign_in.lines.len() > 0 { groups.push(sign_in) }
+    if more.len() > 0 { groups.push(DeskGroup { title: "Options", lines: more }) }
     DeskPage { title: w.name.clone(), groups }
 }
 /// The pane that shows.

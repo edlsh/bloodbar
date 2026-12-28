@@ -18,6 +18,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/host`: HTTP through the system's curl, JSON, dates, numbers.
 - `src/providers`: one function per provider. `registry.blood` is generated.
 - `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
+  - `logins`: account-specific sign-in actions. For an added account, never inherit the main account's provider keys.
+    A selected profile is filtered before the session is read, not after duplicate cookies are removed.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
   - `copies`: runs each refresh in a short-lived process that reports provider by provider, so a hang or a trap costs one
@@ -37,6 +39,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `swift tools/masks.swift` | Turns `assets/icons` into 32 x 32 shapes. Loading the SVG files in the app cost 3 MB. |
 | `swift tools/icon.swift` | Makes `assets/BloodBar.icns` from `assets/icon.png`. |
 | `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. |
+| `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory. `package.sh` runs it. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
@@ -50,8 +53,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 3. Run `bun tools/generate.mjs` and `swift tools/masks.swift`.
 4. Test it with invented answers, as in `src/app/accounts_tests.blood`.
 
-If its sign-in is a file or a program, add it to `by_folder` in `accounts.blood`, and make sure that an added account cannot
-find the main account's.
+For a file or program, add the appropriate entry to `login_tool`, `login_app` or `by_folder` in `logins.blood`.
+Verify that a second account can actually use it without falling back to the main account's credentials.
 
 ## Comparing with CodexBar
 

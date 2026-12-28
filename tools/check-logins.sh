@@ -1,0 +1,51 @@
+#!/bin/sh
+# Real CLI boundary: invented status lines and a local stand-in; never signs in to a service.
+set -eu
+cd "$(dirname "$0")/.."
+bb=${1:-build/bb}
+case "$bb" in /*) ;; *) bb="$PWD/$bb";; esac
+test -x "$bb"
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+export HOME="$temp/home" BLOODBAR_HOME="$temp/desk"
+mkdir -p "$HOME" "$temp/bin"
+provider='claude@My Work'
+"$bb" account add --provider claude --name 'My Work'
+for id in claude "$provider"; do "$bb" source --provider "$id" --set statusline; done
+echo '{"rate_limits":{"five_hour":{"used_percentage":20}}}' | "$bb" claude-statusline
+echo '{"rate_limits":{"five_hour":{"used_percentage":93}}}' | "$bb" claude-statusline --provider "$provider"
+check() {
+    "$bb" guard --provider "$1" --window session --json | node -e '
+        const v = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        if (v.provider !== process.argv[1] || v.remainingPercent !== +process.argv[2])
+          throw new Error("Incorrect status line for " + process.argv[1]);
+    ' "$1" "$2"
+}
+check claude 80
+check "$provider" 7
+for id in 'claude@Ghost' 'codex' '../escape'; do
+    if echo '{}' | "$bb" claude-statusline --provider "$id"; then echo "Accepted unknown account" >&2; exit 1; fi
+done
+check claude 80
+check "$provider" 7
+echo "Main and added account status lines stayed separate."
+
+# Stop the simulated login before any quota request. If the command is wrong, the
+# directory changes, or a real credential variable leaks, the witness won't exist.
+cat > "$temp/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ "$1" = login ] || exit 9
+[ "$PWD" -ef "$HOME" ] && [ "$CODEX_HOME" = "$HOME/.codex" ] || exit 8
+[ -z "${OPENAI_API_KEY:-}" ] || exit 7
+: > "$CODEX_HOME/login-witness"
+exit 6
+SH
+chmod 700 "$temp/bin/codex"
+"$bb" account add --provider codex --name 'My Work'
+if PATH="$temp/bin:$PATH" OPENAI_API_KEY=sentinel "$bb" login --provider 'codex@My Work' --with tool >"$temp/out"; then
+    echo "A cancelled sign-in reported success" >&2; exit 1
+fi
+test -f "$BLOODBAR_HOME/accounts/codex@My+Work/.codex/login-witness"
+test ! -e "$HOME/.codex/login-witness"
+echo "The sign-in command used the added account’s folder and honored cancellation."

@@ -4,7 +4,11 @@ set -eu
 cd "$(dirname "$0")/.."
 sh tools/package.sh build/New.app >/dev/null
 target=/Applications/BloodBar.app
-# Only the menu app; a refresh in progress ends by itself.
+# Never kill an editor with pending changes or let an older window handle the new app's settings.
+if pgrep -f "^$target/Contents/MacOS/BloodBar settings( |$)" >/dev/null; then
+    echo "Close BloodBar Settings to finish saving, then run tools/install.sh again." >&2
+    exit 1
+fi
 pkill -f "^$target/Contents/MacOS/BloodBar$" || true
 if [ -e "$target" ]; then mv "$target" "$HOME/.Trash/BloodBar $(date +%Y-%m-%d\ %H.%M.%S).app"; fi
 mv build/New.app "$target"

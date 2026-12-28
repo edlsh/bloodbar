@@ -35,6 +35,12 @@ The settings window, refresh worker and optional T3 Code feed run separately. Th
 
 ## Install
 
+Download the Apple silicon ZIP from [Releases](https://github.com/edlsh/bloodbar/releases/latest), unzip it and drag
+**BloodBar.app** into Applications. Releases are signed with Developer ID and notarized by Apple. For the command line,
+open **Settings → Advanced** and link the CLI.
+
+### Build locally for development
+
 You need macOS 15 or later on Apple silicon, [Blood](https://blood-lang.org) 0.0.25, Node, and the Xcode command line tools.
 
 ```sh
@@ -126,6 +132,8 @@ Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba T
 </details>
 
 ## Development
+
+See [Releasing BloodBar](docs/RELEASING.md) for the version, tag and signing workflow.
 
 `blood test` runs the tests. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) explains the layout, how ports are compared with
 CodexBar, how to add a provider, and how memory is kept low.

@@ -1,5 +1,6 @@
 // Invented settings, figures and history for pictures and for trying the app: node tools/samples.mjs FOLDER
 // Then: BLOODBAR_HOME=FOLDER, or the programs in src/preview and src/settings_preview.
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 const folder = process.argv[2];
 if (!folder) throw new Error("Give a folder.");
@@ -31,7 +32,7 @@ const reports = [
     details: [{ title: "Droid Computers", rows: [{ label: "build-box", value: "Active" }, { label: "night-shift", value: "Paused" }] }, { title: "Plan", rows: [{ label: "When a limit is used up", value: "Droid Core" }] }],
     subscriptionRenewsAt: now + 11 * DAY, identity: { email: "ada@example.com", loginMethod: "Max $200" },
   }),
-  report("factory@Work", { primary: limit(91, 300, 0.6 * HOUR), secondary: limit(74, 10080, 2.2 * DAY), cost: { used: 142.1, limit: 200, currency: "USD", period: "Your spending limit" }, identity: { organization: "Example Corp", loginMethod: "Enterprise" } }),
+  report("factory@Work", { primary: limit(91, 300, 0.6 * HOUR), secondary: limit(74, 10080, 2.2 * DAY), tertiary: { usedPercent: 52, resetsAt: now + 6 * DAY }, cost: { used: 142.1, limit: 200, currency: "USD", period: "Your spending limit" }, identity: { organization: "Example Corp", loginMethod: "Enterprise" } }),
   report("cursor", { primary: { usedPercent: 37, resetsAt: now + 9 * DAY }, cost: { used: 12.4, limit: 50, currency: "USD", period: "On-demand" }, identity: { email: "ada@example.com", loginMethod: "Ultra" } }),
   report("litellm", { cost: { used: 1284.31, limit: 0, currency: "USD", period: "Personal spend" }, costUsage: costs([["claude-opus-5-6", 21], ["gemini-4-neon", 11], ["gpt-6.3-astra", 8], ["claude-sonnet-5-6", 4], ["gemini-helium", 2], ["gemma-4-26b", 0.4]], 1), identity: { email: "ada@work.example", loginMethod: "api" } }),
   report("cloudflare", {
@@ -39,12 +40,14 @@ const reports = [
     extraWindows: [{ id: "cap-1", title: "Daily team cap", window: { usedPercent: 46, windowMinutes: 1440, resetsAt: Math.ceil(now / DAY) * DAY, resetDescription: "$9.20 of $20.00" }, usageKnown: true }], identity: { loginMethod: "All gateways" },
   }),
 ];
+// As account_mark in src/app/history.blood.
+const mark = (who) => [...createHash("sha256").update(who).digest().subarray(0, 6)].map((b) => b + 100).join("");
 const track = (provider, label, minutes, used, left) => {
   const span = minutes * MIN, reset = now + left, start = reset - span, points = 40;
   let level = 0;
   const steps = Array.from({ length: points }, () => rnd() + 0.2), all = steps.reduce((a, b) => a + b);
   return {
-    provider, account: "", label, minutes, reset,
+    provider, account: mark("ada@example.com"), label, minutes, reset,
     samples: steps.map((s, i) => ({ at: start + ((now - start) * (i + 1)) / points, used: (level += (s / all) * used) })),
     past: Array.from({ length: 16 }, (_, i) => ({ at: start - (15 - i) * span, used: Math.min(100, 18 + rnd() * 80) })),
   };

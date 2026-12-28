@@ -1,0 +1,79 @@
+# Developing BloodBar
+
+```sh
+blood test && blood lint
+tools/install.sh          # builds, replaces /Applications/BloodBar.app and starts it; the old one goes to the Trash
+```
+
+One test writes, reads and deletes an item named "BloodBar tests" in the login Keychain. All others use invented data in
+temporary folders. To try the app without touching your settings:
+
+```sh
+node tools/samples.mjs /tmp/bloodbar-sample
+BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
+```
+
+## Layout
+
+- `src/host`: HTTP through the system's curl, JSON, dates, numbers.
+- `src/providers`: one function per provider. `registry.blood` is generated.
+- `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
+  - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
+    `kind_of(id)` gives the provider.
+  - `copies`: runs each refresh in a short-lived process that reports provider by provider, so a hang or a trap costs one
+    provider.
+  - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
+    `canvas` draws it with Core Graphics.
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
+    window, which runs in its own process.
+  - `wiring_data`, `looks_data` and `masks_data` are generated.
+- `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `bun tools/generate.mjs` | Writes the generated files from `tools/wiring/*.json`. Fails when a provider has no code or no label. |
+| `swift tools/masks.swift` | Turns `assets/icons` into 32 x 32 shapes. Loading the SVG files in the app cost 3 MB. |
+| `swift tools/icon.swift` | Makes `assets/BloodBar.icns` from `assets/icon.png`. |
+| `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. |
+| `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
+| `tools/memory.sh` | Fails when an open menu piles up memory. `package.sh` runs it. |
+| `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
+| `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
+
+## Adding a provider
+
+1. Write `pub fn name(ctx: Ctx) -> Snapshot needs { Net } fails { Failure }` in `src/providers`. `cloudflare.blood` is a
+   small one with an API key.
+2. Add it to `catalog`, `wiring`, `looks` and `plans` in `tools/wiring`, and its icon to `assets/icons`.
+3. Run `bun tools/generate.mjs` and `swift tools/masks.swift`.
+4. Test it with invented answers, as in `src/app/accounts_tests.blood`.
+
+If its sign-in is a file or a program, add it to `by_folder` in `accounts.blood`, and make sure that an added account cannot
+find the main account's.
+
+## Comparing with CodexBar
+
+`tools/compare` needs `CODEXBAR_SOURCE` (a CodexBar 0.88.2 checkout) and `CODEXBAR_ORACLE` (the built checker). Accepted
+differences are listed with their reason in `tools/compare/cases`. A match means "same result as CodexBar for the same
+answer". It does not prove that the live service still answers that way, or that BloodBar finds your sign-in. Cloudflare AI
+Gateway, and Droid's plan names, computers and company limits, are BloodBar's own and have tests instead.
+
+## Costs
+
+The Codex and Claude cards add up the session logs that both tools keep on this Mac, at list prices from
+<https://models.dev/api.json>, fetched at most once a day; without it, built-in prices apply. After the first scan only new
+lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens. An added account's costs come
+from the logs in its own sign-in folder.
+
+## The quota feed
+
+`http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which
+BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it.
+
+## Memory
+
+Measure after at least three minutes: macOS adds colour tables for the menu bar item as each screen redraws it.
+`plain_colors` in `canvas.blood` keeps them small. `leaks` reports blocks held by Blood's allocator cache; they level off
+(145 blocks, 74 KB, after three minutes of refreshing every second).

@@ -31,6 +31,25 @@ export default {
   },
   litellm: {
     accept: /no LITELLM_BASE_URL/,
+    // The port keeps spend per day and model. The script has one row per model, without spend, and lists tools too.
+    reduce(script, port) {
+      if (script.snapshot) {
+        script.snapshot.details = (script.snapshot.details ?? []).map((d) => ({ ...d, rows: d.rows.filter((r) => !r.value.startsWith("0 tokens")) })).filter((d) => d.rows.length);
+        if (!script.snapshot.details.length) delete script.snapshot.details;
+      }
+      const all = port.snapshot?.costUsage?.entries;
+      if (!all) return;
+      delete port.snapshot.costUsage;
+      const sums = new Map();
+      for (const e of all) {
+        const m = sums.get(e.model) ?? sums.set(e.model, { in: 0, all: 0, asks: 0 }).get(e.model);
+        m.in += e.inputTokens; m.all += e.inputTokens + e.outputTokens; m.asks += e.requests;
+      }
+      const rows = [...sums].filter(([, m]) => m.all > 0).sort(([a, x], [b, y]) => y.all - x.all || a.localeCompare(b)).slice(0, 20)
+        .map(([label, m]) => ({ label, value: `${m.all} tokens · ${m.asks} requests` }));
+      if (rows.length) port.snapshot.details = [{ title: "Model activity · 30d UTC", rows }];
+      for (const d of script.snapshot?.details ?? []) for (const r of d.rows) delete r.secondaryValue;
+    },
     settings: { LITELLM_API_KEY: "k-test", LITELLM_BASE_URL: "http://10.0.0.5:4000/v1/" },
     probes: { LITELLM_BASE_URL: ["https://x.test/a?b=1"] },
     cases: [

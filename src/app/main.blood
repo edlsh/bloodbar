@@ -13,6 +13,7 @@ bloodbar browser --provider ID --set on|off        whether its browser sign-in m
 bloodbar key set|delete --provider ID [--name NAME]     reads the key from standard input
 bloodbar set --provider ID --name NAME --value TEXT     for settings that are not secret
 bloodbar allow [--provider ID]                     let macOS ask for Keychain access, once per item
+bloodbar cost [--provider codex|claude] [--json]   what the session logs on this Mac add up to
 bloodbar feed set|off                              quotas for T3 Code at http://127.0.0.1:59744/limits, while the menu
                                                    bar app runs; set reads the token from standard input
 bloodbar claude-statusline | antigravity-statusline     feed for the agents' status lines
@@ -111,6 +112,40 @@ priv fn change_settings(folder: str, move s: Settings, o: Options) -> u8 needs {
     if save_settings(folder, s) { 0 } else { refuse(o, "Could not save the settings.") }
 }
 
+priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = o.flag("provider")
+    if !id.is_empty() && id != "codex" && id != "claude" { return refuse(o, "Costs are for codex and claude.") }
+    let all: Vec<Report> = []
+    for x in ["codex", "claude"] {
+        if (id.is_empty() && !s.providers.contains(x)) || (!id.is_empty() && id != x) { continue }
+        let r = Report { provider: x.clone(), at: std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
+        provide { Http.Curl(at.folder) } { scan_costs(mut r, at) }
+        all.push(r)
+    }
+    if o.on("json") { say(std.json.encode(all)); return 0 }
+    for r in all {
+        say(if wiring(r.provider) is .Some(w) { w.name.clone() } else { r.provider.clone() })
+        let .Some(h) = r.costs else { say("  No sessions in the last 30 days"); continue }
+        let today = 0.0
+        let tokens = 0.0
+        let total = 0.0
+        let names: Vec<(str, f64)> = []
+        for e in h.entries {
+            total += e.cost
+            tokens += e.inputTokens + e.outputTokens
+            if e.date == h.windowEnd { today += e.cost }
+            let name = e.model ?? "unknown"
+            let known = false
+            for i in 0..names.len() { if names[i].0 == name { names[i].1 += e.cost; known = true } }
+            if !known { names.push((name.clone(), e.cost)) }
+        }
+        names.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+        say("  Today: ${money_in(today, h.currency)}")
+        say("  ${h.historyLabel}: ${money_in(total, h.currency)}  ·  ${compact(tokens)} tokens")
+        for (name, cost) in names { say("    $name: ${money_in(cost, h.currency)}") }
+    }
+    0
+}
 priv fn feed_command(folder: str, move s: Settings, o: Options) -> u8 needs { std.sys.Stdio, Serving } {
     match o.verb {
         "serve" => return serve_feed(folder, FEED_PORT)
@@ -144,7 +179,10 @@ priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Vault, Net, Cryp
     let keys = BrowserKeys {}
     for x in ids {
         let r = fetch_report(x, s, at, o.command == "allow", mut keys)
-        if !guard_mode { scan_costs(mut r, at) }
+        if !guard_mode {
+            scan_costs(mut r, at)
+            if s.incidents { provide { Http.Curl(at.folder), Memory.File(at.folder) } { r.trouble = service_trouble(x, r.at) } }
+        }
         reports.push(r)
     }
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
@@ -178,6 +216,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") || args.contains("help") { say(HELP); return 0 }
         if args.contains("--version") { say("BloodBar $VERSION"); return 0 }
+        if args.len() == 3 && args[0] == "notify" { return provide { Notices } { notify() } }
         let .Some(o) = options(args) else { std.sys.Stdio.eprintln("Unknown argument. Run bloodbar --help."); return 64 }
         let at = Place { home: std.sys.Env.var("HOME") ?? "", folder: "" }
         for (name, value) in std.sys.Env.vars() { at.env.push("$name=$value") }
@@ -194,6 +233,7 @@ pub fn main() -> u8 {
             }
             "providers" => { list_providers(s, o); 0 }
             "feed" => feed_command(at.folder, s, o)
+            "cost" => cost_command(s, at, o)
             "enable" | "disable" | "source" | "browser" | "set" | "key" => change_settings(at.folder, s, o)
             _ => refuse(o, "Unknown command. Run bloodbar --help.")
         }

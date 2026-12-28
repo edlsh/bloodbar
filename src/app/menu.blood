@@ -59,6 +59,10 @@ pub extern service Cocoa {
     @objc("setEnabled:") fn enable(item: Obj, enabled: bool)
     @objc("setIndentationLevel:") fn indent(item: Obj, level: i64)
     @objc("dateWithTimeIntervalSinceNow:") fn after(cls: Obj, seconds: f64) -> Obj
+    @objc_class("NSProcessInfo") fn process_info() -> Obj
+    @objc("processInfo") fn this_process(cls: Obj) -> Obj
+    @objc("isLowPowerModeEnabled") fn low_power(info: Obj) -> bool
+    @objc("thermalState") fn heat(info: Obj) -> i64
     @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
     @objc("sendEvent:") fn send(app: Obj, event: Obj)
     @objc("updateWindows") fn update(app: Obj)
@@ -78,7 +82,10 @@ pub enum Act {
     ShowUsed
     BarText
     Extras
+    // 0 follows how much the menu is used.
     Every { seconds: u64 }
+    Notify
+    Incidents
     Toggle { id: str }
     First { id: str }
     // Asks for a value. The name is a setting of the provider.
@@ -267,8 +274,11 @@ priv fn render(status: Obj, mut m: Menu, mut state: State, now: f64) needs { Coc
     m.act(display, "Show Percentage in Menu Bar", "", state.settings.barText, .BarText)
     m.act(display, "Show Percentage Used", "", state.settings.showUsed, .ShowUsed)
     m.act(display, "Show Extra Usage", "", state.settings.optionalUsage, .Extras)
+    m.act(display, "Notify When a Session Runs Out", "", state.settings.notify, .Notify)
+    m.act(display, "Show Service Incidents", "", state.settings.incidents, .Incidents)
     let every = m.sub(menu, "Refresh Every")
-    for n in [60u64, 300, 900, 1800, 3600] { m.act(every, if n == 60 { "1 minute" } else { "${n / 60} minutes" }, "", state.settings.refreshSeconds == n, .Every { seconds: n }) }
+    m.act(every, "Automatic", "", state.settings.adaptive, .Every { seconds: 0 })
+    for n in [60u64, 300, 900, 1800, 3600] { m.act(every, if n == 60 { "1 minute" } else { "${n / 60} minutes" }, "", !state.settings.adaptive && state.settings.refreshSeconds == n, .Every { seconds: n }) }
     if locked { m.act(menu, "Allow Keychain Access…", "", false, .Allow) }
     m.line(menu)
     if state.busy { m.text(menu, "Refreshing…") } else { m.act(menu, "Refresh Now", "r", false, .Refresh) }
@@ -347,7 +357,9 @@ priv fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { 
         .ShowUsed => { next.showUsed = !next.showUsed }
         .BarText => { next.barText = !next.barText }
         .Extras => { next.optionalUsage = !next.optionalUsage; again = true }
-        .Every(seconds) => { next.refreshSeconds = seconds }
+        .Every(seconds) => { next.adaptive = seconds == 0; if seconds > 0 { next.refreshSeconds = seconds } }
+        .Notify => { next.notify = !next.notify }
+        .Incidents => { next.incidents = !next.incidents; again = next.incidents }
         .Toggle(id) => { let on = !next.providers.contains(id); set_enabled(mut next, id, on); again = on }
         .First(id) => {
             let order: Vec<str> = [id.clone()]
@@ -379,9 +391,22 @@ priv fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { 
     again
 }
 
-priv fn pump(app: Obj, seconds: f64) needs { Cocoa } {
-    if Cocoa.next(app, std.u64.MAX, Cocoa.after(Cocoa.date(), seconds), ns("kCFRunLoopDefaultMode"), true) is .Some(event) { Cocoa.send(app, event) }
+// True when the menu was open: macOS keeps the event until it closes.
+priv fn pump(app: Obj, seconds: f64) -> bool needs { Cocoa, std.sys.Clock } {
+    let before = std.sys.Clock.now()
+    if Cocoa.next(app, std.u64.MAX, Cocoa.after(Cocoa.date(), seconds), ns("kCFRunLoopDefaultMode"), true) is .Some(event) { before = std.sys.Clock.now(); Cocoa.send(app, event) } else { before = std.sys.Clock.now() }
     Cocoa.update(app)
+    std.sys.Clock.now() - before > 400000000
+}
+priv fn start_notice(program: str, at: Place, title: str, words: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["notify", title.clone(), words.clone()]
+    cmd.env = .Some(at.env.clone())
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+priv fn saving_power() -> bool needs { Cocoa } {
+    let info = Cocoa.this_process(Cocoa.process_info())
+    Cocoa.low_power(info) || Cocoa.heat(info) >= 2
 }
 
 // A refresh runs in a short-lived copy of this program, so this process never holds answers, pages or parsers.
@@ -412,6 +437,7 @@ priv fn merge(mut old: Vec<Report>, text: str) -> bool {
             old[at].kind = r.kind.clone()
             old[at].error = r.error.clone()
             old[at].retry = r.retry
+            old[at].trouble = r.trouble.clone()
             if r.costs.is_some() { old[at].costs = r.costs.clone(); old[at].activity = r.activity.clone() }
         } else { old[at] = r.clone() }
     }
@@ -466,6 +492,9 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let redraw: f64 = 0.0
     let allow = false
     let windows: u64 = 0
+    let opened: f64 = 0.0
+    let asked: f64 = 0.0
+    let notices = Vec.new_linear<std.sys.IoChild>()
     loop {
         let pool = Cocoa.pool()
         defer Cocoa.drain(pool)
@@ -483,7 +512,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             stamp = written
             if load_settings(at.folder) is .Some(s) {
                 // Only what changes an answer is worth asking the providers again.
-                if asks_again(state.settings, s) { due = 0.0 }
+                if asks_again(state.settings, s) { due = 0.0 } else { due = least(due, asked + refresh_pause(s, opened, now, false)) }
                 state.settings = s
                 redraw = 0.0
             }
@@ -507,7 +536,8 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             allow = false
             text.clear()
             state.busy = running.len() > 0
-            due = now + state.settings.refreshSeconds.to_f64() * 1000.0
+            asked = now
+            due = now + refresh_pause(state.settings, opened, now, saving_power())
             redraw = 0.0
         }
         if (try running.pop_linear()) is .Ok(c) {
@@ -518,11 +548,13 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 _ => {
                     let _ = try std.sys.IoChild.close_exit(move c)
                     state.busy = false
+                    let before = state.reports.clone()
                     if !merge(mut state.reports, text.to_str() ?? "") { state.note = "The last refresh did not finish" } else {
                         state.note = ""
                         keep_reports(at.folder, state.reports)
                         note_reports(mut state.history, state.reports)
                         save_history(at.folder, state.history)
+                        if state.settings.notify { for (title, words) in session_news(before, state.reports, state.settings.providers) { if start_notice(program, at, title, words) is .Some(c) { notices.push_linear(move c) } } }
                     }
                     text = std.bytes.Bytes.new()
                     redraw = 0.0
@@ -535,8 +567,14 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             render(status, mut m, mut state, now)
             redraw = now + 30000.0
         }
-        pump(app, if running.len() > 0 { 0.2 } else { clamp((least(least(redraw, due), if retry is .Some(x) { x.1 } else { due }) - now) / 1000.0, 1.0, 30.0) })
+        if (try notices.pop_linear()) is .Ok(c) { match try c.try_wait() { .Ok(.None) => { notices.push_linear(move c) }, _ => { std.sys.IoChild.abort(move c) } } }
+        let used = pump(app, if running.len() > 0 { 0.2 } else { clamp((least(least(redraw, due), if retry is .Some(x) { x.1 } else { due }) - now) / 1000.0, 1.0, 30.0) })
+        if used {
+            opened = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+            due = least(due, asked + refresh_pause(state.settings, opened, opened, false))
+        }
     }
+    notices.drain_with { move c => std.sys.IoChild.abort(move c) }
     running.drain_with { move c => std.sys.IoChild.abort(move c) }
     feed.drain_with { move c => std.sys.IoChild.abort(move c) }
     0

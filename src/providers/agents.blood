@@ -1,0 +1,742 @@
+namespace bloodbar
+
+// Coding agents that keep their own sign-in on this Mac. BloodBar only reads it: the agents renew their
+// tokens themselves, and a second program that renews them would sign the agent out.
+
+/// Lower case letters and digits, with one dash for everything between them.
+pub fn slug(s: str) -> str {
+    let out = ""
+    let dash = false
+    for g in all_groups(r"(?i)[\p{L}\p{N}]+|[^\p{L}\p{N}]+", s.lower()) {
+        let word = has(r"^[\p{L}\p{N}]", g[0])
+        if word { out.push(g[0]) } else { out.push("-") }
+    }
+    trim_dashes(out)
+}
+priv fn trim_dashes(s: str) -> str {
+    let a: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let z = if s.len() > a && s.ends_with("-") { s.len() - 1 } else { s.len() }
+    s[a..z].clone()
+}
+/// The claims inside a signed token, as JSON text; "{}" when it cannot be read.
+pub fn token_claims(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != 3 { return "{}" }
+    let body = parts[1].clone().replace("-", "+").replace("_", "/")
+    while body.len() % 4 != 0 { body.push("=") }
+    let bytes = std.enc.base64_decode_vec(body, .Standard) catch { _ => return "{}" }
+    let text = std.text.from_utf8(bytes) catch { _ => return "{}" }
+    let fine = false
+    if (try std.json.Doc.parse(text)) is .Ok(d) { fine = J.of(d).is_obj() }
+    if fine { text } else { "{}" }
+}
+/// The first non-empty text under either name.
+pub fn J.named(j: J, first: str, second: str) -> str {
+    let a = j.get(first).str() ?? ""
+    if a.is_empty() { j.get(second).str() ?? "" } else { a }
+}
+
+// --- Codex ---
+
+priv struct CodexLogin { access: str, account: str, email: str, plan: str, expires: Option<f64>, refreshed: Option<f64>, renews: bool, api_key: bool }
+priv fn codex_login(text: str) -> CodexLogin needs { std.sys.Clock } fails { Failure } {
+    let d = read(text, missing("Failed to decode Codex credentials: Invalid JSON"))?
+    let j = J.of(d)
+    let key_text = trim(j.get("OPENAI_API_KEY").str() ?? "")
+    if !key_text.is_empty() { return CodexLogin { access: key_text, account: "", email: "", plan: "", expires: .None, refreshed: .None, renews: false, api_key: true } }
+    let t = j.get("tokens")
+    let access = t.named("access_token", "accessToken")
+    if access.is_empty() { fail missing("Codex auth.json exists but contains no tokens.") }
+    let id_text = token_claims(t.named("id_token", "idToken"))
+    let id_doc = read(id_text, garbled(""))?
+    let id = J.of(id_doc)
+    let access_text = token_claims(access)
+    let access_doc = read(access_text, garbled(""))?
+    let claims = J.of(access_doc)
+    let account = trim(t.named("account_id", "accountId"))
+    for c in [id, claims] {
+        if account.is_empty() { account = c.get("chatgpt_account_id").text() ?? "" }
+        if account.is_empty() { account = c.get("https://api.openai.com/auth").get("chatgpt_account_id").text() ?? "" }
+        if account.is_empty() { for o in c.get("organizations").list() { if account.is_empty() { account = o.get("id").text() ?? "" } } }
+    }
+    let auth = id.get("https://api.openai.com/auth")
+    CodexLogin {
+        access, account, api_key: false, renews: !trim(t.named("refresh_token", "refreshToken")).is_empty()
+        email: trim(id.get("email").str() ?? id.get("https://api.openai.com/profile").get("email").str() ?? "")
+        plan: trim(auth.get("chatgpt_plan_type").str() ?? id.get("chatgpt_plan_type").str() ?? "")
+        expires: if claims.get("exp").int64() is .Some(x) { .Some(x * 1000.0) } else { .None }, refreshed: date(j.get("last_refresh").str() ?? "")
+    }
+}
+priv fn CodexLogin.stale(l: CodexLogin, now: f64) -> bool {
+    if l.api_key { return false }
+    if l.expires is .Some(t) { return t - now <= 300000.0 }
+    now - (l.refreshed ?? 0.0) > 8.0 * DAY
+}
+priv fn codex_window(j: J) -> Option<Limit> {
+    let used = j.get("used_percent").int64() ?? return .None
+    let reset = j.get("reset_at").int64() ?? return .None
+    let seconds = j.get("limit_window_seconds").int64() ?? return .None
+    let minutes = std.f64.trunc(seconds / 60.0)
+    .Some(Limit { usedPercent: used, windowMinutes: if minutes > 0.0 { .Some(minutes) } else { .None }, resetsAt: if reset > 0.0 { .Some(reset * 1000.0) } else { .None } })
+}
+// The weekly limit always goes second, even when it is the only one.
+priv fn weekly_second(mut s: Snapshot, a: Option<Limit>, b: Option<Limit>) {
+    let first_weekly = false
+    let second_weekly = false
+    if a is .Some(w) { first_weekly = w.windowMinutes == .Some(10080.0) }
+    if b is .Some(w) { second_weekly = w.windowMinutes == .Some(10080.0) }
+    let swap = if a.is_some() && b.is_some() { first_weekly && !second_weekly } else { first_weekly || (a.is_none() && !second_weekly) }
+    s.primary = if swap { b.clone() } else { a.clone() }
+    s.secondary = if swap { a.clone() } else { b.clone() }
+}
+priv fn codex_extras(list: J) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    let seen: Vec<str> = []
+    for e in list.list() {
+        let limits = e.get("rate_limit")
+        let name = e.get("limit_name").text() ?? ""
+        let feature = e.get("metered_feature").text() ?? ""
+        let a = codex_window(limits.get("primary_window"))
+        let b = codex_window(limits.get("secondary_window"))
+        let found: Vec<Extra> = []
+        if name.lower().contains("spark") || feature.lower().contains("spark") {
+            for (w, second) in [(a, false), (b, true)] {
+                let .Some(x) = w else { continue }
+                let m = x.windowMinutes ?? 0.0
+                let weekly = if m >= 1.0 && m <= 360.0 { false } else if m >= 8640.0 { true } else { second }
+                found.push(Extra { id: if weekly { "codex-spark-weekly" } else { "codex-spark" }, title: if weekly { "Codex Spark Weekly" } else { "Codex Spark 5-hour" }, window: x.clone() })
+            }
+        } else {
+            let source = if feature.is_empty() { name.clone() } else { feature.clone() }
+            let w = if a.is_some() { a } else { b }
+            if w is .Some(x) { if !slug(source).is_empty() { found.push(Extra { id: "codex-${slug(source)}", title: if name.is_empty() { source } else { name }, window: x.clone() }) } }
+        }
+        for f in found { if !seen.contains(f.id) { seen.push(f.id.clone()); out.push(f.clone()) } }
+    }
+    out
+}
+// A monthly credit limit and what is left of bought credits.
+priv fn codex_cost(cap: J, credits: J, camel: bool) -> Option<Cost> {
+    let top = cap.get("limit").loose() ?? 0.0
+    let balance = credits.get("balance").loose()
+    let on = credits.get(if camel { "hasCredits" } else { "has_credits" }).is_true() && !credits.get("unlimited").is_true()
+    if top <= 0.0 && balance.is_none() && !on { return .None }
+    let left = or(cap.get("remainingPercent").loose(), cap.get("remaining_percent").loose())
+    let used = 0.0
+    if top > 0.0 { used = cap.get("used").loose() ?? (if left is .Some(p) { top * clamp(100.0 - p, 0.0, 100.0) / 100.0 } else { 0.0 }) }
+    let reset = or(cap.get("resetsAt").loose(), or(cap.get("resets_at").loose(), cap.get("reset_at").loose())) ?? 0.0
+    let own = balance ?? 0.0
+    let same_as_limit = top > 0.0 && std.f64.abs(own - most(0.0, top - used)) <= 0.0001
+    .Some(Cost {
+        used, limit: most(0.0, top), currency: "Credits", period: .Some(if top > 0.0 { "Monthly credit limit" } else { "Extra usage" })
+        resetsAt: if top > 0.0 && reset > 0.0 { .Some(std.f64.trunc(reset) * 1000.0) } else { .None }, balance: if own > 0.0 && !same_as_limit { .Some(own) } else { .None }
+    })
+}
+priv fn codex_plan(raw: str) -> str {
+    let s = trim(raw)
+    match s.lower() {
+        "" => return ""
+        "prolite" | "pro_lite" | "pro-lite" | "pro lite" => return "Pro Lite"
+        "k12" => return "K12"
+        _ => ()
+    }
+    let words: Vec<str> = []
+    for w in s.replace("_", " ").replace("-", " ").split(" ") { if !w.is_empty() { words.push(capital(w)) } }
+    std.text.join(words, " ")
+}
+priv fn codex_base(ctx: Ctx) -> str needs { Net } {
+    let base = ""
+    for line in Tool.read("${ctx.setting("CODEX_HOME")}/config.toml", 1048576).split("\n") {
+        let g = groups(r#"^\s*chatgpt_base_url\s*=\s*["']?([^"'#]*)["']?"#, line)
+        if g.len() > 1 { base = trim(g[1]); break }
+    }
+    if base.is_empty() { base = "https://chatgpt.com/backend-api" }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if (base.starts_with("https://chatgpt.com") || base.starts_with("https://chat.openai.com")) && !base.contains("/backend-api") { base.push("/backend-api") }
+    base
+}
+priv fn codex_ask(l: CodexLogin, url: str, seconds: u64) -> Ask {
+    let a = ask(url).within(seconds).with("Authorization", "Bearer ${l.access}").with("User-Agent", "BloodBar")
+    if l.account.is_empty() { a } else { a.with("ChatGPT-Account-Id", l.account) }
+}
+priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
+    let base = codex_base(ctx)
+    let r = ctx.send(codex_ask(l, "$base${if base.contains("/backend-api") { "/wham/usage" } else { "/api/codex/usage" }}", 30)) catch { f => fail offline("Network error: ${f.message}") }
+    if r.status == 401 || r.status == 403 { fail expired(if l.renews { "Codex OAuth token expired or invalid. Run `codex login` to re-authenticate." } else { "Renew this access token in its app or run `codex login` in the same Codex home." }) }
+    if !r.ok() { fail usual(r, "Codex API error ${r.status}.") ?? api("Codex API error ${r.status}.") }
+    let bad = garbled("Invalid response from Codex usage API.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    let limits = j.get("rate_limit")
+    let a = codex_window(limits.get("primary_window"))
+    let b = codex_window(limits.get("secondary_window"))
+    let lossy = (a.is_none() && !limits.get("primary_window").absent()) || (b.is_none() && !limits.get("secondary_window").absent())
+    let plan = j.get("plan_type").str() ?? ""
+    let out = Snapshot { dataConfidence: .Some(if lossy { "unknown" } else { "exact" }), extraWindows: codex_extras(j.get("additional_rate_limits")) }
+    weekly_second(mut out, a, b)
+    out.identity = .Some(Identity { email: some(l.email), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
+    let credits = j.get("credits")
+    let cap = j.either("individual_limit", "individualLimit")
+    if !cap.is_obj() { cap = limits.either("individual_limit", "individualLimit") }
+    if !cap.is_obj() { cap = j.either("spend_control", "spendControl").either("individual_limit", "individualLimit") }
+    out.cost = codex_cost(cap, credits, false)
+    if out.primary.is_none() && out.secondary.is_none() && out.extraWindows.len() == 0 && out.cost.is_none() { fail api("Codex reported no rate limits yet.") }
+    // Workspace accounts keep the balance elsewhere.
+    let account = j.named("account_id", "accountId")
+    if credits.get("has_credits").is_true() && !credits.get("unlimited").is_true() && credits.get("balance").loose().is_none() && is_name(account, 200) && base.contains("/backend-api") && (l.account.is_empty() || l.account.lower() == account.lower()) {
+        if ctx.extra(codex_ask(l, "$base/accounts/$account/remaining_balance", 4)) is .Some(w) { if w.doc() is .Some(wd) {
+            if J.of(wd).get("balance").loose() is .Some(x) {
+                let own = out.cost.clone() ?? Cost { used: 0.0, currency: "Credits", period: .Some("Extra usage") }
+                own.balance = .Some(most(0.0, x))
+                out.cost = .Some(own)
+            }
+        } }
+    }
+    if ctx.extra(codex_ask(l, "$base/wham/rate-limit-reset-credits", 4).with("OpenAI-Beta", "codex-1").with("originator", "Codex Desktop")) is .Some(c) { if c.doc() is .Some(cd) {
+        let n = J.of(cd).get("available_count").count() ?? 0.0
+        if n > 0.0 { out.details.push(section("Limit resets", [row("Available", number(n))])) }
+    } }
+    out
+}
+priv fn codex_rpc_window(j: J) -> Option<Limit> {
+    let used = j.get("usedPercent").num() ?? return .None
+    let reset = j.get("resetsAt").int64() ?? 0.0
+    let minutes = j.get("windowDurationMins").int64() ?? 0.0
+    .Some(Limit { usedPercent: used, windowMinutes: if minutes > 0.0 { .Some(minutes) } else { .None }, resetsAt: if reset > 0.0 { .Some(reset * 1000.0) } else { .None } })
+}
+// Asks the installed Codex, which renews its own sign-in.
+priv fn codex_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let talk: Vec<str> = [
+        "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bloodbar\",\"version\":\"0.2.0\"}}}"
+        "{\"method\":\"initialized\",\"params\":{}}"
+        "{\"id\":2,\"method\":\"account/read\",\"params\":{}}"
+        "{\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":{}}"
+    ]
+    let answers = Tool.converse("codex", ["-s", "read-only", "-a", "never", "app-server"], talk, "3", 20)
+    if answers.len() == 0 { fail down("Codex did not answer. Check that `codex` works in a terminal.") }
+    let out = Snapshot { dataConfidence: EXACT }
+    let known = false
+    let why = ""
+    for line in answers {
+        let .Ok(d) = try std.json.Doc.parse(line) else { continue }
+        let j = J.of(d)
+        let id = j.get("id").num() ?? 0.0
+        let result = j.get("result")
+        if j.get("error").get("message").str() is .Some(m) { why = m }
+        if id == 2.0 {
+            let a = result.get("account")
+            out.identity = .Some(Identity { email: a.get("email").text(), loginMethod: some(codex_plan(a.get("planType").str() ?? "")) })
+        }
+        if id == 3.0 && result.get("rateLimits").is_obj() {
+            let limits = result.get("rateLimits")
+            weekly_second(mut out, codex_rpc_window(limits.get("primary")), codex_rpc_window(limits.get("secondary")))
+            out.cost = codex_cost(limits.get("individualLimit"), limits.get("credits"), true)
+            known = out.primary.is_some() || out.secondary.is_some() || out.cost.is_some()
+        }
+    }
+    if !known { fail api(if why.is_empty() { "Codex reported no rate limits yet." } else { "Codex connection failed: ${first_chars(why, 200)}" }) }
+    out
+}
+pub fn codex(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    if mode == "cli" { return codex_cli(ctx)? }
+    let text = Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576)
+    let first = missing("Codex auth.json not found. Run `codex login` to sign in.")
+    if !text.is_empty() {
+        match try codex_login(text) {
+            .Err(f) => { first = f }
+            .Ok(l) => if l.stale(ctx.now) { first = expired("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") } else {
+                match try codex_oauth(ctx, l) {
+                    .Ok(s) => return s
+                    .Err(f) => { if f.kind != "authentication-expired" { fail f }; first = f }
+                }
+            }
+        }
+    }
+    if mode == "oauth" { fail first }
+    match try codex_cli(ctx) { .Ok(s) => s, .Err(_) => fail first }
+}
+
+// --- Claude ---
+
+priv fn claude_plan(kind: str, tier: str) -> str {
+    let low = tier.lower()
+    let plan = ""
+    for name in ["max", "pro", "team", "enterprise", "ultra"] {
+        if plan.is_empty() && has("(?:^|[^a-z0-9])$name(?:[^a-z0-9]|$)", kind.lower()) { plan = name.clone() }
+    }
+    for name in ["max", "pro", "team", "enterprise"] { if plan.is_empty() && low.contains(name) { plan = name.clone() } }
+    if plan.is_empty() { return "" }
+    let more = if plan == "max" { pick("(?:^|[^a-z0-9])max[^a-z0-9]+([0-9]+x)(?:[^a-z0-9]|$)", low) ?? "" } else { "" }
+    "Claude ${capital(plan)}${if more.is_empty() { "" } else { " $more" }}"
+}
+priv fn claude_window(j: J, minutes: f64) -> Option<Limit> {
+    let used = j.get("utilization").num() ?? return .None
+    let end = j.get("resets_at")
+    if !end.absent() && !end.is_str() { return .None }
+    .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: timestamp(end.str() ?? "") })
+}
+priv fn claude_extras(j: J) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    let seen: Vec<str> = []
+    for e in j.get("limits").list() {
+        if e.get("group").str() != .Some("weekly") || e.get("kind").str() != .Some("weekly_scoped") { continue }
+        let used = e.get("percent").num() ?? continue
+        let model = e.get("scope").get("model")
+        let name = model.get("display_name").text() ?? continue
+        let own = model.get("id").text() ?? ""
+        if slug(name) == "all-models" || slug(own) == "all-models" || slug(own).ends_with("-all-models") { continue }
+        let id = "claude-weekly-scoped-${slug(if own.is_empty() { name } else { own })}"
+        if id == "claude-weekly-scoped-" || seen.contains(id) { continue }
+        seen.push(id.clone())
+        out.push(Extra { id, title: "$name only", window: Limit { usedPercent: used, windowMinutes: .Some(10080.0), resetsAt: timestamp(e.get("resets_at").str() ?? "") } })
+    }
+    for name in ["seven_day_routines", "seven_day_claude_routines", "claude_routines", "routines", "routine", "seven_day_cowork", "cowork"] {
+        if !j.get(name).is_obj() { continue }
+        if claude_window(j.get(name), 10080.0) is .Some(w) { out.push(Extra { id: "claude-routines", title: "Daily Routines", window: w }) }
+        break
+    }
+    out
+}
+// "11:24 AM", "tomorrow, 11:24 AM", "Fri 11:24 AM" or "Jan 4 at 11:24 AM", on this Mac's clock.
+priv fn claude_when(t: f64, now: f64) -> str needs { std.sys.Clock } {
+    let here = t + offset(t)
+    let c = civil(here)
+    let clock = "${if c.hour % 12 == 0 { 12 } else { c.hour % 12 }}:${if c.minute < 10 { "0" } else { "" }}${c.minute} ${if c.hour < 12 { "AM" } else { "PM" }}"
+    let day = std.f64.floor(here / DAY)
+    let days = day - std.f64.floor((now + offset(now)) / DAY)
+    if days == 0.0 { return clock }
+    if days == 1.0 { return "tomorrow, $clock" }
+    // 1 January 1970 was a Thursday.
+    if days > 1.0 && days < 7.0 { return "${["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(day.to_i64() % 7).to_u64()]} $clock" }
+    "${month_day(here)} at $clock"
+}
+// Saved limit resets that can be used now, the soonest to end first.
+priv fn claude_resets(j: J, now: f64) -> Option<Section> needs { std.sys.Clock } {
+    let grants = j.get("grants").list()
+    if !j.get("eligible").is_true() || grants.len() > 200 { return .None }
+    let count = 0.0
+    let next = std.f64.INFINITY
+    for g in grants {
+        let left = g.get("resets_left").int64() ?? continue
+        let total = g.get("resets_total")
+        let start = g.get("starts_at")
+        let end = g.get("ends_at")
+        if !g.get("paused").is_false() || left <= 0.0 || (!total.absent() && (total.int64() ?? -1.0) < left) { continue }
+        let from: f64 = if start.absent() { 0.0 } else { timestamp(start.str() ?? "") ?? continue }
+        let to: f64 = if end.absent() { std.f64.INFINITY } else { timestamp(end.str() ?? "") ?? continue }
+        if from > now || to <= now { continue }
+        count += left
+        if count > 50.0 { return .None }
+        next = least(next, to)
+    }
+    if count == 0.0 { return .None }
+    .Some(Section { rows: [Row { label: "Limit Reset Credits", value: "${fixed(count, 0)} available", secondaryValue: if std.f64.is_finite(next) { .Some("Expires ${claude_when(next, now)}") } else { .None } }] })
+}
+// How the week splits across Claude's products. Shares that do not add up are not shown.
+priv fn claude_products(j: J) -> Option<Section> {
+    let list: Vec<(f64, str)> = []
+    let seen: Vec<str> = []
+    let sum = 0.0
+    for p in j.get("rows").list() {
+        let key = p.get("key").text() ?? return .None
+        let name = p.get("display_name")
+        let share = p.get("percent").num() ?? return .None
+        if (!name.absent() && !name.is_str()) || share < 0.0 || share > 100.0 || seen.contains(key) { return .None }
+        sum += share
+        seen.push(key.clone())
+        if share <= 0.0 { continue }
+        list.push((share, name.text() ?? key))
+    }
+    // The largest share first; equal shares keep their order.
+    list.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    if std.f64.abs(sum - 100.0) > 2.0 { return .None }
+    let rows: Vec<Row> = []
+    for p in list { rows.push(row(p.1, if p.0 < 1.0 { "<1%" } else { "${printf(p.0, 0)}%" })) }
+    .Some(section("Usage breakdown", rows))
+}
+priv fn claude_cloud(j: J, now: f64) -> Option<Section> {
+    let cap = j.get("limit_dollars").num() ?? return .None
+    let used = j.get("used_dollars")
+    let rest = j.get("remaining_dollars")
+    for x in [used, rest] { if !x.absent() { let n = x.num() ?? -1.0; if n < 0.0 || n > cap { return .None } } }
+    if cap <= 0.0 || (used.absent() && rest.absent()) { return .None }
+    let left = rest.num() ?? (cap - (used.num() ?? 0.0))
+    let end = j.get("resets_at")
+    let lock = j.get("locked_reason")
+    if !lock.absent() && !lock.is_str() { return .None }
+    let time: Option<f64> = if end.absent() { .None } else { .Some(timestamp(end.str() ?? "") ?? return .None) }
+    let ended = (time ?? std.f64.INFINITY) <= now
+    let state = if ended { "Expired" } else if lock.text().is_some() { "Unavailable" } else { "" }
+    let note: Option<str> = if time is .Some(t) { .Some("${if ended { "Expired" } else { "Expires" }} ${iso(t)[0..19]}Z") } else { .None }
+    .Some(section("Cloud credits", [Row {
+        label: "Cloud credits", value: if state.is_empty() { "${usd(left)} of ${usd(cap)} remaining" } else { state.clone() }
+        secondaryValue: note, usageValue: if state.is_empty() { .Some(left) } else { .None }
+    }]))
+}
+priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Failure } {
+    let d = read(text, missing("Claude Code's saved sign-in could not be read. Run `claude` to sign in."))?
+    let login_part = J.of(d).get("claudeAiOauth")
+    let token = trim(login_part.get("accessToken").str() ?? "")
+    if token.is_empty() { fail missing("Claude Code's saved sign-in has no token. Run `claude` to sign in.") }
+    if (login_part.get("expiresAt").num() ?? 0.0) <= ctx.now { fail expired("Claude Code's sign-in has expired. Open Claude Code once to renew it.") }
+    let allowed = false
+    for scope in login_part.get("scopes").list() { if scope.str() == .Some("user:profile") { allowed = true } }
+    if !allowed { fail denied("This Claude sign-in may not read usage: it lacks the user:profile permission. Run `claude` and sign in again.") }
+    let limited_text = "Claude OAuth usage endpoint is rate limited by Anthropic right now. Wait a few minutes, then click Refresh. If it keeps happening, run `claude logout && claude login`, then try again."
+    let blocked = to_number(Memory.recall("claude.blocked"))
+    if blocked > ctx.now { fail limited(limited_text).after((blocked - ctx.now) / 1000.0) }
+    let url = "https://api.anthropic.com/api/oauth/usage"
+    let a = ask("$url?cedar_ember=1").within(30).with("Authorization", "Bearer $token").with("Content-Type", "application/json").with("anthropic-beta", "oauth-2025-04-20")
+    let b = ask(url).within(30).with("Authorization", "Bearer $token").with("Content-Type", "application/json").with("anthropic-beta", "oauth-2025-04-20").with("User-Agent", "claude-code/2.1.0")
+    let r = ctx.send(a.with("User-Agent", "claude-cli/2.1.0 (external, cli)")) catch { f => fail offline("Claude OAuth network error: ${f.message}") }
+    if r.status == 400 || (r.status == 403 && !r.body.contains("user:profile")) { r = ctx.send(b) catch { f => fail offline("Claude OAuth network error: ${f.message}") } }
+    if r.status == 401 { fail expired("Claude OAuth request unauthorized. Run `claude` to re-authenticate.") }
+    if r.status == 429 {
+        let wait = r.wait(ctx.now) ?? 300.0
+        Memory.keep("claude.blocked", show_num(ctx.now + wait * 1000.0))
+        fail limited(limited_text).after(wait)
+    }
+    if r.status != 200 {
+        let body = trim(r.body.replace("\n", " "))
+        let message = "Claude OAuth error: HTTP ${r.status}${if body.is_empty() { "" } else { " – ${first_chars(body, 400)}${if units(body) > 400 { "…" } else { "" }}" }}"
+        fail usual(r, message) ?? api(message)
+    }
+    let ud = r.json(garbled("Claude OAuth response was invalid."))?
+    let j = J.of(ud)
+    let plan = claude_plan(login_part.get("subscriptionType").str() ?? "", login_part.get("rateLimitTier").str() ?? "")
+    let secondary = claude_window(j.get("seven_day"), 10080.0)
+    if secondary.is_none() { secondary = claude_window(j.get("seven_day_oauth_apps"), 10080.0) }
+    let tertiary = claude_window(j.get("seven_day_sonnet"), 10080.0)
+    if tertiary.is_none() { tertiary = claude_window(j.get("seven_day_opus"), 10080.0) }
+    let out = Snapshot { primary: claude_window(j.get("five_hour"), 300.0), secondary, tertiary, extraWindows: claude_extras(j), identity: login(plan), dataConfidence: EXACT }
+    if claude_resets(j.get("cedar_ember"), ctx.now) is .Some(x) { out.details.push(x) }
+    if claude_window(j.get("seven_day"), 10080.0).is_some() { if claude_products(j.get("seven_day_breakdown")) is .Some(x) { out.details.push(x) } }
+    if claude_cloud(j.get("iguana_necktie"), ctx.now) is .Some(x) { out.details.push(x) }
+    let windows = out.primary.is_some() || out.secondary.is_some() || out.tertiary.is_some()
+    for e in out.extraWindows { if e.id.starts_with("claude-weekly-scoped-") { windows = true } }
+    let extra = j.get("extra_usage")
+    let alone = !windows && extra.get("is_enabled").is_true()
+    let cap = extra.get("monthly_limit").num()
+    let code = (extra.get("currency").text() ?? "USD").upper()
+    let sound = (extra.get("currency").absent() || extra.get("currency").is_str()) && has("^[A-Z]{3}$$", code)
+    for name in ["monthly_limit", "utilization"] { if !extra.get(name).absent() && !extra.get(name).is_num() { sound = false } }
+    if extra.get("is_enabled").is_true() && sound && (cap.is_some() || alone) {
+        if extra.get("used_credits").num() is .Some(used) {
+            out.cost = .Some(Cost {
+                used: used / 100.0, limit: (cap ?? 0.0) / 100.0, currency: code
+                period: .Some(if alone && cap.is_none() { "This month" } else if alone || plan == "Claude Enterprise" { "Spend limit" } else { "Monthly cap" })
+            })
+        }
+    }
+    if !windows && (out.cost.is_none() || (cap ?? 1.0) <= 0.0) { fail garbled("Claude returned no session data.") }
+    out
+}
+/// What Claude Code last told BloodBar through its status line.
+pub fn claude_line(text: str) -> Snapshot fails { Failure } {
+    let d = read(text, missing("Waiting for Claude Code's status line. Set it to `bloodbar claude-statusline`."))?
+    let limits = J.of(d).get("rate_limits")
+    let out = Snapshot { dataConfidence: EXACT }
+    for (name, minutes) in [("five_hour", 300.0f64), ("seven_day", 10080.0)] {
+        let used = limits.get(name).get("used_percentage").num() ?? continue
+        let raw = limits.get(name).get("resets_at")
+        let w: Option<Limit> = .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: if raw.is_num() { .Some((raw.num() ?? 0.0) * 1000.0) } else { timestamp(raw.str() ?? "") } })
+        if minutes == 300.0 { out.primary = w } else { out.secondary = w }
+    }
+    if out.primary.is_none() && out.secondary.is_none() { fail missing("Claude Code's status line has not reported limits yet.") }
+    out
+}
+pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
+    if mode == "statusline" { return claude_line(line)? }
+    let text = Tool.read("${ctx.setting("CLAUDE_CONFIG_DIR")}/.credentials.json", 1048576)
+    if text.is_empty() { text = ctx.setting("CLAUDE_CREDENTIALS") }
+    let own = trim(ctx.setting("BLOODBAR_CLAUDE_OAUTH_TOKEN"))
+    if !own.is_empty() {
+        let scopes: Vec<str> = []
+        for part in ctx.setting("BLOODBAR_CLAUDE_OAUTH_SCOPES").split(",") { if !trim(part).is_empty() { scopes.push(std.json.encode(trim(part))) } }
+        if scopes.is_empty() { scopes.push("\"user:profile\"") }
+        text = "{\"claudeAiOauth\":{\"accessToken\":${std.json.encode(own)},\"expiresAt\":8640000000000000,\"scopes\":[${std.text.join(scopes, ",")}]}}"
+    }
+    let first = missing(if ctx.setting("KEYCHAIN_LOCKED").is_empty() { "Claude Code is not signed in. Run `claude` in a terminal." } else { "Choose Allow Keychain Access in the BloodBar menu to read Claude Code's sign-in." })
+    if !text.is_empty() {
+        match try claude_oauth(ctx, text) { .Ok(s) => return s, .Err(f) => { first = f } }
+    }
+    if mode == "oauth" || line.is_empty() { fail first }
+    match try claude_line(line) { .Ok(s) => s, .Err(_) => fail first }
+}
+
+// --- Factory ---
+
+priv fn factory_share(j: J) -> f64 {
+    let used = j.get("userTokens").int64() ?? 0.0
+    let cap = j.get("totalAllowance").int64() ?? 0.0
+    let sane = cap > 0.0 && cap <= 1000000000000.0
+    if j.get("usedRatio").num() is .Some(x) { if !(x == 0.0 && used > 0.0 && sane) {
+        if x >= -0.001 && x <= 1.001 { return clamp(x * 100.0, 0.0, 100.0) }
+        if !sane && x >= -0.1 && x <= 100.1 { return clamp(x, 0.0, 100.0) }
+    } }
+    if cap <= 0.0 { 0.0 } else { least(100.0, used / (if sane { cap } else { 100000000.0 }) * 100.0) }
+}
+priv fn factory_window(j: J, minutes: Option<f64>, now: f64) -> Option<Limit> {
+    let used = j.get("usedPercent").num() ?? return .None
+    let left = j.get("secondsRemaining").num()
+    let end = j.get("windowEnd")
+    let at: Option<f64> = if end.loose() is .Some(x) { .Some(if x > 1e12 { x } else { x * 1000.0 }) } else { timestamp(end.str() ?? "") }
+    let reset: Option<f64> = if (left ?? 0.0) > 0.0 { .Some(now + (left ?? 0.0) * 1000.0) } else if (at ?? 0.0) > now { at } else { .None }
+    if !valid_date(reset ?? 0.0) { reset = .None }
+    .Some(Limit { usedPercent: if reset.is_none() && at.is_some() && left.is_none() { 0.0 } else { clamp(used, 0.0, 100.0) }, windowMinutes: minutes, resetsAt: reset })
+}
+priv fn factory_get(ctx: Ctx, url: str, cookies: str, token: str, first: bool) -> Reply needs { Net } fails { Failure } {
+    let a = ask(url).within(15).with("Content-Type", "application/json").with("Origin", "https://app.factory.ai").with("Referer", "https://app.factory.ai/").with("x-factory-client", "web-app")
+    if !cookies.is_empty() { a.headers.push(header("Cookie", cookies)) }
+    if !token.is_empty() { a.headers.push(header("Authorization", "Bearer $token")) }
+    let r = ctx.send(a)?
+    if r.status == 401 || (r.status == 403 && !first) { fail expired("No usable Droid session found. Log in to app.factory.ai, then refresh Droid.") }
+    if r.status != 200 {
+        let body = trim(r.body)
+        fail api("Factory API error: HTTP ${r.status}${if r.status == 403 { " Forbidden" } else { "" }}${if body.is_empty() { "" } else { ": ${first_chars(body, 200)}" }}")
+    }
+    r
+}
+priv fn factory_one(ctx: Ctx, base: str, cookies: str, token: str) -> Snapshot needs { Net } fails { Failure } {
+    let ar = factory_get(ctx, "$base/api/app/auth/me", cookies, token, true)?
+    let auth_doc = ar.json(garbled("Could not parse Factory usage: Auth decode failed."))?
+    if !J.of(auth_doc).is_obj() { fail garbled("Could not parse Factory usage: Auth decode failed.") }
+    let organization = J.of(auth_doc).get("organization")
+    let user = J.of(auth_doc).get("userProfile").get("id").text() ?? ""
+    let parts: Vec<str> = []
+    let tier = organization.get("subscription").get("factoryTier").str() ?? ""
+    let plan = organization.get("subscription").get("orbSubscription").get("plan").get("name").str() ?? ""
+    if !tier.is_empty() { parts.push("Factory ${title_words(tier)}") }
+    if !plan.is_empty() && !plan.lower().contains("factory") { parts.push(plan) }
+    let out = Snapshot { dataConfidence: EXACT }
+    if (try factory_get(ctx, "https://api.factory.ai/api/billing/limits", cookies, token, false)) is .Ok(b) { if b.doc() is .Some(bd) {
+        let j = J.of(bd)
+        let pool = j.get("limits").get("standard")
+        if j.get("usesTokenRateLimitsBilling").is_true() && pool.is_obj() {
+            out.primary = factory_window(pool.get("fiveHour"), .Some(300.0), ctx.now)
+            out.secondary = factory_window(pool.get("weekly"), .Some(10080.0), ctx.now)
+            out.tertiary = factory_window(pool.get("monthly"), .None, ctx.now)
+            let core = j.get("limits").get("core")
+            let busy = false
+            for name in ["fiveHour", "weekly", "monthly"] {
+                let w = core.get(name)
+                if (w.get("usedPercent").num() ?? 0.0) > 0.0 || !w.get("windowEnd").absent() || !w.get("secondsRemaining").absent() { busy = true }
+            }
+            if busy { for (name, id, title, minutes) in [("fiveHour", "5h", "Core 5h", 300.0f64), ("weekly", "7d", "Core 7-day", 10080.0), ("monthly", "monthly", "Core Monthly", 0.0)] {
+                if factory_window(core.get(name), if minutes > 0.0 { .Some(minutes) } else { .None }, ctx.now) is .Some(w) { out.extraWindows.push(Extra { id: "factory-core-$id", title: title.clone(), window: w }) }
+            } }
+            let left = (j.get("extraUsageBalanceCents").int64() ?? 0.0) / 100.0
+            out.cost = .Some(Cost { used: left, period: .Some("Extra usage balance"), balance: .Some(left) })
+            let fallback = j.get("overagePreference").str() ?? ""
+            if !fallback.is_empty() { parts.push("Fallback: $fallback") }
+        }
+    } }
+    if out.primary.is_none() {
+        let r = factory_get(ctx, "$base/api/organization/subscription/usage?useCache=true${if user.is_empty() { "" } else { "&userId=${encode(user)}" }}", cookies, token, false)?
+        let d = r.json(garbled("Could not parse Factory usage: Usage decode failed."))?
+        if !J.of(d).is_obj() { fail garbled("Could not parse Factory usage: Usage decode failed.") }
+    let u = J.of(d).get("usage")
+        let end: Option<f64> = u.get("endDate").int64()
+        out.primary = .Some(Limit { usedPercent: factory_share(u.get("standard")), resetsAt: end })
+        out.secondary = .Some(Limit { usedPercent: factory_share(u.get("premium")), resetsAt: end })
+    }
+    out.identity = .Some(Identity { organization: organization.get("name").str(), loginMethod: some(std.text.join(parts, " - ")) })
+    out
+}
+pub fn factory(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("FACTORY_API_KEY")
+    if secret.is_empty() {
+        for line in Tool.read("${ctx.setting("HOME")}/.factory/.env", 65536).split("\n") {
+            let g = groups(r#"^\s*(?:export\s+)?FACTORY_API_KEY\s*=\s*["']?([^"']*)["']?\s*$"#, line)
+            if g.len() > 1 { secret = trim(g[1]); break }
+        }
+    }
+    let last: Option<Failure> = .None
+    if !secret.is_empty() {
+        for base in ["https://api.factory.ai", "https://app.factory.ai"] {
+            match try factory_one(ctx, base, "", secret) {
+                .Ok(s) => return s
+                .Err(f) => { if last.is_none() || f.kind == "authentication-expired" { last = .Some(f) } }
+            }
+        }
+        if last is .Some(f) { if f.kind == "authentication-expired" { last = .Some(expired("Droid API authentication failed (401/403). Refresh FACTORY_API_KEY or regenerate a key at app.factory.ai/settings/api-keys.")) } }
+    }
+    for s in ctx.sessions {
+        let token = cookie(s.header, "access-token")
+        for name in ["__Secure-next-auth.session-token", "next-auth.session-token", "__Secure-authjs.session-token", "authjs.session-token", "session"] {
+            let other = cookie(s.header, name)
+            if !token.contains(".") && (other.contains(".") || (token.is_empty() && name != "session")) { token = other }
+        }
+        for base in ["https://api.factory.ai", "https://app.factory.ai"] {
+            match try factory_one(ctx, base, s.header, token) { .Ok(out) => return out, .Err(f) => { last = .Some(f) } }
+        }
+    }
+    if last is .Some(f) { fail f }
+    fail missing("Add a Factory API key, or import your app.factory.ai session.")
+}
+
+// --- Antigravity ---
+
+priv struct Bucket { id: str, name: str, left: Option<f64>, reset: Option<f64>, off: bool = false, window: str = "" }
+priv struct BucketGroup { title: str, buckets: Vec<Bucket> }
+priv fn quota_family(low: str) -> str {
+    let claude_models = low.contains("claude")
+    let gpt = low.contains("gpt") || low.contains("openai")
+    if claude_models && gpt { "Claude/GPT" } else if claude_models { "Claude" } else if gpt { "GPT" } else { "" }
+}
+priv fn group_title(name: str, about: str) -> str {
+    let title = trim(name)
+    let low = title.lower()
+    if low.contains("gemini") && !has(r"\p{N}", title) { return "Gemini" }
+    let prefix = "models within this group:"
+    let text = trim(about).lower()
+    if text.starts_with(prefix) {
+        let all = true
+        let roster = text[prefix.len()..text.len()].clone()
+        for part in roster.split(",") { if !part.is_empty() && quota_family(part).is_empty() { all = false } }
+        if all && !quota_family(roster).is_empty() { return quota_family(roster) }
+    }
+    if !quota_family(low).is_empty() { quota_family(low) } else if title.is_empty() { "Quota" } else { title }
+}
+priv struct Cadence { rank: u64, title: str, minutes: Option<f64> }
+priv fn cadence(b: Bucket) -> Cadence {
+    let names: Vec<str> = if trim(b.window).is_empty() { [b.id.clone(), b.name.clone()] } else { [b.window.clone()] }
+    for (alias, rank) in [("session", 0u64), ("5h", 0), ("5-hour", 0), ("five hour", 0), ("five-hour", 0), ("weekly", 1)] {
+        for n in names {
+            let low = trim(n).lower().replace("_", "-")
+            if low.ends_with(" limit") { low = low[0..low.len() - 6].clone() }
+            if low == alias || low.ends_with("-$alias") { return if rank == 0 { Cadence { rank, title: "5-hour", minutes: .Some(300.0) } } else { Cadence { rank, title: "weekly", minutes: .Some(10080.0) } } }
+        }
+    }
+    Cadence { rank: 2, title: b.name.clone(), minutes: .None }
+}
+// The fullest window of a model family; everyday Gemini limits come before special ones.
+priv fn fullest(list: Vec<Extra>, gemini: bool) -> Option<Limit> {
+    let best: Option<Extra> = .None
+    for everyday in [true, false] {
+        for e in list {
+            let id = e.id.lower()
+            let title = e.title.lower()
+            let is_gemini = id.contains("gemini") || (!id.contains("3p") && !id.contains("third-party") && title.contains("gemini"))
+            let is_other = !id.contains("gemini") && (id.contains("3p") || id.contains("third-party") || (!title.contains("gemini") && (title.contains("claude") || title.contains("gpt"))))
+            if !e.usageKnown || !(if gemini { is_gemini } else { is_other }) { continue }
+            if everyday && !has("^antigravity-quota-summary-gemini-(?:session|5h|5-hour|five hour|five-hour|weekly)$", id.replace("_", "-")) { continue }
+            let better = true
+            if best is .Some(b) { better = e.window.usedPercent > b.window.usedPercent || (e.window.usedPercent == b.window.usedPercent && title < b.title.lower()) }
+            if better { best = .Some(e.clone()) }
+        }
+        if best.is_some() { break }
+    }
+    if best is .Some(b) { .Some(b.window.clone()) } else { .None }
+}
+priv fn quota_summary(groups_in: Vec<BucketGroup>) -> Snapshot fails { Failure } {
+    let out = Snapshot { dataConfidence: EXACT }
+    let known = false
+    for rank in [0u64, 1, 2] {
+        for g in groups_in {
+            let own: u64 = if g.title == "Gemini" { 0 } else if g.title == "Claude/GPT" || g.title == "Claude" || g.title == "GPT" { 1 } else { 2 }
+            if own != rank { continue }
+            for r in [0u64, 1, 2] {
+                for b in g.buckets {
+                    let c = cadence(b)
+                    if c.rank != r { continue }
+                    let usable = !b.off && b.left.is_some()
+                    if usable { known = true }
+                    out.extraWindows.push(Extra {
+                        id: "antigravity-quota-summary-${b.id}", title: "${g.title} ${c.title}", usageKnown: usable
+                        window: Limit { usedPercent: if b.left is .Some(x) { 100.0 - clamp(x * 100.0, 0.0, 100.0) } else { 0.0 }, windowMinutes: c.minutes, resetsAt: b.reset }
+                    })
+                }
+            }
+        }
+    }
+    if !known { fail garbled("Could not parse Antigravity quota: No quota buckets available") }
+    out.primary = fullest(out.extraWindows, true)
+    out.secondary = fullest(out.extraWindows, false)
+    out
+}
+priv fn quota_date(j: J) -> Option<f64> {
+    let s = trim(j.str() ?? "")
+    let t = timestamp(s) ?? to_number(if s.is_empty() { "x" } else { s }) * 1000.0
+    if valid_date(t) && t > 0.0 { .Some(t) } else { .None }
+}
+priv fn antigravity_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let run = Tool.run("agy", ["usage", "--json"], 15, 1048576)
+    if !run.found { fail missing("Antigravity CLI not found. Install agy v1.5.22 or later and sign in with agy in a terminal.") }
+    let d = read(trim(run.out), if run.code == 0 { garbled("Update agy to v1.5.22 or later to read Antigravity quota.") } else { expired("Antigravity CLI is signed out. Run agy login in a terminal, then refresh.") })?
+    let root = J.of(d)
+    let place = root
+    if root.get("command").is_obj() {
+        if root.get("status").str() != .Some("SUCCESS") || root.get("command").get("name").str() != .Some("usage") { fail garbled("Could not parse Antigravity quota: Unsuccessful CLI usage report") }
+        place = root.get("command").get("data")
+    } else {
+        if root.get("status").is_str() { fail garbled("Could not parse Antigravity quota: Missing CLI usage command") }
+        let code = root.get("code")
+        let fine = code.absent() || code.int64() == .Some(0.0) || has("(?i)^(?:ok|success|0)$$", code.str() ?? "")
+        if !fine { fail api("Antigravity reported an error: ${if code.is_str() { first_chars(code.str() ?? "", 80) } else { show_num(code.num() ?? 0.0) }}.") }
+        if root.either("response", "summary").is_obj() { place = root.either("response", "summary") }
+    }
+    let list: Vec<BucketGroup> = []
+    for g in place.get("groups").list() {
+        let buckets: Vec<Bucket> = []
+        for b in g.get("buckets").list() {
+            let id = b.either("bucket_id", "bucketId").text() ?? b.get("id").text() ?? continue
+            let rest = b.get("remaining")
+            let left = or(b.either("remaining_fraction", "remainingFraction").num(), rest.either("remaining_fraction", "remainingFraction").num())
+            if left.is_none() && rest.get("case").str() == .Some("remainingFraction") { left = rest.get("value").num() }
+            let name = b.either("display_name", "displayName").text() ?? b.get("name").text() ?? id
+            buckets.push(Bucket { id, name, left, reset: quota_date(b.either("reset_time", "resetTime")), off: b.get("disabled").is_true(), window: b.get("window").str() ?? "" })
+        }
+        if buckets.len() > 0 { list.push(BucketGroup { title: group_title(g.either("display_name", "displayName").text() ?? g.get("name").text() ?? "Quota", g.get("description").str() ?? ""), buckets }) }
+    }
+    if list.len() == 0 { fail garbled("Could not parse Antigravity quota: Missing quota groups") }
+    quota_summary(list)?
+}
+/// What agy last told BloodBar through its status line.
+pub fn antigravity_line(text: str, seen_at: f64) -> Snapshot fails { Failure } {
+    let d = read(text, missing("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy."))?
+    let quota = J.of(d).get("quota")
+    let list: Vec<BucketGroup> = []
+    let amounts: Vec<Row> = []
+    let ids = quota.keys()
+    ids.sort()
+    for id in ids {
+        let b = quota.get(id)
+        if id.is_empty() || id.len() > 100 || b.get("disabled").is_true() { continue }
+        let left = b.either("remaining_fraction", "remainingFraction").num() ?? -1.0
+        if left < 0.0 || left > 1.0 {
+            if b.either("remaining_amount", "remainingAmount").amount() is .Some(x) { if amounts.len() < 24 { amounts.push(text_row(id, number(x), x)) } }
+            continue
+        }
+        let wait = b.either("reset_in_seconds", "resetInSeconds").num() ?? 0.0
+        let low = id.lower().replace("_", "-")
+        for suffix in ["-five-hour", "-5-hour", "-5h", "-session", "-weekly"] { if low.ends_with(suffix) { low = low[0..low.len() - suffix.len()].clone(); break } }
+        let title = match low { "gemini" => "Gemini", "3p" | "third-party" | "claude-gpt" => "Claude/GPT", other => title_words(other.replace("-", " ")) }
+        let bucket = Bucket { id: id.clone(), name: id.clone(), left: .Some(left), reset: or(timestamp(b.either("reset_time", "resetTime").str() ?? ""), if wait > 0.0 { .Some(seen_at + wait * 1000.0) } else { .None }) }
+        let at = list.len()
+        for i in 0..list.len() { if list[i].title == title { at = i } }
+        if at == list.len() { list.push(BucketGroup { title, buckets: [] }) }
+        list[at].buckets.push(bucket)
+    }
+    if list.len() == 0 && amounts.len() == 0 { fail missing("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy.") }
+    let out = if list.len() > 0 { quota_summary(list)? } else { Snapshot { dataConfidence: EXACT } }
+    if amounts.len() > 0 { out.details.push(section("Remaining", amounts)) }
+    out
+}
+pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
+    let seen_at = to_number(ctx.setting("STATUSLINE_AT"))
+    if mode == "statusline" { return antigravity_line(line, seen_at)? }
+    match try antigravity_cli(ctx) {
+        .Ok(s) => s
+        .Err(f) => {
+            if mode == "cli" || line.is_empty() { fail f }
+            match try antigravity_line(line, seen_at) { .Ok(s) => s, .Err(_) => fail f }
+        }
+    }
+}

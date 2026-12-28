@@ -1,0 +1,364 @@
+namespace bloodbar
+
+// Invented cookies in a temporary home folder and a fixed password. No real profile, no Keychain.
+
+// PBKDF2 and AES values made with Python's hashlib and openssl, not with the code under test.
+priv const JAR_OLD: str = "7631308abbc08bc6803fe41380979dada2f75b"
+priv const JAR_NEW: str = "7631308e1837a21f2ebb042d127e16264b9932e2f3a50b3d5eb4fb82d6e96fa16f5fe7d954ee1e93047089d94608282ff8d2d0"
+// 2026-12-28, and a Chromium time in 2100.
+priv const JAR_NOW: f64 = 1798473600000.0
+priv const JAR_LATER: str = "15746918400000000"
+priv const JAR_TABLE: str = "CREATE TABLE meta(key TEXT, value TEXT); CREATE TABLE cookies(host_key TEXT, name TEXT, path TEXT, expires_utc INTEGER, value TEXT, encrypted_value BLOB, top_frame_site_key TEXT DEFAULT '');"
+
+layer Keys.Jar(word: str): Keys {
+    fn password(service: str, account: str, prompt: bool) -> Secret { .Found { value: word.clone() } }
+    fn internet(server: str, prompt: bool) -> Secret { .Missing }
+}
+/// Opens only after a prompt, and leaves a file for the first and one for any other prompt.
+layer Keys.Asks(dir: str, allow: bool): Keys needs { std.sys.Fs } {
+    fn internet(server: str, prompt: bool) -> Secret { .Missing }
+    fn password(service: str, account: str, prompt: bool) -> Secret {
+        if !prompt { return .Locked }
+        let name = if std.sys.Fs.exists("$dir/asked") ?? false { "asked-again" } else { "asked" }
+        std.sys.Fs.write("$dir/$name", []) catch { _ => () }
+        if allow { .Found { value: "fake-password" } } else { .Locked }
+    }
+}
+
+priv fn jar_run(program: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { assert false; return }
+    assert r.status is .Code(0)
+}
+priv fn jar_folder(path: str) needs { std.sys.Fs } { std.sys.Fs.make_dir_all(path) catch { _ => { assert false } } }
+priv fn jar_sql(path: str, text: str) needs { std.sys.Process } { jar_run("/usr/bin/sqlite3", ["-init", "/dev/null", path.clone(), text.clone()]) }
+priv fn jar_plain(host: str, name: str, value: str) -> str { "INSERT INTO cookies(host_key,name,path,expires_utc,value,encrypted_value) VALUES('$host','$name','/',$JAR_LATER,'$value',x'');" }
+priv fn jar_sealed(host: str, name: str, hex: str) -> str { "INSERT INTO cookies(host_key,name,path,expires_utc,value,encrypted_value) VALUES('$host','$name','/',$JAR_LATER,'',x'$hex');" }
+/// Installs a pretend browser and gives one of its profiles a cookie file. Returns the profile's folder.
+priv fn jar_chromium(home: str, app: str, place: str, version: u64, rows: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/Library/Application Support/$place"
+    jar_folder("$home/Applications/$app.app")
+    jar_folder(dir)
+    jar_sql("$dir/Cookies", "$JAR_TABLE INSERT INTO meta VALUES('version','$version'); $rows")
+    dir
+}
+priv fn jar_want(domains: Vec<str>) -> CookieWant { CookieWant { domains: domains.clone(), now: JAR_NOW } }
+priv fn jar_scan(home: str, w: CookieWant) -> BrowserScan needs { CookieFiles, Keys } { let k = BrowserKeys {}; cookie_scan(home, ["$home/Applications"], w, mut k) }
+priv fn jar_state(s: BrowserScan, name: str) -> BrowserState {
+    for r in s.reports { if r.browser == name { return r.state } }
+    assert false
+    .Absent
+}
+priv fn jar_lines(s: BrowserScan) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.sessions { out.push("${x.id}: ${x.header}") }
+    out
+}
+priv fn jar(host: str, name: str, value: str) -> BrowserCookie { BrowserCookie { host: host.clone(), name: name.clone(), path: "/", value: value.clone() } }
+priv fn jar_safari(rows: Vec<BrowserCookie>) -> Vec<u8> {
+    let page = std.bytes.Bytes.new()
+    page.push_u32_be(256)
+    page.push_u32_le(rows.len().to_u32())
+    let at = 12 + rows.len() * 4
+    let body = std.bytes.Bytes.new()
+    for c in rows {
+        page.push_u32_le((at + body.len()).to_u32())
+        let one = std.bytes.Bytes.new()
+        let texts = [c.host.clone(), c.name.clone(), c.path.clone(), c.value.clone()]
+        let size: u64 = 56
+        for t in texts { size += t.len() + 1 }
+        one.push_u32_le(size.to_u32())
+        for _ in 0..3 { one.push_u32_le(0) }
+        let from: u64 = 56
+        for t in texts { one.push_u32_le(from.to_u32()); from += t.len() + 1 }
+        one.push_u64_le(0)
+        one.push_u64_le(std.f64.to_bits((c.expires ?? 978307200000.0) / 1000.0 - 978307200.0))
+        one.push_u64_le(0)
+        for t in texts { one.push_str(t); one.push_byte(0) }
+        body.push_bytes(one.view_of())
+    }
+    page.push_u32_le(0)
+    page.push_bytes(body.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_str("cook")
+    out.push_u32_be(1)
+    out.push_u32_be(page.len().to_u32())
+    out.push_bytes(page.view_of())
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Runs SQL in an open sqlite3 and waits until it is done.
+priv fn jar_say(mut db: std.sys.IoChild, text: str) -> bool {
+    db.write_all(std.bytes.of_str("$text\n.print done\n")) catch { _ => { return false } }
+    let said = std.bytes.Bytes.new()
+    loop {
+        if (db.read_stdout_within(mut said, 5000000000) catch { _ => 0 }) == 0 { return false }
+        if std.text.from_utf8_lossy(said.view_of()).contains("done") { return true }
+    }
+}
+
+test "a cookie belongs to its own domain, to subdomains when shared, and to a wanted parent" {
+    assert cookie_rank("example.com", "example.com") > 0
+    assert cookie_rank(".Example.com", "example.com") > 0
+    assert cookie_rank(".example.com", "app.example.com") > 0
+    // Without a dot the cookie is only for that host.
+    assert cookie_rank("example.com", "app.example.com") == 0
+    assert cookie_rank("app.example.com", "example.com") > 0
+    assert cookie_rank("notexample.com", "example.com") == 0
+    assert cookie_rank(".com", "example.com") == 0
+    assert cookie_rank(".0.0.1", "127.0.0.1") == 0
+    assert cookie_rank("", "example.com") == 0
+}
+
+test "the closest cookie wins and keeps the first one's place" {
+    let list: Vec<BrowserCookie> = [jar(".example.com", "a", "parent"), jar("x.app.example.com", "b", "child"), jar("app.example.com", "a", "own"), jar(".app.example.com", "b", "own"), jar("app.example.com", "a", "second"), jar("other.com", "z", "no")]
+    assert cookie_header(list, "app.example.com", []) == "a=own; b=own"
+    assert cookie_header(list, "app.example.com", ["a", "b"]) == "a=own; b=own"
+    assert cookie_header(list, "app.example.com", ["a", "missing"]) == ""
+}
+
+test "expired, unnamed, unwanted and unsafe cookies are left out" {
+    let w = CookieWant { domains: ["example.com"], names: ["a"], now: JAR_NOW }
+    assert cookie_wanted(jar("example.com", "a", "1"), w)
+    assert !cookie_wanted(jar("example.com", "b", "1"), w)
+    assert !cookie_wanted(jar("example.com", "a", "1; b=2"), w)
+    assert !cookie_wanted(jar("example.com", "a", "1\r\nX: y"), w)
+    let c = jar("example.com", "a", "1")
+    c.expires = .Some(JAR_NOW - 1.0)
+    assert !cookie_wanted(c, w)
+    c.expires = .Some(JAR_NOW)
+    assert cookie_wanted(c, w)
+}
+
+@target(os: "macos")
+test "chromium values open with openssl's vectors and nothing else" {
+    provide { Crypt } {
+        let key = chromium_key("fake-password")
+        assert key == cookie_hex("9d3c038534c7fab61526914579ed2818")
+        assert chromium_open(cookie_hex(JAR_OLD), key, "example.com", 23) == .Some("invented-value")
+        assert chromium_open(cookie_hex(JAR_NEW), key, ".example.com", 24) == .Some("invented-value")
+        // A value moved from another site, a wrong password, another scheme, a cut value.
+        assert chromium_open(cookie_hex(JAR_NEW), key, "evil.com", 24) is .None
+        assert chromium_open(cookie_hex(JAR_OLD), key, ".example.com", 24) is .None
+        assert chromium_open(cookie_hex(JAR_NEW), chromium_key("other"), ".example.com", 24) is .None
+        assert chromium_open(cookie_hex(JAR_OLD.replace("763130", "763131")), key, "example.com", 23) is .None
+        assert chromium_open(cookie_hex(JAR_OLD[0..36].clone()), key, "example.com", 23) is .None
+        assert chromium_open([], key, "example.com", 23) is .None
+    }
+}
+
+@target(os: "macos")
+test "sessions follow the browser order, one per profile, without copies" {
+    provide { std.sys.Host, Crypt, Keys.Jar("fake-password") } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar cookies")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        let _ = jar_chromium(home, "Arc", "Arc/User Data/Default", 24, jar_sealed(".example.com", "sid", JAR_NEW))
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/Profile 1", 23, jar_sealed("example.com", "sid", JAR_OLD))
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/Default", 24, "${jar_plain("example.com", "sid", "one")}${jar_plain("example.com", "z", "2")}${jar_plain("example.com", "a", "3")}")
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/System Profile", 24, jar_plain("example.com", "sid", "hidden"))
+        let _ = jar_chromium(home, "Vivaldi", "Vivaldi/Default", 24, jar_plain("example.com", "other", "1"))
+        jar_folder("$home/Library/Cookies")
+        std.sys.Fs.write("$home/Library/Cookies/Cookies.binarycookies", jar_safari([jar(".example.com", "sid", "apple")]))?
+        let w = CookieWant { domains: ["example.com"], required: ["sid"], now: JAR_NOW }
+        let s = jar_scan(home, w)
+        // Arc has the same sign-in as Chrome's Profile 1.
+        assert jar_lines(s) == ["Safari/Legacy/example.com: sid=apple", "Chrome/Default/example.com: sid=one; z=2; a=3", "Chrome/Profile 1/example.com: sid=invented-value"]
+        assert s.sessions[0].source == "Browser Profile"
+        assert s.sessions[0].domain == "example.com"
+        assert jar_state(s, "Safari") == .Found
+        assert jar_state(s, "Arc") == .Found
+        assert jar_state(s, "Vivaldi") == .Absent
+        assert jar_state(s, "Firefox") == .Absent
+        for r in s.reports { assert !std.text.show(r.hint).contains("invented") }
+    }
+}
+
+@target(os: "macos")
+test "expired and partitioned rows and uninstalled browsers give nothing" {
+    provide { std.sys.Host, Crypt, Keys.Jar("fake-password") } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        let rows = "${jar_plain("example.com", "old", "1")} UPDATE cookies SET expires_utc = 13300000000000000; ${jar_plain("example.com", "framed", "1")} UPDATE cookies SET top_frame_site_key = 'https://x.com' WHERE name = 'framed';"
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/Default", 24, rows)
+        let _ = jar_chromium(home, "Gone", "Vivaldi/Default", 24, jar_plain("example.com", "sid", "1"))
+        let s = jar_scan(home, jar_want(["example.com"]))
+        assert s.sessions.len() == 0
+        assert jar_state(s, "Chrome") == .Absent
+        assert jar_state(s, "Vivaldi") == .Absent
+    }
+}
+
+@target(os: "macos")
+test "the keychain is asked only for a matching profile, only when allowed, and once" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed(".example.com", "sid", JAR_NEW))
+        let _ = jar_chromium(home, "Arc", "Arc/User Data/Default", 24, jar_sealed(".example.com", "sid", JAR_NEW))
+        let quiet = jar_want(["example.com"])
+        let loud = jar_want(["example.com"])
+        loud.prompt = true
+        let other = jar_want(["nothing.example"])
+        other.prompt = true
+        let short = jar_want(["example.com"])
+        short.prompt = true
+        short.required = ["not-there"]
+        provide { Keys.Asks(home, false) } {
+            assert jar_state(jar_scan(home, other), "Chrome") == .Absent
+            assert jar_state(jar_scan(home, short), "Chrome") == .Absent
+            let s = jar_scan(home, quiet)
+            assert s.sessions.len() == 0
+            assert jar_state(s, "Chrome") == .Locked
+            assert !std.sys.Fs.exists("$home/asked")?
+            let r = jar_scan(home, loud)
+            assert jar_state(r, "Chrome") == .Locked
+            assert jar_state(r, "Arc") == .Locked
+            assert std.sys.Fs.exists("$home/asked")?
+            assert !std.sys.Fs.exists("$home/asked-again")?
+        }
+        provide { Keys.Asks(home, true) } { assert jar_lines(jar_scan(home, loud)) == ["Chrome/Default/example.com: sid=invented-value"] }
+        provide { Keys.Fixed(Map.new()) } { assert jar_state(jar_scan(home, loud), "Chrome") == .Unreadable }
+        provide { Keys.Jar("changed") } { assert jar_state(jar_scan(home, loud), "Chrome") == .Unreadable }
+    }
+}
+
+@target(os: "macos")
+test "a locked file and a live log are read, and nothing is created beside them" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar #1%")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        let dir = jar_chromium(home, "Google Chrome", "Google/Chrome/Default", 24, jar_plain("example.com", "sid", "one"))
+        let start = std.sys.command("/usr/bin/sqlite3")
+        start.args = ["-init", "/dev/null", "$dir/Cookies"]
+        let browser = std.sys.spawn_io(start, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let ready = jar_say(mut browser, "BEGIN EXCLUSIVE;")
+        let held = jar_lines(jar_scan(home, jar_want(["example.com"])))
+        let again = jar_say(mut browser, "COMMIT; PRAGMA journal_mode=wal; ${jar_plain("example.com", "new", "two")}")
+        let live = jar_lines(jar_scan(home, jar_want(["example.com"])))
+        // A log without its index, as after a crash.
+        let crashed = "$home/Library/Application Support/Google/Chrome/Profile 1"
+        jar_folder(crashed)
+        jar_run("/bin/cp", ["$dir/Cookies", "$dir/Cookies-wal", crashed.clone()])
+        browser.abort()
+        let _ = jar_scan(home, jar_want(["example.com"]))
+        assert ready && again
+        assert held == ["Chrome/Default/example.com: sid=one"]
+        assert live == ["Chrome/Default/example.com: sid=one; new=two"]
+        assert std.sys.Fs.exists("$crashed/Cookies-wal")?
+        assert !std.sys.Fs.exists("$crashed/Cookies-shm")?
+    }
+}
+
+@target(os: "macos")
+test "firefox reads both time units, skips containers and adds session cookies" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        jar_folder("$home/Applications/Firefox.app")
+        let root = "$home/Library/Application Support/Firefox/Profiles"
+        let table = "CREATE TABLE moz_cookies(host TEXT, name TEXT, path TEXT, expiry INTEGER, value TEXT, originAttributes TEXT DEFAULT '');"
+        jar_folder("$root/b.default-release/sessionstore-backups")
+        jar_folder("$root/a.old")
+        jar_sql("$root/b.default-release/cookies.sqlite", "PRAGMA user_version=16; $table INSERT INTO moz_cookies VALUES('.example.com','sid','/',4102444800000,'new',''),('.example.com','boxed','/',4102444800000,'x','^userContextId=2'),('a.example.com','n','/',1000,'expired','');")
+        jar_sql("$root/a.old/cookies.sqlite", "PRAGMA user_version=15; $table INSERT INTO moz_cookies VALUES('.example.com','sid','/',4102444800,'old','');")
+        std.sys.Fs.write("$root/b.default-release/sessionstore-backups/recovery.jsonlz4", cookie_hex(JAR_MOZ))?
+        let s = jar_scan(home, jar_want(["example.com"]))
+        // The session file's "n" must not bring back the expired one.
+        assert jar_lines(s) == ["Firefox/a.old/example.com: sid=old", "Firefox/b.default-release/example.com: sid=new; m=last"]
+        assert jar_state(s, "Firefox") == .Found
+    }
+}
+// Made with macOS's own LZ4 encoder (libcompression).
+priv const JAR_MOZ: str = "6d6f7a4c7a3430001b010000ff357b22636f6f6b696573223a5b7b22686f7374223a22612e6578616d706c652e636f6d222c226e616d65223a226e222c2270617468223a222f222c2276616c7565223a227601001a3f227d2c680019f06c222c2276616c7565223a2276767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676227d2c7b22686f7374223a22622e6578616d706c652e636f6d222c226e616d65223a226d222c2270617468223a222f222c2276616c7565223a226c617374227d5d7d"
+
+test "firefox session files: real LZ4, damage, containers" {
+    let .Some(text) = cookie_moz_text(cookie_hex(JAR_MOZ)) else { assert false; return }
+    assert text.len() == 283
+    assert firefox_session(text, 1.0).len() == 3
+    let whole = cookie_hex(JAR_MOZ)
+    // No cut or changed file may trap.
+    for n in 0..whole.len() { assert cookie_moz_text(whole.view_of()[0..n]) is .None }
+    for i in 0..whole.len() { let bad = whole.clone(); bad[i] = 255; let _ = cookie_moz_text(bad) }
+    let apart = r#"{"cookies":[{"host":"e.com","name":"a","value":"1","originAttributes":{"userContextId":0,"firstPartyDomain":""}},{"host":"e.com","name":"b","value":"1","originAttributes":{"userContextId":3}},{"host":"e.com","name":"c","value":"1","isPartitioned":true},{"host":"e.com","name":"d","value":"1","originAttributes":{"later":1}}]}"#
+    let kept = firefox_session(apart, 1.0)
+    assert kept.len() == 1 && kept[0].name == "a"
+}
+
+test "safari files: values, times and damage" {
+    let c = jar(".example.com", "sid", "apple")
+    c.expires = .Some(4102444800000.0)
+    let whole = jar_safari([c, jar("a.example.com", "n", "")])
+    let .Some(list) = safari_cookies(whole) else { assert false; return }
+    assert list.len() == 2
+    assert list[0].host == ".example.com" && list[0].name == "sid" && list[0].path == "/" && list[0].value == "apple"
+    assert list[0].expires == .Some(4102444800000.0)
+    assert list[1].expires is .None
+    assert safari_cookies(b"nope") is .None
+    for n in 0..whole.len() { assert safari_cookies(whole.view_of()[0..n]) is .None }
+    for i in 0..whole.len() { let bad = whole.clone(); bad[i] = 255; let _ = safari_cookies(bad) }
+}
+
+test "split cookies count as one, and a page takes only the cookies of its path" {
+    let w = CookieWant { domains: ["example.com"], names: ["s"], now: JAR_NOW, path: "/api/usage" }
+    assert cookie_wanted(jar("example.com", "s.0", "1"), w)
+    assert !cookie_wanted(jar("example.com", "s.x", "1"), w)
+    assert cookie_header([jar("example.com", "s.0", "1"), jar("example.com", "s.1", "2")], "example.com", ["s"]) == "s.0=1; s.1=2"
+    assert cookie_header([jar("example.com", "s.1", "2")], "example.com", ["s"]) == ""
+    for (path, sent) in [("/api", true), ("/api/", true), ("/api/usage", true), ("/ap", false), ("/other", false), ("/api/usage/more", false)] {
+        let c = jar("example.com", "s", "1")
+        c.path = path.clone()
+        assert cookie_wanted(c, w) == sent
+    }
+}
+
+@target(os: "macos")
+test "many providers in one refresh cost one prompt, and a chosen browser is the only one read" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        let _ = jar_chromium(home, "Microsoft Edge", "Microsoft Edge/Default", 24, "${jar_sealed(".example.com", "sid", JAR_NEW)}${jar_plain("b.example", "sid", "two")}")
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed(".example.com", "sid", JAR_NEW))
+        let w = jar_want(["example.com"])
+        w.prompt = true
+        w.only = ["edge"]
+        provide { Keys.Asks(home, true) } {
+            let keys = BrowserKeys {}
+            let first = cookie_scan(home, ["$home/Applications"], w, mut keys)
+            assert jar_lines(first) == ["Microsoft Edge/Default/example.com: sid=invented-value"]
+            assert first.reports.len() == 1
+            assert jar_lines(cookie_scan(home, ["$home/Applications"], w, mut keys)) == jar_lines(first)
+            // The prompt is spent, so Chrome has to wait for the next refresh.
+            w.only = ["chrome"]
+            assert jar_state(cookie_scan(home, ["$home/Applications"], w, mut keys), "Chrome") == .Locked
+            assert !std.sys.Fs.exists("$home/asked-again")?
+        }
+    }
+}
+
+@target(os: "macos")
+test "a file that macOS refuses asks for Full Disk Access, a damaged one does not" {
+    provide { std.sys.Host, Crypt, Keys.Fixed(Map.new()) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        let home = t.path().clone()
+        defer t.close_quiet()
+        let dir = "$home/Library/Containers/com.apple.Safari/Data/Library/Cookies"
+        jar_folder(dir)
+        std.sys.Fs.write("$dir/Cookies.binarycookies", std.bytes.of_str("damaged"))?
+        let bad = jar_scan(home, jar_want(["example.com"]))
+        assert bad.reports[0].state == .Unreadable && !bad.reports[0].full_disk_access
+        jar_run("/bin/chmod", ["000", "$dir/Cookies.binarycookies"])
+        let s = jar_scan(home, jar_want(["example.com"]))
+        assert s.reports[0].browser == "Safari" && s.reports[0].state == .Unreadable && s.reports[0].full_disk_access
+        assert s.reports[0].hint.contains("Full Disk Access")
+        let _ = jar_chromium(home, "Google Chrome", "Google/Chrome/Default", 24, "DROP TABLE cookies;")
+        let r = jar_scan(home, jar_want(["example.com"]))
+        assert jar_state(r, "Chrome") == .Unreadable
+    }
+}

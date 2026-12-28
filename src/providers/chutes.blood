@@ -1,0 +1,294 @@
+namespace bloodbar
+
+// Chutes answers in several shapes, so fields are found by any of their known names.
+
+priv const CHUTES_LIMIT: [str; 12] = ["limit", "cap", "max", "maximum", "quota", "quotalimit", "monthlycap", "monthlylimit", "requestlimit", "tokenlimit", "hardlimit", "total"]
+priv const CHUTES_USED: [str; 12] = ["used", "usage", "usedamount", "consumed", "consumedamount", "current", "currentusage", "requests", "requestcount", "tokens", "tokenusage", "monthlyusage"]
+priv const CHUTES_LEFT: [str; 6] = ["remaining", "available", "balance", "left", "remainingamount", "availableamount"]
+priv const CHUTES_RESET: [str; 11] = ["resetat", "resetsat", "resettime", "nextresetat", "renewsat", "renewalat", "periodend", "currentperiodend", "expiresat", "windowend", "endtime"]
+priv const CHUTES_LABEL: [str; 9] = ["label", "name", "title", "type", "quotatype", "period", "window", "windowname", "chuteid"]
+priv const CHUTES_LISTS: [str; 7] = ["quotas", "quota", "quotausage", "limits", "usage", "entries", "subscriptionusage"]
+
+priv struct ChutesWindow { label: str, unit: str, used: Option<f64>, limit: Option<f64>, remaining: Option<f64>, given: Option<f64>, rate: Limit }
+priv struct ChutesUsage { rolling: Option<ChutesWindow>, monthly: Option<ChutesWindow>, others: Vec<ChutesWindow>, plan: Option<str>, active: Option<bool>, renewal: Option<f64> }
+
+priv fn chutes_name(s: str) -> str {
+    let out = ""
+    let low = s.lower()
+    for i in 0..low.len() { let b = low.byte(i); if is_digit(b) || (b >= 'a' && b <= 'z') { out.push(low[i..i + 1]) } }
+    out
+}
+// The first key that matches one of the names, best name first.
+priv fn chutes_key(j: J, names: [str]) -> str {
+    let keys = j.keys()
+    let found = "\u{0}"
+    for name in names {
+        for k in keys { if chutes_name(k) == name { found = k.clone(); break } }
+        if found != "\u{0}" { break }
+    }
+    found
+}
+priv fn chutes_number(j: J) -> Option<f64> {
+    if j.is_bool() { return .Some(if j.is_true() { 1.0 } else { 0.0 }) }
+    if j.is_num() { return j.num() }
+    let s = trim(j.str() ?? "").replace(",", "").replace("$$", "").replace("%", "")
+    if s.is_empty() { return .None }
+    let x = to_number(s)
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+priv fn chutes_text(j: J) -> Option<str> {
+    if j.is_bool() { return .Some(if j.is_true() { "1" } else { "0" }) }
+    if j.is_num() || j.is_str() { some(trim(j.show())) } else { .None }
+}
+priv fn chutes_date(j: J) -> Option<f64> needs { std.sys.Clock } {
+    let x = if j.is_num() { j.num() ?? std.f64.NAN } else if j.text().is_some() { to_number(j.str() ?? "") } else { std.f64.NAN }
+    if std.f64.is_finite(x) {
+        let t = if x > 10000000000.0 { x } else { x * 1000.0 }
+        return if x > 0.0 && valid_date(t) { .Some(std.f64.trunc(t)) } else { .None }
+    }
+    date(j.str() ?? "")
+}
+priv fn chutes_minutes(j: J) -> Option<f64> {
+    let n: Option<f64> = .None
+    for (names, scale) in [
+        (["windowminutes", "periodminutes", "durationminutes"], 1.0f64), (["windowhours", "periodhours", "durationhours"], 60.0)
+        (["windowdays", "perioddays", "durationdays"], 1440.0), (["windowseconds", "periodseconds", "durationseconds"], 1.0 / 60.0)
+    ] {
+        if chutes_number(j.get(chutes_key(j, names))) is .Some(x) { n = .Some(x * scale); break }
+    }
+    if n.is_none() {
+        let s = (chutes_text(j.get(chutes_key(j, ["window", "period", "interval", "duration"]))) ?? "").lower().replace(" ", "")
+        n = chutes_span(s)
+    }
+    let x = n ?? 0.0
+    let r = if x < 0.0 { 0.0 - round(-x) } else { round(x) }
+    if r > 0.0 && r < 9223372036854775808.0 { .Some(r) } else { .None }
+}
+// "4h", "30days" or "1.5 hours" in minutes.
+priv fn chutes_span(s: str) -> Option<f64> {
+    let i: u64 = if s.starts_with("+") { 1 } else { 0 }
+    while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+    if i + 1 < s.len() && s.byte(i) == 'e' {
+        let k = if s.byte(i + 1) == '+' || s.byte(i + 1) == '-' { i + 2 } else { i + 1 }
+        if k < s.len() && is_digit(s.byte(k)) { i = k; while i < s.len() && is_digit(s.byte(i)) { i += 1 } }
+    }
+    let x = to_number(s[0..i])
+    if i == 0 || !(x > 0.0) { return .None }
+    let unit = s[i..s.len()].clone()
+    let scale = if unit.starts_with("min") || unit == "m" { 1.0 } else if unit.starts_with("hour") || unit.starts_with("hr") || unit == "h" { 60.0 }
+        else if unit.starts_with("day") || unit == "d" { 1440.0 } else if unit.starts_with("month") || unit == "mo" { 43200.0 } else { return .None }
+    .Some(x * scale)
+}
+priv fn chutes_share(x: f64) -> f64 { clamp(if std.f64.abs(x) < 1.0 { x * 100.0 } else { x }, 0.0, 100.0) }
+priv fn chutes_amount(x: f64) -> str {
+    let size = std.f64.abs(x)
+    let whole = round(size)
+    if std.f64.abs(size - whole) < 0.0001 { return if whole == 0.0 { "0" } else { all_digits_of(if x < 0.0 { 0.0 - whole } else { whole }, 0) } }
+    let part = size - std.f64.trunc(size)
+    if part == 0.125 || part == 0.625 { return "${if x < 0.0 { "-" } else { "" }}${all_digits_of(std.f64.trunc(size), 0)}.${if part == 0.125 { "12" } else { "62" }}" }
+    let s = all_digits_of(x, 2)
+    let end = s.len()
+    while s.byte(end - 1) == '0' { end -= 1 }
+    if end < s.len() && s.byte(end - 1) == '.' { end -= 1 }
+    s[0..end].clone()
+}
+priv fn chutes_quota(j: J, label: str, minutes: Option<f64>) -> Option<ChutesWindow> needs { std.sys.Clock } {
+    let cap = chutes_number(j.get(chutes_key(j, CHUTES_LIMIT)))
+    let used = chutes_number(j.get(chutes_key(j, CHUTES_USED)))
+    let left = chutes_number(j.get(chutes_key(j, CHUTES_LEFT)))
+    let share = chutes_number(j.get(chutes_key(j, ["percentused", "usagepercent", "usedpercent", "utilization", "utilizationpercent"])))
+    let rest = chutes_number(j.get(chutes_key(j, ["percentremaining", "remainingpercent"])))
+    let given: Option<f64> = .None
+    if share is .Some(x) { given = .Some(chutes_share(x)) } else if rest is .Some(x) { given = .Some(100.0 - chutes_share(x)) }
+    let percent = given
+    if percent.is_none() {
+        let total = cap ?? ((used ?? return .None) + (left ?? return .None))
+        let spent = used ?? (total - (left ?? return .None))
+        if total <= 0.0 { return .None }
+        percent = .Some(spent / total * 100.0)
+    }
+    let unit = chutes_text(j.get(chutes_key(j, ["unit", "units", "currency", "quotaunit"]))) ?? "credits"
+    let note: Option<str> = .None
+    if (cap ?? 0.0) > 0.0 && (used.is_some() || left.is_some()) {
+        let top = cap ?? 0.0
+        note = .Some("${chutes_amount(used ?? most(0.0, top - (left ?? 0.0)))}/${chutes_amount(top)} $unit")
+    }
+    .Some(ChutesWindow {
+        label: chutes_text(j.get(chutes_key(j, CHUTES_LABEL))) ?? label.clone(), unit, used, limit: cap, remaining: left, given
+        rate: Limit {
+            usedPercent: clamp(percent ?? 0.0, 0.0, 100.0), windowMinutes: or(chutes_minutes(j), minutes)
+            resetsAt: chutes_date(j.get(chutes_key(j, CHUTES_RESET))), resetDescription: note
+        }
+    })
+}
+priv fn chutes_same(a: ChutesWindow, b: Option<ChutesWindow>) -> bool {
+    let .Some(x) = b else { return false }
+    a.label == x.label && a.unit == x.unit && a.used == x.used && a.limit == x.limit && a.remaining == x.remaining && a.given == x.given
+        && a.rate.usedPercent == x.rate.usedPercent && a.rate.windowMinutes == x.rate.windowMinutes && a.rate.resetsAt == x.rate.resetsAt && a.rate.resetDescription == x.rate.resetDescription
+}
+/// The value with its keys in order, to recognize a repeat.
+pub fn J.canonical(j: J) -> str {
+    let parts: Vec<str> = []
+    if j.is_list() {
+        for x in j.list() { parts.push(x.canonical()) }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if j.is_obj() {
+        let keys = j.keys()
+        keys.sort()
+        for k in keys { parts.push("$k:${j.get(k).canonical()}") }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    if j.is_str() { "'${j.show()}'" } else { j.show() }
+}
+priv fn chutes_collect(j: J, mut seen: Set<str>, mut out: Vec<ChutesWindow>) needs { std.sys.Clock } {
+    if j.is_list() { for x in j.list() { chutes_collect(x, mut seen, mut out) }; return }
+    if !j.is_obj() { return }
+    if chutes_quota(j, "", .None) is .Some(w) { if seen.insert(j.canonical()) { out.push(w) } }
+    for k in j.keys() { chutes_collect(j.get(k), mut seen, mut out) }
+}
+priv fn chutes_kind(w: ChutesWindow) -> u64 {
+    let s = "${w.label} ${w.unit}".lower()
+    for mark in ["rolling", "4h", "4 h", "4-hour", "four hour", "four-hour"] { if s.contains(mark) { return 1 } }
+    if w.rate.windowMinutes == .Some(240.0) { return 1 }
+    if s.contains("month") || s.contains("billing") || s.contains("subscription") || (w.rate.windowMinutes ?? 0.0) >= 40320.0 { return 2 }
+    0
+}
+priv fn chutes_bool(j: J) -> Option<bool> {
+    if j.is_bool() { return .Some(j.is_true()) }
+    if j.is_num() { return .Some(j.truthy()) }
+    match trim(j.str() ?? "").lower() {
+        "true" | "1" | "yes" | "active" => .Some(true)
+        "false" | "0" | "no" | "inactive" | "none" => .Some(false)
+        _ => .None
+    }
+}
+priv fn chutes_parse(root: J) -> ChutesUsage needs { std.sys.Clock } {
+    let inner = root.get(chutes_key(root, ["data", "result"]))
+    let data = if inner.is_obj() { inner } else { root }
+    let plan = if root.get(chutes_key(root, ["subscription", "subscriptionusage", "currentsubscription", "plan"])).is_obj() { root.get(chutes_key(root, ["subscription", "subscriptionusage", "currentsubscription", "plan"])) } else { data.get(chutes_key(data, ["subscription", "subscriptionusage", "currentsubscription", "plan"])) }
+    let windows: Vec<ChutesWindow> = []
+    let seen: Set<str> = Set.new()
+    chutes_collect(root.get(chutes_key(root, CHUTES_LISTS)), mut seen, mut windows)
+    chutes_collect(data.get(chutes_key(data, CHUTES_LISTS)), mut seen, mut windows)
+    chutes_collect(data, mut seen, mut windows)
+    chutes_collect(root, mut seen, mut windows)
+    let a = if root.get(chutes_key(root, ["rolling", "rollingwindow", "rolling4h", "fourhour", "fourhourusage", "window4h"])).is_obj() { root.get(chutes_key(root, ["rolling", "rollingwindow", "rolling4h", "fourhour", "fourhourusage", "window4h"])) } else { data.get(chutes_key(data, ["rolling", "rollingwindow", "rolling4h", "fourhour", "fourhourusage", "window4h"])) }
+    let b = if root.get(chutes_key(root, ["monthly", "monthlyusage", "subscription", "subscriptionusage", "billingperiod"])).is_obj() { root.get(chutes_key(root, ["monthly", "monthlyusage", "subscription", "subscriptionusage", "billingperiod"])) } else { data.get(chutes_key(data, ["monthly", "monthlyusage", "subscription", "subscriptionusage", "billingperiod"])) }
+    let rolling: Option<ChutesWindow> = if a.is_obj() { chutes_quota(a, "4-hour quota", .Some(240.0)) } else { .None }
+    let monthly: Option<ChutesWindow> = if b.is_obj() { chutes_quota(b, "Monthly quota", .Some(43200.0)) } else { .None }
+    for w in windows {
+        if rolling.is_none() && chutes_kind(w) == 1 { rolling = .Some(w.clone()) }
+        if monthly.is_none() && chutes_kind(w) == 2 { monthly = .Some(w.clone()) }
+    }
+    let others: Vec<ChutesWindow> = []
+    for w in windows { if !chutes_same(w, rolling) && !chutes_same(w, monthly) { others.push(w.clone()) } }
+    let active: Option<bool> = .None
+    let status = ""
+    let name: Option<str> = .None
+    let renewal: Option<f64> = .None
+    for place in [root, data, plan] {
+        if active.is_none() { active = chutes_bool(place.get(chutes_key(place, ["active", "isactive", "subscriptionactive", "hassubscription"]))) }
+        if status.is_empty() { status = (chutes_text(place.get(chutes_key(place, ["status", "state", "subscriptionstatus"]))) ?? "").lower() }
+        if name.is_none() { name = chutes_text(place.get(chutes_key(place, ["planname", "plan", "tier", "subscriptionplan", "subscriptiontier"]))) }
+        if renewal.is_none() { renewal = chutes_date(place.get(chutes_key(place, CHUTES_RESET))) }
+    }
+    if active.is_none() {
+        if status.contains("active") && !status.contains("inactive") { active = .Some(true) }
+        else { for mark in ["free", "inactive", "cancel", "none", "expired"] { if status.contains(mark) { active = .Some(false) } } }
+    }
+    ChutesUsage { rolling, monthly, others, plan: name, active, renewal }
+}
+priv fn chutes_rate(w: Option<ChutesWindow>, minutes: Option<f64>) -> Option<Limit> {
+    let .Some(x) = w else { return .None }
+    let rate = x.rate.clone()
+    rate.windowMinutes = or(rate.windowMinutes, minutes)
+    .Some(rate)
+}
+priv fn chutes_snapshot(u: ChutesUsage) -> Snapshot {
+    let rolling = chutes_rate(u.rolling, .Some(240.0))
+    let monthly = chutes_rate(u.monthly, .Some(43200.0))
+    let first = chutes_rate(u.others.get_cloned(0), .None)
+    let primary: Option<Limit> = if rolling.is_some() { rolling.clone() } else if monthly.is_none() { first.clone() } else { .None }
+    let secondary: Option<Limit> = if monthly.is_some() { monthly.clone() } else if rolling.is_some() { first } else if primary.is_some() { chutes_rate(u.others.get_cloned(1), .None) } else { .None }
+    let label = or_text(u.plan, if u.active == .Some(false) { .Some("No active subscription") } else if u.active.is_none() && primary.is_none() && secondary.is_none() { .Some("No usage data") } else { .None })
+    let monthly_end: Option<f64> = if monthly is .Some(m) { m.resetsAt } else { .None }
+    Snapshot { empty: true, primary, secondary, subscriptionRenewsAt: or(u.renewal, monthly_end), identity: login(label ?? "") }
+}
+priv fn chutes_get(ctx: Ctx, path: str) -> str needs { Net } fails { Failure } {
+    let (base, suffix) = split_base(ctx.setting("BASE_URL"))
+    let r = ctx.send(ask("${if ctx.setting("BASE_URL").is_empty() { "https://api.chutes.ai" } else { base }}/users/me/$path$suffix").within(15))?
+    if r.status == 401 || r.status == 403 { fail expired("Chutes API key was rejected. Check the API key in Settings.") }
+    if !r.ok() { fail api("Chutes usage API error: HTTP ${r.status}") }
+    let bad = chutes_bad()
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.is_obj() && !j.is_list() { fail bad }
+    // The rest of the code expects names.
+    if j.is_list() { "{\"quotas\":${r.body}}" } else { r.body.clone() }
+}
+priv fn chutes_bad() -> Failure { garbled("Chutes usage parse error: invalid JSON.") }
+// The quota list with each entry's own usage merged in.
+priv fn chutes_enriched(ctx: Ctx, raw: J) -> Option<str> needs { Net } fails { Failure } {
+    let list = raw.get("quotas")
+    for x in [raw.get("data"), raw.get("data").get("quotas")] { if !list.is_list() { list = x } }
+    let items: Vec<str> = []
+    for item in list.list() {
+        if !item.is_obj() { continue }
+        let id = ""
+        for name in ["chute_id", "chuteId", "id"] { if id.is_empty() { id = chutes_text(item.get(name)) ?? "" } }
+        if id.is_empty() { items.push(merged([item])); continue }
+        match try chutes_get(ctx, "quota_usage/${encode(id)}") {
+            .Ok(text) => {
+                let d = read(text, chutes_bad())?
+                let j = J.of(d)
+                items.push(merged([item, if j.get("data").is_obj() { j.get("data") } else if j.get("result").is_obj() { j.get("result") } else { j }]))
+            }
+            .Err(f) => { if f.kind == "authentication-expired" { fail f }; items.push(merged([item])) }
+        }
+    }
+    if items.len() == 0 { return .None }
+    .Some("{\"quotas\":[${std.text.join(items, ",")}]}")
+}
+/// One JSON object with the fields of all; later ones win.
+pub fn merged(objects: [J]) -> str {
+    let names: Vec<str> = []
+    for o in objects { for k in o.keys() { if !names.contains(k) { names.push(k.clone()) } } }
+    let parts: Vec<str> = []
+    for k in names {
+        let value = "null"
+        for o in objects { if o.get(k).exists() { value = o.get(k).json() } }
+        parts.push("${std.json.encode(k)}:$value")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+priv fn chutes_quotas(ctx: Ctx) -> ChutesUsage needs { Net } fails { Failure } {
+    let text = chutes_get(ctx, "quotas")?
+    let d = read(text, chutes_bad())?
+    if chutes_enriched(ctx, J.of(d))? is .Some(better) {
+        let e = read(better, chutes_bad())?
+        let full = chutes_parse(J.of(e))
+        let s = chutes_snapshot(full)
+        if s.primary.is_some() || s.secondary.is_some() { return full }
+    }
+    chutes_parse(J.of(d))
+}
+pub fn chutes(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let text = chutes_get(ctx, "subscription_usage")?
+    let d = read(text, chutes_bad())?
+    let u = chutes_parse(J.of(d))
+    if u.rolling.is_none() || u.monthly.is_none() {
+        match try chutes_quotas(ctx) {
+            .Ok(q) => {
+                let s = chutes_snapshot(q)
+                if s.primary.is_some() || s.secondary.is_some() {
+                    if u.rolling.is_none() { u.rolling = q.rolling.clone() }
+                    if u.monthly.is_none() { u.monthly = q.monthly.clone() }
+                    for w in q.others { u.others.push(w.clone()) }
+                }
+            }
+            .Err(f) => { if f.kind == "authentication-expired" { fail f } }
+        }
+    }
+    chutes_snapshot(u)
+}

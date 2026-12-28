@@ -1,0 +1,279 @@
+namespace bloodbar
+
+priv struct CopilotQuota { entitlement: f64 = 0.0, remaining: f64 = 0.0, credits: Option<f64> = .None, percent: Option<f64> = .None, unlimited: bool = false, overage: bool = false, counted: bool = false }
+
+priv fn copilot_quota(j: J) -> Option<CopilotQuota> {
+    if !j.is_obj() { return .None }
+    let all = j.get("entitlement").loose()
+    let left = j.get("remaining").loose()
+    let open = j.get("unlimited").is_true()
+    let percent = j.get("percent_remaining").loose()
+    if percent.is_none() && (all ?? 0.0) > 0.0 { if left is .Some(x) { percent = .Some(x / (all ?? 1.0) * 100.0) } }
+    .Some(CopilotQuota {
+        entitlement: all ?? 0.0, remaining: left ?? 0.0, credits: j.get("credits_used").loose(), percent: if open { .Some(100.0) } else { percent }
+        unlimited: open, overage: (j.get("overage_count").loose() ?? 0.0) > 0.0, counted: all.is_some() && left.is_some()
+    })
+}
+/// Seats that are billed by tokens report a quota of zero, sometimes as "100% left". That is no quota.
+priv fn copilot_blank(q: CopilotQuota) -> bool { !q.unlimited && q.entitlement == 0.0 && q.remaining == 0.0 && (q.counted || q.percent.is_none()) }
+priv fn copilot_kept(q: Option<CopilotQuota>) -> Option<CopilotQuota> {
+    if q is .Some(x) { if !copilot_blank(x) || x.credits.is_some() { return .Some(x.clone()) } }
+    .None
+}
+priv fn copilot_usable(q: Option<CopilotQuota>) -> bool { if q is .Some(x) { !copilot_blank(x) && x.percent.is_some() } else { false } }
+/// Free plans count what is left of a monthly number.
+priv fn copilot_monthly(monthly: J, limited: J, key: str) -> Option<CopilotQuota> {
+    let all = monthly.get(key).loose() ?? return .None
+    let left = most(0.0, limited.get(key).loose() ?? return .None)
+    if all <= 0.0 { return .None }
+    .Some(CopilotQuota { entitlement: all, remaining: left, percent: .Some(least(100.0, left / all * 100.0)), counted: true })
+}
+priv fn copilot_better(direct: Option<CopilotQuota>, other: Option<CopilotQuota>) -> Option<CopilotQuota> {
+    let open = if direct is .Some(d) { d.unlimited } else { false }
+    if copilot_usable(direct) && !(open && copilot_usable(other)) { return direct.clone() }
+    if !copilot_usable(other) { return .None }
+    let out = other.clone() ?? return .None
+    if direct is .Some(d) { if open || d.credits.is_some() { out.credits = d.credits } }
+    .Some(out)
+}
+priv fn copilot_window(q: Option<CopilotQuota>, reset: Option<f64>) -> Option<Limit> {
+    let x = q.clone() ?? return .None
+    if x.unlimited || copilot_blank(x) { return .None }
+    let used = most(0.0, 100.0 - (x.percent ?? return .None))
+    .Some(Limit { usedPercent: used, resetsAt: reset, resetDescription: if used > 100.0 { .Some("${printf(used, 0)}% used") } else { .None } })
+}
+priv fn copilot_host(raw: str) -> str {
+    let s = trim(raw)
+    if seek(s, "://", 0) is .Some(at) { s = s[at + 3..s.len()].clone() }
+    s = (pick(r"^(?:[^/?#@]*@)?([^/?#]*)", s) ?? "").lower()
+    s = s.replace(".:", ":")
+    if s.ends_with(":443") { s = s[0..s.len() - 4].clone() }
+    while s.starts_with(".") { s = s[1..s.len()].clone() }
+    while s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+    if s.is_empty() { s = "github.com" }
+    if s.starts_with("api.") { s } else { "api.$s" }
+}
+
+/// "individual_pro" is "Individual_Pro": every run of letters is a word.
+priv fn copilot_title(s: str) -> str {
+    let out = ""
+    for g in all_groups(r"([A-Za-z])([A-Za-z]*)|[^A-Za-z]+", s) { if g[1].is_empty() { out.push(g[0]) } else { out.push(g[1].upper()); out.push(g[2].lower()) } }
+    out
+}
+
+pub fn copilot(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let token = ctx.setting("COPILOT_API_TOKEN")
+    if token.is_empty() { fail missing("Copilot needs a GitHub token. Add one in BloodBar's settings.") }
+    let host = copilot_host(ctx.setting("COPILOT_ENTERPRISE_HOST"))
+    let call = ask("https://$host/copilot_internal/user").with("Authorization", "token $token").with("Editor-Version", "vscode/1.96.2")
+        .with("Editor-Plugin-Version", "copilot-chat/0.26.7").with("User-Agent", "GitHubCopilotChat/0.26.7").with("X-Github-Api-Version", "2025-04-01")
+    let r = ctx.reach(call, "Copilot")?
+    if r.status == 401 || r.status == 403 { fail expired("GitHub refused this token. Sign in to GitHub again, or add a new token in BloodBar's settings.") }
+    if r.status != 200 { fail usual(r, "Copilot returned HTTP ${r.status}.") ?? api("Copilot returned HTTP ${r.status}.") }
+    let bad = unrecognized("Copilot")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    if j.get("access_type_sku").str() == .Some("subscription_ended") { fail denied("Copilot subscription ended.") }
+
+    let all = j.get("quota_snapshots")
+    let premium = copilot_kept(copilot_quota(all.get("premium_interactions")))
+    let chat = copilot_kept(copilot_quota(all.get("chat")))
+    if premium.is_none() || chat.is_none() {
+        let paid: Option<CopilotQuota> = .None
+        let talk: Option<CopilotQuota> = .None
+        let any: Option<CopilotQuota> = .None
+        for key in all.keys() {
+            let q = copilot_kept(copilot_quota(all.get(key)))
+            // Unlike the named quotas, an unknown one with an odd field is passed over.
+            if q.is_none() || !all.get(key).fits(["quota_id"], "s") || !all.get(key).fits(["unlimited"], "b") { continue }
+            let name = key.lower()
+            if any.is_none() { any = q.clone() }
+            if talk.is_none() && name.contains("chat") { talk = q.clone(); continue }
+            if paid.is_none() && (name.contains("premium") || name.contains("completion") || name.contains("code")) { paid = q.clone() }
+        }
+        if premium.is_none() { premium = paid.clone() }
+        if chat.is_none() { chat = talk.clone() }
+        if premium.is_none() && chat.is_none() { chat = any.clone() }
+    }
+    let first = copilot_better(premium, copilot_monthly(j.get("monthly_quotas"), j.get("limited_user_quotas"), "completions"))
+    let second = copilot_better(chat, copilot_monthly(j.get("monthly_quotas"), j.get("limited_user_quotas"), "chat"))
+    if first.is_some() || second.is_some() { premium = first.clone(); chat = second.clone() }
+
+    let raw = trim(j.get("quota_reset_date").str() ?? "")
+    let reset = if has(r"^\d{4}-\d{2}-\d{2}$", raw) { parse_date(raw, 0.0) } else { timestamp(raw) }
+    let by_token = j.get("token_based_billing").is_true()
+    let unlimited = false
+    let credits: Option<f64> = .None
+    for q in [premium.clone(), chat.clone()] { if q is .Some(x) { unlimited = unlimited || x.unlimited; credits = or(credits, x.credits) } }
+    // With token billing an old, untouched quota can stay in place although more was used.
+    let stale = false
+    if by_token { if premium is .Some(p) { stale = p.overage && p.credits == .Some(0.0) && p.percent == .Some(100.0) && p.entitlement > 0.0 && p.remaining == p.entitlement } }
+    let out = Snapshot { primary: if stale { .None } else { copilot_window(premium, reset) }, secondary: copilot_window(chat, reset), identity: login(copilot_title(j.get("copilot_plan").str() ?? "unknown")) }
+    if out.primary.is_none() && out.secondary.is_none() && !by_token && !unlimited { fail bad }
+
+    let seat = to_number(ctx.setting("COPILOT_SEAT_CREDITS"))
+    let capped = std.f64.is_finite(seat) && seat > 0.0
+    if stale { out.details.push(section("Credits", [row("Status", "Unavailable")])) } else if credits is .Some(used) {
+        if by_token || unlimited || used > 0.0 || capped {
+            let line = row("Credits used", if capped { "${brief(used)} / ${brief(seat)}" } else { brief(used) })
+            line.usageValue = .Some(used)
+            if capped { line.progress = .Some(clamp(used / seat, 0.0, 1.0)) }
+            if reset is .Some(t) { line.secondaryValue = .Some(local_month_day(t)) }
+            out.details.push(section("Credits", [line]))
+        }
+    }
+    if ctx.setting("COPILOT_BUDGETS") == "on" && host == "api.github.com" { out.extraWindows = copilot_budgets(ctx, token) }
+    out
+}
+
+/// Spending budgets from github.com, only for the browser session of the token's own account. Optional: any trouble gives none.
+priv fn copilot_budgets(ctx: Ctx, token: str) -> Vec<Extra> needs { Net } {
+    let none: Vec<Extra> = []
+    if ctx.sessions.is_empty() { return none }
+    let r = ctx.maybe(ask("https://api.github.com/user").with("Authorization", "token $token")) ?? return none
+    let d = r.doc() ?? return none
+    let id = J.of(d).get("id").int64() ?? return none
+    let site = "https://github.com/settings/billing/budgets"
+    for s in ctx.sessions {
+        let .Ok(page) = try ctx.send(ask(site).with("Cookie", s.header).with("Accept", "text/html,application/xhtml+xml").with("User-Agent", "BloodBar").within(15)) else { return none }
+        if page.status == 401 || page.status == 403 { continue }
+        if page.status != 200 { return none }
+        if copilot_owner(page.body) != show_num(id) { continue }
+        let nonce = ""
+        for p in [r#"(?i)x-fetch-nonce"\s+content="([^"]+)""#, r#"(?i)X-Fetch-Nonce"\s*:\s*"([^"]+)""#, r#"(?i)fetchNonce"\s*:\s*"([^"]+)""#, r#"(?i)data-fetch-nonce="([^"]+)""#] {
+            if nonce.is_empty() { nonce = pick(p, page.body) ?? "" }
+        }
+        let out: Vec<Extra> = []
+        let refused = false
+        for n in 1..21 {
+            let call = ask("$site?page=$n&page_size=10&scope=customer").with("Cookie", s.header).with("Referer", site).with("X-Requested-With", "XMLHttpRequest")
+                .with("GitHub-Verified-Fetch", "true").with("User-Agent", "BloodBar").within(15)
+            if !nonce.is_empty() { call = call.with("X-Fetch-Nonce", nonce) }
+            let .Ok(a) = try ctx.send(call) else { return none }
+            if a.status == 401 || a.status == 403 { refused = true; break }
+            if a.status != 200 { return none }
+            let d = a.doc() ?? return none
+            let j = J.of(d)
+            while !j.get("payload").absent() { j = j.get("payload") }
+            if !j.is_obj() || !j.fits(["budgets"], "l") || !j.fits(["hasNextPage", "has_next_page"], "b") { return none }
+            for b in j.get("budgets").list() {
+                if !b.is_obj() { return none }
+                copilot_budget(ctx.now, b, mut out)
+            }
+            if !j.either("hasNextPage", "has_next_page").is_true() { break }
+        }
+        if refused { continue }
+        // The app shows at most 64 windows.
+        if out.len() > 64 { out.truncate(64) }
+        return out
+    }
+    none
+}
+/// The GitHub user number a settings page was made for, or "".
+priv fn copilot_owner(html: str) -> str {
+    let found = ["", "", ""]
+    for tag in all_groups(r"(?i)<meta\b[^>]*>", html) {
+        let name = ""
+        let content = ""
+        for a in all_groups(r#"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#, tag[0]) {
+            let value = if a[2].is_empty() { a[3].clone() } else { a[2].clone() }
+            match a[1].lower() { "name" => { name = value.lower() }, "content" => { content = trim(value) }, _ => {} }
+        }
+        for i in 0..3 { if name == ["octolytics-actor-id", "analytics-user-id", "user-id"][i] && found[i].is_empty() { found[i] = content.clone() } }
+    }
+    for f in found { if !f.is_empty() { return f.clone() } }
+    ""
+}
+priv fn copilot_name(b: J, keys: [str]) -> str {
+    for k in keys {
+        let x = b.get(k)
+        if x.str() is .Some(s) { if !s.is_empty() { return s } }
+        if x.int64() is .Some(n) { return show_num(n) }
+    }
+    ""
+}
+priv fn copilot_scalar(x: J, cents: bool) -> Option<f64> {
+    if x.num() is .Some(n) { return .Some(if cents { n / 100.0 } else { n }) }
+    let s = trim(x.str() ?? return .None)
+    let minus = s.starts_with("-")
+    if minus { s = s[1..s.len()].clone() }
+    if s.contains("-") { return .None }
+    let digits = ""
+    for g in all_groups(r"[0-9.]+", s) { digits.push(g[0]) }
+    if !has(r"^(\d+\.?\d*|\.\d+)$", digits) { return .None }
+    let n = to_number(digits)
+    .Some(if minus { 0.0 - n } else { n })
+}
+priv fn copilot_money(b: J, keys: [str]) -> f64 {
+    for k in keys {
+        let x = b.get(k)
+        if copilot_scalar(x, false) is .Some(n) { return n }
+        if x.is_obj() {
+            for part in ["amount", "value", "total", "cents", "formatted"] { if copilot_scalar(x.get(part), part == "cents") is .Some(n) { return n } }
+            return 0.0
+        }
+    }
+    0.0
+}
+priv fn copilot_products(b: J) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in ["budget_product_skus", "budgetProductSkus", "budget_product_sku", "budgetProductSku"
+        "product_skus", "productSkus", "skus", "sku", "product", "product_name", "productName", "pricing_target_id", "pricingTargetId"] {
+        let x = b.get(k)
+        if x.str() is .Some(s) { if !s.is_empty() { return [s] } }
+        if x.len() == 0 { continue }
+        let texts = true
+        let objects = true
+        for y in x.list() { texts = texts && y.is_str(); objects = objects && y.is_obj() }
+        if !texts && !objects { continue }
+        for y in x.list() {
+            if y.str() is .Some(s) { out.push(s); continue }
+            for part in ["sku", "name", "display_name", "displayName", "product", "product_name", "productName"] { if y.get(part).str() is .Some(s) { out.push(s) } }
+        }
+        return out
+    }
+    out
+}
+priv fn copilot_product(name: str) -> str {
+    let s = slug(name).replace("-", "_")
+    if !s.contains("premium") || !s.contains("request") { return s }
+    if s.contains("spark") { return "spark_premium_request" }
+    if s.contains("agent") && (s.contains("cloud") || s.contains("coding") || (s.contains("copilot") && !s.contains("bundled"))) { return "copilot_agent_premium_request" }
+    if s.contains("bundled") || s.contains("copilot") || s == "premium_request" || s == "premium_requests" { return "copilot_premium_request" }
+    s
+}
+priv fn copilot_budget(now: f64, b: J, mut out: Vec<Extra>) needs { std.sys.Clock } {
+    let limit = copilot_money(b, ["budget_amount", "budgetAmount", "target_amount", "targetAmount", "spending_limit", "spendingLimit", "limit", "amount", "max"])
+    let used = copilot_money(b, ["current_usage", "currentUsage", "current_amount", "currentAmount", "usage_amount", "usageAmount", "usage", "spent", "amount_used", "amountUsed"])
+    let name = copilot_name(b, ["name", "display_name", "displayName", "title"])
+    let products = copilot_products(b)
+    let marks: Vec<str> = []
+    let sources = products.clone()
+    sources.push(copilot_name(b, ["budget_type", "budgetType", "type", "pricing_target_type", "pricingTargetType"]))
+    sources.push(copilot_name(b, ["budget_entity_name", "budgetEntityName", "entity_name", "entityName", "target_name", "targetName"]))
+    sources.push(name.clone())
+    for s in sources { let p = copilot_product(s); if !p.is_empty() && !marks.contains(p) { marks.push(p) } }
+    let kind = if marks.len() == 1 && marks[0] == "copilot" { "Copilot" } else if marks.contains("copilot_agent_premium_request") { "Copilot Agent Premium Requests" }
+        else if marks.contains("spark_premium_request") { "Spark Premium Requests" } else if marks.contains("copilot_premium_request") { "All Premium Request SKUs" }
+        else if !marks.contains("copilot") { "" } else if !trim(name).is_empty() { trim(name) } else { "Copilot Premium Requests" }
+    if limit <= 0.0 || kind.is_empty() { return }
+    let title = "Budget - $kind"
+    let source = copilot_name(b, ["id", "uuid", "budget_id", "budgetId"])
+    if source.is_empty() { source = std.text.join(products, "-") }
+    let tail = slug(if source.is_empty() { title } else { source })
+    let base = if tail.is_empty() { "copilot-budget" } else { "copilot-budget-$tail" }
+    let id = base.clone()
+    let n: u64 = 2
+    while true {
+        let taken = false
+        for e in out { taken = taken || e.id == id }
+        if !taken { break }
+        id = "$base-$n"
+        n += 1
+    }
+    // GitHub does not say when a budget starts again. Like CodexBar, assume the first of next month.
+    let c = civil(now + offset(now))
+    let next = utc(c.year, c.month + 1, 1)
+    out.push(Extra { id, title, window: Limit { usedPercent: clamp(used / limit * 100.0, 0.0, 999.0), resetsAt: .Some(next - offset(next)) } })
+}

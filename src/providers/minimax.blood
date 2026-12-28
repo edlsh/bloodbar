@@ -1,0 +1,727 @@
+namespace bloodbar
+
+// MiniMax: the coding or token plan from an API key, or from the platform's page and its own data addresses.
+
+priv const MINIMAX_LOGIN: str = "MiniMax needs a new sign-in. Sign in to platform.minimax.io or platform.minimaxi.com in your browser, or paste a new Cookie header."
+priv const MINIMAX_REMAINS: str = "v1/api/openplatform/coding_plan/remains"
+priv struct MinimaxWindow { total: Option<f64>, rest: Option<f64>, left: Option<f64>, status: f64, start: Option<f64>, end: Option<f64>, remains: Option<f64>, boost: Option<f64>, web: bool, kind: str }
+priv struct MinimaxLane { service: str, window: str, usage: f64, limit: f64, percent: f64, unlimited: bool, reset: Option<f64>, note: str }
+priv struct MinimaxUse {
+    plan: Option<str> = .None
+    prompts: Option<f64> = .None
+    minutes: Option<f64> = .None
+    used: Option<f64> = .None
+    reset: Option<f64> = .None
+    lanes: Vec<MinimaxLane> = []
+    points: Option<f64> = .None
+    expires: Option<f64> = .None
+    renews: Option<f64> = .None
+    billing: Option<Section> = .None
+}
+/// One signed-in browser session and the addresses to ask.
+priv struct MinimaxWeb { cookies: str, token: str, group: str, china: bool, host: str, page: str, remains: str, billing: str }
+
+priv fn minimax_bad(why: str) -> Failure { garbled("MiniMax returned plan data that BloodBar cannot read: $why.") }
+priv fn minimax_word(j: J) -> Option<str> fails { Failure } { if j.absent() { .None } else { .Some(j.str() ?? fail minimax_bad("a text is missing")) } }
+priv fn minimax_int(j: J) -> Option<f64> {
+    if j.num() is .Some(x) { return if std.f64.abs(x) < 9223372036854775808.0 { .Some(std.f64.trunc(x)) } else { .None } }
+    let s = trim(j.str() ?? "")
+    if has(r"^[+-]?\d+$", s) { .Some(to_number(s)) } else { .None }
+}
+priv fn minimax_double(j: J) -> Option<f64> {
+    if j.num() is .Some(x) { return .Some(x) }
+    let s = trim(j.str() ?? "")
+    if has(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$", s) { .Some(to_number(s)) } else { .None }
+}
+/// 8, "8" or "8%".
+priv fn minimax_percent(j: J) -> Option<f64> {
+    if minimax_double(j) is .Some(x) { return .Some(x) }
+    .Some(to_number(pick(r"^([+-]?\d+(?:\.\d+)?)%$", j.str() ?? "") ?? return .None))
+}
+/// Page data uses camel case for the same names.
+priv fn minimax_at(j: J, key: str, alias: str, page: bool) -> J from { j } {
+    if page && !j.get(key).exists() { return j.get(alias) }
+    j.get(key)
+}
+priv fn minimax_swap(pattern: str, s: str, with: str) -> str {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { _ => return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while regex.find_at(m, s, at) is .Some(x) {
+        if x.hi <= x.lo { break }
+        out.push(s[at..x.lo])
+        out.push(with)
+        at = x.hi
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+// --- Time ---
+
+priv fn minimax_epoch(x: Option<f64>) -> Option<f64> {
+    let n = x ?? 0.0
+    if n > 1000000000000.0 { .Some(n) } else if n > 1000000000.0 { .Some(n * 1000.0) } else { .None }
+}
+priv fn minimax_ends(end: Option<f64>, remains: Option<f64>, now: f64) -> Option<f64> {
+    if (end ?? 0.0) > now { return end }
+    let n = remains ?? 0.0
+    if n <= 0.0 { return .None }
+    .Some(now + if n > 1000000.0 { n } else { n * 1000.0 })
+}
+priv fn minimax_many(x: f64, unit: str) -> str { "${show_num(x)} $unit${if x == 1.0 { "" } else { "s" }}" }
+priv fn minimax_note(window: str, range: str, reset: Option<f64>, now: f64) -> str {
+    let s = ((reset ?? 0.0) - now) / 1000.0
+    if s <= 0.0 { return "$window: $range" }
+    if s < 60.0 { return "Resets in ${show_num(std.f64.trunc(s))} seconds" }
+    if s < 3600.0 { return "Resets in ${minimax_many(std.f64.trunc(s / 60.0), "minute")}" }
+    if s < 86400.0 { return "Resets in ${minimax_many(std.f64.trunc(s / 3600.0), "hour")}" }
+    "Resets in ${minimax_many(std.f64.trunc(s / 86400.0), "day")}"
+}
+/// The next time a clock shows "15:00", at an offset from UTC or on this Mac's clock.
+priv fn minimax_clock(text: str, shift: Option<f64>, now: f64) -> Option<f64> needs { std.sys.Clock } {
+    let g = groups(r"^(\d{1,2}):(\d{2})$", text)
+    if g.len() < 3 || to_number(g[1]) > 23.0 || to_number(g[2]) > 59.0 { return .None }
+    let ahead = shift ?? offset(now)
+    let t = std.f64.floor((now + ahead) / DAY) * DAY + to_number(g[1]) * 3600000.0 + to_number(g[2]) * 60000.0 - ahead
+    .Some(if t < now { t + DAY } else { t })
+}
+
+// --- Plan data ---
+
+priv fn minimax_window(j: J, weekly: bool) -> MinimaxWindow {
+    let p = if weekly { "current_weekly_" } else { "current_interval_" }
+    let q = if weekly { "weekly_" } else { "" }
+    let start = minimax_int(j.get("${q}start_time"))
+    let used = minimax_percent(j.get("${p}used_percent"))
+    let limit = minimax_percent(j.get("${p}total_percent"))
+    let left = minimax_double(j.get("${p}remaining_percent"))
+    if left.is_none() {
+        if used is .Some(u) {
+            let all = limit ?? 100.0
+            if u >= 0.0 && all >= 0.0 { left = .Some(clamp(100.0 - u / (if all == 0.0 { 100.0 } else { all }) * 100.0, 0.0, 100.0)) }
+        }
+    }
+    let name = if weekly { "weekly" } else { "interval" }
+    let boost = or(minimax_int(j.get("${name}_boost_permill")), minimax_int(j.get("${name}_boost_permille")))
+    if boost.is_none() && (limit ?? 0.0) > 0.0 { boost = .Some(round((limit ?? 0.0) * 10.0)) }
+    MinimaxWindow {
+        // "usage_count" is what is left, in spite of its name.
+        total: minimax_int(j.get("${p}total_count")), rest: minimax_int(j.get("${p}usage_count")), left, status: minimax_int(j.get("${p}status")) ?? 0.0
+        start, end: minimax_int(j.get("${q}end_time")), remains: minimax_int(j.get("${q}remains_time")), boost, web: used.is_some()
+        kind: if weekly { "Weekly" } else if used.is_some() && start.is_none() { "5 hours" } else { "" }
+    }
+}
+priv fn minimax_is_text(model: str) -> bool {
+    let low = model.lower()
+    low == "general" || low.contains("minimax-m") || low.starts_with("m2.")
+}
+priv fn minimax_service(model: str) -> str {
+    let low = trim(model).lower()
+    if low == "general" || low == "video" { return low }
+    if minimax_is_text(model) { return "Text Generation" }
+    if low.contains("speech") { return "Text to Speech" }
+    if low.contains("hailuo") { return if low.contains("fast") { "Image to Video" } else { "Text to Video" } }
+    if low.starts_with("image-") { return "Image Generation" }
+    if low.contains("music") { return "Music Generation" }
+    model.clone()
+}
+/// A plan without this service reports it as full and switched off.
+priv fn minimax_off(w: MinimaxWindow) -> bool { w.status == 3.0 && (w.total ?? 0.0) == 0.0 && (w.rest ?? 0.0) == 0.0 && (w.left ?? 0.0) >= 100.0 }
+priv fn minimax_lane(w: MinimaxWindow, service: str, now: f64) -> Option<MinimaxLane> {
+    let kind = trim(service).lower()
+    let free = w.status == 3.0 && (kind == "text generation" || kind == "general") && (w.web || (w.kind == "Weekly" && (w.left ?? 0.0) >= 100.0))
+    if !free && minimax_off(w) { return .None }
+    let start = minimax_epoch(w.start)
+    let end = minimax_epoch(w.end)
+    let window = "Unknown"
+    let range = "N/A"
+    if start is .Some(a) { if end is .Some(b) {
+        let hours = (b - a) / 3600000.0
+        window = if hours >= 23.0 && hours <= 25.0 { "Today" } else if hours >= 4.0 && hours <= 6.0 { "5 hours" } else if hours >= 1.0 && hours < 23.0 { "${show_num(std.f64.trunc(hours))} hours" } else { "Custom" }
+        let x = iso(a + 28800000.0)
+        let y = iso(b + 28800000.0)
+        range = "${x[11..16]}-${y[11..16]}(UTC+8)"
+        if w.kind == "Weekly" { range = "${x[5..7]}/${x[8..10]} ${x[11..16]} - ${y[5..7]}/${y[8..10]} ${y[11..16]}(UTC+8)" }
+    } }
+    if !w.kind.is_empty() { window = w.kind.clone() }
+    if free { return .Some(MinimaxLane { service: service.clone(), window, usage: 0.0, limit: 0.0, percent: 0.0, unlimited: true, reset: .None, note: "Unlimited" }) }
+    let reset = minimax_ends(end, w.remains, now)
+    let note = minimax_note(window, range, reset, now)
+    if w.left is .Some(left) {
+        let percent = clamp(100.0 - left, 0.0, 100.0)
+        let limit = if (w.boost ?? 0.0) > 0.0 { most(1.0, round((w.boost ?? 0.0) / 10.0)) } else { 100.0 }
+        return .Some(MinimaxLane { service: service.clone(), window, usage: round(percent * limit / 100.0), limit, percent, unlimited: false, reset, note })
+    }
+    let total = w.total ?? 0.0
+    let rest = w.rest ?? return .None
+    if total <= 0.0 { return .None }
+    let used = most(0.0, total - rest)
+    .Some(MinimaxLane { service: service.clone(), window, usage: used, limit: total, percent: clamp(used / total * 100.0, 0.0, 100.0), unlimited: false, reset, note })
+}
+priv fn minimax_status(j: J) -> (f64, Option<str>) fails { Failure } {
+    if j.absent() { return (0.0, .None) }
+    if !j.is_obj() { fail minimax_bad("the status is missing") }
+    (minimax_int(j.get("status_code")) ?? 0.0, minimax_word(j.get("status_msg"))?)
+}
+priv fn minimax_plan(root: J, page: bool, now: f64) -> MinimaxUse fails { Failure } {
+    let j = if root.get("data").exists() { root.get("data") } else { root }
+    if !j.is_obj() { fail minimax_bad("the plan is missing") }
+    let outer = minimax_status(minimax_at(root, "base_resp", "baseResp", page))?
+    let inner = minimax_at(j, "base_resp", "baseResp", page)
+    let status = if inner.absent() { outer } else { minimax_status(inner)? }
+    let name: Option<str> = .None
+    for k in [("current_subscribe_title", "currentSubscribeTitle"), ("plan_name", "planName"), ("combo_title", "comboTitle"), ("current_plan_title", "currentPlanTitle")] {
+        let s = minimax_word(minimax_at(j, k.0, k.1, page))?
+        if name.is_none() { name = some(trim(s ?? "")) }
+    }
+    let card = minimax_at(j, "current_combo_card", "currentComboCard", page)
+    if !card.absent() && !card.is_obj() { fail minimax_bad("the plan card is missing") }
+    let title = minimax_word(card.get("title"))?
+    if name.is_none() { name = some(trim(title ?? "")) }
+    let models = minimax_at(j, "model_remains", "modelRemains", page)
+    if !models.absent() && !models.is_list() { fail minimax_bad("the models are missing") }
+    let out = MinimaxUse { points: minimax_double(minimax_at(j, "points_balance", "pointsBalance", page)) }
+    if out.points.is_none() { out.points = minimax_double(j.get("point_balance")) }
+    if out.points.is_none() { out.points = minimax_double(minimax_at(j, "credits_balance", "creditsBalance", page)) }
+    if out.points.is_none() { out.points = or(minimax_double(j.get("credit_balance")), minimax_double(j.get("balance"))) }
+    let texts = false
+    let no_video = false
+    let first = true
+    for m in models.list() {
+        if !m.is_obj() { fail minimax_bad("a model is missing") }
+        let model = minimax_word(m.get("model_name"))?
+        let w = minimax_window(m, false)
+        if first {
+            first = false
+            let total: Option<f64> = if w.left.is_some() && w.total == .Some(0.0) { .None } else { w.total }
+            let rest: Option<f64> = if w.left.is_some() && w.rest == .Some(0.0) { .None } else { w.rest }
+            if w.left is .Some(left) { out.used = .Some(clamp(100.0 - left, 0.0, 100.0)) } else if (total ?? 0.0) > 0.0 && rest.is_some() { out.used = .Some(share_of(most(0.0, (total ?? 0.0) - (rest ?? 0.0)), total ?? 0.0)) }
+            let end = minimax_epoch(w.end)
+            if minimax_epoch(w.start) is .Some(a) { if end is .Some(b) { let n = std.f64.trunc((b - a) / 60000.0); if n > 0.0 { out.minutes = .Some(n) } } }
+            out.prompts = total
+            out.reset = minimax_ends(end, w.remains, now)
+        }
+        let id = model ?? continue
+        let service = minimax_service(id)
+        if minimax_lane(w, service, now) is .Some(x) { out.lanes.push(x) }
+        if minimax_is_text(id) {
+            texts = true
+            if minimax_lane(minimax_window(m, true), service, now) is .Some(x) { out.lanes.push(x) }
+        }
+        if service == "video" && minimax_off(w) { no_video = true }
+    }
+    if status.0 != 0.0 {
+        let why = status.1.clone() ?? "status code ${show_num(status.0)}"
+        let low = trim(why).lower()
+        if status.0 == 1004.0 || low == "invalid api key" || low.contains("cookie") || low.contains("log in") || low.contains("login") { fail expired(MINIMAX_LOGIN) }
+        fail api("MiniMax API error: $why")
+    }
+    if first { fail minimax_bad("it holds no plan") }
+    // Only the Plus plan has text without video.
+    if name.is_none() && texts && no_video { name = .Some("Plus") }
+    out.plan = name
+    out
+}
+/// An older answer that lists each service with its window written out.
+priv fn minimax_services(root: J, now: f64) -> Option<MinimaxUse> needs { std.sys.Clock } {
+    let list = root.get("data").get("services")
+    if !list.is_list() { return .None }
+    let out = MinimaxUse {}
+    for x in list.list() {
+        if !x.is_obj() { return .None }
+        for k in ["service_type", "window_type", "time_range"] { if !x.get(k).absent() && !x.get(k).is_str() { return .None } }
+    }
+    for x in list.list() {
+        let kind = x.get("service_type").str() ?? continue
+        let low = kind.lower()
+        if out.plan.is_none() && (low.contains("pro") || low.contains("max")) { out.plan = .Some(kind.clone()) }
+        let window = x.get("window_type").str() ?? continue
+        let range = x.get("time_range").str() ?? continue
+        let usage = minimax_int(x.get("usage")) ?? continue
+        let limit = minimax_int(x.get("limit")) ?? continue
+        if limit <= 0.0 { continue }
+        let given = x.get("percent")
+        let percent: Option<f64> = if given.str() is .Some(s) { if trim(s) == s { minimax_double(given) } else { .None } } else { given.num() }
+        let parts: Vec<str> = []
+        for p in range.split("-") { if !p.is_empty() { parts.push(p.clone()) } }
+        let reset: Option<f64> = .None
+        let w = trim(window).lower()
+        if w == "today" {
+            let g = groups(r"^-*[^-]+-\s*(\d{4})/(\d{1,2})/(\d{1,2}) (\d{1,2}:\d{2})$", trim(range))
+            if g.len() > 4 { reset = date("${g[1]}-${two(to_number(g[2]).to_i64())}-${two(to_number(g[3]).to_i64())}T${if g[4].len() < 5 { "0" } else { "" }}${g[4]}:00+08:00") }
+        } else if w.contains("h") && parts.len() >= 2 {
+            reset = minimax_clock(trim(minimax_swap(r"\(.*\)", parts[1], "")), .Some(28800000.0), now)
+        }
+        let service = if low.contains("text") && low.contains("generation") { "text-generation" } else if low.contains("text") && low.contains("speech") { "text-to-speech" } else if low.contains("image") { "image" } else { low.replace(" ", "-").replace("_", "-") }
+        out.lanes.push(MinimaxLane { service, window: window.clone(), usage, limit, percent: clamp(percent ?? usage / limit * 100.0, 0.0, 100.0), unlimited: false, reset, note: minimax_note(window, range, reset, now) })
+    }
+    if out.lanes.is_empty() { .None } else { .Some(out) }
+}
+priv fn minimax_json(body: str, now: f64) -> MinimaxUse needs { std.sys.Clock } fails { Failure } {
+    let d = read(body, minimax_bad("it is not JSON"))?
+    if minimax_services(J.of(d), now) is .Some(u) { return u }
+    minimax_plan(J.of(d), false, now)?
+}
+
+// --- The plan page ---
+
+priv fn minimax_page_data(html: str, now: f64) -> Option<MinimaxUse> {
+    let id = seek(html, "id=\"__NEXT_DATA__\"", 0) ?? return .None
+    let open = seek(html, ">", id) ?? return .None
+    let close = seek(html, "</script>", open) ?? return .None
+    let .Ok(d) = try std.json.Doc.parse(html[open + 1..close]) else { return .None }
+    let found = alibaba_holder(J.of(d), ["model_remains", "modelRemains"])
+    let .Ok(plan) = try std.json.Doc.parse(found) else { return .None }
+    (try minimax_plan(J.of(plan), true, now)).ok()
+}
+/// Without the words that every plan name repeats.
+priv fn minimax_plan_name(raw: str) -> str {
+    let s = trim(minimax_swap(r"\s+", minimax_swap(r"(?i)\b(claude|codex|account|plan)\b", raw, ""), " "))
+    if s.is_empty() { s = trim(raw) }
+    trim(minimax_swap(r"(?i)\s+available\s+usage.*$", if has(r"^[a-z]", s) { capital(s) } else { s }, ""))
+}
+priv fn minimax_unit(x: f64, unit: str) -> f64 {
+    match unit.lower()[0..1].clone() { "d" => x * 86400.0, "h" => x * 3600.0, "m" => x * 60.0, _ => x }
+}
+/// An offset for "UTC+8" and the like. Other zones would need their own clock changes, so they give no reset time.
+priv fn minimax_zone(raw: str) -> Option<f64> {
+    let g = groups(r"(?i)^(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$", raw)
+    if g.len() > 2 {
+        let ahead = to_number(g[2]) * 3600000.0 + (if g.len() > 3 { to_number(g[3]) } else { 0.0 }) * 60000.0
+        return .Some(if g[1] == "-" { 0.0 - ahead } else { ahead })
+    }
+    match raw { "UTC" | "GMT" => .Some(0.0), "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Singapore" | "Asia/Taipei" => .Some(28800000.0), _ => .None }
+}
+priv fn minimax_page(html: str, now: f64) -> MinimaxUse needs { std.sys.Clock } fails { Failure } {
+    if minimax_page_data(html, now) is .Some(u) { return u }
+    let text = minimax_swap(r"<[^>]+>", html, " ").replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    text = trim(minimax_swap(r"\s+", text, " "))
+    let out = MinimaxUse {}
+    for p in [r#"(?i)"planName"\s*:\s*"([^"]+)""#, r#"(?i)"plan"\s*:\s*"([^"]+)""#, r#"(?i)"packageName"\s*:\s*"([^"]+)""#] {
+        if out.plan.is_none() { if pick(p, html) is .Some(s) { out.plan = some(minimax_plan_name(s)) } }
+    }
+    if out.plan.is_none() { if pick(r"(?i)Coding\s*Plan\s*([A-Za-z0-9][A-Za-z0-9\s._-]{0,32})", text) is .Some(s) { out.plan = some(minimax_plan_name(s)) } }
+    let g = groups(r"(?i)available\s+usage[:\s]*([0-9][0-9,]*)\s*prompts?\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|days?|d)", text)
+    if g.len() > 3 {
+        let prompts = to_number(g[1].replace(",", ""))
+        let minutes = round(minimax_unit(to_number(g[2]), g[3]) / 60.0)
+        if prompts > 0.0 && minutes > 0.0 { out.prompts = .Some(prompts); out.minutes = .Some(minutes) }
+    }
+    for p in [r"(?i)([0-9]{1,3}(?:\.[0-9]+)?)\s*%\s*used", r"(?i)used\s*([0-9]{1,3}(?:\.[0-9]+)?)\s*%"] {
+        if out.used.is_none() { if pick(p, text) is .Some(s) { if to_number(s) <= 100.0 { out.used = .Some(to_number(s)) } } }
+    }
+    if out.plan.is_none() && out.prompts.is_none() && out.used.is_none() { fail minimax_bad("the page shows no plan") }
+    let wait = groups(r"(?i)resets?\s+in\s+([0-9]+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)", text)
+    let at = groups(r"(?i)resets?\s+at\s+([0-9]{1,2}:[0-9]{2})(?:\s*\(([^)]+)\))?", text)
+    if wait.len() > 2 { out.reset = .Some(now + minimax_unit(to_number(wait[1]), wait[2]) * 1000.0) } else if at.len() > 1 {
+        let zone = if at.len() > 2 { trim(at[2]) } else { "" }
+        let shift = minimax_zone(zone)
+        if zone.is_empty() || shift.is_some() { out.reset = minimax_clock(at[1], shift, now) }
+    }
+    out
+}
+priv fn minimax_signed_out(html: str) -> bool {
+    let s = html.clone()
+    for p in [r"(?is)<script\b[^>]*>.*?</script>", r"(?is)<style\b[^>]*>.*?</style>", r"(?s)<!--.*?-->", r"<[^>]+>"] { s = minimax_swap(p, s, "") }
+    let low = minimax_swap(r"\s+", s, " ").lower()
+    low.contains("sign in") || low.contains("log in") || low.contains("登录") || low.contains("登入")
+}
+
+// --- Requests ---
+
+priv fn minimax_send(ctx: Ctx, move a: Ask, web: bool) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.reach(a, "MiniMax")?
+    if r.status == 200 { return r }
+    let sent = web && r.status >= 301 && r.status <= 308 && has(r"(?i)^(https:)?//account\.minimax(\.io|\.cn|i\.com)(:443)?([/?#]|$)", r.header("location") ?? "")
+    if r.status == 401 || r.status == 403 || sent { fail expired(if web { MINIMAX_LOGIN } else { "MiniMax refused the API key. Check the key and its region in BloodBar." }) }
+    let message = "MiniMax returned HTTP ${r.status}."
+    fail usual(r, message) ?? api(message)
+}
+priv fn minimax_gone(f: Failure) -> bool { f.message.contains("HTTP 302") || f.message.contains("HTTP 404") || f.message.contains("HTTP 405") }
+priv fn minimax_next(f: Failure) -> bool { f.kind == "parse-failure" || f.kind == "network-failure" || minimax_gone(f) }
+
+priv fn minimax_key_once(ctx: Ctx, url: str, secret: str) -> MinimaxUse needs { Net } fails { Failure } {
+    let r = minimax_send(ctx, ask(url).with("Authorization", "Bearer $secret").with("Content-Type", "application/json").with("MM-API-Source", "BloodBar"), false)?
+    minimax_json(r.body, ctx.now) catch { f => fail if f.kind == "authentication-expired" { expired("MiniMax refused the API key. Check the key and its region in BloodBar.") } else { f } }
+}
+priv fn minimax_key_in(ctx: Ctx, china: bool, secret: str) -> MinimaxUse needs { Net } fails { Failure } {
+    let base = if china { "https://api.minimaxi.com" } else { "https://api.minimax.io" }
+    match try minimax_key_once(ctx, "$base/v1/token_plan/remains", secret) {
+        .Ok(u) => u
+        .Err(f) => {
+            if f.kind != "authentication-expired" && !minimax_next(f) { fail f }
+            minimax_key_once(ctx, "$base/$MINIMAX_REMAINS", secret) catch { g => fail if f.kind == "authentication-expired" { f } else { g } }
+        }
+    }
+}
+/// A key works in one region only, and only the refusal tells which.
+priv fn minimax_keyed(ctx: Ctx, secret: str) -> MinimaxUse needs { Net } fails { Failure } {
+    let china = ctx.setting("MINIMAX_REGION") == "cn"
+    match try minimax_key_in(ctx, china, secret) {
+        .Ok(u) => u
+        .Err(f) => {
+            if china || f.kind != "authentication-expired" { fail f }
+            minimax_key_in(ctx, true, secret) catch { _ => fail f }
+        }
+    }
+}
+
+priv fn minimax_ask(w: MinimaxWeb, url: str, accept: str) -> Ask {
+    let a = ask(url).with("Cookie", w.cookies).with("Accept", accept).with("User-Agent", CHROME_AGENT).with("Accept-Language", "en-US,en;q=0.9")
+    if w.token.is_empty() { a } else { a.with("Authorization", "Bearer ${w.token}") }
+}
+priv fn minimax_read(r: Reply, now: f64) -> MinimaxUse needs { std.sys.Clock } fails { Failure } {
+    if (r.header("content-type") ?? "").lower().contains("application/json") { return minimax_json(r.body, now)? }
+    if minimax_signed_out(r.body) { fail expired(MINIMAX_LOGIN) }
+    minimax_page(r.body, now)?
+}
+priv fn minimax_referer(w: MinimaxWeb) -> str { w.page.split("?")[0].clone() }
+priv fn minimax_rest(ctx: Ctx, w: MinimaxWeb) -> MinimaxUse needs { Net } fails { Failure } {
+    let urls: Vec<str> = []
+    if !w.remains.is_empty() { urls.push(w.remains.clone()) } else if !w.host.is_empty() { urls.push("https://${w.host}/$MINIMAX_REMAINS") } else if w.china {
+        urls = ["https://www.minimax.cn/backend/account/token_plan/remains_percent", "https://platform.minimaxi.com/$MINIMAX_REMAINS", "https://www.minimaxi.com/$MINIMAX_REMAINS"]
+    } else { urls = ["https://platform.minimax.io/$MINIMAX_REMAINS", "https://www.minimax.io/$MINIMAX_REMAINS"] }
+    let last = minimax_bad("no address answered")
+    for u in urls {
+        let newest = pick(r"^https://[^/?#]+(/backend/account/token_plan/remains_percent)([?#]|$)", u).is_some()
+        let url = if newest || w.group.is_empty() { u.clone() } else { "$u${if u.contains("?") { "&" } else { "?" }}GroupId=${w.group}" }
+        let a = minimax_ask(w, url, "application/json, text/plain, */*").with("X-Requested-With", "XMLHttpRequest").with("Origin", alibaba_origin(if newest { w.page } else { u })).with("Referer", minimax_referer(w))
+        if newest && !w.group.is_empty() { a = a.with("X-Group-Id", w.group) }
+        match try minimax_send(ctx, move a, true) {
+            .Ok(r) => { match try minimax_read(r, ctx.now) { .Ok(x) => return x, .Err(f) => { last = f } } }
+            .Err(f) => { last = f }
+        }
+        if !minimax_next(last) { fail last }
+    }
+    fail last
+}
+priv fn minimax_quota(ctx: Ctx, w: MinimaxWeb) -> MinimaxUse needs { Net } fails { Failure } {
+    let a = minimax_ask(w, w.page, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").with("Origin", alibaba_origin(w.page)).with("Referer", minimax_referer(w))
+    let page = match try minimax_send(ctx, move a, true) {
+        .Ok(r) => try minimax_read(r, ctx.now)
+        .Err(f) => { if !minimax_gone(f) { fail f }; return minimax_rest(ctx, w)? }
+    }
+    match page {
+        .Err(f) => { if f.kind != "parse-failure" && !minimax_gone(f) { fail f }; minimax_rest(ctx, w)? }
+        .Ok(u) => {
+            if u.lanes.len() > 0 { return u }
+            // The page names the plan; the other address has its numbers.
+            match try minimax_rest(ctx, w) {
+                .Ok(more) => { if more.plan.is_none() { more.plan = u.plan.clone() }; more }
+                .Err(f) => { if f.kind == "authentication-expired" { fail f }; u }
+            }
+        }
+    }
+}
+
+// --- Subscription ---
+
+priv fn minimax_strings(j: J, mut out: Vec<str>) {
+    if j.str() is .Some(s) { out.push(s) }
+    if j.is_list() { for x in j.list() { minimax_strings(x, mut out) } }
+    if j.is_obj() {
+        let keys = j.keys()
+        keys.sort()
+        for k in keys { minimax_strings(j.get(k), mut out) }
+    }
+}
+priv fn minimax_current(j: J, mut out: Vec<str>) {
+    if j.is_list() { for x in j.list() { minimax_current(x, mut out) } }
+    for k in j.keys() {
+        let low = k.lower()
+        if low.contains("current_subscribe") || low.contains("current_subscription") || low.contains("current_plan") { minimax_strings(j.get(k), mut out) } else { minimax_current(j.get(k), mut out) }
+    }
+}
+priv fn minimax_best(names: Vec<str>) -> Option<str> {
+    let best = ""
+    let rank: (i64, u64) = (9, 0)
+    for raw in names {
+        let s = trim(raw)
+        let low = raw.lower()
+        let any = low.contains("plus") || low.contains("max") || low.contains("ultra")
+        let r: i64 = if low.contains("tokenplanplus") { 0 } else if low.contains("tokenplanmax") { 1 } else if low.contains("tokenplanultra") { 2 } else if low.contains("token plan") && any { 3 } else { continue }
+        let n: u64 = 0
+        for _ in s.chars() { n += 1 }
+        if r < rank.0 || (r == rank.0 && n < rank.1) { rank = (r, n); best = s }
+    }
+    if !best.is_empty() { return .Some(best) }
+    for raw in names { let s = trim(raw); match s.lower() { "plus" | "max" | "ultra" => return .Some(s), _ => () } }
+    .None
+}
+priv fn minimax_day(j: J, keys: [str]) -> Option<f64> {
+    for k in keys {
+        let found = alibaba_find(j, [k.clone()], .Any, true)
+        let .Ok(d) = try std.json.Doc.parse(found) else { continue }
+        let v = J.of(d)
+        let x = minimax_double(v) ?? 0.0
+        if x > 0.0 { return .Some(if x > 10000000000.0 { x } else { x * 1000.0 }) }
+        let g = groups(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", trim(v.str() ?? ""))
+        if g.len() < 4 { continue }
+        let (m, day, y) = (to_number(g[1]).to_i64(), to_number(g[2]).to_i64(), to_number(g[3]).to_i64())
+        if m >= 1 && m <= 12 && day >= 1 && day <= month_days(y, m) { return .Some(utc(y, m, day) - 28800000.0) }
+    }
+    .None
+}
+/// The plan's name and dates. Without them the numbers still count.
+priv fn minimax_subscription(ctx: Ctx, w: MinimaxWeb, mut u: MinimaxUse) needs { Net } {
+    if w.group.is_empty() { return }
+    let base = if w.china { "https://platform.minimaxi.com" } else { "https://platform.minimax.io" }
+    let open = if !w.host.is_empty() { "https://${w.host}" } else if w.china { "https://www.minimaxi.com" } else { "https://www.minimax.io" }
+    let a = ask("$open/v1/api/openplatform/charge/combo/cycle_audio_resource_package?biz_line=2&cycle_type=3&resource_package_type=7").with("Cookie", w.cookies).with("X-Group-Id", w.group)
+        .with("Accept", "application/json, text/plain, */*").with("Accept-Language", "zh-CN,zh;q=0.9").with("Origin", base).with("Referer", "$base/")
+    let .Ok(r) = try ctx.send(move a) else { return }
+    if r.status != 200 { return }
+    let d = r.doc() ?? return
+    let j = J.of(d)
+    let code = minimax_int(j.get("base_resp").get("status_code")) ?? 0.0
+    if code != 0.0 && (j.get("base_resp").get("status_code").num() ?? code) == code { return }
+    let names: Vec<str> = []
+    minimax_current(j, mut names)
+    let name = minimax_best(names)
+    if name.is_none() { names = []; minimax_strings(j, mut names); name = minimax_best(names) }
+    if name.is_some() { u.plan = name }
+    u.expires = minimax_day(j, ["current_subscribe_end_time_ts", "current_subscribe_end_time"])
+    u.renews = minimax_day(j, ["renewal_trigger_time_ts", "renewal_date"])
+}
+
+// --- Billing history ---
+
+priv struct MinimaxSum { name: str, day: f64, tokens: f64, cash: Option<f64> }
+priv fn minimax_add(mut list: Vec<MinimaxSum>, name: str, day: f64, tokens: f64, cash: Option<f64>) {
+    for i in 0..list.len() {
+        if list[i].name != name { continue }
+        list[i].tokens += tokens
+        if cash is .Some(c) { list[i].cash = .Some((list[i].cash ?? 0.0) + c) }
+        return
+    }
+    list.push(MinimaxSum { name: name.clone(), day, tokens, cash })
+}
+priv fn minimax_top(list: Vec<MinimaxSum>) -> str {
+    let best = ""
+    let most_used = -1.0
+    for x in list { if x.tokens > most_used || (x.tokens == most_used && x.name.lower() < best.lower()) { most_used = x.tokens; best = x.name.clone() } }
+    best
+}
+priv fn minimax_ymd(s: str) -> Option<f64> {
+    for p in [r"^(\d{4})-(\d{1,2})-(\d{1,2})$", r"^(\d{4})(\d\d)(\d\d)$", r"^(\d{4})/(\d{1,2})/(\d{1,2})$"] {
+        let g = groups(p, s)
+        if g.len() < 4 { continue }
+        let (y, m, d) = (to_number(g[1]).to_i64(), to_number(g[2]).to_i64(), to_number(g[3]).to_i64())
+        return if m >= 1 && m <= 12 && d >= 1 && d <= month_days(y, m) { .Some(utc(y, m, d)) } else { .None }
+    }
+    .None
+}
+/// When a record was made, and its day on this Mac's calendar.
+priv fn minimax_made(x: J) -> Option<(f64, f64)> needs { std.sys.Clock } {
+    let made = minimax_int(x.get("created_at")) ?? 0.0
+    if made > 0.0 {
+        let t = if made > 1000000000000.0 { made } else { made * 1000.0 }
+        return .Some((t, std.f64.floor((t + offset(t)) / DAY)))
+    }
+    if x.get("ymd").text() is .Some(s) {
+        let day = minimax_ymd(s) ?? return .None
+        return .Some((day - offset(day), day / DAY))
+    }
+    let s = x.get("consume_time").text() ?? return .None
+    let g = groups(r"^(\d{4})[-/](\d\d)[-/](\d\d)[ T](\d\d:\d\d:\d\d)(Z|[+-]\d\d:\d\d)?$", s)
+    if g.len() < 5 { return .None }
+    let t = parse_date("${g[1]}-${g[2]}-${g[3]}T${g[4]}${if g.len() > 5 && !g[5].is_empty() { g[5].clone() } else { "Z" }}", 0.0) ?? return .None
+    .Some((t, std.f64.floor((t + offset(t)) / DAY)))
+}
+priv fn minimax_cash(x: Option<f64>) -> str { if x is .Some(c) { printf(most(0.0, c), 2) } else { "—" } }
+priv fn minimax_billing(ctx: Ctx, w: MinimaxWeb) -> Section needs { Net } fails { Failure } {
+    let base = if !w.billing.is_empty() { w.billing.clone() } else if !w.host.is_empty() { "https://${w.host}/account/amount" } else if w.china { "https://platform.minimaxi.com/account/amount" } else { "https://platform.minimax.io/account/amount" }
+    let (path, old) = split_base(base)
+    let kept: Vec<str> = []
+    for x in old.replace("?", "").split("#")[0].clone().split("&") { if !x.is_empty() && !has(r"^(page|limit|aggregate)(=|$)", x) { kept.push(x.clone()) } }
+    let today = std.f64.floor((ctx.now + offset(ctx.now)) / DAY)
+    let days: Vec<MinimaxSum> = []
+    let models: Vec<MinimaxSum> = []
+    let methods: Vec<MinimaxSum> = []
+    let seen: f64 = 0.0
+    let total: Option<f64> = .None
+    let page: u64 = 1
+    while true {
+        let query = kept.clone()
+        query.push("page=$page&limit=100&aggregate=false")
+        let a = minimax_ask(w, "$path?${std.text.join(query, "&")}", "application/json, text/plain, */*").with("X-Requested-With", "XMLHttpRequest").with("Origin", alibaba_origin(base)).with("Referer", "${alibaba_origin(base)}/account")
+        let r = minimax_send(ctx, move a, false)?
+        let d = r.json(minimax_bad("the billing history is not JSON"))?
+        let j = J.of(d)
+        if !j.is_obj() { fail minimax_bad("the billing history is empty") }
+        if minimax_status(j.get("base_resp"))?.0 != 0.0 { fail api("MiniMax did not return the billing history.") }
+        let list = j.get("charge_records")
+        if !list.absent() && !list.is_list() { fail minimax_bad("the billing history has no records") }
+        total = or(minimax_int(j.get("total_cnt")), total)
+        let older = false
+        for x in list.list() {
+            if !x.is_obj() { fail minimax_bad("a billing record is empty") }
+            for k in ["ymd", "consume_time", "method", "model"] { let _ = minimax_word(x.get(k))? }
+            seen += 1.0
+            let made = minimax_made(x)
+            if made is .Some(at) { if at.1 < today - 29.0 { older = true } }
+            let result = ""
+            for k in ["result", "status"] { let v = x.get(k); if result.is_empty() && (v.is_str() || v.is_num() || v.is_bool()) { result = if v.is_str() { v.text() ?? "" } else { v.json() } } }
+            if !result.is_empty() && result.upper() != "SUCCESS" { continue }
+            let (t, day) = made ?? continue
+            if day < today - 29.0 || t > ctx.now { continue }
+            let tokens = minimax_int(x.get("consume_token")) ?? 0.0
+            if tokens <= 0.0 { tokens = most(0.0, (minimax_int(x.get("consume_input_token")) ?? 0.0) + (minimax_int(x.get("consume_output_token")) ?? 0.0)) }
+            let cash = or(minimax_double(x.get("consume_cash_after_voucher")), minimax_double(x.get("consume_cash")))
+            minimax_add(mut days, iso_day(day * DAY), day, tokens, cash)
+            if x.get("method").text() is .Some(s) { minimax_add(mut methods, s, 0.0, tokens, cash) }
+            if x.get("model").text() is .Some(s) { minimax_add(mut models, s, 0.0, tokens, cash) }
+        }
+        if list.len() == 0 || older { break }
+        if total is .Some(n) { if seen >= n { break } }
+        // Part of a month must not look like all of it.
+        if page >= 200 { fail api("MiniMax has more billing history than BloodBar reads.") }
+        page += 1
+    }
+    days.sort_by { a, b => if a.day < b.day { .Less } else if a.day > b.day { .Greater } else { .Equal } }
+    let tokens = 0.0
+    let cash: Option<f64> = .None
+    let points: Vec<Point> = []
+    let now_tokens = 0.0
+    let now_cash: Option<f64> = .None
+    for x in days {
+        tokens += x.tokens
+        if x.cash is .Some(c) { cash = .Some((cash ?? 0.0) + c) }
+        if x.day == today { now_tokens = x.tokens; now_cash = x.cash }
+        points.push(Point { label: x.name.clone(), value: x.tokens })
+    }
+    let rows = [row("Today tokens", number_in(now_tokens, 0, 0)), row("30d tokens", number_in(tokens, 0, 0)), row("Today cash", minimax_cash(now_cash)), row("Models", "${if models.len() > 3 { 3 } else { models.len() }}")].to_vec()
+    if models.len() > 0 { rows.push(row("Top model", first_chars(minimax_top(models), 120))) }
+    if methods.len() > 0 { rows.push(row("Top method", first_chars(minimax_top(methods), 120))) }
+    if cash.is_some() { rows.push(row("30d cash", minimax_cash(cash))) }
+    Section { title: .Some("Billing history"), rows, chart: if points.is_empty() { .None } else { .Some(Chart { title: .Some("Daily tokens"), unit: .Some("tokens"), points }) } }
+}
+
+// --- What to show ---
+
+priv fn minimax_named(service: str) -> str {
+    let low = service.lower()
+    match low {
+        "general" | "video" | "image" => capital(low)
+        "text-generation" | "text generation" => "Text Generation"
+        "text-to-speech" | "text to speech" => "Text to Speech"
+        "image generation" => "Image Generation"
+        "text to video" => "Text to Video"
+        "image to video" => "Image to Video"
+        "music generation" => "Music Generation"
+        "music generation · v2.6" => "Music Generation · v2.6"
+        "music cover" => "Music Cover"
+        "lyrics generation" => "Lyrics Generation"
+        "image understanding" => "Image Understanding"
+        _ => service.clone()
+    }
+}
+priv fn minimax_minutes(window: str) -> Option<f64> {
+    let w = trim(window).lower()
+    if w == "today" { return .Some(1440.0) }
+    if w == "weekly" { return .Some(10080.0) }
+    let g = groups(r"^ *([+-]?\d+) +([^ ]+)", w)
+    if g.len() < 3 { return .None }
+    let n = to_number(g[1])
+    match g[2] { "hour" | "hours" | "h" | "hr" | "hrs" => .Some(n * 60.0), "minute" | "minutes" | "min" | "mins" | "m" => .Some(n), "day" | "days" | "d" => .Some(n * 1440.0), _ => .None }
+}
+priv fn minimax_length(minutes: f64) -> str {
+    if minutes % 1440.0 == 0.0 { minimax_many(minutes / 1440.0, "day") } else if minutes % 60.0 == 0.0 { minimax_many(minutes / 60.0, "hour") } else { minimax_many(minutes, "minute") }
+}
+priv fn minimax_shown(u: MinimaxUse) -> Snapshot {
+    let out = Snapshot { identity: .Some(Identity { loginMethod: u.plan.clone() }), subscriptionExpiresAt: u.expires, subscriptionRenewsAt: u.renews, dataConfidence: EXACT }
+    let order: Vec<u64> = []
+    for rank in 0..4 {
+        for i in 0..u.lanes.len() {
+            let x = u.lanes[i]
+            let r = (if trim(x.service).lower() == "general" || minimax_named(x.service) == "Text Generation" { 0 } else { 2 }) + (if trim(x.window).lower() == "weekly" { 1 } else { 0 })
+            if r == rank { order.push(i) }
+        }
+    }
+    let rows: Vec<Row> = []
+    for i in order {
+        let x = u.lanes[i]
+        let name = minimax_named(x.service)
+        let same: u64 = 0
+        for y in u.lanes { if minimax_named(y.service) == name { same += 1 } }
+        let label = trim(if same > 1 { "$name · ${x.window}" } else { name })
+        if rows.len() < 24 {
+            let share = "${printf(x.percent, if x.percent == std.f64.trunc(x.percent) { 0 } else { 1 })}% used · ${x.note}"
+            rows.push(row2(if label.is_empty() { "—" } else { first_chars(label, 120) }, if x.unlimited { "Unlimited" } else { "${number_in(x.usage, 0, 0)} / ${number_in(x.limit, 0, 0)}" }, first_chars(share, 120)))
+        }
+        let w = Limit { usedPercent: x.percent, windowMinutes: minimax_minutes(x.window), resetsAt: x.reset, resetDescription: .Some(x.note.clone()) }
+        if out.primary.is_none() { out.primary = .Some(w) } else if out.secondary.is_none() { out.secondary = .Some(w) } else if out.tertiary.is_none() { out.tertiary = .Some(w) }
+    }
+    if rows.len() > 0 { out.details.push(section("Quota services", move rows)) } else {
+        let span = if (u.minutes ?? 0.0) > 0.0 { minimax_length(u.minutes ?? 0.0) } else { "" }
+        let note = if (u.prompts ?? 0.0) > 0.0 { "${show_num(u.prompts ?? 0.0)} prompts${if span.is_empty() { "" } else { " / $span" }}" } else { span }
+        out.primary = .Some(Limit { usedPercent: clamp(u.used ?? 0.0, 0.0, 100.0), windowMinutes: u.minutes, resetsAt: u.reset, resetDescription: some(note) })
+    }
+    if u.billing is .Some(s) { out.details.push(s.clone()) }
+    if (u.points ?? -1.0) >= 0.0 { out.cost = .Some(Cost { used: u.points ?? 0.0, currency: "Credits", period: .Some("MiniMax points balance") }) }
+    out
+}
+
+/// An address that replaces MiniMax's own, for testing or a proxy.
+priv fn minimax_override(ctx: Ctx, name: str) -> str fails { Failure } {
+    let raw = ctx.setting(name)
+    if raw.is_empty() { return "" }
+    let s = alibaba_address(raw)
+    let own = match ctx.setting("MINIMAX_REQUIRE_PROVIDER_ENDPOINT_OVERRIDES").lower() { "1" | "true" | "yes" | "on" => true, _ => false }
+    if s.is_empty() || (own && !has(r"(?i)^https://([^/?#]+\.)?minimax(\.io|\.cn|i\.com)(:\d+)?([/?#]|$)", s)) { fail api("$name must be an https address${if own { " that belongs to MiniMax" } else { "" }}.") }
+    s
+}
+priv fn minimax_group(raw: str) -> str {
+    for p in [r"(?i)\bx-group-id:\s*([0-9]{4,})", r"(?i)\bminimax_group_id_v2=([0-9]{4,})", r"(?i)\bgroup[_]?id=([0-9]{4,})"] { if pick(p, raw) is .Some(s) { return s } }
+    ""
+}
+priv fn minimax_web_with(ctx: Ctx, raw: str, token: str) -> MinimaxUse needs { Net } fails { Failure } {
+    let china = ctx.setting("MINIMAX_REGION") == "cn"
+    let host = alibaba_origin(minimax_override(ctx, "MINIMAX_HOST")?).replace("https://", "")
+    let page = minimax_override(ctx, "MINIMAX_CODING_PLAN_URL")?
+    if page.is_empty() { page = if !host.is_empty() { "https://$host/user-center/payment/coding-plan?cycle_type=3" } else if china { "https://platform.minimax.cn/console/usage" } else { "https://platform.minimax.io/user-center/payment/coding-plan?cycle_type=3" } }
+    let remains = minimax_override(ctx, "MINIMAX_REMAINS_URL")?
+    let billing = minimax_override(ctx, "MINIMAX_BILLING_HISTORY_URL")?
+    let cookies = pick(r"(?i)-H\s*'Cookie:\s*([^']+)'", raw) ?? pick(r#"(?i)-H\s*"Cookie:\s*([^"]+)""#, raw) ?? pick(r"(?i)\bcookie:\s*([^\r\n]+)", raw) ?? trim(raw)
+    let w = MinimaxWeb { cookies, token: token.clone(), group: minimax_group(raw), china, host, page, remains, billing }
+    let u = minimax_quota(ctx, w)?
+    minimax_subscription(ctx, w, mut u)
+    match try minimax_billing(ctx, w) {
+        .Ok(s) => { u.billing = .Some(s) }
+        // A refused bearer token also refuses the rest of the session.
+        .Err(f) => { if f.kind == "authentication-expired" && !w.token.is_empty() { fail expired(MINIMAX_LOGIN) } }
+    }
+    u
+}
+priv fn minimax_web(ctx: Ctx) -> MinimaxUse needs { Net } fails { Failure } {
+    let last = missing("Sign in to platform.minimax.io or platform.minimaxi.com in your browser, or add a MiniMax API key.")
+    for s in ctx.sessions {
+        if trim(s.header).is_empty() { continue }
+        let tries: Vec<str> = [pick(r"(?i)\bauthorization:\s*bearer\s+([A-Za-z0-9._\-+=/]+)", s.header) ?? ""]
+        // The session cookie is also the page's bearer token.
+        if ctx.setting("COOKIE_MODE") != "manual" { let own = cookie(s.header, "HERTZ-SESSION"); if !own.is_empty() { tries = [own, ""] } }
+        for token in tries {
+            match try minimax_web_with(ctx, s.header, token) {
+                .Ok(u) => return u
+                .Err(f) => { if f.kind != "authentication-expired" && f.kind != "parse-failure" { fail f }; last = f }
+            }
+        }
+    }
+    fail last
+}
+pub fn minimax(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let secret = ctx.setting("MINIMAX_API_KEY")
+    // A pay-as-you-go key cannot see the plan.
+    let keyed = !secret.is_empty() && !secret.starts_with("sk-api-")
+    if mode == "web" || (mode != "api" && !keyed) { return minimax_shown(minimax_web(ctx)?) }
+    if !keyed { fail missing("Add a MiniMax coding plan key (it starts with sk-cp-) in BloodBar.") }
+    match try minimax_keyed(ctx, secret) {
+        .Ok(u) => minimax_shown(u)
+        .Err(f) => {
+            if mode == "api" || ctx.sessions.is_empty() || !(f.kind == "authentication-expired" || f.message.contains("HTTP 404")) { fail f }
+            minimax_shown(minimax_web(ctx)?)
+        }
+    }
+}

@@ -1,0 +1,530 @@
+namespace bloodbar
+
+// Account consoles and dashboards.
+
+priv struct Grant { label: str, program: str, purchased: bool, remaining: f64, granted: f64, expires: Option<f64> }
+priv fn claude_console_bad(field: str) -> Failure { garbled("Could not parse Claude Console $field. The Console response format may have changed; update BloodBar or report this.") }
+priv fn claude_console_minor(j: J, field: str) -> f64 fails { Failure } { j.safe() ?? fail claude_console_bad(field) }
+priv fn claude_console_get(ctx: Ctx, session: str, path: str, forbidden: Failure) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.send(ask("https://platform.claude.com/api/organizations$path").as_session(session))?
+    match r.status {
+        200 => ()
+        401 => fail expired("Claude Console session expired.")
+        403 => fail forbidden.clone()
+        429 => fail limited("Claude Console requests are rate limited. Try again in a few minutes.")
+        s if s >= 500 => fail down("Claude Console is unavailable. Try again later.")
+        s => fail api("Claude Console returned HTTP $s. Try again later or report this.")
+    }
+    if r.doc().is_none() { fail claude_console_bad("JSON response") }
+    r
+}
+priv fn claude_console_expiry(t: f64, now: f64) -> str {
+    let c = civil(t)
+    "Expires ${month_day(t)}${if c.year == civil(now).year { "" } else { ", ${c.year}" }} (UTC)"
+}
+priv fn claude_console_one(ctx: Ctx, session: str) -> Snapshot needs { Net } fails { Failure } {
+    let no_json = claude_console_bad("JSON response")
+    let billing_denied = denied("Claude Console billing access was denied. Ask the organization owner for billing access.")
+    let or_reply = claude_console_get(ctx, session, "", expired("Claude Console session expired."))?
+    let org_doc = or_reply.json(no_json)?
+    let all = J.of(org_doc)
+    if !all.is_list() { fail claude_console_bad("organizations") }
+    let ids: Vec<str> = []
+    let names: Vec<Option<str>> = []
+    for o in all.list() { if !o.is_obj() { fail claude_console_bad("organization") } }
+    for o in all.list() {
+        let usable = false
+        for c in o.get("capabilities").list() { if c.str() == .Some("api") { usable = true } }
+        if !usable { continue }
+        let id = o.get("uuid").text() ?? ""
+        if !is_name(id, 64) || id.contains("_") { fail claude_console_bad("organization ID") }
+        ids.push(id)
+        names.push(o.get("name").text())
+    }
+    if ids.len() == 0 { fail denied("This Claude account has no Claude Console API organization. Create one at platform.claude.com.") }
+    let credit_reply: Option<Reply> = .None
+    let chosen: u64 = 0
+    for i in 0..ids.len() {
+        match try claude_console_get(ctx, session, "/${ids[i]}/prepaid/credits", billing_denied) {
+            .Ok(r) => { credit_reply = .Some(r); chosen = i; break }
+            .Err(f) => if f.kind != "permission-denied" { fail f }
+        }
+    }
+    let .Some(r) = credit_reply else { fail billing_denied }
+    let d = r.json(no_json)?
+    let credits = J.of(d)
+    if !credits.is_obj() { fail claude_console_bad("credit balance") }
+    let code = credits.get("currency").text() ?? "USD"
+    if !has("^[A-Z]{3}$", code) { fail claude_console_bad("currency") }
+    let scale: f64 = 100.0
+    let raw = credits.get("balance")
+    if !raw.absent() {
+        if !raw.is_obj() { fail claude_console_bad("balance") }
+        if !raw.get("credits").absent() && !raw.get("credits").is_obj() { fail claude_console_bad("balance credits") }
+        let e = raw.get("credits").get("exponent")
+        if !e.absent() {
+            let n = e.count() ?? 9.0
+            if n > 4.0 { fail claude_console_bad("currency exponent") }
+            scale = 1.0
+            for _ in 0..n.to_u64() { scale = scale * 10.0 }
+        }
+    }
+    let balance = claude_console_minor(credits.get("amount"), "credit balance")? / scale
+    let grants: Vec<Grant> = []
+    for (field, purchased) in [("promo_tranches", false), ("tranches", true)] {
+        let list = credits.get(field)
+        if list.absent() { continue }
+        if !list.is_list() { fail claude_console_bad(field) }
+        for t in list.list() {
+            if !t.is_obj() { fail claude_console_bad("credit grant") }
+            let granted = claude_console_minor(t.get("granted_amount_minor_units"), "granted credit")?
+            let left = claude_console_minor(t.get("remaining_amount_minor_units"), "remaining credit")?
+            let when_text = t.get("expires_at").text() ?? ""
+            let end: Option<f64> = if starts_as_date(when_text) { date(when_text) } else { .None }
+            if granted <= 0.0 || (end ?? std.f64.INFINITY) <= ctx.now { continue }
+            grants.push(Grant {
+                label: t.get("name").text() ?? (if purchased { "Purchased credit" } else { "API credit" }), program: t.get("program_id").text() ?? "", purchased
+                remaining: most(0.0, left), granted, expires: end
+            })
+        }
+    }
+    grants.sort_by { a, b =>
+        let x = a.expires ?? std.f64.INFINITY
+        let y = b.expires ?? std.f64.INFINITY
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let none = grants.len()
+    let own = none
+    let bought = none
+    let empty_one = none
+    for i in 0..none {
+        let g = grants[i]
+        if own == none && g.program == "subscription_api_credit" && g.remaining > 0.0 { own = i }
+        if g.purchased && bought == none && g.remaining > 0.0 { bought = i }
+        if g.purchased && empty_one == none { empty_one = i }
+    }
+    if bought == none { bought = empty_one }
+    let out = Snapshot {
+        cost: .Some(Cost { used: balance, currency: code.clone(), period: .Some("Prepaid credits"), balance: .Some(balance) }), dataConfidence: EXACT
+        identity: .Some(Identity { organization: names[chosen].clone(), loginMethod: .Some("Console session") })
+    }
+    let rows: Vec<Row> = []
+    for i in 0..none {
+        let g = grants[i]
+        let amounts = "${currency(g.remaining / scale, code)} of ${currency(g.granted / scale, code)} left"
+        let ends = if g.expires is .Some(t) { claude_console_expiry(t, ctx.now) } else { "" }
+        let w: Option<Limit> = .Some(Limit { usedPercent: pct(g.granted - g.remaining, g.granted), resetDescription: .Some(if ends.is_empty() { amounts.clone() } else { "$amounts · $ends" }) })
+        if i == own { out.primary = w.clone() }
+        if i == bought { out.secondary = w }
+        if i == own || i == bought || rows.len() == 24 { continue }
+        let line = row2(g.label, amounts, ends)
+        line.progress = .Some((g.granted - least(g.remaining, g.granted)) / g.granted)
+        rows.push(line)
+    }
+    if rows.len() > 0 { out.details.push(section("Other credit grants", rows)) }
+    let spend = -1.0
+    if (try claude_console_get(ctx, session, "/${ids[chosen]}/current_spend", billing_denied)) is .Ok(s) { if s.doc() is .Some(sd) { spend = J.of(sd).get("amount").count() ?? -1.0 } }
+    out.details.push(section("Billing", [if spend >= 0.0 { row("This month (UTC)", currency(spend / scale, code)) } else { row("Spend", "Unavailable") }]))
+    out
+}
+pub fn claudeplatform(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused = false
+    for s in ctx.sessions {
+        if cookie(s.header, "sessionKey").is_empty() { continue }
+        match try claude_console_one(ctx, s.id) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = true }
+        }
+    }
+    if refused { fail expired("Claude Console session expired. Sign in at platform.claude.com or paste a fresh Cookie header.") }
+    fail missing("Sign in at platform.claude.com. Supported browsers: $BROWSERS. Or paste its Cookie header.")
+}
+
+priv fn helmcode_bad(field: str) -> Failure { garbled("Helmcode quota response format changed: $field") }
+priv fn helmcode_ask(site: str, s: Session, path: str, seconds: u64) -> Ask {
+    ask("https://cloud-api.$site$path").with("Cookie", s.header).with("Origin", "https://cloud.$site").with("Referer", "https://cloud.$site/dashboard").within(seconds)
+}
+// Nothing when the site no longer knows the session.
+priv fn helmcode_need(ctx: Ctx, move a: Ask, may_miss: bool) -> Option<Reply> needs { Net } fails { Failure } {
+    let r = ctx.send(move a)?
+    if (r.status >= 300 && r.status < 400) || r.status == 401 || r.status == 403 { return .None }
+    if r.status == 429 { fail limited("Helmcode rate limit reached.").after(brief_wait(r)) }
+    if r.status == 408 || r.status >= 500 { fail down("Helmcode dashboard is unavailable.").after(brief_wait(r)) }
+    if !r.ok() && !(may_miss && r.status == 404) { fail api("Helmcode dashboard returned HTTP ${r.status}.") }
+    .Some(r)
+}
+// A body that holds one JSON object.
+priv fn object_in(r: Reply, bad: Failure) fails { Failure } {
+    let d = r.json(bad)?
+    if !J.of(d).is_obj() { fail bad.clone() }
+}
+priv fn helmcode_share(j: J, field: str) -> str fails { Failure } { if j.absent() { "—" } else { number_in(j.amount() ?? fail helmcode_bad(field), 0, 3) } }
+priv fn helmcode_date(j: J) -> Option<f64> needs { std.sys.Clock } fails { Failure } {
+    let .Some(s) = j.str() else { return .None }
+    let .Some(t) = date(s) else { fail broken("Helmcode sent a date that could not be read.") }
+    .Some(t)
+}
+priv struct HelmModel { name: str, cap: f64, used: f64, credit: f64, minutes: Option<f64>, resets: Option<f64> }
+priv fn helmcode_name(j: J, field: str) -> str fails { Failure } {
+    let s = j.str() ?? ""
+    if !is_label(s) { fail helmcode_bad(field) }
+    s
+}
+priv fn helmcode_credits(c: J, name: str) -> Snapshot needs { std.sys.Clock } fails { Failure } {
+    let cap = c.get("allowanceCredits").amount() ?? fail helmcode_bad("allowanceCredits")
+    let spent = c.get("usedCredits").amount() ?? fail helmcode_bad("usedCredits")
+    if cap <= 0.0 { fail helmcode_bad("allowanceCredits") }
+    let start = helmcode_date(c.get("periodStart"))?
+    let end = helmcode_date(c.get("periodEnd"))?
+    let rows: Vec<Row> = []
+    let weights: Vec<Row> = []
+    let n: u64 = 0
+    for m in c.get("models").list() {
+        if !m.is_obj() { fail helmcode_bad("credit model") }
+        let label = helmcode_name(m.get("model"), "credit model name")?
+        let used = helmcode_share(m.get("creditsThisMonth"), "creditsThisMonth")?
+        let weight = helmcode_share(m.get("approxCreditsPerMTokens"), "approxCreditsPerMTokens")?
+        n += 1
+        if n <= 20 { rows.push(row(label, used)); weights.push(row(label, weight)) }
+    }
+    if n > 20 { rows.push(row("Other models", "—")) }
+    let plan: Vec<Row> = []
+    if !c.get("packCredits").absent() { plan.push(row("Top-up credits", helmcode_share(c.get("packCredits"), "packCredits")?)) }
+    if c.get("frozen").is_true() { plan.push(row("Paused during grace period", "—")) }
+    let details: Vec<Section> = [section("Credits used", rows), section("Credits per million tokens", weights)]
+    if plan.len() > 0 { details.push(section("Credits", plan)) }
+    let span = (end ?? 0.0) - (start ?? std.f64.INFINITY)
+    Snapshot {
+        primary: .Some(Limit {
+            title: .Some("Credits"), usedPercent: pct(spent, cap), resetsAt: end, windowMinutes: if end.is_some() && span > 0.0 { .Some(round(span / 60000.0)) } else { .None }
+            quotaLimit: .Some(cap), quotaUnit: .Some("credits"), resetDescription: .Some("${number_in(spent, 0, 3)} / ${number_in(cap, 0, 3)}")
+        })
+        details, identity: .Some(Identity { organization: .Some(name.clone()), loginMethod: .Some("Dashboard session") }), dataConfidence: EXACT
+    }
+}
+priv fn helmcode_one(ctx: Ctx, site: str, name: str, s: Session) -> Option<Snapshot> needs { Net } fails { Failure } {
+    let cr = helmcode_need(ctx, helmcode_ask(site, s, "/api/usage/credits", 8), true)? ?? return .None
+    if cr.status != 404 {
+        object_in(cr, helmcode_bad("invalid JSON"))?
+        let cd = cr.json(helmcode_bad("invalid JSON"))?
+        let c = J.of(cd)
+        if !c.get("enabled").is_bool() { fail helmcode_bad("enabled") }
+        if c.get("enabled").is_true() { return .Some(helmcode_credits(c, name)?) }
+    }
+    let r = helmcode_need(ctx, helmcode_ask(site, s, "/api/usage/quota", 8), false)? ?? return .None
+    object_in(r, helmcode_bad("invalid JSON"))?
+    let d = r.json(helmcode_bad("invalid JSON"))?
+    let q = J.of(d)
+    let since = q.get("periodStart").str() ?? ""
+    if !q.get("periodStart").is_str() || !q.get("models").is_list() { fail helmcode_bad("periodStart or models") }
+    let premium = false
+    if ctx.extra(helmcode_ask(site, s, "/api/billing", 2)) is .Some(b) { if b.status == 200 { if b.doc() is .Some(bd) { premium = J.of(bd).get("subscription").get("premium").is_true() } } }
+    let next: Option<f64> = .None
+    let g = groups(r"^(\d{4})-(\d{2})-(\d{2})(?:T|$)", since)
+    if g.len() > 3 {
+        let m = to_number(g[2]).to_i64()
+        let day = to_number(g[3])
+        if m >= 1 && m <= 12 && day >= 1.0 && day <= 31.0 { next = .Some(utc(to_number(g[1]).to_i64(), m + 1, 1)) }
+    }
+    let models: Vec<HelmModel> = []
+    for m in q.get("models").list() {
+        if !m.is_obj() { fail helmcode_bad("model") }
+        let label = helmcode_name(m.get("model"), "model name")?
+        let cap = m.get("cap").count() ?? fail helmcode_bad("cap")
+        let used = m.get("tokensUsed").count() ?? fail helmcode_bad("tokensUsed")
+        let credit = if m.get("creditTokens").absent() { 0.0 } else { m.get("creditTokens").count() ?? fail helmcode_bad("creditTokens") }
+        let minutes: Option<f64> = .None
+        if !m.get("windowHours").absent() {
+            let h = m.get("windowHours").count() ?? 0.0
+            if h < 1.0 || h > 8760.0 { fail helmcode_bad("windowHours") }
+            minutes = .Some(h * 60.0)
+        }
+        if cap > 0.0 && (minutes.is_none() || premium) { models.push(HelmModel { name: label, cap, used, credit, minutes, resets: or(date(m.get("periodEnd").str() ?? ""), next) }) }
+    }
+    models.sort_by { a, b =>
+        let x = a.used / a.cap
+        let y = b.used / b.cap
+        if x > y { .Less } else if x < y { .Greater } else { a.name.cmp(b.name) }
+    }
+    let out = Snapshot { identity: .Some(Identity { organization: .Some(name.clone()), loginMethod: .Some("Dashboard session") }), dataConfidence: EXACT }
+    for m in models {
+        let w = Limit {
+            usedPercent: pct(m.used, m.cap), resetsAt: m.resets, windowMinutes: m.minutes
+            resetDescription: .Some("${m.name} · ${number(m.used)} / ${number(m.cap)} tokens${if m.credit > 0.0 { " · ${number(m.credit)} credit-funded" } else { "" }}")
+        }
+        if out.primary.is_none() { out.primary = .Some(w) } else { out.extraWindows.push(Extra { id: "helmcode-${m.name}", title: m.name.clone(), window: w }) }
+    }
+    if site != "helmcode.com" { return .Some(out) }
+    if ctx.extra(helmcode_ask(site, s, "/api/billing/credits", 2)) is .Some(b) { if b.status == 200 { if b.doc() is .Some(bd) {
+        let j = J.of(bd)
+        let code = if j.get("currency").absent() { "EUR" } else { (j.get("currency").str() ?? "").upper() }
+        if j.is_obj() && has("^[A-Z]{3}$", code) { if j.get("balanceMicros").safe() is .Some(x) { out.cost = .Some(Cost { used: most(0.0, x / 1000000.0), currency: code, period: .Some("Prepaid balance") }) } }
+    } } }
+    .Some(out)
+}
+pub fn helmcode(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused = false
+    for (site, name) in [("helmcode.com", "Helmcode Cloud"), ("nan.builders", "NaN Builders")] {
+        for s in ctx.sessions {
+            if s.domain != "cloud-api.$site" || s.header.is_empty() { continue }
+            if helmcode_one(ctx, site, name, s)? is .Some(out) { return out }
+            refused = true
+        }
+    }
+    if refused { fail expired("Helmcode dashboard session expired. Sign in again.") }
+    fail missing("Sign in to cloud.helmcode.com or cloud.nan.builders. Supported browsers: $BROWSERS. Or paste a Cookie header.")
+}
+
+priv struct Quota { used: f64, total: f64, left: Option<f64>, given: Option<f64> = .None }
+priv fn qoder_bad(message: str) -> Failure { garbled("Could not parse Qoder usage: $message") }
+priv fn qoder_number(j: J) -> f64 fails { Failure } { j.num() ?? fail qoder_bad("invalid quota number") }
+priv fn qoder_object(j: J) fails { Failure } { if !j.is_obj() { fail qoder_bad("invalid quota object") } }
+/// A date as seconds, milliseconds or text; nothing when it cannot be read.
+pub fn any_date(j: J) -> Option<f64> needs { std.sys.Clock } {
+    if !j.is_num() { return date(j.str() ?? "") }
+    let x = j.num() ?? 0.0
+    let t = if x > 10000000000.0 { x } else { x * 1000.0 }
+    if x > 0.0 && valid_date(t) { .Some(std.f64.trunc(t)) } else { .None }
+}
+priv fn qoder_quota(j: J) -> Quota fails { Failure } {
+    qoder_object(j)?
+    if !j.get("unit").absent() && !j.get("unit").is_str() { fail qoder_bad("invalid quota unit") }
+    let used = qoder_number(j.either("usedValue", "used_value"))?
+    let total = qoder_number(j.either("limitValue", "limit_value"))?
+    let rest = j.either("remainingValue", "remaining_value")
+    let left = if rest.absent() { most(0.0, total - used) } else { qoder_number(rest)? }
+    let share = j.either("usagePercentage", "usage_percentage")
+    let given: Option<f64> = if share.absent() { .None } else { .Some(qoder_number(share)?) }
+    if used < 0.0 || total < 0.0 || left < 0.0 { fail qoder_bad("quota values must be nonnegative") }
+    Quota { used, total, left: .Some(left), given }
+}
+// A member's empty plan, with the team's shared pool as the second window.
+priv fn qoder_team(member: Snapshot, q: Quota, refresh: Option<f64>, over: bool, unit: str) -> Snapshot {
+    let share = q.used / q.total * 100.0
+    if (q.left ?? 0.0) > 0.0 { share = (1.0 - (q.left ?? 0.0) / q.total) * 100.0 } else if q.left == .Some(0.0) || over { share = 100.0 }
+    let shown: Option<f64> = if q.left is .Some(x) { .Some(most(0.0, q.total - x)) } else if over { .None } else { .Some(q.used) }
+    let out = member.clone()
+    if member.primary is .Some(p) {
+        let w = p.clone()
+        w.usedPercent = 100.0
+        w.resetsAt = or(refresh, p.resetsAt)
+        out.primary = .Some(w)
+    }
+    out.secondary = .Some(Limit { usedPercent: clamp(share, 0.0, 100.0), resetDescription: if shown is .Some(x) { .Some("${number_in(x, 0, 2)} / ${number_in(q.total, 0, 2)} $unit") } else { .None } })
+    out
+}
+priv fn qoder_ask(s: Session, path: str, seconds: u64) -> Ask {
+    ask("${s.origin}$path").within(seconds).with("Cookie", s.header).with("Accept", "application/json, text/plain, */*").with("Accept-Language", "en-US,en;q=0.9")
+        .with("User-Agent", CHROME_AGENT).with("Origin", s.origin).with("Referer", "${s.origin}/account/usage").with("X-Requested-With", "XMLHttpRequest").with("Bx-V", "2.5.35")
+}
+// The JSON text of an optional answer, or "null".
+priv fn qoder_extra(ctx: Ctx, s: Session, path: str) -> str needs { Net } fails { Failure } {
+    let r = ctx.send(qoder_ask(s, path, 3))?
+    if !r.ok() { return "null" }
+    if r.doc().is_none() { fail qoder_bad("invalid JSON") }
+    r.body.clone()
+}
+priv fn qoder_shared(ctx: Ctx, s: Session, mut out: Snapshot, unit: str) needs { Net } fails { Failure } {
+    let bad = qoder_bad("invalid JSON")
+    let view_text = qoder_extra(ctx, s, "/sash/api/v2/me/usage")?
+    let view_doc = read(view_text, bad)?
+    let view = J.of(view_doc)
+    let member = out.clone()
+    let mode = view.get("displayMode").str() ?? ""
+    if mode != "enterprise" {
+        let u = view.get("qoderUsage")
+        let pool = u.get("orgResourcePackage")
+        let kind = u.get("userType").str() ?? ""
+        if mode != "qoder" || (!u.get("usageType").absent() && u.get("usageType").str() != .Some("credits")) || (kind != "teams" && kind != "enterprise") || !pool.is_obj() || pool.get("available").is_false() { return }
+        let used = pool.get("used").amount() ?? return
+        let total = pool.get("cap").amount() ?? return
+        let left = pool.get("remaining").amount()
+        if total <= 0.0 || (left.is_none() && !pool.get("remaining").absent()) { return }
+        out = qoder_team(member, Quota { used, total, left }, or(any_date(u.get("refreshAt")), any_date(u.get("expiresAt"))), u.get("isQuotaExceeded").is_true(), unit)
+        return
+    }
+    let shared_text = qoder_extra(ctx, s, "/api/v1/me/organization-shared-usages/big_model_credits")?
+    let shared_doc = read(shared_text, bad)?
+    let q = qoder_quota(J.of(shared_doc).get("shared_quota").get("quota_summary"))?
+    if q.total <= 0.0 || (q.left ?? 0.0) > q.total { return }
+    out = qoder_team(member, q, .None, false, unit)
+    let plan_text = qoder_extra(ctx, s, "/api/v1/me/userplan")?
+    let plan_doc = read(plan_text, bad)?
+    let refresh = or(any_date(J.of(plan_doc).get("next_refresh_date")), any_date(J.of(plan_doc).get("end_date")))
+    if refresh.is_some() { out = qoder_team(member, q, refresh, false, unit) }
+}
+priv fn qoder_one(ctx: Ctx, s: Session) -> Snapshot needs { Net } fails { Failure } {
+    let wait = to_number(ctx.setting("REQUEST_TIMEOUT"))
+    let r = ctx.send(qoder_ask(s, "/api/v2/me/usages/big_model_credits", if wait >= 1.0 { least(wait, 120.0).to_u64() } else { 15 }))?
+    let moved = match r.status { 301 | 302 | 303 | 307 | 308 => r.header("location") ?? "", 200 => r.url.clone(), _ => "" }
+    let g = groups(r"(?i)^(?:(?:https:)?//(?:www\.)?(qoder\.com(?:\.cn)?)(?::443)?)?/(?:login|signin)(?:[/?#]|$)", moved)
+    if r.status == 401 || r.status == 403 || (g.len() > 1 && (g[1].is_empty() || g[1].lower() == s.domain)) { fail expired("Qoder session is invalid or expired. Please sign in to Qoder again.") }
+    if !r.ok() { fail api("Qoder API returned HTTP ${r.status}.") }
+    let d = r.json(qoder_bad("invalid JSON"))?
+    let root = J.of(d)
+    if !root.is_obj() { fail qoder_bad("invalid response") }
+    let own = root.either("totalQuota", "total_quota")
+    qoder_object(own)?
+    let pool = root.either("sharedQuota", "shared_quota")
+    if !pool.absent() { qoder_object(pool)? }
+    let q = qoder_quota(own.either("quotaSummary", "quota_summary"))?
+    if !pool.either("quotaSummary", "quota_summary").absent() {
+        let more = qoder_quota(pool.either("quotaSummary", "quota_summary"))?
+        q = Quota { used: q.used + more.used, total: q.total + more.total, left: .Some((q.left ?? 0.0) + (more.left ?? 0.0)) }
+    }
+    if q.total == 0.0 && (q.used != 0.0 || q.left != .Some(0.0)) { fail qoder_bad("zero total quota must have zero usage and remaining") }
+    let share = q.given ?? (if q.total > 0.0 { q.used / q.total * 100.0 } else { 100.0 })
+    let unit = ctx.setting("CREDITS_UNIT")
+    if unit.is_empty() { unit = "credits" }
+    let out = Snapshot {
+        primary: .Some(Limit { usedPercent: clamp(share, 0.0, 100.0), resetsAt: any_date(root.either("nextResetAt", "next_reset_at")), resetDescription: .Some("${number_in(q.used, 0, 2)} / ${number_in(q.total, 0, 2)} $unit") })
+        identity: login(if s.source.ends_with(" / ${s.domain}") { s.source.clone() } else { "${s.source} / ${s.domain}" })
+    }
+    if q.total > 0.0 { return out }
+    // The shared pool is extra detail.
+    try { qoder_shared(ctx, s, mut out, unit)? } catch { _ => () }
+    out
+}
+pub fn qoder(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused: Option<Failure> = .None
+    let last: Option<Failure> = .None
+    for site in ["qoder.com", "qoder.com.cn"] {
+        for s in ctx.sessions {
+            if s.domain != site { continue }
+            match try qoder_one(ctx, s) {
+                .Ok(out) => return out
+                .Err(f) => if f.kind == "authentication-expired" { refused = .Some(f) } else { last = .Some(f) }
+            }
+        }
+    }
+    if last is .Some(f) { fail f }
+    if refused is .Some(f) { fail f }
+    fail missing("Qoder session cookie not found. Sign in to qoder.com or qoder.com.cn. Supported browsers: $BROWSERS. Or paste a Cookie header.")
+}
+
+priv struct HubUser { id: str, name: Option<str>, email: Option<str>, plan: Option<str> }
+priv fn hub_bad(field: str) -> Failure { garbled("Hugging Face billing response format changed: $field") }
+priv fn hub_number(j: J, field: str) -> f64 fails { Failure } { j.amount() ?? fail hub_bad(field) }
+priv fn hub_id(j: J) -> str { if j.get("type").str() == .Some("user") && j.get("id").text().is_some() { j.get("id").str() ?? "" } else { "" } }
+priv fn hub_minutes(seconds: f64) -> str { let n: u64 = if seconds >= 600.0 { 0 } else { 1 }; "${number_in(seconds / 60.0, n, n)} min" }
+/// The character with this number, or nothing when there is none.
+pub fn code_point(n: u64) -> Option<str> {
+    if n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { return .None }
+    let b: Vec<u8> = if n < 0x80 { [n.to_u8()] } else if n < 0x800 { [(0xC0 + n / 64).to_u8(), (0x80 + n % 64).to_u8()] }
+        else if n < 0x10000 { [(0xE0 + n / 4096).to_u8(), (0x80 + n / 64 % 64).to_u8(), (0x80 + n % 64).to_u8()] }
+        else { [(0xF0 + n / 262144).to_u8(), (0x80 + n / 4096 % 64).to_u8(), (0x80 + n / 64 % 64).to_u8(), (0x80 + n % 64).to_u8()] }
+    (try std.text.from_utf8(b)).ok()
+}
+/// Turns HTML entities into characters; nothing when one is unknown.
+pub fn unescape(s: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while seek(s, "&", at) is .Some(i) {
+        let end = seek(s, ";", i + 1) ?? break
+        let name = s[i + 1..end].clone()
+        out.push(s[at..i])
+        out.push(match name {
+            "amp" => "&"
+            "apos" => "'"
+            "gt" => ">"
+            "lt" => "<"
+            "nbsp" => "\u{a0}"
+            "quot" => "\""
+            _ => {
+                let x = if has("(?i)^#x[0-9a-f]+$", name) { to_number("0x${name[2..name.len()]}") } else if has("^#[0-9]+$", name) { to_number(name[1..name.len()]) } else { 1e9 }
+                code_point(least(x, 1e9).to_u64()) ?? return .None
+            }
+        })
+        at = end + 1
+    }
+    out.push(s[at..s.len()])
+    .Some(out)
+}
+priv fn hub_web(ctx: Ctx, path: str, accept: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.send(ask("https://huggingface.co$path").within(2).with("Cookie", ctx.sessions[0].header).with("Accept", accept))?
+    if r.status != 200 { fail hub_bad("wallet unavailable") }
+    r
+}
+// The prepaid balance on the billing page, when the browser is signed in to the same account as the token.
+priv fn hub_wallet(ctx: Ctx, user: str) -> Option<f64> needs { Net } fails { Failure } {
+    let page = hub_web(ctx, "/settings/billing", "text/html")?
+    if !(page.header("content-type") ?? "").lower().contains("text/html") { fail hub_bad("wallet content type") }
+    let current: Vec<f64> = []
+    let cents: Vec<f64> = []
+    for g in all_groups(r"(?i)<div\b[^>]*>", page.body) {
+        let p = groups(r#"(?i)\bdata-props\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#, g[0])
+        if p.len() < 4 { continue }
+        let text = unescape("${p[1]}${p[2]}${p[3]}") ?? fail hub_bad("wallet HTML entity")
+        let d = read(text, hub_bad("wallet"))?
+        let j = J.of(d)
+        if j.get("entity").get("currentBalanceUsd").exists() {
+            if j.get("entity").get("type").str() != .Some("user") { fail hub_bad("wallet entity type") }
+            current.push(j.get("entity").get("currentBalanceUsd").amount() ?? -1.0)
+        }
+        if j.get("invoiceCreditsCents").exists() { cents.push(j.get("invoiceCreditsCents").count() ?? -1.0) }
+    }
+    let balance = if current.len() == 1 { current[0] } else if current.len() == 0 && cents.len() == 1 { cents[0] / 100.0 } else { -1.0 }
+    if balance < 0.0 { fail hub_bad("missing or ambiguous wallet") }
+    let me = hub_web(ctx, "/api/whoami-v2", "application/json")?
+    object_in(me, hub_bad("expected an object"))?
+    let me_doc = me.json(hub_bad("invalid JSON"))?
+    if hub_id(J.of(me_doc)) == user { .Some(balance) } else { .None }
+}
+pub fn huggingface(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if ctx.setting("HF_TOKEN").is_empty() { fail missing("Missing Hugging Face access token.") }
+    let bearer = "Bearer ${ctx.setting("HF_TOKEN")}"
+    let c = civil(ctx.now)
+    let r = ctx.send(ask("https://huggingface.co/api/settings/billing/usage-v2?startDate=${show_num(utc(c.year, c.month, 1) / 1000.0)}&endDate=${show_num(std.f64.floor(ctx.now / 1000.0))}")
+        .with("Authorization", bearer).with("User-Agent", "BloodBar"))?
+    if r.status == 401 { fail expired("Hugging Face rejected the token. Check that it is valid and not expired.") }
+    if r.status == 403 { fail denied("The Hugging Face token lacks billing access. Use a classic read token or enable Billing read on a fine-grained token.") }
+    if r.status == 429 { fail limited("Hugging Face rate limit reached. Retry later.") }
+    if !r.ok() { let message = "Hugging Face API returned HTTP ${r.status}."; fail usual(r, message) ?? api(message) }
+    if r.doc().is_none() { fail hub_bad("invalid JSON") }
+    object_in(r, hub_bad("expected an object"))?
+    let d = r.json(hub_bad("invalid JSON"))?
+    let usage = J.of(d).get("usage")
+    if !usage.is_obj() { fail hub_bad("missing usage") }
+    let inference = usage.get("inferenceProviders")
+    if !inference.is_obj() { fail hub_bad("missing inferenceProviders usage") }
+    let gross = hub_number(inference.get("usedNanoUsd"), "usedNanoUsd")? / 1e9
+    let included = hub_number(inference.get("includedNanoUsd"), "includedNanoUsd")? / 1e9
+    let bill = most(0.0, gross - included)
+    let cap = if inference.get("limitNanoUsd").absent() { 0.0 } else { hub_number(inference.get("limitNanoUsd"), "limitNanoUsd")? / 1e9 }
+    let requests = inference.get("numRequests")
+    if !requests.absent() && requests.count().is_none() { fail hub_bad("numRequests") }
+    let rows: Vec<Row> = [row("Billable usage", usd(bill))]
+    if included > 0.0 {
+        rows.push(row("Gross inference usage", usd(gross)))
+        rows.push(row("Included inference amount", usd(included)))
+    }
+    if cap > 0.0 { rows.push(row("Spending limit", usd(cap))) }
+    if requests.count() is .Some(n) { rows.push(row("Requests", show_num(n))) }
+    let out = Snapshot { details: [section("Inference Providers", rows)], dataConfidence: EXACT }
+    if ctx.extra(ask("https://huggingface.co/api/spaces/zero-gpu/quota").within(2).with("Authorization", bearer).with("User-Agent", "BloodBar")) is .Some(g) { if g.doc() is .Some(gd) {
+        let total = J.of(gd).get("base").amount() ?? 0.0
+        let left = J.of(gd).get("current").amount() ?? -1.0
+        if total > 0.0 && left >= 0.0 {
+            let raw = J.of(gd).get("resetsAt")
+            let spent = most(0.0, total - left)
+            let x = raw.num() ?? 0.0
+            let reset: Option<f64> = if !raw.is_num() { date(raw.str() ?? "") } else if x > 0.0 && x <= 64092211200.0 { .Some(std.f64.trunc(x * 1000.0)) } else { .None }
+            out.secondary = .Some(Limit { usedPercent: pct(spent, total), resetsAt: reset, resetDescription: .Some("ZeroGPU quota") })
+            out.details.push(section("ZeroGPU", [row("GPU time used", hub_minutes(spent)), row("GPU time remaining", hub_minutes(left))]))
+        }
+    } }
+    let user: Option<HubUser> = .None
+    if ctx.extra(ask("https://huggingface.co/api/whoami-v2").within(2).with("Authorization", bearer).with("User-Agent", "BloodBar")) is .Some(m) { if m.doc() is .Some(md) {
+        let j = J.of(md)
+        let u = HubUser { id: hub_id(j), name: j.get("name").text(), email: j.get("email").text(), plan: if j.get("isPro").is_bool() { .Some(if j.get("isPro").is_true() { "PRO" } else { "Free" }) } else { .None } }
+        if !u.id.is_empty() || u.name.is_some() || u.email.is_some() { user = .Some(u) }
+    } }
+    let balance: Option<f64> = .None
+    if user is .Some(u) {
+        if !u.id.is_empty() && ctx.sessions.len() > 0 { if (try hub_wallet(ctx, u.id)) is .Ok(x) { balance = x } }
+        out.identity = .Some(Identity { email: u.email.clone(), accountID: u.name.clone(), loginMethod: u.plan.clone() })
+    }
+    if balance is .Some(x) { out.details.push(section("Credits", [row("Prepaid balance", usd(x))])) }
+    out.cost = .Some(Cost { used: bill, balance, limit: cap, period: .Some("This month") })
+    out
+}

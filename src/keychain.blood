@@ -1,0 +1,195 @@
+namespace bloodbar
+
+// Generic passwords in the login Keychain, service "BloodBar". Call from the main thread.
+// Interaction is off unless the user asked for it, so a background refresh never raises a prompt.
+
+@derive(Copy)
+@repr(transparent)
+pub struct Ref { priv raw: u64 }
+
+pub shareable extern service Security {
+    fn symbol(handle: i64, name: std.ffi.CStr) -> Option<Ref> = "dlsym"
+    fn peek(@ptr mut to: [u8], from: Ref, n: std.ffi.CSize) -> Ref = "memcpy"
+    fn text(allocator: Option<Ref>, @ptr bytes: [u8], len: i64, encoding: u32, external: bool) -> Option<Ref> = "CFStringCreateWithBytes"
+    fn data(allocator: Option<Ref>, @ptr bytes: [u8], len: i64) -> Option<Ref> = "CFDataCreate"
+    fn dictionary(allocator: Option<Ref>, @ptr keys: [u64], @ptr values: [u64], n: i64, on_key: Ref, on_value: Ref) -> Option<Ref> = "CFDictionaryCreate"
+    fn length(data: Ref) -> i64 = "CFDataGetLength"
+    fn bytes(data: Ref) -> Option<Ref> = "CFDataGetBytePtr"
+    fn lookup(from: Ref, key: Ref) -> Option<Ref> = "CFDictionaryGetValue"
+    fn copy_text(s: Ref, @ptr mut to: [u8], size: i64, encoding: u32) -> bool = "CFStringGetCString"
+    fn release(object: Ref) = "CFRelease"
+    fn find(query: Ref, mut out: u64) -> i32 = "SecItemCopyMatching"
+    fn add(query: Ref, out: u64) -> i32 = "SecItemAdd"
+    fn update(query: Ref, changes: Ref) -> i32 = "SecItemUpdate"
+    fn remove(query: Ref) -> i32 = "SecItemDelete"
+    fn interaction(allowed: bool) -> i32 = "SecKeychainSetUserInteractionAllowed"
+}
+
+pub const KEYCHAIN_SERVICE: str = "BloodBar"
+priv const NOT_FOUND: i32 = -25300
+priv const DUPLICATE: i32 = -25299
+priv const UTF8: u32 = 0x08000100
+priv const RTLD_DEFAULT: i64 = -2
+
+pub enum Secret {
+    Found { value: str }
+    Missing
+    // The item exists, but macOS wants the user to approve this build of the app.
+    Locked
+    Failed { status: i32 }
+}
+
+priv fn word(at: Ref) -> u64 needs { Security } {
+    let out: [u8; 8] = [0; 8]
+    let _ = Security.peek(mut out[0..8], at, std.ffi.CSize.from_u64(8))
+    std.bytes.load_u64_le(out, 0)
+}
+
+// The object a global such as kSecClass points to.
+priv fn global(name: std.ffi.CStr) -> u64 needs { Security } {
+    let .Some(at) = Security.symbol(RTLD_DEFAULT, name) else { return 0 }
+    word(at)
+}
+
+priv fn build(mut owned: Vec<u64>, names: [u64], values: [u64]) -> Option<Ref> needs { Security } {
+    for x in names { if x == 0 { return .None } }
+    for x in values { if x == 0 { return .None } }
+    let .Some(on_key) = Security.symbol(RTLD_DEFAULT, c"kCFTypeDictionaryKeyCallBacks") else { return .None }
+    let .Some(on_value) = Security.symbol(RTLD_DEFAULT, c"kCFTypeDictionaryValueCallBacks") else { return .None }
+    let .Some(d) = Security.dictionary(.None, names, values, names.len().to_i64(), on_key, on_value) else { return .None }
+    owned.push(d.raw)
+    .Some(d)
+}
+
+priv fn cf_text(mut owned: Vec<u64>, s: str) -> u64 needs { Security } {
+    let b = std.bytes.of_str(s)
+    let .Some(r) = Security.text(.None, b, b.len().to_i64(), UTF8, false) else { return 0 }
+    owned.push(r.raw)
+    r.raw
+}
+
+priv fn cf_data(mut owned: Vec<u64>, s: str) -> u64 needs { Security } {
+    let b = std.bytes.of_str(s)
+    let .Some(r) = Security.data(.None, b, b.len().to_i64()) else { return 0 }
+    owned.push(r.raw)
+    r.raw
+}
+
+priv fn drop_all(move owned: Vec<u64>) needs { Security } {
+    for x in owned { Security.release(Ref { raw: x }) }
+}
+
+priv fn outcome(status: i32) -> Secret {
+    match status {
+        NOT_FOUND => .Missing
+        // Interaction not allowed, authorisation failed, or the user pressed Deny or Cancel.
+        -25308 | -25293 | -128 => .Locked
+        _ => .Failed { status }
+    }
+}
+
+// Runs a query with one answer. The caller releases what `owned` collects.
+priv fn find_one(mut owned: Vec<u64>, names: [u64], values: [u64]) -> Result<Ref, Secret> needs { Security } {
+    let .Some(query) = build(mut owned, names, values) else { return .Err(.Failed { status: -50 }) }
+    let found: u64 = 0
+    let status = Security.find(query, mut found)
+    if status != 0 { return .Err(outcome(status)) }
+    if found == 0 { return .Err(.Failed { status: -50 }) }
+    owned.push(found)
+    .Ok(Ref { raw: found })
+}
+priv fn data_text(data: Ref) -> Secret needs { Security } {
+    let n = Security.length(data)
+    if n <= 0 || n > 65536 { return .Failed { status: -50 } }
+    let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+    let .Some(at) = Security.bytes(data) else { return .Failed { status: -50 } }
+    let _ = Security.peek(mut out.items.slice_mut(0, n.to_u64()), at, std.ffi.CSize.from_u64(n.to_u64()))
+    match try std.text.from_utf8(out) { .Ok(s) => .Found { value: s }, .Err(_) => .Failed { status: -50 } }
+}
+
+/// A generic password. Without an account, the first one of the service.
+pub fn keychain_get(service: str, account: str, prompt: bool) -> Secret needs { Security } {
+    let _ = Security.interaction(prompt)
+    let owned: Vec<u64> = []
+    let names: [u64; 4] = [global(c"kSecClass"), global(c"kSecAttrService"), global(c"kSecReturnData"), global(c"kSecAttrAccount")]
+    let values: [u64; 4] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), global(c"kCFBooleanTrue"), cf_text(mut owned, account)]
+    let n: u64 = if account.is_empty() { 3 } else { 4 }
+    let answer = match find_one(mut owned, names[0..n], values[0..n]) { .Ok(data) => data_text(data), .Err(e) => e }
+    drop_all(move owned)
+    answer
+}
+
+/// The internet password of a server, as "account password".
+pub fn keychain_internet(server: str, prompt: bool) -> Secret needs { Security } {
+    let _ = Security.interaction(prompt)
+    let owned: Vec<u64> = []
+    let names: [u64; 4] = [global(c"kSecClass"), global(c"kSecAttrServer"), global(c"kSecReturnData"), global(c"kSecReturnAttributes")]
+    let values: [u64; 4] = [global(c"kSecClassInternetPassword"), cf_text(mut owned, server), global(c"kCFBooleanTrue"), global(c"kCFBooleanTrue")]
+    let answer = match find_one(mut owned, names[0..4], values[0..4]) { .Ok(item) => internet_text(item), .Err(e) => e }
+    drop_all(move owned)
+    answer
+}
+priv fn internet_text(item: Ref) -> Secret needs { Security } {
+    let bad: Secret = .Failed { status: -50 }
+    let .Some(data) = Security.lookup(item, Ref { raw: global(c"kSecValueData") }) else { return bad }
+    let .Some(who) = Security.lookup(item, Ref { raw: global(c"kSecAttrAccount") }) else { return bad }
+    let name: [u8; 1024] = [0; 1024]
+    if !Security.copy_text(who, mut name[0..1024], 1024, UTF8) { return bad }
+    let n: u64 = 0
+    while n < 1024 && name[n] != 0 { n += 1 }
+    let account = std.text.from_utf8_slice(name[0..n]) catch { _ => return bad }
+    match data_text(data) { .Found(value) => .Found { value: "$account $value" }, other => other }
+}
+
+pub fn keychain_set(service: str, account: str, value: str) -> bool needs { Security } {
+    let _ = Security.interaction(true)
+    let owned: Vec<u64> = []
+    let item = cf_data(mut owned, value)
+    let names: [u64; 4] = [global(c"kSecClass"), global(c"kSecAttrService"), global(c"kSecAttrAccount"), global(c"kSecValueData")]
+    let values: [u64; 4] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), cf_text(mut owned, account), item]
+    let ok = false
+    if build(mut owned, names, values) is .Some(full) {
+        let status = Security.add(full, 0)
+        if status == DUPLICATE {
+            // Replace the item: updating one made by an older build would need an extra approval.
+            if build(mut owned, names[0..3], values[0..3]) is .Some(plain) {
+                if Security.remove(plain) == 0 { status = Security.add(full, 0) }
+            }
+        }
+        ok = status == 0
+    }
+    drop_all(move owned)
+    ok
+}
+
+/// True when the item is gone, including when it never existed.
+pub fn keychain_delete(service: str, account: str) -> bool needs { Security } {
+    let _ = Security.interaction(true)
+    let owned: Vec<u64> = []
+    let names: [u64; 3] = [global(c"kSecClass"), global(c"kSecAttrService"), global(c"kSecAttrAccount")]
+    let values: [u64; 3] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), cf_text(mut owned, account)]
+    let ok = false
+    if build(mut owned, names, values) is .Some(query) {
+        let status = Security.remove(query)
+        ok = status == 0 || status == NOT_FOUND
+    }
+    drop_all(move owned)
+    ok
+}
+
+/// Reads passwords from the login Keychain. A service, so that tests need no Keychain.
+pub shareable service Keys {
+    /// A generic password. Without an account, the first one of the service.
+    fn password(service: str, account: str, prompt: bool) -> Secret
+    /// The internet password of a server, as "account password".
+    fn internet(server: str, prompt: bool) -> Secret
+}
+pub layer Keys.Login: Keys needs { Security } {
+    fn password(service: str, account: str, prompt: bool) -> Secret { keychain_get(service, account, prompt) }
+    fn internet(server: str, prompt: bool) -> Secret { keychain_internet(server, prompt) }
+}
+/// Passwords for tests, named by service or server.
+pub layer Keys.Fixed(items: Map<str, Secret>): Keys {
+    fn password(service: str, account: str, prompt: bool) -> Secret { items.lookup(service) ?? .Missing }
+    fn internet(server: str, prompt: bool) -> Secret { items.lookup(server) ?? .Missing }
+}

@@ -1,0 +1,385 @@
+namespace bloodbar
+
+// Alibaba Token Plan: team credits or a personal plan's rolling windows, from the bl program or a browser session.
+
+pub struct AlibabatokenplanPlace { personal: bool, china: bool, host: str, area: str, code: str, site: str, action: str }
+priv fn alibabatokenplan_place(name: str) -> AlibabatokenplanPlace {
+    let personal = name.ends_with("-personal")
+    if name == "intl" || name == "intl-personal" {
+        AlibabatokenplanPlace { personal, china: false, host: "modelstudio.console.alibabacloud.com", area: "ap-southeast-1", code: if personal { "sfm_tokenplansolo_public_intl" } else { "sfm_tokenplanteams_dp_intl" }, site: "MODELSTUDIO_ALBABACLOUD", action: "IntlBroadScopeAspnGateway" }
+    } else {
+        AlibabatokenplanPlace { personal, china: true, host: "bailian.console.aliyun.com", area: "cn-beijing", code: if personal { "sfm_tokenplansolo_public_cn" } else { "sfm_tokenplanteams_dp_cn" }, site: "BAILIAN_ALIYUN", action: "BroadScopeAspnGateway" }
+    }
+}
+priv const ALIBABATOKENPLAN_API: str = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2"
+priv const ALIBABATOKENPLAN_LOGIN: str = "Alibaba Token Plan needs a new sign-in. Sign in to Model Studio or Bailian in your browser, or paste a new Cookie header."
+priv const ALIBABATOKENPLAN_USED: [str; 13] = ["usedQuota", "used_quota", "usedCredits", "usedCredit", "consumedCredits", "usage", "used", "usedAmount", "consumeAmount", "usedValue", "UsedValue", "consumedValue", "ConsumedValue"]
+priv const ALIBABATOKENPLAN_TOTAL: [str; 13] = ["totalQuota", "total_quota", "totalCredits", "totalCredit", "quota", "creditLimit", "creditsTotal", "monthlyTotalQuota", "amount", "totalValue", "TotalValue", "cycleTotalValue", "CycleTotalValue"]
+priv const ALIBABATOKENPLAN_LEFT: [str; 15] = [
+    "remainingQuota", "remainQuota", "remainingCredits", "remainingCredit", "availableCredits", "balance", "remaining", "availableAmount", "remainAmount", "totalSurplusValue", "TotalSurplusValue"
+    "surplusValue", "SurplusValue", "cycleSurplusValue", "CycleSurplusValue"
+]
+priv const ALIBABATOKENPLAN_COUNT: [str; 4] = ["totalCount", "TotalCount", "subscriptionTotalNumber", "SubscriptionTotalNumber"]
+priv const ALIBABATOKENPLAN_ENDS: [str; 15] = [
+    "nextRefreshTime", "resetTime", "periodEndTime", "billingCycleEnd", "billCycleEndTime", "expireTime", "expirationTime", "endTime", "validEndTime", "instanceEndTime", "EndTime", "cycleEndTime", "CycleEndTime"
+    "nearestExpireDate", "NearestExpireDate"
+]
+priv const ALIBABATOKENPLAN_NAMES: [str; 18] = [
+    "planName", "plan_name", "packageName", "package_name", "commodityName", "commodity_name", "specType", "SpecType", "instanceName", "instance_name", "displayName", "display_name", "ProductName", "productName"
+    "name", "title", "planType", "plan_type"
+]
+
+/// "1,234.5 / 20,000 credits used"
+pub fn alibabatokenplan_credits(x: f64) -> str {
+    if std.f64.trunc(x) == x { return number_in(x, 0, 0) }
+    let s = currency(x, "USD").replace("$$", "")
+    while s.ends_with("0") { s = s[0..s.len() - 1].clone() }
+    if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s }
+}
+priv fn alibabatokenplan_detail(used: f64, total: f64) -> str { "${alibabatokenplan_credits(used)} / ${alibabatokenplan_credits(total)} credits used" }
+priv fn alibabatokenplan_rolling(share: Option<f64>, total: Option<f64>, minutes: f64, reset: Option<f64>) -> Option<Limit> {
+    let used = clamp(share ?? return .None, 0.0, 1.0) * 100.0
+    let all = total ?? 0.0
+    .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: reset, resetDescription: if all > 0.0 { .Some(alibabatokenplan_detail(all * used / 100.0, all)) } else { .None } })
+}
+pub fn alibabatokenplan_opened(text: str) -> str {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return "null" }
+    alibaba_open(J.of(d))
+}
+priv fn alibabatokenplan_plan(text: str) -> str {
+    let open = alibabatokenplan_opened(text)
+    let .Ok(d) = try std.json.Doc.parse(open) else { return "" }
+    let keys = ["specCode", "spec_code", "planName", "plan_name"]
+    let holder = alibaba_holder(J.of(d), keys)
+    let .Ok(plan) = try std.json.Doc.parse(holder) else { return "" }
+    (alibaba_first(J.of(plan), keys, .Text).text() ?? "").lower()
+}
+/// The first value whose key is this name in any case.
+priv fn alibabatokenplan_named(j: J, name: str) -> str {
+    for k in j.keys() { if k.lower() == name { return j.get(k).json() } }
+    for x in j.values() { let below = alibabatokenplan_named(x, name); if !below.is_empty() { return below } }
+    ""
+}
+priv fn alibabatokenplan_share(j: J, strict: bool) -> Option<f64> {
+    if !strict { return alibaba_number(j) }
+    let x = j.num() ?? return .None
+    if x >= 0.0 && x <= 1.0 { .Some(x) } else { .None }
+}
+priv fn alibabatokenplan_end(j: J, strict: bool) -> Option<f64> needs { std.sys.Clock } {
+    if !strict { return alibaba_date(j) }
+    let x = j.num() ?? return .None
+    if x > 0.0 && valid_date(x) { .Some(x) } else { .None }
+}
+/// A personal plan's windows, or nothing when the answer has none. "text" is an opened answer; the plan and its limits are optional answers.
+pub fn alibabatokenplan_windows(text: str, plan: str, limits: str, named: Option<str>, strict: bool) -> Option<Snapshot> needs { std.sys.Clock } {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let holder = alibaba_holder(J.of(d), ["per5HourPercentage", "per1WeekPercentage", "per1MonthPercentage"])
+    let .Ok(h) = try std.json.Doc.parse(holder) else { return .None }
+    let u = J.of(h)
+    let five = alibabatokenplan_share(u.get("per5HourPercentage"), strict)
+    let week = alibabatokenplan_share(u.get("per1WeekPercentage"), strict)
+    let month = alibabatokenplan_share(u.get("per1MonthPercentage"), strict)
+    if five.is_none() && week.is_none() && month.is_none() { return .None }
+    let code = alibabatokenplan_plan(plan)
+    let totals = if code.is_empty() { "" } else { alibabatokenplan_quota(limits, code) }
+    let q = (try std.json.Doc.parse(if totals.is_empty() { "null" } else { totals })).ok() ?? return .None
+    let quota = J.of(q)
+    let hourly = if quota.get("five_hour").exists() { quota.get("five_hour") } else { quota.get("fiveHour") }
+    let name: Option<str> = match code { "" => named.clone(), "lite" | "standard" | "pro" | "max" => .Some(capital(code)), _ => .Some(code.clone()) }
+    let out = Snapshot {
+        primary: alibabatokenplan_rolling(five, alibaba_number(hourly), 300.0, alibabatokenplan_end(u.get("per5HourResetTime"), strict))
+        secondary: alibabatokenplan_rolling(week, alibaba_number(quota.get("weekly")), 10080.0, alibabatokenplan_end(u.get("per1WeekResetTime"), strict))
+        identity: .Some(Identity { loginMethod: name }), dataConfidence: EXACT
+    }
+    let monthly = alibabatokenplan_rolling(month, alibaba_number(quota.get("monthly")), 43200.0, alibabatokenplan_end(u.get("per1MonthResetTime"), strict))
+    if out.primary.is_none() && out.secondary.is_none() { out.primary = monthly } else if monthly is .Some(w) { out.extraWindows.push(Extra { id: "monthly", title: "Monthly", window: w.clone() }) }
+    .Some(out)
+}
+priv fn alibabatokenplan_quota(limits: str, code: str) -> str {
+    let open = alibabatokenplan_opened(limits)
+    let .Ok(d) = try std.json.Doc.parse(open) else { return "" }
+    let found = alibabatokenplan_named(J.of(d), code)
+    if found.starts_with("{") { found } else { "" }
+}
+
+/// The first object that says its request failed, as JSON text.
+priv fn alibabatokenplan_failing(j: J) -> str {
+    if alibaba_flag(j.get("success")) == .Some(false) || alibaba_flag(j.get("Success")) == .Some(false) { return j.json() }
+    for x in j.values() { let below = alibabatokenplan_failing(x); if !below.is_empty() { return below } }
+    ""
+}
+priv fn alibabatokenplan_refused(code: Option<str>, message: Option<str>) fails { Failure } {
+    let said = "${code ?? ""} ${message ?? ""}".lower()
+    for s in ["login", "tokenerror", "request has expired", "refresh page", "请求已经过期"] { if said.contains(s) { fail expired(ALIBABATOKENPLAN_LOGIN) } }
+    // A workspace this account may not use says nothing about the sign-in.
+    if said.contains("workspace.notauthorised") || said.contains("workspace.notauthorized") { return }
+    for s in ["notauthorised", "notauthorized", "not authorised", "not authorized", "unauthorised", "unauthorized", "access denied", "forbidden"] {
+        if said.contains(s) { fail expired(ALIBABATOKENPLAN_LOGIN) }
+    }
+}
+/// The opened answer, when no part of it reports an error.
+priv fn alibabatokenplan_payload(body: str) -> str fails { Failure } {
+    let .Ok(raw) = try std.json.Doc.parse(body) else {
+        let low = body.lower()
+        if low.contains("<html") && (low.contains("login") || low.contains("sign in") || low.contains("signin")) { fail expired(ALIBABATOKENPLAN_LOGIN) }
+        fail garbled("Alibaba Token Plan returned an answer that is not JSON.")
+    }
+    let text = alibaba_open(J.of(raw))
+    let d = read(text, garbled("Alibaba Token Plan returned an answer that BloodBar cannot read."))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled("Alibaba Token Plan returned an answer that BloodBar cannot read.") }
+    let status = alibaba_whole(j, ["statusCode", "status_code", "code"]) ?? 0.0
+    if alibaba_flag(j.get("successResponse")) == .Some(false) {
+        if status == 401.0 || status == 403.0 { fail expired(ALIBABATOKENPLAN_LOGIN) }
+        let code = alibaba_text(j, ["errorCode", "code", "status", "statusCode"])
+        let why = alibaba_text(j, ["errorMsg", "message", "msg", "statusMessage"]) ?? code.clone() ?? "request was not successful"
+        alibabatokenplan_refused(code, .Some(why.clone()))?
+        fail api("Alibaba Token Plan API error: $why")
+    }
+    let failing = alibabatokenplan_failing(j)
+    if !failing.is_empty() {
+        let part = read(failing, garbled("Alibaba Token Plan returned an answer that BloodBar cannot read."))?
+        let f = J.of(part)
+        let code = alibaba_text(f, ["errorCode", "Code", "code"])
+        if code.is_none() { code = alibaba_text(j, ["errorCode", "Code", "code"]) }
+        let why = alibaba_text(f, ["errorMsg", "Message", "message", "msg"]) ?? alibaba_text(j, ["errorMsg", "Message", "message", "msg", "Code", "code"]) ?? "request was not successful"
+        alibabatokenplan_refused(code, .Some(why.clone()))?
+        fail api("Alibaba Token Plan API error: $why")
+    }
+    if status != 0.0 && status != 200.0 {
+        if status == 401.0 || status == 403.0 { fail expired(ALIBABATOKENPLAN_LOGIN) }
+        fail api("Alibaba Token Plan API error: ${alibaba_text(j, ["statusMessage", "status_msg", "message", "msg"]) ?? "status code ${show_num(status)}"}")
+    }
+    alibabatokenplan_refused(alibaba_text(j, ["errorCode", "code", "status", "statusCode"]), alibaba_text(j, ["errorMsg", "message", "msg", "statusMessage"]))?
+    text
+}
+
+priv fn alibabatokenplan_when(j: J) -> Option<f64> needs { std.sys.Clock } {
+    for k in ALIBABATOKENPLAN_ENDS { if alibaba_date(j.get(k)) is .Some(t) { return .Some(t) } }
+    alibabatokenplan_deep(j)
+}
+// Below the summary only plausible dates count: small numbers there are amounts.
+priv fn alibabatokenplan_deep(j: J) -> Option<f64> needs { std.sys.Clock } {
+    for k in ALIBABATOKENPLAN_ENDS {
+        let x = j.get(k)
+        if alibaba_int(x) is .Some(n) { if n <= 1000000000.0 { continue } }
+        if alibaba_date(x) is .Some(t) { return .Some(t) }
+    }
+    for x in j.values() { if alibabatokenplan_deep(x) is .Some(t) { return .Some(t) } }
+    .None
+}
+priv fn alibabatokenplan_window(used: f64, total: f64, reset: Option<f64>) -> Option<Limit> {
+    if total <= 0.0 { return .None }
+    .Some(Limit { usedPercent: clamp(used, 0.0, total) / total * 100.0, windowMinutes: .Some(43200.0), resetsAt: reset, resetDescription: .Some(alibabatokenplan_detail(used, total)) })
+}
+pub fn alibabatokenplan_team(body: str) -> Snapshot needs { std.sys.Clock } fails { Failure } {
+    let text = alibabatokenplan_payload(body)?
+    let bad = garbled("Alibaba Token Plan returned an answer that BloodBar cannot read.")
+    let d = read(text, bad)?
+    let j = J.of(d)
+    let amounts: Vec<str> = []
+    for k in ALIBABATOKENPLAN_USED { amounts.push(k.clone()) }
+    for k in ALIBABATOKENPLAN_TOTAL { amounts.push(k.clone()) }
+    for k in ALIBABATOKENPLAN_LEFT { amounts.push(k.clone()) }
+    let any = amounts.clone()
+    for k in ALIBABATOKENPLAN_COUNT { any.push(k.clone()) }
+    let data = alibaba_find(j, ["Data", "data", "successResponse", "success_response"], .Map, true)
+    let part = read(if data.is_empty() { "null" } else { data.clone() }, bad)?
+    let found = ""
+    if alibaba_first(J.of(part), any, .Any).exists() {
+        // An envelope with only a count can wrap the real quota.
+        found = alibaba_holder(J.of(part), amounts)
+        if found.is_empty() { found = data }
+    } else { found = alibaba_holder(j, any) }
+    let summary = read(if found.is_empty() { text.clone() } else { found }, bad)?
+    let s = J.of(summary)
+    let total = alibaba_amount(alibaba_first(s, ALIBABATOKENPLAN_TOTAL, .Number))
+    let left = alibaba_amount(alibaba_first(s, ALIBABATOKENPLAN_LEFT, .Number))
+    let used = alibaba_amount(alibaba_first(s, ALIBABATOKENPLAN_USED, .Number))
+    if used.is_none() { if total is .Some(t) { if left is .Some(l) { used = .Some(std.f64.max(0.0, t - l)) } } }
+    let count = alibaba_amount(alibaba_first(s, ALIBABATOKENPLAN_COUNT, .Number))
+    let name = alibaba_text(s, ALIBABATOKENPLAN_NAMES)
+    if name.is_none() && ((count ?? 0.0) > 0.0 || total.is_some()) { name = .Some("TOKEN PLAN") }
+    if name.is_none() && used.is_none() && left.is_none() && count.is_none() { fail garbled("Alibaba Token Plan reported no plan data.") }
+    Snapshot {
+        primary: if used is .Some(u) { alibabatokenplan_window(u, total ?? 0.0, or(alibabatokenplan_when(s), alibabatokenplan_when(j))) } else { .None }
+        identity: .Some(Identity { loginMethod: name }), dataConfidence: EXACT, empty: true
+    }
+}
+
+// --- Browser session ---
+
+/// The quota address for one call; the address in a setting keeps its own parameters.
+priv fn alibabatokenplan_url(whole: str, base: str, action: str, name: str) -> str {
+    if whole.is_empty() { return "$base/data/api.json?action=$action&product=sfm_bailian&_v=undefined&api=$name" }
+    let path = whole.split("#")[0].clone()
+    let i = seek(path, "?", 0) ?? return "$path?api=$name"
+    let parts: Vec<str> = []
+    for x in path[i + 1..path.len()].clone().split("&") { if !x.is_empty() && x != "api" && !x.starts_with("api=") { parts.push(x.clone()) } }
+    parts.push("api=$name")
+    "${path[0..i]}?${std.text.join(parts, "&")}"
+}
+priv fn alibabatokenplan_post(ctx: Ctx, url: str, fields: Vec<Header>, accept: str, cookies: str, origin: str, page: str) -> Reply needs { Net } fails { Failure } {
+    let a = post_form(url, fields).within(20).with("Accept", accept).with("Cookie", cookies).with("X-Requested-With", "XMLHttpRequest").with("User-Agent", CHROME_AGENT).with("Origin", origin).with("Referer", page)
+    let csrf = alibaba_csrf(cookies)
+    if !csrf.is_empty() { a = a.with("x-xsrf-token", csrf).with("x-csrf-token", csrf) }
+    let r = ctx.reach(a, "Alibaba Token Plan")?
+    if r.status == 401 || r.status == 403 || alibaba_signs_in(r) { fail expired(ALIBABATOKENPLAN_LOGIN) }
+    if r.status != 200 { fail usual(r, "Alibaba Token Plan returned HTTP ${r.status}.") ?? api("Alibaba Token Plan returned HTTP ${r.status}.") }
+    r
+}
+priv const ALIBABATOKENPLAN_TOKENS: [str; 5] = [
+    r#""secToken"\s*:\s*"([^"]+)""#, r#""sec_token"\s*:\s*"([^"]+)""#, r#"secToken['"]?\s*[:=]\s*['"]([^'"]+)['"]"#
+    r#"sec_token['"]?\s*[:=]\s*['"]([^'"]+)['"]"#, r#"SEC_TOKEN['"]?\s*[:=]\s*['"]([^'"]+)['"]"#
+]
+priv fn alibabatokenplan_web(ctx: Ctx, p: AlibabatokenplanPlace) -> Snapshot needs { Net } fails { Failure } {
+    let cookies = alibaba_cookies(ctx, p.host)
+    if cookies.is_empty() { fail missing("Sign in to Model Studio or Bailian in your browser, or install the bl program and sign in with bl auth login --console.") }
+    let origin = "https://${p.host}"
+    let host = alibaba_origin(alibaba_address(ctx.setting("ALIBABA_TOKEN_PLAN_HOST")))
+    let whole = if ctx.setting("ALIBABA_TOKEN_PLAN_QUOTA_URL").is_empty() { "" } else { alibaba_address(ctx.setting("ALIBABA_TOKEN_PLAN_QUOTA_URL")) }
+    let open = if host.is_empty() { origin.clone() } else { host.clone() }
+    let bare = pick(r"^https://(\[[^\]]*\]|[^:/]+)", open) ?? p.host.clone()
+    let shell = "$open/${p.area}${if p.china { "" } else { "/" }}?tab=plan"
+    let page = "$shell#/efm/subscription/token-plan${if p.personal { "/personal" } else { "" }}"
+
+    // The console puts its token in the page only for a real page visit.
+    let token = ""
+    let visit = ask(shell).within(10).with("Cookie", cookies).with("User-Agent", ALIBABA_SAFARI).with("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").with("Referer", "https://$bare/")
+        .with("Sec-Fetch-Site", "same-origin").with("Sec-Fetch-Mode", "navigate").with("Sec-Fetch-Dest", "document").with("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+    if (try ctx.send(visit)) is .Ok(r) { if r.status == 200 { token = alibaba_token_in(r.body, ALIBABATOKENPLAN_TOKENS) } }
+    if token.is_empty() { token = alibaba_info_token(ctx, open, cookies, 10) }
+    if token.is_empty() { token = cookie(cookies, "sec_token") }
+
+    if !p.personal {
+        let fields: Vec<Header> = [header("product", "BssOpenAPI-V3"), header("action", "GetSubscriptionSummary"), header("params", "{\"ProductCode\":\"${p.code}\"}"), header("region", p.area)]
+        if !token.is_empty() { fields.push(header("sec_token", token)) }
+        let url = if whole.is_empty() { "$open/data/api.json?action=GetSubscriptionSummary&product=BssOpenAPI-V3&_tag=" } else { whole }
+        return alibabatokenplan_team(alibabatokenplan_post(ctx, url, fields, "*/*", cookies, origin, page)?.body)?
+    }
+    let rpc = if !host.is_empty() { host.clone() } else if p.china { "https://bailian-cs.console.aliyun.com" } else { "https://bailian-singapore-cs.alibabacloud.com" }
+    let guest = cookie(cookies, "cna")
+    let answers: Vec<str> = []
+    for name in ["subscription", "quota-config", "usage", "usage", "usage"] {
+        if answers.len() > 2 { std.sys.Clock.sleep(std.time.Duration { ns: 400000000 }) }
+        // No workspace is named: a fixed one would belong to someone else's account.
+        let corner = "{\"feTraceId\":\"${alibaba_trace(ctx.now, "$name ${answers.len()}")}\",\"feURL\":${std.json.encode(page)},\"protocol\":\"V2\",\"console\":\"ONE_CONSOLE\",\"productCode\":\"p_efm\",\"switchUserType\":3,\"domain\":${std.json.encode(bare)},\"consoleSite\":\"${p.site}\",\"userNickName\":\"\",\"userPrincipalName\":\"\",\"xsp_lang\":\"en-US\"${if guest.is_empty() { "" } else { ",\"X-Anonymous-Id\":${std.json.encode(guest)}" }}}"
+        let data = "{${if name == "subscription" { "\"commodityCode\":\"${p.code}\"," } else { "" }}\"cornerstoneParam\":$corner}"
+        let fields: Vec<Header> = [header("product", "sfm_bailian"), header("action", p.action), header("region", p.area), header("language", "en-US"), header("params", "{\"Api\":\"$ALIBABATOKENPLAN_API/$name\",\"V\":\"1.0\",\"Data\":$data}")]
+        if !token.is_empty() { fields.push(header("sec_token", token)) }
+        let r = try alibabatokenplan_post(ctx, alibabatokenplan_url(whole, rpc, p.action, "$ALIBABATOKENPLAN_API/$name"), fields, "application/json, text/plain, */*", cookies, origin, page)
+        if name != "usage" {
+            answers.push(match r { .Ok(x) => x.body.clone(), .Err(_) => "" })
+            continue
+        }
+        answers.push("")
+        if alibabatokenplan_windows(alibabatokenplan_payload(r?.body)?, answers[0], answers[1], .Some("Personal"), false) is .Some(s) { return s }
+    }
+    fail garbled("Alibaba Token Plan did not report its usage this time. BloodBar will try again.")
+}
+
+// --- The bl program ---
+
+priv struct AlibabatokenplanSeat { id: str, normal: bool, start: Option<f64>, end: Option<f64>, credits: Vec<AlibabatokenplanCredit> }
+@derive(Copy)
+priv struct AlibabatokenplanCredit { start: Option<f64>, end: Option<f64>, total: Option<f64>, left: Option<f64> }
+priv const ALIBABATOKENPLAN_ODD: str = "The bl program returned Token Plan usage that BloodBar cannot read. Update bl and try again."
+priv fn alibabatokenplan_maybe(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    .Some(j.num() ?? fail garbled(ALIBABATOKENPLAN_ODD))
+}
+priv fn alibabatokenplan_seat(j: J) -> AlibabatokenplanSeat fails { Failure } {
+    let odd = garbled(ALIBABATOKENPLAN_ODD)
+    let id = j.get("SeatId").str() ?? fail odd
+    let status = j.get("Status").str() ?? fail odd
+    let list = j.get("EquityList")
+    if !list.absent() && !list.is_list() { fail odd }
+    let credits: Vec<AlibabatokenplanCredit> = []
+    for e in list.list() {
+        let kind = e.get("EquityType").str() ?? fail odd
+        let c = AlibabatokenplanCredit { start: alibabatokenplan_maybe(e.get("CycleStartTime"))?, end: alibabatokenplan_maybe(e.get("CycleEndTime"))?, total: alibabatokenplan_maybe(e.get("CycleTotalValue"))?, left: alibabatokenplan_maybe(e.get("CycleSurplusValue"))? }
+        if kind == "CREDITS" { credits.push(c) }
+    }
+    AlibabatokenplanSeat { id, normal: status == "NORMAL", start: alibabatokenplan_maybe(j.get("StartTime"))?, end: alibabatokenplan_maybe(j.get("EndTime"))?, credits }
+}
+priv fn alibabatokenplan_ran(run: Ran, p: AlibabatokenplanPlace) -> str fails { Failure } {
+    if !run.found || run.code == 127 { fail missing("The bl program is not installed. Install the Bailian CLI, or sign in to Model Studio or Bailian in your browser.") }
+    if run.code == 0 { return run.out.clone() }
+    if run.code == 3 && p.personal {
+        let hint = if (try std.json.Doc.parse(run.err)) is .Ok(d) { J.of(d).get("error").get("hint").str() ?? "" } else { "" }
+        let how = if hint.contains("bl auth login --oauth") { "--oauth" } else if hint.contains("bl auth login --console") { "--console" } else { "" }
+        if !how.is_empty() { fail expired("Run bl auth login $how${if p.china { "" } else { " --console-site international" }} in a terminal, then refresh.") }
+    }
+    fail api("The bl program could not load Token Plan usage. Sign in with bl auth login --console and try again.")
+}
+priv fn alibabatokenplan_cli(ctx: Ctx, p: AlibabatokenplanPlace) -> Snapshot needs { Net } fails { Failure } {
+    let odd = garbled(ALIBABATOKENPLAN_ODD)
+    if p.personal {
+        let run = Tool.run("bl", ["console", "call", "--api", "$ALIBABATOKENPLAN_API/usage", "--data", "{}", "--console-region", p.area.clone(), "--console-site", if p.china { "domestic" } else { "international" }, "--output", "json"], 15, 65536)
+        let out = alibabatokenplan_ran(run, p)?
+        let d = read(out, odd)?
+        if !J.of(d).is_obj() { fail odd }
+        return alibabatokenplan_windows(alibaba_open(J.of(d)), "", "", .Some("Token Plan"), true) ?? fail odd
+    }
+    let base = if p.china { "https://dashscope.aliyuncs.com" } else { "https://dashscope-intl.aliyuncs.com" }
+    let started = std.sys.Clock.now()
+    let seats: Vec<AlibabatokenplanSeat> = []
+    let count = 0.0
+    let page: u64 = 1
+    while page <= 100 {
+        let spent = (std.sys.Clock.now() - started) / 1000000000
+        if spent >= 15 { fail offline("The bl program took too long to list Token Plan seats.") }
+        // bl chooses its region from the address of the model service.
+        let run = Tool.run("/usr/bin/env", ["BAILIAN_BASE_URL=$base", "DASHSCOPE_BASE_URL=$base", "bl", "token-plan", "list-seats", "--page-no", "$page", "--page-size", "10", "--output", "json"], 15 - spent, 65536)
+        let out = alibabatokenplan_ran(run, p)?
+        let d = read(out, odd)?
+        let data = J.of(d).get("Data")
+        let items = data.get("Items")
+        let total = data.get("Total").count() ?? fail odd
+        if !J.of(d).get("Success").is_true() || !items.is_list() || items.len() > 10 || data.get("PageNo").num() != .Some(page.to_f64()) || data.get("PageSize").num() != .Some(10.0) || total > 1000.0 || (page > 1 && total != count) { fail odd }
+        count = total
+        for x in items.list() { seats.push(alibabatokenplan_seat(x)?) }
+        if seats.len().to_f64() > count || (seats.len().to_f64() < count && items.len() != 10) { fail odd }
+        if seats.len().to_f64() == count { break }
+        page += 1
+    }
+    let ids: Vec<str> = []
+    let total = 0.0
+    let left = 0.0
+    let ends: Vec<f64> = []
+    for s in seats {
+        if s.id.is_empty() || ids.contains(s.id) { fail odd }
+        ids.push(s.id.clone())
+        if !s.normal { continue }
+        let start = s.start ?? fail odd
+        let end = s.end ?? fail odd
+        if start <= 0.0 || end <= start { fail odd }
+        if ctx.now < start || ctx.now >= end { continue }
+        if s.credits.len() != 1 { fail odd }
+        let c = s.credits[0]
+        let from = c.start ?? fail odd
+        let until = c.end ?? fail odd
+        let all = c.total ?? fail odd
+        let rest = c.left ?? fail odd
+        if from <= 0.0 || ctx.now < from || ctx.now >= until || rest < 0.0 || rest > all { fail odd }
+        total += all
+        left += rest
+        if !ends.contains(until) { ends.push(until) }
+    }
+    if total <= 0.0 { fail odd }
+    // Seats with different cycles have no common reset time.
+    Snapshot { primary: alibabatokenplan_window(total - left, total, if ends.len() == 1 { .Some(ends[0]) } else { .None }), identity: login("Token Plan"), dataConfidence: EXACT }
+}
+pub fn alibabatokenplan(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let p = alibabatokenplan_place(ctx.setting("ALIBABA_TOKEN_PLAN_REGION"))
+    if mode == "web" { return alibabatokenplan_web(ctx, p)? }
+    match try alibabatokenplan_cli(ctx, p) {
+        .Ok(s) => s
+        .Err(f) => {
+            // Without a browser session, what bl said helps more.
+            if mode == "cli" || (ctx.sessions.is_empty() && f.kind != "missing-credential") { fail f }
+            alibabatokenplan_web(ctx, p)?
+        }
+    }
+}

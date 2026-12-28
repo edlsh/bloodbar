@@ -1,0 +1,629 @@
+namespace bloodbar
+
+// Providers with a daily usage history: z.ai, OpenAI and OpenRouter.
+
+priv struct ZaiLimit { kind: str, unit: f64, number: f64, usage: Option<f64>, remaining: Option<f64>, percent: f64, minutes: Option<f64>, reset: Option<f64>, models: Vec<Row> }
+priv fn zai_whole(j: J, field: str) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.whole() else { fail broken("z.ai $field must be an integer") }
+    .Some(x)
+}
+// Nothing for a kind of limit this version does not know.
+priv fn zai_limit(j: J) -> Option<ZaiLimit> fails { Failure } {
+    let bad = broken("Unsupported z.ai quota entry. Check Usage Dashboard for plan usage.")
+    let kind = j.get("type").str() ?? ""
+    if j.get("type").is_str() && kind != "TOKENS_LIMIT" && kind != "TIME_LIMIT" && kind != "CREDIT_LIMIT" { return .None }
+    if kind.is_empty() { fail bad }
+    let unit = j.get("unit").whole() ?? fail bad
+    let number = j.get("number").whole() ?? fail bad
+    let percent = j.get("percentage").whole() ?? fail bad
+    let usage = zai_whole(j.get("usage"), "limit.usage")?
+    let current = zai_whole(j.get("currentValue"), "limit.currentValue")?
+    let remaining = zai_whole(j.get("remaining"), "limit.remaining")?
+    if usage is .Some(top) { if top > 0.0 {
+        let used = current
+        if remaining is .Some(left) { used = .Some(most(top - left, current ?? (top - left))) }
+        if used is .Some(x) { percent = pct(clamp(x, 0.0, top), top) }
+    } }
+    let scale: f64 = if unit == 1.0 { 1440.0 } else if unit == 3.0 { 60.0 } else if unit == 5.0 { 1.0 } else if unit == 6.0 { 10080.0 } else { 0.0 }
+    let reset = zai_whole(j.get("nextResetTime"), "limit.nextResetTime")?
+    let list = j.get("usageDetails")
+    if !list.absent() && !list.is_list() { fail broken("z.ai usageDetails must be an array") }
+    let models: Vec<Row> = []
+    let n: u64 = 0
+    for m in list.list() {
+        n += 1
+        if n > 20 { break }
+        if m.get("modelCode").is_str() { if m.get("usage").whole() is .Some(x) { models.push(row(m.get("modelCode").show(), show_num(x))) } }
+    }
+    .Some(ZaiLimit { kind, unit, number, usage, remaining, percent: clamp(percent, 0.0, 100.0), minutes: if number > 0.0 && scale > 0.0 { .Some(number * scale) } else { .None }, reset, models })
+}
+priv fn zai_window(ctx: Ctx, l: ZaiLimit) -> Limit fails { Failure } {
+    let timed = l.kind == "TIME_LIMIT"
+    let w = Limit { usedPercent: l.percent, windowMinutes: if timed && l.unit == 5.0 && l.number == 1.0 { .Some(43200.0) } else { l.minutes } }
+    // A five-hour window cannot reset later than five hours from now.
+    if l.reset is .Some(t) { if timed || l.minutes != .Some(300.0) || t <= ctx.now + 18060000.0 { w.resetsAt = real_date(t)? } }
+    if timed { w.resetDescription = .Some("MCP") }
+    else if l.minutes == .Some(300.0) { w.resetDescription = .Some("5-hour") }
+    else if l.minutes.is_some() {
+        let name = if l.unit == 1.0 { "day" } else if l.unit == 3.0 { "hour" } else if l.unit == 5.0 { "minute" } else { "week" }
+        w.resetDescription = .Some("${show_num(l.number)} $name${if l.number == 1.0 { "" } else { "s" }} window")
+    }
+    w
+}
+priv fn zai_row(label: str, l: ZaiLimit) -> Row {
+    let parts: Vec<str> = []
+    if l.usage is .Some(x) { parts.push("${show_num(x)} limit") }
+    if l.remaining is .Some(x) { parts.push("${show_num(x)} remaining") }
+    row2(label, "${fixed(l.percent, if std.f64.trunc(l.percent) == l.percent { 0 } else { 1 })}% used", std.text.join(parts, " · "))
+}
+/// "in 2d 5h", "in 45m" or "now"
+pub fn countdown(ms: f64) -> str {
+    if ms < 1000.0 { return "now" }
+    let total = most(1.0, std.f64.ceil(ms / 60000.0)).to_i64()
+    let days = total / 1440
+    let hours = total / 60 % 24
+    let minutes = total % 60
+    if days > 0 { return if hours > 0 { "in ${days}d ${hours}h" } else if minutes > 0 { "in ${days}d ${minutes}m" } else { "in ${days}d" } }
+    if hours > 0 { return if minutes > 0 { "in ${hours}h ${minutes}m" } else { "in ${hours}h" } }
+    "in ${total}m"
+}
+priv fn weekend(day: f64) -> bool { let w = (day.to_i64() + 4) % 7; w == 0 || w == 6 }
+// Credit plans cost more from 06:00 to 10:00 UTC on weekdays.
+priv fn zai_rate(now: f64) -> Row {
+    let day = std.f64.floor(now / DAY)
+    let hour = (now - day * DAY) / 3600000.0
+    let peak = !weekend(day) && hour >= 6.0 && hour < 10.0
+    let next = day
+    if !peak {
+        if hour >= 6.0 { next += 1.0 }
+        while weekend(next) { next += 1.0 }
+    }
+    let at = next * DAY + (if peak { 10.0 } else { 6.0 }) * 3600000.0
+    row2("Quota rate", if peak { "Peak" } else { "Off-peak" }, "${if peak { "off-peak" } else { "peak" }} ${countdown(at - now)}")
+}
+priv fn with_type(url: str, value: str) -> str {
+    let at = url.find("?") ?? url.len()
+    let parts: Vec<str> = []
+    if at < url.len() {
+        for p in url[at + 1..url.len()].clone().split("&") {
+            let name = ""
+            std.url.decode_component(p.split("=")[0], mut name) catch { _ => () }
+            if !p.is_empty() && name != "type" { parts.push(p.clone()) }
+        }
+    }
+    parts.push("type=$value")
+    "${url[0..at]}?${std.text.join(parts, "&")}"
+}
+priv fn token_count(x: f64) -> str {
+    let unit = if x >= 1000000000.0 { 1000000000.0 } else { 1000000.0 }
+    if x < unit { return show_num(x) }
+    let s = fixed(x / unit, if x >= unit * 100.0 { 0 } else if x >= unit * 10.0 { 1 } else { 2 })
+    if s.contains(".") { while s.ends_with("0") { s = s[0..s.len() - 1].clone() } }
+    if s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+    "$s${if unit == 1000000000.0 { "B" } else { "M" }}"
+}
+priv fn zai_models(ctx: Ctx, endpoint: str, headers: Vec<Header>, days: i64, title: str) -> Option<Section> needs { Net } fails { Failure } {
+    let bad = broken("invalid model usage response")
+    let local = ctx.now + offset(ctx.now)
+    let c = civil(local)
+    let start = "${iso_day(utc(c.year, c.month, c.day - days))} 00:00:00"
+    let end = "${iso_day(local)} ${two(c.hour)}:59:59"
+    let a = ask("${endpoint[0..endpoint.find("?") ?? endpoint.len()]}?startTime=${encode(start)}&endTime=${encode(end)}${if headers.len() > 0 { "&type=3" } else { "" }}")
+    for h in headers { a.headers.push(h.clone()) }
+    let r = ctx.send(a)?
+    if r.status != 200 { fail bad }
+    let d = r.json(bad)?
+    let root = J.of(d)
+    if !root.get("success").is_true() || root.get("code").num() != .Some(200.0) { fail bad }
+    let labels = root.get("data").get("x_time").list()
+    let sums: Vec<f64> = Vec.filled<f64>(labels.len(), 0.0)
+    let totals: Vec<Weighed> = []
+    for m in root.get("data").get("modelDataList").list() {
+        let total = 0.0
+        let i: u64 = 0
+        for v in m.get("tokensUsage").list() {
+            let x = most(0.0, v.whole() ?? 0.0)
+            total += x
+            if i < sums.len() { sums[i] = sums[i] + x }
+            i += 1
+        }
+        if total > 0.0 { totals.push(Weighed { name: m.get("modelName").str() ?? "Unknown", size: total }) }
+    }
+    totals.sort_by { a, b => if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { by_name(a.name, b.name) } }
+    let points: Vec<Point> = []
+    for i in 0..labels.len() { if sums[i] > 0.0 { points.push(Point { label: labels[i].show(), value: sums[i] }) } }
+    if points.len() > 120 { fail bad }
+    for p in points { if !is_label(p.label) { fail bad } }
+    let rows: Vec<Row> = []
+    for t in totals {
+        if rows.len() == 20 { break }
+        if !is_label(t.name) { fail bad }
+        rows.push(row(t.name, token_count(t.size)))
+    }
+    if points.len() == 0 { return .None }
+    .Some(Section { title: .Some(title.clone()), rows, chart: .Some(Chart { title: .Some(title.clone()), unit: .Some("tokens"), points }) })
+}
+priv fn yuan(x: f64) -> str { "¥${fixed(x, 2)}" }
+priv fn zai_balance(ctx: Ctx) -> Option<Row> needs { Net } fails { Failure } {
+    let endpoint = ctx.setting("Z_AI_BALANCE_ENDPOINT")
+    let r = ctx.send(ask(if endpoint.is_empty() { "https://www.bigmodel.cn/api/biz/account/query-customer-account-report" } else { endpoint }).within(5))?
+    let d = r.json(broken(""))?
+    if r.status != 200 || !J.of(d).get("success").is_true() { return .None }
+    let data = J.of(d).get("data")
+    let value = or(data.get("availableBalance").loose(), data.get("balance").loose()) ?? return .None
+    let parts: Vec<str> = []
+    if data.get("rechargeAmount").loose() is .Some(x) { parts.push("recharged ${yuan(x)}") }
+    if data.get("giveAmount").loose() is .Some(x) { if x > 0.0 { parts.push("granted ${yuan(x)}") } }
+    if data.get("totalSpendAmount").loose() is .Some(x) { parts.push("spent ${yuan(x)}") }
+    .Some(row2("Account balance", yuan(value), std.text.join(parts, " · ")))
+}
+pub fn zai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let place = ctx.setting("Z_AI_REGION")
+    let scope = ctx.setting("Z_AI_USAGE_SCOPE")
+    let china = place == "bigmodel-cn"
+    let team = scope == "team"
+    if !china && !place.is_empty() && place != "global" { fail broken("Unsupported z.ai region") }
+    if !team && !scope.is_empty() && scope != "personal" { fail broken("Unsupported z.ai usage scope") }
+    let headers: Vec<Header> = []
+    if team {
+        if ctx.setting("Z_AI_ORGANIZATION").is_empty() || ctx.setting("Z_AI_PROJECT").is_empty() { fail broken("z.ai team scope needs organization and project") }
+        headers = [header("Bigmodel-Organization", ctx.setting("Z_AI_ORGANIZATION")), header("Bigmodel-Project", ctx.setting("Z_AI_PROJECT"))]
+    }
+    let base = if china { "https://open.bigmodel.cn" } else { "https://api.z.ai" }
+    let quota_url = ctx.setting("Z_AI_QUOTA_ENDPOINT")
+    if quota_url.is_empty() { quota_url = "$base/api/monitor/usage/quota/limit" }
+    let models_url = ctx.setting("Z_AI_MODEL_USAGE_ENDPOINT")
+    if models_url.is_empty() { models_url = "$base/api/monitor/usage/model-usage" }
+    let a = ask(if team { with_type(quota_url, "2") } else { quota_url })
+    for h in headers { a.headers.push(h.clone()) }
+    let r = ctx.send(a)?
+    let d = r.json(broken("z.ai returned a response that was not valid JSON."))?
+    if r.status != 200 { fail broken("z.ai quota API error: HTTP ${r.status}") }
+    let root = J.of(d)
+    let message = root.get("msg")
+    // A prepaid account in China has no Coding Plan but still has a balance.
+    let no_plan = china && !team && root.get("success").is_false() && root.get("code").num() == .Some(500.0) && message.str() == .Some("当前用户不存在coding plan")
+    if !no_plan && (!root.get("success").is_true() || root.get("code").num() != .Some(200.0)) { fail broken("z.ai quota API error: ${if message.truthy() { message.show() } else { "invalid response" }}") }
+    let quota = root.get("data")
+    if !no_plan && !quota.get("limits").is_list() { fail broken("Unsupported z.ai quota format. Check Usage Dashboard for plan usage.") }
+    let tokens: Vec<ZaiLimit> = []
+    let timed: Option<ZaiLimit> = .None
+    let known: u64 = 0
+    let listed: u64 = if no_plan { 0 } else { quota.get("limits").len() }
+    if !no_plan { for x in quota.get("limits").list() {
+        let .Some(l) = zai_limit(x)? else { continue }
+        known += 1
+        if l.kind == "TIME_LIMIT" { timed = .Some(l) } else { tokens.push(l) }
+    } }
+    tokens.sort_by { a, b =>
+        let x = a.minutes ?? MAX_SAFE
+        let y = b.minutes ?? MAX_SAFE
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let rows: Vec<Row> = []
+    if known == 0 || known < listed { rows.push(row2(if tokens.len() > 0 { "Additional quota" } else { "Coding Plan usage" }, "Unavailable", "Check Usage Dashboard for complete plan usage.")) }
+    let out = Snapshot {}
+    let credits = false
+    if tokens.len() > 0 {
+        let first = tokens[0]
+        let last = tokens[tokens.len() - 1]
+        out.primary = .Some(zai_window(ctx, first)?)
+        if tokens.len() > 1 { out.secondary = .Some(zai_window(ctx, last)?) }
+        if timed is .Some(t) { out.extraWindows.push(Extra { id: "zai-mcp", title: "MCP", window: zai_window(ctx, t)? }) }
+        rows.push(zai_row(if last.kind == "CREDIT_LIMIT" { "Credit quota" } else { "Token quota" }, last))
+        if tokens.len() > 1 { rows.push(zai_row(if first.kind == "CREDIT_LIMIT" { "Session credit quota" } else { "Session token quota" }, first)) }
+        credits = first.kind == "CREDIT_LIMIT" || last.kind == "CREDIT_LIMIT"
+    } else if timed is .Some(t) { out.primary = .Some(zai_window(ctx, t)?) }
+    if credits { rows.push(zai_rate(ctx.now)) }
+    if timed is .Some(t) {
+        rows.push(zai_row("MCP quota", t))
+        for m in t.models { rows.push(m.clone()) }
+    }
+    if !no_plan { out.identity = login(quota.first_text(["planName", "plan", "plan_type", "packageName", "level"]) ?? "") }
+    let balance: Option<Row> = .None
+    if china { if (try zai_balance(ctx)) is .Ok(b) { balance = b } }
+    if balance is .Some(b) { rows.push(b.clone()) }
+    out.details = [section("Quota details", rows)]
+    if no_plan {
+        if balance.is_none() { fail broken("z.ai quota API error: ${message.show()}") }
+        return out
+    }
+    for (days, title) in [(1i64, "Hourly tokens"), (30, "Daily tokens")] {
+        if (try zai_models(ctx, models_url, headers, days, title)) is .Ok(s) { if s is .Some(x) { out.details.push(x.clone()) } }
+    }
+    out
+}
+
+priv struct ApiUse { name: str, cost: f64 = 0.0, requests: f64 = 0.0, input: f64 = 0.0, cached: f64 = 0.0, output: f64 = 0.0 }
+priv struct ApiDay { start: f64, end: f64, total: ApiUse, models: Vec<ApiUse> = [], lines: Vec<ApiUse> = [] }
+priv fn openai_finite(j: J, field: str) -> f64 fails { Failure } {
+    let x = if j.is_str() { to_number(j.show()) } else { j.num() ?? std.f64.NAN }
+    if !std.f64.is_finite(x) { fail garbled("OpenAI $field must be numeric") }
+    x
+}
+priv fn openai_count(j: J, field: str) -> f64 fails { Failure } {
+    if j.absent() { return 0.0 }
+    j.count() ?? fail garbled("OpenAI $field must be an integer")
+}
+priv fn openai_name(j: J, otherwise: str) -> str fails { Failure } {
+    if !j.absent() && !j.is_str() { fail garbled("Invalid OpenAI name") }
+    j.text() ?? otherwise.clone()
+}
+priv fn openai_url(ctx: Ctx, path: str, start: f64, end: f64, width: str, limit_text: str, groups_text: str) -> str {
+    let project = ctx.setting("OPENAI_PROJECT_ID")
+    "https://api.openai.com$path?start_time=${show_num(start)}&end_time=${show_num(end)}&bucket_width=$width&limit=$limit_text$groups_text${if project.is_empty() { "" } else { "&project_ids=${encode(project)}" }}"
+}
+// The text of every page.
+priv fn openai_pages(ctx: Ctx, path: str, group: str, days: f64) -> Vec<str> needs { Net } fails { Failure } {
+    let out: Vec<str> = []
+    let from = std.f64.floor(ctx.now / DAY) * 86400.0 - (days - 1.0) * 86400.0
+    let left = days
+    while left > 0.0 {
+        let n = least(31.0, left)
+        let page = ""
+        let seen: Vec<str> = []
+        for i in 0..100 {
+            let url = openai_url(ctx, path, from, from + n * 86400.0, "1d", show_num(n), "&group_by=$group")
+            let r = ctx.send(ask(if page.is_empty() { url } else { "$url&page=${encode(page)}" }).within(20).retried())?
+            let message = "OpenAI API usage $path error: HTTP ${r.status}"
+            match r.status { 200 => (), 401 | 403 => fail expired(message), 429 => fail limited(message), _ => fail api(message) }
+            let d = r.json(garbled("Failed to parse OpenAI API JSON"))?
+            let j = J.of(d)
+            if !j.get("data").is_list() || !j.get("has_more").is_bool() || !(j.get("next_page").absent() || j.get("next_page").is_str()) { fail garbled("Failed to parse OpenAI $path page") }
+            out.push(r.body.clone())
+            if j.get("has_more").is_false() { break }
+            page = j.get("next_page").text() ?? fail garbled("OpenAI $path pagination cursor missing")
+            if seen.contains(page) { fail garbled("OpenAI $path pagination cursor repeated") }
+            seen.push(page.clone())
+            if i == 99 { fail garbled("OpenAI $path pagination exceeded 100 pages") }
+        }
+        from += n * 86400.0
+        left -= n
+    }
+    out
+}
+priv fn openai_day(mut days: Vec<ApiDay>, b: J) -> u64 fails { Failure } {
+    let bad = garbled("Failed to parse OpenAI usage bucket")
+    let start = b.get("start_time").safe() ?? fail bad
+    let end = b.get("end_time").safe() ?? fail bad
+    if !b.get("results").is_list() { fail bad }
+    for i in 0..days.len() { if days[i].start == start { return i } }
+    days.push(ApiDay { start, end, total: ApiUse { name: "" } })
+    days.len() - 1
+}
+priv fn ApiUse.include(mut a: ApiUse, b: ApiUse) {
+    a.cost += b.cost
+    a.requests += b.requests
+    a.input += b.input
+    a.cached += b.cached
+    a.output += b.output
+}
+priv fn include_named(mut list: Vec<ApiUse>, b: ApiUse) {
+    for i in 0..list.len() { if list[i].name == b.name { list[i].include(b); return } }
+    list.push(b.clone())
+}
+priv struct LastHour { tokens: f64 = 0.0, requests: f64 = 0.0 }
+// The last 60 minutes. Extra detail: anything unusual leaves it out.
+priv fn openai_live(ctx: Ctx) -> Option<LastHour> needs { Net } fails { Failure } {
+    if ctx.setting("OPENAI_LIVE_MINUTES") == "0" { return .None }
+    let end = std.f64.floor(ctx.now / 1000.0)
+    let start = std.f64.floor(end / 60.0) * 60.0 - 3540.0
+    let r = ctx.send(ask(openai_url(ctx, "/v1/organization/usage/completions", start, end, "1m", "60", "&group_by=model&group_by=batch")).within(20))?
+    if r.status != 200 { return .None }
+    let d = r.json(broken(""))?
+    let j = J.of(d)
+    if !j.get("data").is_list() || j.get("data").len() > 60 || !j.get("has_more").is_bool() || !(j.get("next_page").absent() || j.get("next_page").is_str()) { return .None }
+    let out = LastHour {}
+    for b in j.get("data").list() {
+        let from = b.get("start_time").safe() ?? return .None
+        let to = b.get("end_time").safe() ?? return .None
+        if from < start || from > end || std.f64.trunc(from / 60.0) * 60.0 != from || to <= from || !b.get("results").is_list() || b.get("results").len() > 400 { return .None }
+        for x in b.get("results").list() {
+            if !x.is_obj() || !(x.get("batch").absent() || x.get("batch").is_bool()) { return .None }
+            let u = openai_tokens(x, "unknown")?
+            if u.cached > u.input { return .None }
+            out.tokens += u.input + u.output
+            out.requests += u.requests
+            if out.tokens > MAX_SAFE || out.requests > MAX_SAFE { return .None }
+        }
+    }
+    .Some(out)
+}
+priv fn openai_tokens(x: J, otherwise: str) -> ApiUse fails { Failure } {
+    let input = openai_count(x.get("input_tokens"), "input_tokens")?
+    let cached = openai_count(x.get("input_cached_tokens"), "input_cached_tokens")?
+    let _ = openai_count(x.get("input_audio_tokens"), "input_audio_tokens")?
+    let output = openai_count(x.get("output_tokens"), "output_tokens")?
+    let _ = openai_count(x.get("output_audio_tokens"), "output_audio_tokens")?
+    let requests = openai_count(x.get("num_model_requests"), "num_model_requests")?
+    ApiUse { name: openai_name(x.get("model"), otherwise)?, input, cached, output, requests }
+}
+priv fn openai_usage(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let raw = ctx.setting("OPENAI_HISTORY_DAYS")
+    let n = to_number(if raw.is_empty() { "30" } else { raw })
+    let span = if std.f64.is_finite(n) && std.f64.trunc(n) == n { clamp(n, 1.0, 365.0) } else { 30.0 }
+    let costs = openai_pages(ctx, "/v1/organization/costs", "line_item", span)?
+    let completions = openai_pages(ctx, "/v1/organization/usage/completions", "model", span)?
+    let bad = garbled("Failed to parse OpenAI API JSON")
+    let all: Vec<ApiDay> = []
+    for text in costs {
+        let d = read(text, bad)?
+        for b in J.of(d).get("data").list() {
+            let i = openai_day(mut all, b)?
+            for x in b.get("results").list() {
+                if !x.is_obj() { fail garbled("Failed to parse OpenAI cost result") }
+                let amount = x.get("amount")
+                if !amount.absent() && (!amount.is_obj() || !(amount.get("currency").absent() || amount.get("currency").is_str())) { fail garbled("Invalid OpenAI cost amount") }
+                let value = amount.get("value")
+                let cost = if value.absent() || value.str() == .Some("") { 0.0 } else { openai_finite(value, "cost amount")? }
+                let u = ApiUse { name: openai_name(x.get("line_item"), "API")?, cost }
+                all[i].total.include(u)
+                include_named(mut all[i].lines, u)
+            }
+        }
+    }
+    for text in completions {
+        let d = read(text, bad)?
+        for b in J.of(d).get("data").list() {
+            let i = openai_day(mut all, b)?
+            for x in b.get("results").list() {
+                if !x.is_obj() { fail garbled("Failed to parse OpenAI completion result") }
+                let u = openai_tokens(x, "Responses and Chat Completions")?
+                all[i].total.include(u)
+                include_named(mut all[i].models, u)
+            }
+        }
+    }
+    let days: Vec<ApiDay> = []
+    for d in all { if d.start * 1000.0 <= ctx.now { days.push(d.clone()) } }
+    days.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    let cost = 0.0
+    let skip = if days.len() > span.to_u64() { days.len() - span.to_u64() } else { 0 }
+    for i in 0..days.len() { if if span == 1.0 { ctx.now < days[i].end * 1000.0 } else { i >= skip } { cost += days[i].total.cost } }
+    let live: Option<LastHour> = .None
+    if (try openai_live(ctx)) is .Ok(x) { live = x }
+    let project = ctx.setting("OPENAI_PROJECT_ID")
+    Snapshot {
+        cost: .Some(Cost { used: cost, period: .Some(if span == 1.0 { "Today" } else { "Last ${show_num(span)} days" }) }), details: openai_details(days, live)
+        identity: .Some(Identity { loginMethod: .Some(if project.is_empty() { "Admin API" } else { "Admin API: $project" }), organization: if project.is_empty() { .None } else { .Some("Project: $project") } })
+    }
+}
+priv fn openai_details(days: Vec<ApiDay>, live: Option<LastHour>) -> Vec<Section> {
+    let total = ApiUse { name: "" }
+    let models: Vec<ApiUse> = []
+    let lines: Vec<ApiUse> = []
+    let points: Vec<Point> = []
+    for i in 0..days.len() {
+        let d = days[i]
+        total.include(d.total)
+        for m in d.models { include_named(mut models, m) }
+        for l in d.lines { include_named(mut lines, l) }
+        if i + 120 >= days.len() && valid_date(d.start * 1000.0) { points.push(Point { label: iso_day(d.start * 1000.0), value: d.total.cost }) }
+    }
+    let rows: Vec<Row> = [row("Requests", number(total.requests)), row2("Tokens", number(total.input + total.output), "${compact(total.input)} in · ${compact(total.cached)} cached · ${compact(total.output)} out")]
+    if live is .Some(x) { rows.push(row2("Last 60 minutes", "${number(x.tokens)} tokens", "${number(x.requests)} requests")) }
+    let out: Vec<Section> = [Section { title: .Some("API usage"), rows, chart: if points.len() > 0 { .Some(Chart { title: .Some("Daily spend"), unit: .Some("USD"), points }) } else { .None } }]
+    lines.sort_by { a, b => if a.cost > b.cost { .Less } else if a.cost < b.cost { .Greater } else { a.name.cmp(b.name) } }
+    models.sort_by { a, b => if a.input + a.output > b.input + b.output { .Less } else if a.input + a.output < b.input + b.output { .Greater } else { a.name.cmp(b.name) } }
+    let spend: Vec<Row> = []
+    for l in lines { if spend.len() < 8 { spend.push(row(first_chars(l.name, 120), usd(l.cost))) } }
+    let used: Vec<Row> = []
+    for m in models { if used.len() < 8 { used.push(row2(first_chars(m.name, 120), "${number(m.input + m.output)} tokens", "${number(m.requests)} requests")) } }
+    if spend.len() > 0 { out.push(section("Top costs", spend)) }
+    if used.len() > 0 { out.push(section("Top models", used)) }
+    out
+}
+priv fn openai_balance(ctx: Ctx, first: Failure) -> Snapshot needs { Net } fails { Failure } {
+    let organization = ctx.setting("OPENAI_ORGANIZATION_ID")
+    let a = ask("https://api.openai.com/v1/dashboard/billing/credit_grants")
+    if !organization.is_empty() { a.headers.push(header("OpenAI-Organization", organization)) }
+    let r = ctx.send(a)?
+    match r.status {
+        200 => ()
+        401 => fail expired("OpenAI rejected this key for credit balance access (HTTP 401). Use an organization Admin API key for usage; project and service-account keys do not provide organization usage access.")
+        403 => fail denied("OpenAI API credit balance endpoint returned HTTP 403. Use a legacy/user API key with billing access; project keys may not expose credit grants.")
+        s => fail api("OpenAI API credit balance error: HTTP $s")
+    }
+    let d = r.json(garbled("Failed to parse OpenAI API JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail first.clone() }
+    for f in ["total_granted", "total_used", "total_available"] { if !j.get(f).is_num() { fail garbled("Invalid OpenAI credit balance totals") } }
+    let granted = openai_finite(j.get("total_granted"), "total_granted")?
+    let used = openai_finite(j.get("total_used"), "total_used")?
+    let left = openai_finite(j.get("total_available"), "total_available")?
+    let grants = j.get("grants")
+    if !grants.absent() && !grants.get("data").is_list() { fail garbled("Invalid OpenAI credit grants") }
+    let next: Option<f64> = .None
+    for g in grants.get("data").list() {
+        if !g.is_obj() { fail garbled("Invalid OpenAI credit grant") }
+        for f in ["grant_amount", "used_amount", "expires_at"] { if !g.get(f).absent() && g.get(f).num().is_none() { fail garbled("Invalid OpenAI credit grant") } }
+        if g.get("expires_at").num() is .Some(t) { if t * 1000.0 > ctx.now { next = earlier(next, t) } }
+    }
+    let reset: Option<f64> = if next is .Some(t) { real_date(t * 1000.0)? } else { .None }
+    let shown = usd(most(0.0, left))
+    Snapshot {
+        primary: .Some(Limit { usedPercent: if granted > 0.0 { pct(used, granted) } else if left > 0.0 { 0.0 } else { 100.0 }, resetDescription: .Some("$shown available"), resetsAt: reset })
+        cost: .Some(Cost { used: most(0.0, used), limit: most(0.0, granted), balance: .Some(left), period: .Some("API credits"), resetsAt: reset }), identity: login("API balance: $shown")
+    }
+}
+pub fn openai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    match try openai_usage(ctx) {
+        .Ok(s) => s
+        .Err(f) => {
+            if ctx.setting("OPENAI_ALLOW_BALANCE_FALLBACK") != "1" { fail f }
+            match try openai_balance(ctx, f) {
+                .Ok(s) => s
+                .Err(b) => fail if f.kind == "authentication-expired" { b } else { f }
+            }
+        }
+    }
+}
+
+priv struct Activity { history: History, rows: Vec<Row> }
+priv fn openrouter_reason(f: Failure) -> str { if has("(?i)timed out|-1001", f.message) { "Request timed out" } else { "Request failed" } }
+// The body of a 200 answer that holds JSON; otherwise why there is none.
+priv fn openrouter_get(ctx: Ctx, move a: Ask) -> Result<str, str> needs { Net } {
+    match try ctx.send(a.within(4)) {
+        .Err(f) => .Err(openrouter_reason(f))
+        .Ok(r) => if r.status != 200 { .Err("Request returned HTTP ${r.status}") } else if r.doc().is_none() { .Err("Response was invalid") } else { .Ok(r.body.clone()) }
+    }
+}
+priv fn openrouter_part(j: J) -> str { if j.truthy() { j.json() } else { "null" } }
+priv fn openrouter_activity(pages: Vec<str>, cutoff: str, latest: str) -> Activity fails { Failure } {
+    let bad = broken("Response was invalid")
+    let seen: Map<str, str> = Map.new()
+    let models: Set<str> = Set.new()
+    let entries: Vec<Entry> = []
+    let tokens = 0.0
+    let reasoning = 0.0
+    let requests = 0.0
+    let count: u64 = 0
+    for page in pages {
+        let d = read(page, bad)?
+        if !J.of(d).get("data").is_list() { fail bad }
+        count += J.of(d).get("data").len()
+        if count > 20000 { fail bad }
+    }
+    for page in pages {
+        let d = read(page, bad)?
+        for x in J.of(d).get("data").list() {
+            let raw = trim(x.get("date").str() ?? "")
+            if !has(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?: [0-9]{2}:[0-9]{2}:[0-9]{2})?$", raw) { fail bad }
+            let day = raw[0..10].clone()
+            if parse_date(day, 0.0).is_none() || day > latest { fail bad }
+            if day < cutoff { continue }
+            let model = x.either("model_permaslug", "model").text()
+            if units(model ?? "") > 64 { fail bad }
+            let input = x.get("prompt_tokens").count() ?? fail bad
+            let output = x.get("completion_tokens").count() ?? fail bad
+            let thought = x.get("reasoning_tokens").count()
+            if thought.is_none() && !x.get("reasoning_tokens").absent() { fail bad }
+            let asked = x.get("requests").count() ?? fail bad
+            let metered = x.get("usage").amount() ?? fail bad
+            let estimated = if x.get("byok_usage_inference").absent() { 0.0 } else { x.get("byok_usage_inference").amount() ?? fail bad }
+            if input + output > MAX_SAFE { fail bad }
+            let id = "$day ${std.json.encode(model ?? "")} ${openrouter_part(x.get("endpoint_id"))} ${openrouter_part(x.get("provider_name"))} ${openrouter_part(x.get("workspace_id"))}"
+            let sign = "$input $output ${thought ?? -1.0} $asked $metered $estimated"
+            if seen.lookup(id) is .Some(before) {
+                if before != sign { fail bad }
+                continue
+            }
+            seen.insert(id, sign)
+            tokens += input + output
+            reasoning += thought ?? 0.0
+            requests += asked
+            if tokens > MAX_SAFE || reasoning > MAX_SAFE || requests > MAX_SAFE { fail bad }
+            if model is .Some(m) { let _ = models.insert(m.clone()) }
+            entries.push(Entry { date: day, model, inputTokens: input, outputTokens: output, reasoningTokens: thought, requests: asked, cost: metered + estimated, estimatedCost: .Some(estimated) })
+            if entries.len() > 10000 { fail bad }
+        }
+    }
+    Activity {
+        history: History { currency: "USD", historyDays: 30.0, historyLabel: "Last 30 days (UTC)", windowEnd: latest.clone(), entries }
+        rows: [row("Tokens", show_num(tokens)), row("Requests", show_num(requests)), row("Models", "${models.len()}")]
+    }
+}
+priv fn openrouter_history(ctx: Ctx, own_key: bool) -> Result<Activity, str> needs { Net } {
+    let manager = ctx.setting("OPENROUTER_MANAGEMENT_API_KEY")
+    if manager.is_empty() && !own_key { return .Err("Management API key not configured") }
+    let latest = iso_day(ctx.now - DAY)
+    let url = "https://openrouter.ai/api/v1/activity"
+    let answers: Vec<Reply> = []
+    let why = ""
+    for u in [url, "$url?date=$latest"] {
+        let a = ask(u).within(4)
+        // A management key never goes to a custom address.
+        if !manager.is_empty() { a.headers.push(header("Authorization", "Bearer $manager")) }
+        match try ctx.send(a) { .Ok(r) => answers.push(r), .Err(f) => if why.is_empty() { why = openrouter_reason(f) } }
+    }
+    if !why.is_empty() { return .Err(why) }
+    for r in answers { if r.status != 200 { return .Err(if r.status == 403 { "Management API key required" } else { "Request returned HTTP ${r.status}" }) } }
+    let pages: Vec<str> = []
+    for r in answers { pages.push(r.body.clone()) }
+    match try openrouter_activity(pages, iso_day(ctx.now - 30.0 * DAY), latest) { .Ok(a) => .Ok(a.clone()), .Err(f) => .Err(f.message.clone()) }
+}
+priv fn dollars(x: f64) -> str { "$$${fixed(most(0.0, x), 2)}" }
+pub fn openrouter(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("OPENROUTER_API_URL")
+    if base.is_empty() { base = "https://openrouter.ai/api/v1" }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let title = ctx.setting("OPENROUTER_X_TITLE")
+    let a = ask("$base/credits").with("X-Title", if title.is_empty() { "BloodBar" } else { title })
+    let referer = ctx.setting("OPENROUTER_HTTP_REFERER")
+    if !referer.is_empty() { a.headers.push(header("HTTP-Referer", referer)) }
+    let credit_reason = ""
+    let balance: Option<f64> = .None
+    let added = 0.0
+    let spent = 0.0
+    match openrouter_get(ctx, a) {
+        .Err(why) => { credit_reason = why.clone() }
+        .Ok(text) => {
+            credit_reason = "Response was invalid"
+            let d = read(text, broken(""))?
+            let c = J.of(d).get("data")
+            if c.get("total_credits").num() is .Some(x) { if c.get("total_usage").num() is .Some(y) { added = x; spent = y; balance = .Some(most(0.0, x - y)) } }
+        }
+    }
+    let key_reason = ""
+    let key_text = "null"
+    match openrouter_get(ctx, ask("$base/key")) {
+        .Err(why) => { key_reason = why.clone() }
+        .Ok(text) => {
+            let d = read(text, broken(""))?
+            let k = J.of(d).get("data")
+            if !k.is_obj() { key_reason = "Response was unavailable" }
+            else {
+                key_text = k.json()
+                for f in ["limit", "limit_remaining", "usage", "usage_daily", "usage_weekly", "usage_monthly"] { if !k.get(f).absent() && k.get(f).num().is_none() { key_reason = "Response was invalid" } }
+                if !k.get("limit_reset").absent() && !k.get("limit_reset").is_str() { key_reason = "Response was invalid" }
+            }
+        }
+    }
+    if !key_reason.is_empty() { key_text = "null" }
+    let key_doc = read(key_text, broken(""))?
+    let k = J.of(key_doc)
+    let known = k.is_obj()
+    let manages = k.get("is_management_key").is_true()
+    let official = has(r"(?i)^https://openrouter\.ai(?::443)?/api/v1$", base) && base.ends_with("/api/v1")
+    let activity: Option<Activity> = .None
+    let activity_reason = ""
+    match openrouter_history(ctx, official && manages) { .Ok(x) => { activity = .Some(x.clone()) }, .Err(why) => { activity_reason = why.clone() } }
+    if balance.is_none() && !known && activity.is_none() { fail api("OpenRouter API error: $key_reason") }
+    let out = Snapshot {}
+    let cap = k.get("limit").num() ?? 0.0
+    let usage = k.get("usage").num()
+    let window_use: Option<f64> = match k.get("limit_reset").str() ?? "" { "daily" => k.get("usage_daily").num(), "weekly" => k.get("usage_weekly").num(), "monthly" => k.get("usage_monthly").num(), _ => .None }
+    let used = or(window_use, usage)
+    if k.get("limit_remaining").num() is .Some(left) { used = .Some(cap - least(cap, most(0.0, left))) }
+    let rest: Option<f64> = .None
+    if cap > 0.0 { if used is .Some(x) { if x >= 0.0 { out.primary = limit(pct(x, cap)); rest = .Some(most(0.0, cap - x)) } } }
+    else if !manages {
+        let monthly = k.get("usage_monthly").num()
+        let total = or(or(monthly, usage), if balance.is_some() { .Some(spent) } else { .None })
+        if total is .Some(x) { out.cost = .Some(Cost { used: most(0.0, x), balance, period: .Some(if monthly.is_some() { "This month (API key)" } else if usage.is_some() { "Total key usage" } else { "Total account usage" }) }) }
+    }
+    if balance is .Some(x) {
+        out.identity = login("Balance: ${dollars(x)}")
+        out.details.push(section("Credits", [row("Remaining", dollars(x)), row("Used", dollars(spent)), row("Total added", dollars(added))]))
+    } else { out.details.push(section("Credits", [row2("Balance", "Unavailable right now", credit_reason)])) }
+    if known {
+        let rows: Vec<Row> = []
+        if cap > 0.0 {
+            rows.push(row2("API key limit", dollars(cap), "Spending cap, not balance"))
+            if rest is .Some(x) { rows.push(row("API key remaining", dollars(x))) }
+            if usage is .Some(x) { rows.push(row("API key used", dollars(x))) }
+        } else { rows.push(row("API key limit", "No limit configured")) }
+        if k.get("limit_reset").text() is .Some(s) { rows.push(row("Reset window", s)) }
+        let points: Vec<Point> = []
+        for (label, field) in [("Today", "usage_daily"), ("This week", "usage_weekly"), ("This month", "usage_monthly")] {
+            if k.get(field).num() is .Some(x) { rows.push(row(label, dollars(x))); points.push(Point { label: label.clone(), value: x }) }
+        }
+        out.details.push(Section { title: .Some("API key"), rows, chart: if points.len() > 0 { .Some(Chart { title: .Some("Key spend"), unit: .Some("USD"), points }) } else { .None } })
+    } else { out.details.push(section("API key", [row2("API key limit", "Unavailable right now", key_reason)])) }
+    if activity is .Some(x) {
+        out.details.push(section("Activity (last 30 completed UTC days)", x.rows))
+        out.costUsage = .Some(x.history.clone())
+    } else { out.details.push(section("Spend history", [row2("Last 30 days", "Unavailable right now", activity_reason)])) }
+    out
+}

@@ -1,0 +1,439 @@
+namespace bloodbar
+
+// Invented logs in a temporary folder. Every expected number was worked out by hand from the lines above it.
+
+priv const NY: str = "America/New_York"
+priv const NOV10: f64 = 1794326400000.0   // 2026-11-10 16:00 UTC, 11:00 in New York
+priv const NONE: CostPrices = CostPrices {}
+
+priv fn costs_put(path: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "${std.text.join(lines, "\n")}\n")?
+}
+/// Writes into the same file, as Codex and Claude do; std.sys.write_text would put a new file in its place.
+priv fn costs_into(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+priv fn costs_run(provider: str, dir: str, now: f64, zone: str, days: u64, budget: f64) -> CostReport needs { std.sys.Fs, std.sys.Clock } { cost_scan(provider, dir, "$dir/data", [], now, zone, days, budget) }
+priv fn costs_ask(provider: str, dir: str) -> CostReport needs { std.sys.Fs, std.sys.Clock } { costs_run(provider, dir, NOV10, NY, 30, 60000.0) }
+priv fn costs_line(d: CostDay) -> str { "${d.day} ${d.model} ${show_num(d.input)} ${show_num(d.cached)} ${show_num(d.written)} ${show_num(d.output)} ${show_num(d.requests)} ${if d.cost is .Some(c) { fixed(c, 6) } else { "none" }}" }
+priv fn costs_days(r: CostReport) -> str { let out: Vec<str> = []; for d in r.days { out.push("${d.day}=${show_num(d.input)}") }; std.text.join(out, " ") }
+priv fn costs_text(r: CostReport) -> str { let out: Vec<str> = []; for d in r.days { out.push(costs_line(d)) }; std.text.join(out, "; ") }
+
+// ---- Codex lines. `n` holds input, cached, output and reasoning tokens.
+priv fn cx_file(dir: str, name: str) -> str { "$dir/.codex/sessions/2026/11/09/rollout-2026-11-09T10-00-00-$name.jsonl" }
+priv fn cx(at: str, kind: str, payload: str) -> str { "{\"timestamp\":\"$at\",\"type\":\"$kind\",\"payload\":$payload}" }
+priv fn cx_meta(at: str, id: str, more: str) -> str { cx(at, "session_meta", "{\"id\":\"$id\",\"timestamp\":\"$at\"$more}") }
+priv fn cx_turn(at: str, turn: str, model: str) -> str { cx(at, "turn_context", "{\"turn_id\":\"$turn\",\"model\":\"$model\"}") }
+priv fn cx_use(n: [i64; 4]) -> str { "{\"input_tokens\":${n[0]},\"cached_input_tokens\":${n[1]},\"output_tokens\":${n[2]},\"reasoning_output_tokens\":${n[3]}}" }
+priv fn cx_count(at: str, total: [i64; 4], last: [i64; 4]) -> str { cx(at, "event_msg", "{\"type\":\"token_count\",\"info\":{\"total_token_usage\":${cx_use(total)},\"last_token_usage\":${cx_use(last)}}}") }
+priv fn cx_record(at: str, id: str, turn: str, reply: str, total: [i64; 4], last: [i64; 4]) -> str {
+    cx(at, "token_usage_record", "{\"response_id\":\"$reply\",\"thread_id\":\"$id\",\"turn_id\":\"$turn\",\"model\":\"gpt-5.5\",\"usage\":${cx_use(last)},\"thread_token_usage\":${cx_use(total)}}")
+}
+priv fn cx_tier(at: str, tier: str) -> str { cx(at, "event_msg", "{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"$tier\"}}") }
+priv fn cx_start(at: str, turn: str) -> str { cx(at, "event_msg", "{\"type\":\"task_started\",\"turn_id\":\"$turn\"}") }
+
+// ---- Claude lines. `n` holds input, cache read, cache write and output tokens.
+priv fn cl(at: str, id: str, request: str, model: str, n: [i64; 4], more: str) -> str {
+    let asked = if request.is_empty() { "" } else { ",\"requestId\":\"$request\"" }
+    "{\"sessionId\":\"s1\",\"message\":{\"model\":\"$model\",\"id\":\"$id\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a \\\"quoted\\\" word\"}],\"usage\":{\"input_tokens\":${n[0]},\"cache_read_input_tokens\":${n[1]},\"cache_creation_input_tokens\":${n[2]},\"output_tokens\":${n[3]}}}$asked,\"type\":\"assistant\",\"timestamp\":\"$at\"$more}"
+}
+
+priv fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { std.f64.abs(x - b) < 0.0000001 } else { false } }
+
+test "list prices: cached input, long prompts, Fast, Ultrafast and dated prices" {
+    let at = NOV10
+    // 100000 x $5 + 50000 x $0.50 + 1000 x $30, per million
+    assert near(price("codex", "gpt-5.5", at, "", CostTokens { input: 100000.0, cached: 50000.0, output: 1000.0 }, NONE), 0.555)
+    // Over 272000 tokens of prompt: $10, $1 and $45 for the whole request.
+    let long = CostTokens { input: 200000.0, cached: 100000.0, output: 1000.0 }
+    assert near(price("codex", "gpt-5.5", at, "", long, NONE), 2.145)
+    // Exactly 272000 is not over it.
+    assert near(price("codex", "gpt-5.5", at, "", CostTokens { input: 272000.0 }, NONE), 1.36)
+    let one = CostTokens { input: 1000000.0 / 10.0 }
+    assert near(price("codex", "gpt-5.5", at, "priority", one, NONE), 1.25)
+    // No Fast price is published for long prompts of this model, so the standard price stays.
+    assert near(price("codex", "gpt-5.5", at, "priority", long, NONE), 2.145)
+    // gpt-6-astra has one: 2 x (200000 x $20 + 100000 x $2 + 1000 x $75).
+    assert near(price("codex", "gpt-6-astra", at, "priority", long, NONE), 8.55)
+    // Ultrafast costs 3 times the standard price until March 2027, then 6 times.
+    assert near(price("codex", "gpt-6.2-astra", 1803887999000.0, "ultrafast", one, NONE), 2.4)
+    assert near(price("codex", "gpt-6.2-astra", 1803888000000.0, "ultrafast", one, NONE), 4.8)
+    assert price("codex", "gpt-5.5", at, "ultrafast", one, NONE).is_none()
+    // gpt-5.6-sol went from $5 to $4 on 2026-08-21.
+    assert near(price("codex", "gpt-5.6-sol", 1787270399000.0, "", one, NONE), 0.5)
+    assert near(price("codex", "gpt-5.6-sol", 1787270400000.0, "", one, NONE), 0.4)
+    // Claude Opus 4.6 charged double for prompts over 200000 tokens until 2026-03-13.
+    let big = CostTokens { input: 1000.0, cached: 250000.0 }
+    assert near(price("claude", "claude-opus-4-6", 1773359999000.0, "", big, NONE), 0.26)
+    assert near(price("claude", "claude-opus-4-6", 1773360000000.0, "", big, NONE), 0.13)
+    // 600 tokens written for five minutes at $3.75, 400 for an hour at twice the $3 input price.
+    assert near(price("claude", "claude-sonnet-4-6", at, "", CostTokens { written: 1000.0, written_hour: 400.0 }, NONE), 0.00465)
+}
+
+test "model names and aliases; an unknown model has no price, not a price of zero" {
+    assert cost_codex_name(" openai/gpt-5.2-codex ") == "gpt-5.2-codex"
+    assert cost_codex_name("gpt-reserve") == "gpt-5.6-luna"
+    assert cost_codex_name("gpt-5.6") == "gpt-5.6-sol"
+    assert cost_codex_name("gpt-5.3-codex-2026-02-05") == "gpt-5.3-codex"
+    assert cost_codex_name("mystery-2026-02-05") == "mystery-2026-02-05"
+    assert cost_claude_name("us.anthropic.claude-opus-4-6-v1:0") == "claude-opus-4-6"
+    assert cost_claude_name("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
+    assert price("codex", "mystery", NOV10, "", CostTokens { input: 5.0 }, NONE).is_none()
+    assert price("claude", "mystery", NOV10, "", CostTokens { input: 5.0 }, NONE).is_none()
+    assert near(price("codex", "gpt-5.3-codex-spark", NOV10, "", CostTokens { input: 5.0 }, NONE), 0.0)
+}
+
+test "a models.dev list replaces built-in prices, survives saving, and a bad one changes nothing" {
+    let answer = r#"{"zeta":{"id":"zeta","models":{}},"openai":{"id":"openai","models":{"gpt-5.5":{"id":"gpt-5.5","cost":{"input":7,"output":33}},"new-one":{"id":"new-one","cost":{"input":1,"output":2,"context_over_200k":{"input":3,"output":4},"tiers":[{"input":3,"output":4,"tier":{"type":"context","size":150000}}]}}}},"anthropic":{"id":"anthropic","models":{"claude-new":{"id":"claude-new","cost":{"input":2,"output":8,"cache_read":0.2,"cache_write":2.5}},"free-form":{"id":"free-form"}}}}"#
+    let list = cost_prices(cost_prices_from(answer, "") ?? "")
+    assert list.rows.len() == 3
+    // $7 from the list; the cached price that it lacks is the built-in $0.50.
+    assert near(price("codex", "gpt-5.5", NOV10, "", CostTokens { input: 100000.0, cached: 100000.0 }, list), 0.75)
+    // The stated tier, 150000 tokens, decides; not the 200000 in the field's name.
+    assert near(price("codex", "new-one", NOV10, "", CostTokens { input: 150000.0 }, list), 0.15)
+    assert near(price("codex", "new-one", NOV10, "", CostTokens { input: 160000.0 }, list), 0.48)
+    assert near(price("claude", "claude-new", NOV10, "", CostTokens { input: 1000.0, cached: 1000.0, written: 1000.0, output: 1000.0 }, list), 0.0127)
+    // Anthropic's dated prices stay in charge of the two models that have them.
+    assert near(price("claude", "claude-sonnet-4-6", NOV10, "", CostTokens { input: 100000.0 }, list), 0.3)
+    assert cost_prices_from("<html>busy</html>", "").is_none()
+    assert cost_prices_from(r#"{"openai":{"models":{}},"anthropic":{"models":{}}}"#, "").is_none()
+    assert cost_prices("something else\n1\t2").rows.is_empty()
+    // A model that left the list keeps its price.
+    let shorter = r#"{"openai":{"models":{"gpt-5.5":{"id":"gpt-5.5","cost":{"input":8,"output":33}}}},"anthropic":{"models":{"claude-new":{"id":"claude-new","cost":{"input":2,"output":8}}}}}"#
+    let next = cost_prices(cost_prices_from(shorter, cost_prices_from(answer, "") ?? "") ?? "")
+    assert next.rows.len() == 3
+    assert near(price("codex", "new-one", NOV10, "", CostTokens { input: 100000.0 }, next), 0.1)
+}
+
+test "Codex: running totals, repeated records, two models and cached input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "a"), [
+            cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5")
+            cx_count("2026-11-09T15:01:00.000Z", [1000, 400, 100, 20], [1000, 400, 100, 20])
+            // The same totals again are no new request.
+            cx_count("2026-11-09T15:01:05.000Z", [1000, 400, 100, 20], [1000, 400, 100, 20])
+            cx_turn("2026-11-09T15:02:00.000Z", "t2", "invented")
+            cx_count("2026-11-09T15:03:00.000Z", [3000, 1400, 150, 30], [2000, 1000, 50, 10])
+        ])?
+        // 600 x $5 + 400 x $0.50 + 100 x $30 = $0.0062
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 600 400 0 100 1 0.006200; 2026-11-09 invented 1000 1000 0 50 1 none"
+        assert costs_ask("codex", d).days[0].reasoning == 20.0
+    }
+}
+
+test "Codex: a request in both forms counts once, also after the counters restart" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "a"), [
+            cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5")
+            cx_record("2026-11-09T15:01:00.000Z", "a", "t1", "r1", [100, 0, 10, 0], [100, 0, 10, 0])
+            cx_count("2026-11-09T15:01:00.300Z", [100, 0, 10, 0], [100, 0, 10, 0])
+            cx_count("2026-11-09T15:02:00.000Z", [300, 0, 30, 0], [200, 0, 20, 0])
+            cx_record("2026-11-09T15:02:00.300Z", "a", "t1", "r2", [300, 0, 30, 0], [200, 0, 20, 0])
+            // Resumed: the totals begin at zero again, and an equal request is a new one because its name is new.
+            cx_meta("2026-11-09T18:00:00.000Z", "a", ""), cx_turn("2026-11-09T18:00:01.000Z", "t2", "gpt-5.5")
+            cx_record("2026-11-09T18:01:00.000Z", "a", "t2", "r3", [100, 0, 10, 0], [100, 0, 10, 0])
+            cx_record("2026-11-09T18:01:00.000Z", "a", "t2", "r3", [100, 0, 10, 0], [100, 0, 10, 0])
+        ])?
+        // 400 x $5 + 40 x $30 = $0.0032
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 400 0 0 40 3 0.003200"
+    }
+}
+
+test "Codex: a fork counts only what it adds, a fork of a missing session counts nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "a"), [
+            cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5")
+            cx_count("2026-11-09T15:01:00.000Z", [1000, 0, 100, 0], [1000, 0, 100, 0])
+            // After the fork; not a part of what the fork inherits.
+            cx_count("2026-11-09T17:00:00.000Z", [1500, 0, 100, 0], [500, 0, 0, 0])
+        ])?
+        costs_put(cx_file(d, "b"), [
+            cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5")
+            cx_count("2026-11-09T16:00:02.000Z", [1000, 0, 100, 0], [1000, 0, 100, 0])
+            cx_count("2026-11-09T16:01:00.000Z", [1200, 0, 130, 0], [200, 0, 30, 0])
+        ])?
+        // 1000 + 500 + 200 in, 100 + 30 out
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 1700 0 0 130 3 0.012400"
+        costs_put(cx_file(d, "c"), [
+            cx_meta("2026-11-09T16:00:00.000Z", "c", ",\"forked_from_id\":\"gone\""), cx_turn("2026-11-09T16:00:01.000Z", "t3", "gpt-5.5")
+            cx_count("2026-11-09T16:01:00.000Z", [9000, 0, 0, 0], [100, 0, 0, 0])
+        ])?
+        let r = costs_ask("codex", d)
+        assert r.days[0].input == 1700.0
+        assert r.note.contains("1 continued Codex session is not counted")
+        // The missing session turns up: 9000 less its 8900.
+        costs_put(cx_file(d, "gone"), [cx_meta("2026-11-09T14:00:00.000Z", "gone", ""), cx_turn("2026-11-09T14:00:01.000Z", "t0", "gpt-5.5"), cx_count("2026-11-09T14:01:00.000Z", [8900, 0, 0, 0], [8900, 0, 0, 0])])?
+        let s = costs_ask("codex", d)
+        assert s.days[0].input == 10700.0
+        assert s.note.is_empty()
+        // A chain: "e" continues "c2", which continues a missing session. Scans after the first leave both alone until it turns up.
+        let more = cx_turn("2026-11-09T19:00:01.000Z", "t5", "gpt-5.5")
+        costs_put(cx_file(d, "c2"), [cx_meta("2026-11-09T19:00:00.000Z", "c2", ",\"forked_from_id\":\"lost\""), more.clone(), cx_count("2026-11-09T19:01:00.000Z", [50, 0, 0, 0], [10, 0, 0, 0])])?
+        costs_put(cx_file(d, "e"), [cx_meta("2026-11-09T19:02:00.000Z", "e", ",\"forked_from_id\":\"c2\""), more.clone(), cx_count("2026-11-09T19:03:00.000Z", [57, 0, 0, 0], [7, 0, 0, 0])])?
+        assert costs_ask("codex", d).days[0].input == 10700.0
+        let file = "$d/data/costs-codex.bin"
+        let before = std.sys.Fs.stat(file)?.inode
+        assert costs_ask("codex", d).note.starts_with("2 continued Codex sessions are not counted")
+        assert std.sys.Fs.stat(file)?.inode == before
+        costs_put(cx_file(d, "lost"), [cx_meta("2026-11-09T18:00:00.000Z", "lost", ""), more, cx_count("2026-11-09T18:01:00.000Z", [40, 0, 0, 0], [40, 0, 0, 0])])?
+        // 40 + 10 + 7 more
+        assert costs_ask("codex", d).days[0].input == 10757.0
+    }
+}
+
+test "Codex: a subagent's copy of the parent's history is not counted again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let first = cx_count("2026-11-09T15:01:00.000Z", [1000, 0, 100, 0], [1000, 0, 100, 0])
+        costs_put(cx_file(d, "a"), [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), first.clone()])?
+        let sub = ",\"source\":{\"subagent\":{\"thread_spawn\":{}}},\"forked_from_id\":\"a\""
+        // The whole history, with the parent's opening record.
+        costs_put(cx_file(d, "b"), [
+            cx_meta("2026-11-09T15:02:00.000Z", "b", sub), cx_meta("2026-11-09T15:02:00.000Z", "a", ""), cx_turn("2026-11-09T15:02:00.000Z", "t1", "gpt-5.5"), first.clone()
+            cx_turn("2026-11-09T15:02:01.000Z", "t2", "gpt-5.5"), cx("2026-11-09T15:02:01.000Z", "inter_agent_communication_metadata", "{\"trigger_turn\":true}")
+            cx_count("2026-11-09T15:03:00.000Z", [1070, 0, 105, 0], [70, 0, 5, 0])
+        ])?
+        // Only the inherited totals, with an empty last request; the parent is not even needed for that.
+        costs_put(cx_file(d, "c"), [
+            cx_meta("2026-11-09T15:02:00.000Z", "c", ",\"source\":\"subagent\",\"forked_from_id\":\"nowhere\""), cx_count("2026-11-09T15:02:00.100Z", [5000, 0, 100, 0], [0, 0, 0, 0])
+            cx_turn("2026-11-09T15:02:01.000Z", "t3", "gpt-5.5"), cx_count("2026-11-09T15:03:00.000Z", [5008, 0, 100, 0], [8, 0, 0, 0])
+        ])?
+        // Its own counter from the start.
+        costs_put(cx_file(d, "e"), [cx_meta("2026-11-09T15:02:00.000Z", "e", ",\"source\":\"subagent\""), cx_turn("2026-11-09T15:02:01.000Z", "t4", "gpt-5.5"), cx_count("2026-11-09T15:03:00.000Z", [300, 0, 0, 0], [300, 0, 0, 0])])?
+        // 1000 + 70 + 8 + 300 in, 100 + 5 out
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 1378 0 0 105 4 0.010040"
+    }
+}
+
+test "Codex: archived copies, Fast turns, free reviews and other subscriptions" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let lines: Vec<str> = [
+            cx_meta("2026-11-09T15:00:00.000Z", "a", ",\"creator_account_id\":\"x\""), cx_tier("2026-11-09T15:00:00.100Z", "priority"), cx_start("2026-11-09T15:00:00.200Z", "t1")
+            cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0])
+            cx_tier("2026-11-09T15:02:00.000Z", "default"), cx_start("2026-11-09T15:02:00.100Z", "t2"), cx_turn("2026-11-09T15:02:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T15:03:00.000Z", [2000, 0, 0, 0], [1000, 0, 0, 0])
+            cx_turn("2026-11-09T15:04:01.000Z", "t3", "codex-auto-review"), cx_count("2026-11-09T15:05:00.000Z", [2700, 0, 0, 0], [700, 0, 0, 0])
+            cx_turn("2026-11-09T15:06:01.000Z", "t4", "deepseek/chat"), cx_count("2026-11-09T15:07:00.000Z", [9700, 0, 0, 0], [7000, 0, 0, 0])
+        ]
+        costs_put(cx_file(d, "a"), lines)?
+        costs_put("$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-a.jsonl", lines)?
+        // 1000 x $5 x 2.5 + 1000 x $5
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 2000 0 0 0 2 0.017500; 2026-11-09 codex-auto-review 700 0 0 0 1 0.000000"
+        // CODEX_HOME replaces ~/.codex.
+        assert cost_scan("codex", d, "$d/other", [header("CODEX_HOME", "$d/empty")], NOV10, NY, 30, 60000.0).days.is_empty()
+        assert cost_scan("codex", "$d/nobody", "$d/third", [header("CODEX_HOME", "$d/.codex")], NOV10, NY, 30, 60000.0).days.len() == 2
+    }
+}
+
+test "Claude: growing answers, copies in other files, missing request names, unfinished and Vertex answers" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5-20251001"
+        costs_put("$d/.claude/projects/p/one.jsonl", [
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"\\\"type\\\":\\\"assistant\\\"\"},\"timestamp\":\"$at\"}"
+            // One answer in two steps: only its last numbers count.
+            cl(at, "m1", "q1", m, [100, 0, 0, 5], ""), cl(at, "m1", "q1", m, [100, 0, 0, 50], "")
+            // The same message for another request is another answer.
+            cl(at, "m1", "q2", m, [10, 0, 0, 0], "")
+            // No request name: the session and message tell.
+            cl(at, "m3", "", m, [1000, 0, 0, 1], ""), cl(at, "m3", "", m, [1000, 0, 0, 2], "")
+            // A proxy's estimate that never became an answer, and one that did.
+            "{\"type\":\"assistant\",\"timestamp\":\"$at\",\"requestId\":\"q4\",\"message\":{\"id\":\"m4\",\"model\":\"$m\",\"stop_reason\":null,\"usage\":{\"input_tokens\":77777,\"output_tokens\":0}}}"
+            "{\"type\":\"assistant\",\"timestamp\":\"$at\",\"requestId\":\"q5\",\"message\":{\"id\":\"m5\",\"model\":\"$m\",\"stop_reason\":null,\"usage\":{\"input_tokens\":88888,\"output_tokens\":0}}}"
+            cl(at, "m5", "q5", m, [20000, 0, 0, 0], "")
+            cl(at, "msg_vrtx_1", "q6", m, [55555, 0, 0, 0], ""), cl(at, "m7", "q7", m, [44444, 0, 0, 0], ",\"provider\":\"vertex\"")
+        ])?
+        // Resumed in a new file: copied answers do not count again.
+        costs_put("$d/.claude/projects/p/two.jsonl", [cl(at, "m1", "q1", m, [100, 0, 0, 50], ""), cl(at, "m8", "q8", m, [300000, 0, 0, 0], "")])?
+        // A subagent's copy loses to the main conversation's, whatever it says.
+        costs_put("$d/.claude/projects/p/one/subagents/agent-1.jsonl", [cl(at, "m1", "q1", m, [999, 0, 0, 999], ",\"isSidechain\":true"), cl(at, "m9", "q9", m, [0, 0, 4000000, 0], ",\"isSidechain\":true")])?
+        // In: 100 + 10 + 1000 + 20000 + 300000 at $1; written: 4000000 at $1.25; out: 50 + 2 at $5
+        assert costs_text(costs_ask("claude", d)) == "2026-11-09 claude-haiku-4-5 321110 0 4000000 52 6 5.321370"
+        assert cost_scan("claude", d, "$d/other", [header("CLAUDE_CONFIG_DIR", "$d/elsewhere")], NOV10, NY, 30, 60000.0).days.is_empty()
+    }
+}
+
+test "days: both sides of midnight, and of both clock changes in New York" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let n: u64 = 0
+        let lines: Vec<str> = []
+        for at in ["2026-11-01T03:59:59.000Z", "2026-11-01T04:00:00.000Z", "2026-11-02T04:59:59.000Z", "2026-11-02T05:00:00.000Z", "2026-11-09T23:30:00.000-05:00", "2026-11-10T00:30:00.000-05:00"] {
+            n += 1
+            lines.push(cl(at, "m$n", "q$n", "claude-haiku-4-5", [1, 0, 0, 0], ""))
+        }
+        costs_put("$d/.claude/projects/p/one.jsonl", lines)?
+        // On 2026-11-01 the day has 25 hours: it ends at 05:00 UTC, not at 04:00.
+        assert costs_days(costs_ask("claude", d)) == "2026-10-31=1 2026-11-01=2 2026-11-02=1 2026-11-09=1 2026-11-10=1"
+        // The same moments in Kolkata, 5:30 hours ahead of UTC.
+        assert costs_days(costs_run("claude", d, NOV10, "Asia/Kolkata", 30, 60000.0)) == "2026-11-01=2 2026-11-02=2 2026-11-10=2"
+        // The last two days only.
+        assert costs_days(costs_run("claude", d, NOV10, NY, 2, 60000.0)) == "2026-11-09=1 2026-11-10=1"
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl("2026-03-08T04:59:59.000Z", "a", "a", "claude-haiku-4-5", [1, 0, 0, 0], ""), cl("2026-03-08T05:00:00.000Z", "b", "b", "claude-haiku-4-5", [1, 0, 0, 0], ""), cl("2026-03-09T03:59:59.000Z", "c", "c", "claude-haiku-4-5", [1, 0, 0, 0], ""), cl("2026-03-09T04:00:00.000Z", "d", "d", "claude-haiku-4-5", [1, 0, 0, 0], "")])?
+        // On 2026-03-08 the day has 23 hours. This also asks for a period before the one in the cache.
+        assert costs_days(costs_run("claude", d, 1773075600000.0, NY, 30, 60000.0)) == "2026-03-07=1 2026-03-08=2 2026-03-09=1"
+    }
+}
+
+test "a file that grows, a cut last line, a replaced file and a damaged cache" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let p = cx_file(d, "a")
+        let open = "${cx_meta("2026-11-09T15:00:00.000Z", "a", "")}\n${cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5")}\n${cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])}\n"
+        let more = cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0])
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+        // The last line is only half there.
+        std.sys.write_text(p, "")?
+        costs_into(p, "$open${more[0..90]}")?
+        assert costs_ask("codex", d).days[0].input == 100.0
+        // Now it is complete, but without its line break.
+        costs_into(p, "$open$more")?
+        assert costs_ask("codex", d).days[0].input == 300.0
+        // The model's name near the start was changed meanwhile, which only a reader that starts all over would notice.
+        costs_into(p, "${open.replace("gpt-5.5", "gpt-5.4")}$more\n${cx_count("2026-11-09T15:03:00.000Z", [1000, 0, 0, 0], [700, 0, 0, 0])}\n")?
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 1000 0 0 0 3 0.005000"
+        // Longer than before, but with another beginning: read again from the start.
+        let other = open.replace("t1", "t9").replace("100", "111")
+        costs_into(p, "$other${cx_count("2026-11-09T15:02:00.000Z", [333, 0, 0, 0], [222, 0, 0, 0])}\n${cx("2026-11-09T15:02:00.000Z", "response_item", "{\"text\":\"${std.text.repeat("x", 900)}\"}")}\n")?
+        assert costs_ask("codex", d).days[0].input == 333.0
+        // Another file under the same name.
+        std.sys.write_text(p, "$open$more\n")?
+        assert costs_ask("codex", d).days[0].input == 300.0
+        std.sys.write_text(p, other)?
+        assert costs_ask("codex", d).days[0].input == 111.0
+        for bad in ["", "nonsense that is long enough to be looked at as a cache file"] {
+            std.sys.write_text("$d/data/costs-codex.bin", bad)?
+            assert costs_ask("codex", d).days[0].input == 111.0
+        }
+        // One wrong bit anywhere in it.
+        let good = std.sys.Fs.read("$d/data/costs-codex.bin")?
+        for i in 0..good.len() {
+            let raw = good.clone()
+            raw[i] = raw[i] ^ 1
+            std.sys.Fs.write_atomic("$d/data/costs-codex.bin", raw)?
+            assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 111 0 0 0 1 0.000555"
+        }
+        std.sys.Fs.remove(p)?
+        assert costs_ask("codex", d).days.is_empty()
+    }
+}
+
+test "Codex: a session that was packed after it was read still counts; an old one that goes on is found" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let p = cx_file(d, "a")
+        costs_put(p, [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])])?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=100"
+        std.sys.Fs.rename(p, "$p.zst")?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=100"
+        costs_put("$d/.codex/sessions/2026/02/01/rollout-2026-02-01T10-00-00-b.jsonl", [cx_meta("2026-02-01T15:00:00.000Z", "b", ""), cx_turn("2026-11-08T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-08T15:01:00.000Z", [7, 0, 0, 0], [7, 0, 0, 0])])?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-08=7 2026-11-09=100"
+        std.sys.Fs.remove("$p.zst")?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-08=7"
+    }
+}
+
+test "an unchanged file is not opened again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl("2026-11-09T15:00:00.000Z", "m", "q", "claude-haiku-4-5", [7, 0, 0, 0], "")])?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=7"
+        // The same size and time, but another day: only a reader that opened the file would see it.
+        let p = "$d/.claude/projects/p/one.jsonl"
+        let before = std.sys.Fs.stat(p)?
+        costs_into(p, "${cl("2026-11-08T15:00:00.000Z", "m", "q", "claude-haiku-4-5", [9, 0, 0, 0], "")}\n")?
+        std.sys.Fs.set_times(p, .At(before.modified), .At(before.modified))?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=7"
+        std.sys.Fs.remove("$d/data/costs-claude.bin")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-08=9"
+    }
+}
+
+test "lines over the limit are skipped and the next one still counts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let fat = std.text.repeat("x", 700000)
+        costs_put(cx_file(d, "a"), [
+            cx_meta("2026-11-09T15:00:00.000Z", "a", "")
+            // The model stands before the long text.
+            cx("2026-11-09T15:00:01.000Z", "turn_context", "{\"turn_id\":\"t1\",\"model\":\"gpt-5.5\",\"instructions\":\"$fat\"}")
+            cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])
+            cx("2026-11-09T15:01:01.000Z", "response_item", "{\"text\":\"$fat\"}")
+            // This one matters, but is far too long to be a real count.
+            cx("2026-11-09T15:01:02.000Z", "event_msg", "{\"type\":\"token_count\",\"junk\":\"$fat\",\"info\":{\"total_token_usage\":${cx_use([300, 0, 0, 0])},\"last_token_usage\":${cx_use([200, 0, 0, 0])}}}")
+            cx_count("2026-11-09T15:03:00.000Z", [350, 0, 0, 0], [50, 0, 0, 0])
+        ])?
+        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 150 0 0 0 2 0.000750"
+        let huge = std.text.repeat("x", 9000000)
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [5, 0, 0, 0], ""), cl("2026-11-09T15:00:00.000Z", "m2", "q2", "claude-haiku-4-5", [50, 0, 0, 0], ",\"junk\":\"$huge\""), cl("2026-11-09T15:00:00.000Z", "m3", "q3", "claude-haiku-4-5", [500, 0, 0, 0], "")])?
+        assert costs_ask("claude", d).days[0].input == 505.0
+    }
+}
+
+test "scans with far too little time still finish, also for a session in two long files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        // Several blocks of reading per file, the first of them within the opening record. The second file has one request more.
+        let long = std.text.repeat("x", 300000)
+        let filler = cx("2026-11-09T15:00:02.000Z", "response_item", "{\"text\":\"$long$long\"}")
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ",\"base_instructions\":\"$long\""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), filler.clone(), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])]
+        costs_put(cx_file(d, "a"), lines)?
+        lines.push(cx_count("2026-11-09T15:02:00.000Z", [130, 0, 0, 0], [30, 0, 0, 0]))
+        costs_put("$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-a.jsonl", lines)?
+        let r = costs_run("codex", d, NOV10, NY, 30, 0.001)
+        let n: u64 = 1
+        while r.partial && n < 50 { r = costs_run("codex", d, NOV10, NY, 30, 0.001); n += 1 }
+        assert !r.partial && costs_days(r) == "2026-11-09=130"
+    }
+}
+
+test "no time: nothing is read, what is known is shown, and the next scan goes on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [5, 0, 0, 0], "")])?
+        let none = costs_run("claude", d, NOV10, NY, 30, 0.0)
+        assert none.partial && none.days.is_empty()
+        let all = costs_ask("claude", d)
+        assert !all.partial && all.days[0].input == 5.0
+        costs_put("$d/.claude/projects/p/two.jsonl", [cl("2026-11-09T15:00:00.000Z", "m2", "q2", "claude-haiku-4-5", [6, 0, 0, 0], "")])?
+        let old = costs_run("claude", d, NOV10, NY, 30, 0.0)
+        assert old.partial && old.days[0].input == 5.0
+        assert costs_ask("claude", d).days[0].input == 11.0
+        // Files last written long before the period are left out: here "today" is a year later.
+        assert costs_run("claude", d, NOV10 + 31536000000.0, NY, 30, 60000.0).days.is_empty()
+        assert costs_ask("grok", d).note == "Costs are not available for grok."
+    }
+}

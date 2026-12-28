@@ -1,0 +1,241 @@
+namespace bloodbar
+
+// Model gateways and routers.
+
+priv fn zenmux_bad() -> Failure { garbled("Could not parse ZenMux usage: invalid Management API response.") }
+priv fn zenmux_get(ctx: Ctx, path: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.get("https://zenmux.ai/api/v1/management/$path")?
+    if r.status == 401 || r.status == 403 { fail expired("ZenMux rejected the Management API key. Standard inference API keys are not supported.") }
+    if !r.ok() { fail api("ZenMux Management API returned HTTP ${r.status}.") }
+    let d = r.json(zenmux_bad())?
+    if !J.of(d).get("success").is_true() || !J.of(d).get("data").truthy() { fail zenmux_bad() }
+    r
+}
+priv fn zenmux_date(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    if !j.is_str() { fail zenmux_bad() }
+    timestamp(j.str() ?? "")
+}
+priv fn zenmux_flows(x: f64) -> str { if std.f64.trunc(x) == x { all_digits_of(x, 0) } else { even_cents(x) } }
+priv fn zenmux_window(j: J, minutes: f64) -> Option<Limit> fails { Failure } {
+    let share = j.get("usage_percentage").num() ?? fail zenmux_bad()
+    let cap = j.get("max_flows").num() ?? fail zenmux_bad()
+    let used = j.get("used_flows").num() ?? fail zenmux_bad()
+    if j.get("remaining_flows").num().is_none() { fail zenmux_bad() }
+    .Some(Limit {
+        usedPercent: clamp(share * 100.0, 0.0, 100.0), windowMinutes: .Some(minutes), resetsAt: zenmux_date(j.get("resets_at"))?
+        resetDescription: .Some("${zenmux_flows(used)} / ${zenmux_flows(cap)} flows")
+    })
+}
+priv fn zenmux_cost(ctx: Ctx) -> Option<Cost> needs { Net } fails { Failure } {
+    let r = zenmux_get(ctx, "payg/balance")?
+    let d = r.json(zenmux_bad())?
+    let j = J.of(d).get("data")
+    let .Some(total) = j.get("total_credits").num() else { return .None }
+    if trim(j.get("currency").str() ?? "").lower() != "usd" { return .None }
+    .Some(Cost { used: total, period: .Some("ZenMux PAYG balance") })
+}
+pub fn zenmux(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = zenmux_get(ctx, "subscription/detail")?
+    let d = r.json(zenmux_bad())?
+    let j = J.of(d).get("data")
+    if !j.get("plan").get("tier").is_str() || !j.get("account_status").is_str() { fail zenmux_bad() }
+    let tier = trim(j.get("plan").get("tier").str() ?? "")
+    let status = trim(j.get("account_status").str() ?? "")
+    let parts: Vec<str> = []
+    if !tier.is_empty() { parts.push("${title_words(tier)} plan") }
+    if !status.is_empty() && status.lower() != "healthy" { parts.push(title_words(status)) }
+    let out = Snapshot {
+        primary: zenmux_window(j.get("quota_5_hour"), 300.0)?, secondary: zenmux_window(j.get("quota_7_day"), 10080.0)?
+        subscriptionExpiresAt: zenmux_date(j.get("plan").get("expires_at"))?, identity: login(std.text.join(parts, " · ")), dataConfidence: EXACT
+    }
+    if ctx.setting("INCLUDE_PAYG") == "1" {
+        match try zenmux_cost(ctx) {
+            .Ok(c) => { out.cost = c }
+            .Err(f) => if f.kind == "authentication-expired" { fail f }
+        }
+    }
+    out
+}
+
+priv fn vercel_bad() -> Failure { garbled("Vercel AI Gateway returned an unrecognized credits response.") }
+priv fn vercel_money(j: J, signed: bool) -> f64 fails { Failure } {
+    let s = j.str() ?? ""
+    let x = to_number(s)
+    if !is_plain(s) || !std.f64.is_finite(x) || (!signed && x < 0.0) { fail vercel_bad() }
+    x
+}
+priv fn vercel_date(j: J) -> f64 fails { Failure } {
+    let s = j.str() ?? ""
+    let t = timestamp(s) ?? fail vercel_bad()
+    if s[11..13] == "24" { fail vercel_bad() }
+    t
+}
+pub fn vercel(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://ai-gateway.vercel.sh/v1/credits")?
+    let message = "Vercel AI Gateway returned HTTP ${r.status}."
+    if r.status == 403 { fail denied("$message Use a team AI Gateway API key to read credits and Token Pass usage.") }
+    if usual_brief(r, message) is .Some(f) { fail f }
+    let d = r.json(vercel_bad())?
+    let j = J.of(d)
+    if !j.is_obj() { fail vercel_bad() }
+    let balance = vercel_money(j.get("balance"), true)?
+    let spent = vercel_money(j.get("total_used"), false)?
+    let out = Snapshot {
+        details: [section("Team credits", [row("Available balance", usd(balance)), row("Lifetime spend", usd(spent))])], identity: login("API"), dataConfidence: EXACT
+    }
+    let pass = j.get("token_pass")
+    if pass.absent() { return out }
+    if !pass.is_obj() { fail vercel_bad() }
+    let left: Option<f64> = if pass.get("remaining").absent() { .None } else { .Some(vercel_money(pass.get("remaining"), false)?) }
+    let monthly = vercel_date(pass.get("resets_at"))?
+    let rows: Vec<Row> = [row("Remaining credit", if left is .Some(x) { usd(x) } else { "Unavailable" }), row("Monthly reset", local_month_day(monthly))]
+    let w = pass.get("window")
+    if !w.absent() {
+        if !w.is_obj() { fail vercel_bad() }
+        let cap = vercel_money(w.get("limit"), false)?
+        let used = vercel_money(w.get("used"), false)?
+        if !w.get("started_at").absent() { let _ = vercel_date(w.get("started_at"))? }
+        let reset: Option<f64> = if w.get("resets_at").absent() { .None } else { .Some(vercel_date(w.get("resets_at"))?) }
+        let amounts = "${usd(used)} / ${usd(cap)}"
+        rows.push(row("5-hour window", amounts))
+        if cap > 0.0 {
+            // The month's remaining credit can be tighter than the 5-hour window.
+            let rest = left ?? std.f64.INFINITY
+            let tight = rest < cap && rest <= most(0.0, cap - used)
+            out.primary = .Some(Limit {
+                title: .Some("Token Pass 5-hour"), usedPercent: pct(if tight { cap - rest } else { used }, cap), windowMinutes: .Some(300.0)
+                resetsAt: if tight { .Some(monthly) } else { reset }, resetDescription: if !tight && reset.is_some() { .Some(amounts) } else { .None }
+            })
+        }
+    }
+    out.details.push(section("Token Pass", rows))
+    out
+}
+
+pub fn trustedrouter(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.trustedrouter.com/v1/key")?
+    if worded(r, "Check your API key in Settings.", "TrustedRouter") is .Some(f) { fail f }
+    let bad = unrecognized("TrustedRouter")
+    let d = r.json(bad)?
+    let j = J.of(d).get("data")
+    let total = (j.get("usage_microdollars").count() ?? fail bad) / 1000000.0
+    let daily = (j.get("usage_daily_microdollars").count() ?? fail bad) / 1000000.0
+    let weekly = (j.get("usage_weekly_microdollars").count() ?? fail bad) / 1000000.0
+    let monthly = (j.get("usage_monthly_microdollars").count() ?? fail bad) / 1000000.0
+    let rows: Vec<Row> = []
+    let primary: Option<Limit> = .None
+    let a = j.get("limit_microdollars")
+    let b = j.get("limit_remaining_microdollars")
+    if a.is_null() != b.is_null() { fail bad }
+    if !a.is_null() {
+        let cap = (a.count() ?? fail bad) / 1000000.0
+        let left = (b.count() ?? fail bad) / 1000000.0
+        rows.push(row("Remaining", usd(left)))
+        rows.push(row("Limit", usd(cap)))
+        let spent = most(0.0, cap - left)
+        if cap > 0.0 { primary = .Some(Limit { usedPercent: pct(spent, cap), resetDescription: .Some("${usd(spent)} / ${usd(cap)}") }) }
+    }
+    for (label, x) in [("Today", daily), ("This week", weekly), ("This month", monthly), ("Total usage", total)] { rows.push(row(label, usd(x))) }
+    Snapshot { primary, details: [section("Usage", rows)], dataConfidence: EXACT }
+}
+
+priv fn devpass_money(j: J, name: str) -> f64 fails { Failure } {
+    let s = j.get(name).str() ?? ""
+    let x = to_number(s)
+    if !is_plain(s) || s.starts_with("-") || !std.f64.is_finite(x) { fail garbled("DevPass returned an unrecognized usage response.") }
+    x
+}
+pub fn devpass(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.llmgateway.io/v1/key")?
+    match r.status {
+        200 => ()
+        401 => fail expired("DevPass API key was rejected or is inactive.")
+        403 => fail denied("DevPass requires a regular gateway API key.")
+        429 => fail limited("DevPass usage requests are rate limited.").after(brief_wait(r))
+        s if s >= 500 => fail down("DevPass usage is temporarily unavailable.")
+        s => fail api("DevPass returned HTTP $s.")
+    }
+    let bad = garbled("DevPass returned an unrecognized usage response.")
+    let d = r.json(bad)?
+    let j = J.of(d).get("data")
+    let plan = match j.get("devPlan").str() ?? "" { "none" => "", "lite" => "Lite", "pro" => "Pro", "max" => "Max", _ => fail bad }
+    let key_rows: Vec<Row> = [row("All-time key usage", usd(devpass_money(j, "usage")?))]
+    if !j.get("limit").is_null() { key_rows.push(row("Key spending limit", usd(devpass_money(j, "limit")?))) }
+    let key_part = section("API key (all time)", key_rows)
+    if plan.is_empty() { return Snapshot { details: [key_part], identity: login("Pay as you go"), dataConfidence: EXACT } }
+    let used = devpass_money(j, "devPlanCreditsUsed")?
+    let cap = devpass_money(j, "devPlanCreditsLimit")?
+    let left = devpass_money(j, "devPlanCreditsRemaining")?
+    let week = devpass_money(j, "devPlanPremiumCreditsUsed")?
+    let week_cap = devpass_money(j, "devPlanPremiumWeeklyLimit")?
+    let reset: Option<f64> = .None
+    if !j.get("devPlanPremiumWeekResetsAt").is_null() {
+        reset = timestamp(j.get("devPlanPremiumWeekResetsAt").str() ?? "")
+        if reset.is_none() { fail bad }
+    }
+    Snapshot {
+        primary: if cap > 0.0 { limit(pct(used, cap)) } else { .None }
+        secondary: if week_cap > 0.0 { .Some(Limit { usedPercent: pct(week, week_cap), windowMinutes: .Some(10080.0), resetsAt: reset }) } else { .None }
+        details: [section("DevPass credits", [
+            row("Cycle used", "${usd(used)} / ${usd(cap)}"), row("Cycle remaining", usd(left)), row("Premium weekly", "${usd(week)} / ${usd(week_cap)}")
+        ]), key_part]
+        identity: login("DevPass $plan"), dataConfidence: EXACT
+    }
+}
+
+priv fn langdock_refusal(code: str) -> Failure {
+    match code {
+        "UNAUTHORIZED" => expired("The selected browser profile is no longer signed in to Langdock.")
+        "FORBIDDEN" => denied("Langdock denied access to personal usage.")
+        "TOO_MANY_REQUESTS" => limited("Langdock usage requests are rate limited.")
+        "INTERNAL_SERVER_ERROR" | "TIMEOUT" => down("Langdock personal usage is temporarily unavailable.")
+        _ => api("Langdock rejected the personal usage request.")
+    }
+}
+pub fn langdock(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let bad = garbled("Langdock returned an unexpected personal usage response.")
+    let id = ""
+    for s in ctx.sessions { if id.is_empty() && !cookie(s.header, "auth_token").is_empty() { id = s.id.clone() } }
+    if id.is_empty() { fail missing("No Langdock session was found in the selected browser profile.") }
+    let input = encode("{\"0\":{\"json\":null,\"meta\":{\"values\":[\"undefined\"],\"v\":1}}}")
+    let r = ctx.send(ask("https://app.langdock.com/api/trpc/usageSettings.getPersonalUsage?batch=1&input=$input").as_session(id).with("Referer", "https://app.langdock.com/settings/account/usage"))?
+    match r.status {
+        401 => fail langdock_refusal("UNAUTHORIZED")
+        403 => fail langdock_refusal("FORBIDDEN")
+        429 => fail langdock_refusal("TOO_MANY_REQUESTS")
+        s if s >= 500 => fail langdock_refusal("TIMEOUT")
+        s if s >= 300 => fail api("Langdock usage request failed with HTTP $s.")
+        _ => ()
+    }
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if j.len() != 1 || !j.at(0).is_obj() { fail bad }
+    if j.at(0).get("error").exists() {
+        let code = j.at(0).get("error").get("json").get("data").get("code").str() ?? ""
+        fail if code.is_empty() { bad } else { langdock_refusal(code) }
+    }
+    let p = j.at(0).get("result").get("data").get("json")
+    let included = p.get("hasIncludedUsageLimits")
+    if !p.is_obj() || (included.exists() && !included.is_bool()) { fail bad }
+    let plan = p.get("planUsage")
+    if included.is_false() || plan.absent() {
+        return Snapshot { details: [section("Usage", [row("Included limits", "No included usage limits available")])], dataConfidence: .Some("percentOnly") }
+    }
+    if !plan.get("sessionUsageLimitsEnabled").is_bool() { fail bad }
+    let resets: Vec<Option<f64>> = []
+    for name in ["sessionResetsAt", "weeklyResetsAt"] {
+        let x = plan.get(name)
+        let t: Option<f64> = if x.absent() { .None } else { date(x.str() ?? "") }
+        if !x.absent() && t.is_none() { fail bad }
+        resets.push(t)
+    }
+    let primary: Option<Limit> = .None
+    if plan.get("sessionUsageLimitsEnabled").is_true() {
+        primary = .Some(Limit { usedPercent: plan.get("sessionUsagePercent").num() ?? fail bad, windowMinutes: .Some(300.0), resetsAt: resets[0] })
+    }
+    Snapshot {
+        primary, dataConfidence: .Some("percentOnly")
+        secondary: .Some(Limit { usedPercent: plan.get("weeklyUsagePercent").num() ?? fail bad, windowMinutes: .Some(10080.0), resetsAt: resets[1] })
+    }
+}

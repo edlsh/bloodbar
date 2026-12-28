@@ -1,0 +1,129 @@
+namespace bloodbar
+
+// How each window was used over time: a few points of the current one, and the peak of those before it.
+
+@derive(std.Json)
+pub struct Sample { at: f64, used: f64 }
+@derive(std.Json)
+pub struct Track {
+    provider: str
+    // A fingerprint of the account, so accounts do not mix.
+    account: str
+    label: str
+    minutes: f64
+    reset: f64
+    samples: Vec<Sample> = []
+    // `at` is when that window ended.
+    past: Vec<Sample> = []
+}
+priv const PAST: u64 = 30
+priv const POINTS: f64 = 120.0
+
+priv fn peak(samples: Vec<Sample>) -> f64 { let top = 0.0; for s in samples { top = most(top, s.used) }; top }
+priv fn account_mark(u: Snapshot) -> str {
+    let who = u.identity ?? return ""
+    let text = who.accountID ?? who.email ?? who.organization ?? return ""
+    let sum = std.crypto.sha256(std.bytes.of_str(text))
+    let out = ""
+    for i in 0..6 { std.text.push_u64(mut out, sum[i].to_u64() + 100) }
+    out
+}
+priv fn note_window(mut all: Vec<Track>, r: Report, account: str, label: str, w: Limit) {
+    let minutes = w.windowMinutes ?? 0.0
+    let reset = w.resetsAt ?? 0.0
+    let span = minutes * 60000.0
+    if span <= 0.0 || reset <= r.at || reset - r.at > span * 1.05 { return }
+    let used = clamp(w.usedPercent, 0.0, 100.0)
+    let i: u64 = 0
+    while i < all.len() && !(all[i].provider == r.provider && all[i].account == account && all[i].label == label && all[i].minutes == minutes) { i += 1 }
+    if i == all.len() { all.push(Track { provider: r.provider.clone(), account: account.clone(), label: label.clone(), minutes, reset }) }
+    // Services move the end of a window by a little. A new window ends much later.
+    if reset - all[i].reset > span / 4.0 {
+        if all[i].samples.len() > 0 { all[i].past.push(Sample { at: all[i].reset, used: peak(all[i].samples) }) }
+        if all[i].past.len() > PAST { all[i].past = all[i].past.slice(all[i].past.len() - PAST, all[i].past.len()) }
+        all[i].samples = []
+    }
+    all[i].reset = reset
+    let n = all[i].samples.len()
+    if n > 0 && r.at <= all[i].samples[n - 1].at { return }
+    // The last point moves until it is far enough from the one before.
+    if n > 1 && r.at - all[i].samples[n - 2].at < span / POINTS { all[i].samples[n - 1] = Sample { at: r.at, used } } else { all[i].samples.push(Sample { at: r.at, used }) }
+}
+/// Adds the figures of a refresh.
+pub fn note_reports(mut all: Vec<Track>, reports: Vec<Report>) {
+    for r in reports {
+        let .Some(u) = r.usage else { continue }
+        let .Some(w) = wiring(r.provider) else { continue }
+        let account = account_mark(u)
+        let names = window_labels(w, u, r.at)
+        let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+        for i in 0..3 { if slots[i] is .Some(l) { note_window(mut all, r, account, window_title(l, names[i]), l) } }
+        for e in u.extraWindows { if e.usageKnown { note_window(mut all, r, account, e.title, e.window) } }
+    }
+}
+pub fn load_history(folder: str) -> Vec<Track> needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/history.json", 4194304) else { return [] }
+    std.json.decode_bytes<Vec<Track>>(b) ?? []
+}
+pub fn save_history(folder: str, all: Vec<Track>) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic("$folder/history.json", std.json.encode(all)) }
+
+// The current window from its start to its reset: what is left, with a thin line for an even pace.
+priv fn Scene.burndown(mut s: Scene, t: Track, ink: Ink, now: f64) needs { Ruler } {
+    let span = t.minutes * 60000.0
+    let start = t.reset - span
+    let left = PAD
+    let width = CARD - 2.0 * PAD
+    let high = 84.0
+    let top = s.height
+    s.fill(Box { x: left, y: top, w: width, h: high }, 4.0, .Track, 0.5)
+    s.add(.Path { points: [left, top, left + width, top + high], width: 1.0, ink: .Fainter, alpha: 1.0 })
+    let line: Vec<f64> = []
+    for p in t.samples {
+        line.push(left + width * clamp((p.at - start) / span, 0.0, 1.0))
+        line.push(top + high * p.used / 100.0)
+    }
+    let n = line.len()
+    if n >= 4 {
+        let under = line.clone()
+        for v in [line[n - 2], top + high, line[0], top + high] { under.push(v) }
+        s.add(.Path { points: under, width: 0.0, ink, alpha: 0.16 })
+        s.add(.Path { points: line.clone(), width: 2.0, ink, alpha: 1.0 })
+    }
+    if n >= 2 { s.fill(Box { x: clamp(line[n - 2] - 3.0, left, left + width - 6.0), y: clamp(line[n - 1] - 3.0, top, top + high - 6.0), w: 6.0, h: 6.0 }, 3.0, ink, 1.0) }
+    s.height = top + high + 4.0
+    s.pair("Even pace is the thin line", if t.reset > now { "Resets ${countdown(t.reset - now)}" } else { "Window over" }, 11.0, REGULAR, .Fainter, .Faint)
+}
+/// The history of one provider's current account, or nothing before the first figures.
+pub fn history_scene(all: Vec<Track>, r: Report, zone_ms: f64, now: f64) -> Option<Scene> needs { Ruler } {
+    let u = r.usage ?? return .None
+    let account = account_mark(u)
+    let ink = look(r.provider).ink()
+    let s = Scene { width: CARD, height: 8.0 }
+    let group: u64 = 1
+    for t in all {
+        if t.provider != r.provider || t.account != account || t.samples.len() == 0 || now - t.reset > t.minutes * 60000.0 { continue }
+        s.open_panel()
+        s.pair(t.label, "${percent_text(t.samples[t.samples.len() - 1].used, false)} left", 13.0, MEDIUM, .Label, .Faint)
+        s.height += 6.0
+        s.burndown(t, ink, now)
+        let columns: Vec<Column> = []
+        for p in t.past { columns.push(Column { bands: [Band { ink, alpha: 0.85, value: p.used }], note: "Until ${moment_label(p.at + zone_ms, t.minutes)}  ·  ${percent_text(p.used, true)} used" }) }
+        columns.push(Column { bands: [Band { ink, alpha: 0.45, value: peak(t.samples) }], note: "Now  ·  ${percent_text(peak(t.samples), true)} used" })
+        if columns.len() > 1 {
+            s.height += 8.0
+            s.plot(Plot { title: "Used per window", columns, height: 44.0, top: 100.0, first: moment_label(t.past[0].at + zone_ms, t.minutes), last: "Now" }, PAD, CARD - 2.0 * PAD, group)
+        }
+        group += 1
+        s.spoken = "${s.spoken}${t.label}: ${percent_text(t.samples[t.samples.len() - 1].used, false)} left. "
+    }
+    s.close_panel()
+    s.height += 8.0
+    if group == 1 { .None } else { .Some(s) }
+}
+// A day, or for short windows a day and the time. `t` is local time as if it were UTC.
+priv fn moment_label(t: f64, minutes: f64) -> str {
+    let text = iso(t)
+    if text.len() < 16 { return "" }
+    let day = day_label(text[0..10].clone())
+    if minutes >= 1440.0 { day } else { "$day ${text[11..16]}" }
+}

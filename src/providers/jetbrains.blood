@@ -1,0 +1,258 @@
+namespace bloodbar
+
+// JetBrains AI has no usage address: each IDE writes its credits to a settings file, and more often to its log.
+
+priv const JETBRAINS_NAMES: [(str, str); 15] = [
+    ("intellijidea", "IntelliJ IDEA"), ("pycharm", "PyCharm"), ("webstorm", "WebStorm"), ("goland", "GoLand"), ("clion", "CLion"), ("datagrip", "DataGrip"), ("rubymine", "RubyMine")
+    ("rider", "Rider"), ("phpstorm", "PhpStorm"), ("appcode", "AppCode"), ("fleet", "Fleet"), ("androidstudio", "Android Studio"), ("rustrover", "RustRover"), ("aqua", "Aqua"), ("dataspell", "DataSpell")
+]
+priv const JETBRAINS_FILE: str = "options/AIAssistantQuotaManager2.xml"
+// The newest 4 MB of a log are enough, as in CodexBar.
+priv const JETBRAINS_TAIL: u64 = 4194304
+priv struct JetbrainsIde { name: str = "", version: str = "", path: str, saved: Option<f64> = .None }
+priv struct JetbrainsQuota { kind: Option<str>, used: f64, maximum: f64, bought: Option<f64> = .None }
+priv struct JetbrainsLog { time: f64, quota: JetbrainsQuota, refill: Option<f64> }
+
+priv fn jetbrains_amount(j: J) -> Option<f64> {
+    let s = j.str() ?? return .None
+    if !has(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$", s) { return .None }
+    let x = std.num.parse_f64(s) catch { _ => return .None }
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+priv fn jetbrains_bought(maximum: Option<f64>, left: Option<f64>) -> Option<f64> {
+    let m = maximum ?? return .None
+    let x = left ?? return .None
+    if !std.f64.is_finite(m) || !std.f64.is_finite(x) || m <= 0.0 || x < 0.0 { return .None }
+    .Some(least(x, m))
+}
+
+// --- The settings file ---
+
+priv fn jetbrains_entity(name: str) -> str {
+    match name { "quot" => return "\"", "amp" => return "&", "lt" => return "<", "gt" => return ">", "apos" => return "'", _ => {} }
+    let code: u64 = if name.starts_with("#x") { std.num.parse_u64_radix(name[2..name.len()].clone(), 16) ?? 0 } else if name.starts_with("#") { std.num.parse_u64_radix(name[1..name.len()].clone(), 10) ?? 0 } else { 0 }
+    if code == 0 { return "" }
+    if code > 1114111 || (code >= 55296 && code < 57344) { "" } else { std.text.from_scalar(code.to_u32()) }
+}
+priv fn jetbrains_unescape(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while seek(s, "&", from) is .Some(a) {
+        out.push(s[from..a])
+        let z = seek(s, ";", a) ?? { out.push(s[a..s.len()]); return out }
+        out.push(jetbrains_entity(s[a + 1..z].clone()))
+        from = z + 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+priv fn jetbrains_attribute(tag: str, name: str) -> Option<str> {
+    for g in all_groups(r#"([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#, tag) { if g[1] == name { return .Some(jetbrains_unescape(if g[2].is_empty() { g[3].clone() } else { g[2].clone() })) } }
+    .None
+}
+// The value is JSON that the IDE escapes twice.
+priv fn jetbrains_option(xml: str, name: str) -> str {
+    let inside = false
+    for g in all_groups(r#"<(/?)(component|option)\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#, xml) {
+        if g[2] == "component" { inside = g[1].is_empty() && !g[3].ends_with("/") && (jetbrains_attribute(g[3], "name") ?? "") == "AIAssistantQuotaManager2" }
+        else if inside && (jetbrains_attribute(g[3], "name") ?? "") == name {
+            return (jetbrains_attribute(g[3], "value") ?? "").replace("&#10;", "\n").replace("&quot;", "\"").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&apos;", "'")
+        }
+    }
+    ""
+}
+priv fn jetbrains_file(xml: str) -> JetbrainsLog fails { Failure } {
+    if xml.is_empty() { fail missing("The JetBrains AI quota file was not found. Turn on AI Assistant in your IDE, then refresh.") }
+    let text = jetbrains_option(xml, "quotaInfo")
+    if text.is_empty() { fail missing("The JetBrains AI settings hold no quota yet. Use AI Assistant once in your IDE, then refresh.") }
+    let bad = garbled("The JetBrains AI quota could not be read. Update BloodBar and try again.")
+    let d = read(text, bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    // The totals include bought credits, so never mix them with the monthly figures.
+    let month = j.get("tariffQuota")
+    let used = jetbrains_amount(month.get("current"))
+    let maximum = jetbrains_amount(month.get("maximum"))
+    let monthly = used.is_some() && maximum.is_some()
+    let more = j.get("topUpQuota")
+    let refill: Option<f64> = match try std.json.Doc.parse(jetbrains_option(xml, "nextRefill")) { .Ok(r) => timestamp(J.of(r).get("next").str() ?? ""), .Err(_) => .None }
+    JetbrainsLog {
+        time: 0.0, refill
+        quota: JetbrainsQuota {
+            kind: j.get("type").str(), bought: jetbrains_bought(jetbrains_amount(more.get("maximum")), jetbrains_amount(more.get("available")))
+            used: (if monthly { used } else { jetbrains_amount(j.get("current")) }) ?? 0.0, maximum: (if monthly { maximum } else { jetbrains_amount(j.get("maximum")) }) ?? 0.0
+        }
+    }
+}
+
+// --- The log ---
+
+priv const JETBRAINS_QUOTA: str = "QuotaManager2Impl - New quota state is: "
+priv const JETBRAINS_REFILL: str = "QuotaManager2Impl - New quota refill state is: "
+priv const JETBRAINS_JUNIE: str = "AiaActivationTransmitter - Received message from junie: quota_update:"
+priv const JETBRAINS_OFF: str = "QuotaManager2Impl - New quota state is: Error(exception=com.intellij.ml.llm.core.AIAssistantForbiddenException"
+
+// The log's own time, on this Mac's clock.
+priv fn jetbrains_time(line: str) -> Option<f64> needs { std.sys.Clock } {
+    let g = groups(r"^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d),(\d{3})", line)
+    if g.len() < 4 { return .None }
+    date("${g[1]}T${g[2]}.${g[3]}")
+}
+priv fn jetbrains_after(line: str, mark: str) -> str { if seek(line, mark, 0) is .Some(i) { line[i + mark.len()..line.len()].clone() } else { "" } }
+priv fn jetbrains_groups(pattern: str, s: str) -> Vec<str> { groups(pattern.replace("NUM", r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"), s) }
+priv fn jetbrains_figure(s: str) -> f64 { std.num.parse_f64(s) ?? std.f64.INFINITY }
+priv fn jetbrains_quota_line(line: str) -> Option<JetbrainsLog> needs { std.sys.Clock } {
+    let time = jetbrains_time(line) ?? return .None
+    let state = jetbrains_after(line, JETBRAINS_QUOTA)
+    let g = jetbrains_groups(r"^Available\(current=NUM, maximum=NUM, until=([^,)\s]+), tariffQuota=QuotaDetails\(current=NUM, maximum=NUM, available=NUM\)(?:, topUpQuota=QuotaDetails\(current=NUM, maximum=NUM, available=NUM\))?\)$", state)
+    if g.is_empty() {
+        g = jetbrains_groups(r"^Available\(quota=JbaiQuota\(license=[^,()]*, current=NUM, maximum=NUM, quotaID=JbaiQuotaId\([^()]*\), until=([^,)\s]+), tariffQuota=Details\(current=NUM, maximum=NUM, available=NUM\)(?:, topUpQuota=Details\(current=NUM, maximum=NUM, available=NUM\))?\)\)$", state)
+    }
+    if g.len() < 10 || timestamp(g[3]).is_none() { return .None }
+    for i in [1u64, 2, 4, 5, 6, 7, 8, 9] { if !g[i].is_empty() && !std.f64.is_finite(jetbrains_figure(g[i])) { return .None } }
+    let maximum = jetbrains_figure(g[5])
+    if maximum <= 0.0 { return .None }
+    let bought: Option<f64> = if g[8].is_empty() { .None } else { jetbrains_bought(.Some(jetbrains_figure(g[8])), .Some(jetbrains_figure(g[9]))) }
+    .Some(JetbrainsLog { time, refill: .None, quota: JetbrainsQuota { kind: .Some("Available"), used: jetbrains_figure(g[4]), maximum, bought } })
+}
+// After AI Assistant became Air, only the Junie agent still logs the quota, as JSON.
+priv fn jetbrains_junie_amount(j: J) -> Option<f64> { or(jetbrains_amount(j.get("amount")), j.get("amount").num()) }
+priv fn jetbrains_junie_line(line: str) -> Option<JetbrainsLog> needs { std.sys.Clock } {
+    let time = jetbrains_time(line) ?? return .None
+    let d = std.json.Doc.parse(jetbrains_after(line, JETBRAINS_JUNIE)) catch { _ => return .None }
+    let j = J.of(d)
+    let month = j.get("tariffQuota")
+    let used = jetbrains_junie_amount(month.get("current")) ?? return .None
+    let maximum = jetbrains_junie_amount(month.get("maximum")) ?? return .None
+    let left = jetbrains_junie_amount(month.get("available")) ?? return .None
+    if used < 0.0 || maximum <= 0.0 || left < 0.0 || j.get("until").amount().is_none() { return .None }
+    let more = j.get("topUpQuota")
+    let bought: Option<f64> = .None
+    if !more.absent() {
+        for name in ["current", "maximum", "available"] { if jetbrains_junie_amount(more.get(name)).is_none() { return .None } }
+        bought = jetbrains_bought(jetbrains_junie_amount(more.get("maximum")), jetbrains_junie_amount(more.get("available")))
+    }
+    .Some(JetbrainsLog { time, refill: .None, quota: JetbrainsQuota { kind: .Some("Available"), used, maximum, bought } })
+}
+priv fn jetbrains_refill_line(line: str) -> Option<f64> needs { std.sys.Clock } {
+    if jetbrains_time(line).is_none() { return .None }
+    let state = jetbrains_after(line, JETBRAINS_REFILL)
+    let old = jetbrains_groups(r"^Known\(next=([^,)\s]+), tariff=QuotaRefillInfoTariff\(amount=NUM, duration=[^,)\s]+\)\)$", state)
+    if old.len() == 3 { return if std.f64.is_finite(jetbrains_figure(old[2])) { timestamp(old[1]) } else { .None } }
+    let new = jetbrains_groups(r"^Known\(refill=JbaiQuotaRefill\(tariff=JbaiQuotaTariff\(amount=NUM, period=[^,)\s]+\), next=([^,)\s]+), last=[^,)\s]+\)\)$", state)
+    if new.len() == 3 && std.f64.is_finite(jetbrains_figure(new[1])) { timestamp(new[2]) } else { .None }
+}
+/// The newest quota in the end of a log. A newer state that cannot be read hides older ones: they may belong to another account.
+priv fn jetbrains_latest(log: str) -> Option<JetbrainsLog> needs { std.sys.Clock } {
+    // An unfinished last line means that the IDE is writing right now.
+    if !log.ends_with("\n") { return .None }
+    let lines = log.split("\n")
+    let found: Option<JetbrainsLog> = .None
+    let refill: Option<f64> = .None
+    let refilled = false
+    let i = lines.len()
+    // The window can start inside a line.
+    let first: u64 = if log.len() >= JETBRAINS_TAIL { 1 } else { 0 }
+    while i > first && !(found.is_some() && refilled) {
+        i -= 1
+        let line = lines[i].clone()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+        if line.contains(JETBRAINS_OFF) { continue }
+        let old = line.contains(JETBRAINS_QUOTA)
+        if old || line.contains(JETBRAINS_JUNIE) {
+            let state = (if old { jetbrains_quota_line(line) } else { jetbrains_junie_line(line) }) ?? break
+            if found.is_none() { found = .Some(state) }
+        } else if !refilled && line.contains(JETBRAINS_REFILL) {
+            refilled = true
+            refill = jetbrains_refill_line(line)
+        }
+    }
+    let state = found ?? return .None
+    .Some(JetbrainsLog { time: state.time, quota: state.quota.clone(), refill })
+}
+
+// --- Which IDE ---
+
+// Every IDE's settings folder, and when it last saved its quota.
+priv fn jetbrains_ides(roots: Vec<str>) -> Vec<JetbrainsIde> needs { Net } {
+    let args: Vec<str> = ["-L"]
+    for r in roots { args.push(r.clone()) }
+    for a in ["-maxdepth", "3", "-depth", "1", "-print", "-o", "-depth", "2", "!", "-name", "options", "-prune", "-o", "-depth", "3", "-name", "AIAssistantQuotaManager2.xml", "-exec", "/usr/bin/stat", "-L", "-f", "%Fm %N", "{}", "+"] { args.push(a.clone()) }
+    let out: Vec<JetbrainsIde> = []
+    let lines = Tool.run("/usr/bin/find", args, 15, 1048576).out.split("\n")
+    for path in lines {
+        if !path.starts_with("/") { continue }
+        let dir = path[(path.rfind("/") ?? 0) + 1..path.len()].clone()
+        for known in JETBRAINS_NAMES {
+            if !dir.lower().starts_with(known.0) { continue }
+            let version = dir[known.0.len()..dir.len()].clone()
+            let ide = JetbrainsIde { name: known.1.clone(), version: if version.is_empty() { "Unknown" } else { version }, path: path.clone() }
+            for l in lines { if l.ends_with(" $path/$JETBRAINS_FILE") { ide.saved = jetbrains_saved(l) } }
+            out.push(ide)
+            break
+        }
+    }
+    out.sort_by { a, b => if a.name == b.name { jetbrains_newer(a.version, b.version) } else { a.name.cmp(b.name) } }
+    out
+}
+priv fn jetbrains_saved(line: str) -> Option<f64> {
+    let x = std.num.parse_f64(line.split(" ")[0].clone()) catch { _ => return .None }
+    .Some(x * 1000.0)
+}
+priv fn jetbrains_newer(a: str, b: str) -> Ordering {
+    let x: Vec<i64> = []
+    let y: Vec<i64> = []
+    for p in a.split(".") { let n: Option<i64> = try std.num.parse_i64(p); if n is .Some(k) { x.push(k) } }
+    for p in b.split(".") { let n: Option<i64> = try std.num.parse_i64(p); if n is .Some(k) { y.push(k) } }
+    for i in 0..(if x.len() > y.len() { x.len() } else { y.len() }) {
+        let p = if i < x.len() { x[i] } else { 0 }
+        let q = if i < y.len() { y[i] } else { 0 }
+        if p != q { return if p > q { .Less } else { .Greater } }
+    }
+    .Equal
+}
+// Only a folder in its usual place has a log that surely belongs to it.
+priv fn jetbrains_log(home: str, path: str) -> Option<JetbrainsLog> needs { Net } {
+    for vendor in ["JetBrains", "Google"] {
+        let root = "$home/Library/Application Support/$vendor/"
+        if !path.starts_with(root) || path[root.len()..path.len()].contains("/") { continue }
+        return jetbrains_latest(Tool.run("/usr/bin/tail", ["-c", "$JETBRAINS_TAIL", "$home/Library/Logs/$vendor/${path[root.len()..path.len()]}/idea.log"], 15, JETBRAINS_TAIL + 1).out)
+    }
+    .None
+}
+pub fn jetbrains(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let home = ctx.setting("HOME")
+    let none = missing("No JetBrains IDE with AI Assistant was found. Install one, turn on AI Assistant, then refresh.")
+    let own = ctx.setting("JETBRAINS_IDE_BASE_PATH")
+    if own.starts_with("~/") { own = "$home${own[1..own.len()]}" }
+    while own.len() > 1 && own.ends_with("/") { own = own[0..own.len() - 1].clone() }
+    let ide: Option<JetbrainsIde> = .None
+    let all: Vec<JetbrainsIde> = []
+    if !own.is_empty() {
+        ide = .Some(JetbrainsIde { path: own.clone(), saved: jetbrains_saved(Tool.run("/usr/bin/stat", ["-L", "-f", "%Fm", "$own/$JETBRAINS_FILE"], 5, 1024).out) })
+    } else {
+        all = jetbrains_ides(["$home/Library/Application Support/JetBrains", "$home/Library/Application Support/Google"])
+        let last = 0.0
+        for i in all { if i.saved is .Some(t) { if ide.is_none() || t > last { ide = .Some(i.clone()); last = t } } }
+    }
+    let state: Option<JetbrainsLog> = .None
+    if ide is .Some(i) {
+        let log = jetbrains_log(home, i.path)
+        match try jetbrains_file(Tool.read("${i.path}/$JETBRAINS_FILE", 4194304)) {
+            .Ok(saved) => { state = .Some(saved); if log is .Some(l) { if i.saved is .Some(t) { if l.time > t { state = log } } } }
+            .Err(f) => { if log.is_none() { fail f }; state = log }
+        }
+    } else {
+        for i in all { if jetbrains_log(home, i.path) is .Some(l) { if state is .Some(s) { if l.time <= s.time { continue } }; state = .Some(l); ide = .Some(i.clone()) } }
+    }
+    let s = state ?? fail none
+    let i = ide ?? fail none
+    let q = s.quota.clone()
+    let ended = if s.refill is .Some(t) { t <= ctx.now } else { false }
+    Snapshot {
+        primary: .Some(Limit { usedPercent: if q.maximum > 0.0 { clamp(q.used / q.maximum * 100.0, 0.0, 100.0) } else { 0.0 }, resetsAt: s.refill, resetDescription: if ended { .Some("Expired") } else { .None } })
+        // The IDE counts 100,000 units as one credit.
+        details: if q.bought is .Some(x) { [section("Top-up credits", [row("Remaining", "${printf(x / 100000.0, 2)} credits")])] } else { [] }
+        identity: .Some(Identity { organization: if i.name.is_empty() { .None } else { .Some("${i.name} ${i.version}") }, loginMethod: q.kind })
+    }
+}

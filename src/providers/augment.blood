@@ -1,0 +1,83 @@
+namespace bloodbar
+
+priv const AUGMENT_NAMES: [str; 11] = ["session", "_session", "web_rpc_proxy_session", "auth0", "auth0.is.authenticated"
+    "a0.spajs.txs", "__Secure-next-auth.session-token", "next-auth.session-token", "__Secure-authjs.session-token", "__Host-authjs.csrf-token", "authjs.session-token"]
+
+priv fn augment_count(pattern: str, line: str) -> Option<f64> {
+    let s = (pick(pattern, line) ?? return .None).replace(",", "")
+    if s.is_empty() { .None } else { .Some(to_number(s)) }
+}
+/// Midnight here on a day written as month/day/year.
+priv fn augment_day(line: str) -> Option<f64> needs { std.sys.Clock } {
+    let g = groups(r"ends\s+(\d{1,2})/(\d{1,2})/(\d{4})(?![\d/])", line)
+    if g.len() < 4 { return .None }
+    let t = utc(to_number(g[3]).to_i64(), to_number(g[1]).to_i64(), to_number(g[2]).to_i64())
+    if civil(t).month.to_f64() != to_number(g[1]) { return .None }
+    .Some(t - offset(t))
+}
+/// What `auggie account status` prints, in its old and its current form.
+priv fn augment_cli(text: str) -> Option<Snapshot> needs { std.sys.Clock } {
+    let plan: Option<f64> = .None
+    let left: Option<f64> = .None
+    let used: Option<f64> = .None
+    let all: Option<f64> = .None
+    let end: Option<f64> = .None
+    for line in text.split("\n") {
+        if line.contains("credits / month") {
+            plan = or(augment_count(r"([\d,]+)\s+credits\s*/\s*month", line), plan)
+            all = or(all, plan)
+        } else if line.contains("Max Plan") && !line.contains("remaining") { plan = or(augment_count(r"([\d,]+)\s+credits", line), plan) }
+        if line.contains("billing cycle") { if has(r"ends\s+[\d/]+", line) { end = augment_day(line) } } else { left = or(augment_count(r"([\d,]+)\s+credits\s+remaining", line), left) }
+        if line.contains("remaining") && line.contains("credits used") {
+            left = or(augment_count(r"([\d,]+)\s+remaining", line), left)
+            used = or(augment_count(r"([\d,]+)\s*/\s*[\d,]+\s+credits used", line), used)
+            all = or(augment_count(r"[\d,]+\s*/\s*([\d,]+)\s+credits used", line), all)
+        }
+    }
+    let rest = left ?? return .None
+    let total = or(all, plan) ?? return .None
+    let share = if total > 0.0 { (used ?? most(0.0, total - rest)) / total * 100.0 } else { 0.0 }
+    let name: Option<str> = if plan is .Some(n) { .Some("${number(n)} credits/month") } else { .None }
+    .Some(Snapshot { primary: .Some(Limit { usedPercent: share, resetsAt: end }), identity: .Some(Identity { loginMethod: name }) })
+}
+priv fn augment_web(ctx: Ctx, cookies: str) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.reach(ask("https://app.augmentcode.com/api/credits").with("Cookie", cookies).within(15), "Augment")?
+    if r.status == 401 { fail expired("Augment session expired. Sign in to app.augmentcode.com again.") }
+    if r.status != 200 { fail usual(r, "Augment returned HTTP ${r.status}.") ?? api("Augment returned HTTP ${r.status}.") }
+    let bad = unrecognized("Augment")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    let left = j.get("usageUnitsRemaining").num()
+    let used = j.get("usageUnitsConsumedThisBillingCycle").num()
+    let all = j.get("usageUnitsAvailable").num() ?? 0.0
+    if all <= 0.0 { if left is .Some(x) { if used is .Some(y) { all = x + y } } }
+    let share = 0.0
+    if all > 0.0 { if used is .Some(x) { share = x / all * 100.0 } else if left is .Some(x) { share = (all - x) / all * 100.0 } }
+    let out = Snapshot { primary: .Some(Limit { usedPercent: share }), identity: .Some(Identity {}) }
+    if ctx.maybe(ask("https://app.augmentcode.com/api/subscription").with("Cookie", cookies).within(15)) is .Some(more) {
+        if more.doc() is .Some(e) {
+            let s = J.of(e)
+            if s.is_obj() && s.fits(["planName", "billingPeriodEnd", "email"], "s") {
+                out.primary = .Some(Limit { usedPercent: share, resetsAt: timestamp(s.get("billingPeriodEnd").str() ?? "") })
+                out.identity = .Some(Identity { email: s.get("email").str(), loginMethod: s.get("planName").str() })
+            }
+        }
+    }
+    out
+}
+
+pub fn augment(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let trouble = missing("No Augment session found. Sign in to app.augmentcode.com in ${BROWSERS}, or run `auggie login`.")
+    let r = Tool.run("auggie", ["account", "status"], 15, 65536)
+    if r.found && r.code == 0 {
+        if r.out.contains("Authentication failed") || r.out.contains("auggie login") {
+            trouble = expired("Augment's command line tool is signed out. Run `auggie login`.")
+        } else if augment_cli(r.out) is .Some(s) { return s }
+    }
+    for s in ctx.sessions {
+        if ctx.setting("COOKIE_MODE") != "manual" && keep_cookies(s.header, AUGMENT_NAMES).is_empty() { continue }
+        match try augment_web(ctx, s.header) { .Ok(out) => return out, .Err(f) => { if f.kind != "authentication-expired" { fail f }; trouble = f } }
+    }
+    fail trouble
+}

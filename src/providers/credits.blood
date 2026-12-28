@@ -1,0 +1,296 @@
+namespace bloodbar
+
+// Providers that report credits.
+
+pub fn meshy(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let version = ctx.setting("CLIENT_VERSION")
+    let r = ctx.send(ask("https://api.meshy.ai/openapi/v2/balance").with("User-Agent", "BloodBar/${if version.is_empty() { "0.0.0" } else { version }}"))?
+    if worded(r, "Check your API key in Settings.", "Meshy") is .Some(f) { fail f }
+    let d = r.json(unrecognized("Meshy"))?
+    let .Some(balance) = J.of(d).get("balance").count() else { fail unrecognized("Meshy") }
+    Snapshot { details: [section("Credits", [row("Balance", number(balance))])], dataConfidence: EXACT }
+}
+
+pub fn tripo(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://openapi.tripo3d.ai/v3/account/balance")?
+    if worded(r, "Check your API key in Settings.", "Tripo") is .Some(f) { fail f }
+    let d = r.json(unrecognized("Tripo"))?
+    let j = J.of(d)
+    let .Some(code) = j.get("code").whole() else { fail unrecognized("Tripo") }
+    if code != 0.0 { fail api("Tripo request failed. Try refreshing later.") }
+    let .Some(balance) = j.get("data").get("balance").amount() else { fail unrecognized("Tripo") }
+    let .Some(frozen) = j.get("data").get("frozen").amount() else { fail unrecognized("Tripo") }
+    Snapshot { details: [section("Credits", [row("Balance", number_in(balance, 0, 2)), row("Reserved", number_in(frozen, 0, 2))])], dataConfidence: EXACT }
+}
+
+pub fn tinyapi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = match ctx.visit("https://tinyapi.rest/api/user/credits", 15)? {
+        .Page(reply) => reply
+        .Rejected => fail expired("TinyApi session expired. Sign in again or paste a fresh Cookie header.")
+        .Nobody => fail missing("Sign in to tinyapi.rest. Supported browsers: $BROWSERS. Or set a manual Cookie header.")
+    }
+    if r.status == 429 { fail limited("TinyApi credits requests are rate limited.") }
+    if r.status >= 500 { fail down("TinyApi credits service returned HTTP ${r.status}.") }
+    if r.status != 200 { fail api("TinyApi credits request returned HTTP ${r.status}.") }
+    let d = r.json(garbled("TinyApi credits response is not valid JSON."))?
+    let j = J.of(d)
+    let balance = j.get("data").get("totalAvailable").amount() ?? -1.0
+    if !j.get("success").is_true() || balance < 0.0 { fail garbled("TinyApi credits response is missing a valid available balance.") }
+    Snapshot {
+        details: [section("Credits", [text_row("Available credits", "${number_in(balance, 0, 2)} credits", balance)])]
+        identity: login("Browser session"), dataConfidence: EXACT
+    }
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') { return false }
+        if !dash && !is_digit(b) && !(b >= 'a' && b <= 'f') && !(b >= 'A' && b <= 'F') { return false }
+    }
+    true
+}
+pub fn higgsfield(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let sign_in = "Run higgsfield auth login and select a workspace with higgsfield workspace set <id>."
+    let workspace = ctx.setting("WORKSPACE_ID")
+    if !is_uuid(workspace) { fail missing(sign_in) }
+    let r = ctx.send(ask("https://fnf-api-gw.higgsfield.ai/fnf/developer/v2alpha/account/balance").with("hf-workspace-id", workspace))?
+    if worded(r, sign_in, "Higgsfield") is .Some(f) { fail f }
+    let d = r.json(unrecognized("Higgsfield"))?
+    let j = J.of(d)
+    let .Some(credits) = j.get("credits").amount() else { fail unrecognized("Higgsfield") }
+    Snapshot {
+        details: [section("Credits", [row("Balance", number_in(credits, 0, 6))])], dataConfidence: EXACT
+        identity: login(j.get("subscription_plan_type").text() ?? "")
+    }
+}
+
+pub fn moonshot(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let origin = ctx.setting("BASE_URL")
+    let china = origin == "https://api.moonshot.cn"
+    if origin != "https://api.moonshot.ai" && !china { fail api("Invalid Moonshot API region.") }
+    let r = ctx.get("$origin/v1/users/me/balance")?
+    if r.status != 200 { fail api("Moonshot API error: HTTP ${r.status}") }
+    let d = r.json(moonshot_bad("expected JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail moonshot_bad("expected a response object") }
+    let .Some(code) = j.get("code").whole() else { fail moonshot_bad("code") }
+    let .Some(scode) = j.get("scode").str() else { fail moonshot_bad("scode") }
+    if !j.get("status").is_bool() { fail moonshot_bad("status") }
+    if code != 0.0 || !j.get("status").is_true() { fail api("Moonshot API error: code ${show_num(code)}, scode $scode") }
+    let data = j.get("data")
+    if !data.is_obj() { fail moonshot_bad("data") }
+    let .Some(balance) = data.get("available_balance").num() else { fail moonshot_bad("available_balance") }
+    let .Some(cash) = data.get("cash_balance").num() else { fail moonshot_bad("cash_balance") }
+    if data.get("voucher_balance").num().is_none() { fail moonshot_bad("voucher_balance") }
+    let code3 = if china { "CNY" } else { "USD" }
+    let deficit = if cash < 0.0 { " · ${currency(-cash, code3)} in deficit" } else { "" }
+    Snapshot { identity: login("Balance: ${currency(balance, code3)}$deficit") }
+}
+priv fn moonshot_bad(field: str) -> Failure { garbled("Failed to parse Moonshot response: $field") }
+
+priv fn tavily_rows(usage: J, cap: J, unlimited: bool) -> Vec<Row> fails { Failure } {
+    let bad = garbled("Tavily returned an unrecognized credit usage response.")
+    let .Some(used) = usage.count() else { fail bad }
+    let rows: Vec<Row> = [row("Used", "${number(used)} credits")]
+    if cap.is_null() {
+        if unlimited { rows.push(row("Limit", "Unlimited")) }
+        return rows
+    }
+    let .Some(top) = cap.count() else { fail bad }
+    rows.push(row("Limit", "${number(top)} credits"))
+    rows.push(row("Remaining", "${number(most(0.0, top - used))} credits"))
+    rows
+}
+pub fn tavily(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.tavily.com/usage")?
+    if usual(r, "Tavily returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Tavily returned an unrecognized credit usage response.")
+    let d = r.json(bad)?
+    let account = J.of(d).get("account")
+    let k = J.of(d).get("key")
+    if !account.is_obj() || !k.is_obj() { fail bad }
+    let .Some(top) = account.get("plan_limit").count() else { fail bad }
+    let details: Vec<Section> = [section("Account plan", tavily_rows(account.get("plan_usage"), account.get("plan_limit"), false)?), section("API key", tavily_rows(k.get("usage"), k.get("limit"), true)?)]
+    if account.get("paygo_usage").exists() || account.get("paygo_limit").exists() {
+        details.push(section("Pay as you go", tavily_rows(account.get("paygo_usage"), account.get("paygo_limit"), false)?))
+    }
+    let plan = account.get("current_plan")
+    if plan.exists() && (plan.text().is_none() || units(plan.str() ?? "") > 120) { fail bad }
+    let cap = k.get("limit").num() ?? 0.0
+    Snapshot {
+        primary: if top > 0.0 { limit(pct(account.get("plan_usage").num() ?? 0.0, top)) } else { .None }
+        secondary: if cap > 0.0 { limit(pct(k.get("usage").num() ?? 0.0, cap)) } else { .None }
+        details, identity: login(plan.text() ?? "API key"), dataConfidence: EXACT
+    }
+}
+
+priv fn sakana_window(j: J, minutes: f64, label: str) -> Option<Limit> fails { Failure } {
+    if j.absent() { return .None }
+    if !j.is_obj() { fail garbled("Sakana $label usage must be an object.") }
+    let .Some(used) = j.get("usage_percent").amount() else { fail garbled("Sakana $label usage percentage is invalid.") }
+    .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: when(j.get("reset_at"))? })
+}
+pub fn sakana_api(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.sakana.ai/v1/usage")?
+    match r.status {
+        200 => ()
+        401 | 403 => fail expired("Replace the Sakana API key in BloodBar Settings or update BLOODBAR_SAKANA_API_KEY.")
+        429 => fail limited("Sakana usage API rate limit reached.")
+        s if s >= 500 => fail down("Sakana usage API is unavailable (HTTP $s).")
+        s => fail api("Sakana usage API failed (HTTP $s).")
+    }
+    let d = r.json(garbled("Sakana usage API returned invalid JSON."))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled("Sakana usage API returned a non-object response.") }
+    let mode = j.get("billing_mode").str() ?? "unknown"
+    let plan = match mode {
+        "subscription" => "Subscription"
+        "subscription_then_payasyougo" => "Subscription, then pay-as-you-go"
+        "payasyougo" => "Pay-as-you-go"
+        "postpaid_invoice" => "Postpaid invoice"
+        _ => ""
+    }
+    let details: Vec<Section> = []
+    let extra = j.get("pay_as_you_go")
+    if ctx.setting("OPTIONAL_USAGE") != "false" && !extra.absent() {
+        if !extra.is_obj() { fail garbled("Sakana pay-as-you-go balance must be an object.") }
+        let .Some(micro) = extra.get("available_amount_micro_usd").count() else { fail garbled("Sakana pay-as-you-go balance is invalid.") }
+        let balance = micro / 1000000.0
+        details.push(section("Extra usage", [text_row("Balance", currency(balance, "USD"), balance)]))
+    }
+    let subscribed = mode.starts_with("subscription") && !plan.is_empty()
+    Snapshot {
+        primary: if subscribed { sakana_window(j.get("window_usage"), 300.0, "5-hour")? } else { .None }
+        secondary: if subscribed { sakana_window(j.get("weekly_usage"), 10080.0, "weekly")? } else { .None }
+        empty: plan.is_empty() && details.len() == 0, details, identity: login(plan)
+    }
+}
+
+// The fields of one part of a Neuralwatt answer: "n" for numbers, "i" whole numbers, "s" text, "b" flags, "d" dates.
+priv fn neuralwatt_check(j: J, kinds: [(str, str)]) fails { Failure } {
+    if j.absent() { return }
+    if !j.is_obj() { fail neuralwatt_bad("invalid object") }
+    for (name, kind) in kinds {
+        let x = j.get(name)
+        if x.absent() { continue }
+        let ok = match kind {
+            "n" => x.num().is_some()
+            "i" => x.whole().is_some() && std.f64.abs(x.num() ?? 0.0) < 9223372036854775808.0
+            "s" => x.is_str()
+            "b" => x.is_bool()
+            _ => timestamp(x.str() ?? "").is_some()
+        }
+        if !ok { fail neuralwatt_bad("invalid $name") }
+    }
+}
+priv fn neuralwatt_bad(message: str) -> Failure { garbled("Failed to parse Neuralwatt response: $message") }
+priv fn over_zero(x: Option<f64>) -> Option<f64> { if (x ?? 0.0) > 0.0 { x } else { .None } }
+priv fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    .Some(x + y)
+}
+priv fn left_of(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    .Some(most(0.0, x - y))
+}
+priv fn kwh(x: f64) -> str {
+    if std.f64.trunc(x) == x { return show_num(x) }
+    let cents = x * 100.0
+    let whole = std.f64.floor(cents)
+    if std.f64.trunc(x * 8.0) == x * 8.0 && cents - whole == 0.5 && std.f64.trunc(whole / 2.0) * 2.0 == whole { return fixed(whole / 100.0, 2) }
+    fixed(x, 2)
+}
+pub fn neuralwatt(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let (path, suffix) = split_base(ctx.setting("BASE_URL"))
+    let plain = ""
+    std.url.decode_component(path, mut plain) catch { _ => { plain = path.clone() } }
+    let url = "$path${if plain.ends_with("/v1") { "" } else { "/v1" }}/quota$suffix"
+    let r = ctx.send(ask(url).retried()) catch { f => fail offline("Neuralwatt network error: ${f.message}") }
+    if r.status == 401 || r.status == 403 { fail missing("Missing Neuralwatt API key. Set apiKey in the BloodBar config file or NEURALWATT_API_KEY.") }
+    if r.status != 200 { fail api("Neuralwatt API error: HTTP ${r.status}") }
+    let d = r.json(neuralwatt_bad("invalid JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail neuralwatt_bad("invalid object") }
+    neuralwatt_check(j, [("snapshot_at", "s")])?
+    let balance = j.get("balance")
+    if balance.absent() { fail neuralwatt_bad("Missing Neuralwatt balance object") }
+    neuralwatt_check(balance, [("credits_remaining_usd", "n"), ("total_credits_usd", "n"), ("credits_used_usd", "n"), ("accounting_method", "s")])?
+    let plan = j.get("subscription")
+    neuralwatt_check(plan, [
+        ("kwh_included", "n"), ("kwh_used", "n"), ("kwh_remaining", "n"), ("plan", "s"), ("status", "s"), ("billing_interval", "s")
+        ("auto_renew", "b"), ("in_overage", "b"), ("current_period_start", "d"), ("current_period_end", "d")
+    ])?
+    neuralwatt_check(j.get("key"), [("name", "s")])?
+    let allowance = j.get("key").get("allowance")
+    neuralwatt_check(allowance, [("limit_usd", "n"), ("spent_usd", "n"), ("remaining_usd", "n"), ("period", "s"), ("blocked", "b")])?
+    neuralwatt_check(j.get("limits"), [("overage_limit_usd", "n"), ("rate_limit_tier", "s")])?
+    neuralwatt_check(j.get("usage"), [])?
+    for period in ["lifetime", "current_month"] {
+        neuralwatt_check(j.get("usage").get(period), [("cost_usd", "n"), ("energy_kwh", "n"), ("requests", "i"), ("tokens", "i")])?
+    }
+    let left = balance.get("credits_remaining_usd").amount()
+    let spent = balance.get("credits_used_usd").amount()
+    let given = over_zero(balance.get("total_credits_usd").num())
+    if left.is_none() && spent.is_none() && given.is_none() { fail neuralwatt_bad("Missing Neuralwatt credit balance fields") }
+    let total = or(given, over_zero(sum(spent, left)))
+    let used = or(spent, left_of(given, left))
+    let remaining = or(left, left_of(total, used))
+    let kwh_used = plan.get("kwh_used").amount()
+    let kwh_left = plan.get("kwh_remaining").amount()
+    let included = or(over_zero(plan.get("kwh_included").num()), over_zero(sum(kwh_used, kwh_left)))
+    let consumed = or(kwh_used, left_of(included, kwh_left))
+    let end = timestamp(plan.get("current_period_end").str() ?? "")
+    let primary: Option<Limit> = .None
+    if included is .Some(top) { if consumed is .Some(n) {
+        let minutes = ((end ?? 0.0) - (timestamp(plan.get("current_period_start").str() ?? "") ?? std.f64.INFINITY)) / 60000.0
+        primary = .Some(Limit {
+            usedPercent: pct(n, top), resetsAt: end, windowMinutes: if end.is_some() && minutes > 0.0 { .Some(most(1.0, std.f64.trunc(minutes))) } else { .None }
+            resetDescription: .Some("${kwh(n)} / ${kwh(top)} kWh")
+        })
+    } }
+    let extras: Vec<Extra> = []
+    let cap = allowance.get("limit_usd").num() ?? 0.0
+    if allowance.get("blocked").is_true() || (allowance.get("spent_usd").num().is_some() && cap > 0.0) {
+        let share = if allowance.get("blocked").is_true() { 100.0 } else { pct(allowance.get("spent_usd").num() ?? 0.0, cap) }
+        extras.push(Extra { id: "key-allowance", title: "Key ${title_words(allowance.get("period").str() ?? "allowance")}", window: Limit { usedPercent: share } })
+    }
+    let cost: Option<Cost> = .None
+    if remaining is .Some(x) { cost = .Some(Cost { used: x, balance: .Some(x), period: .Some("Neuralwatt prepaid balance") }) }
+    let name = plan.get("plan").text() ?? ""
+    Snapshot {
+        subscriptionRenewsAt: if plan.get("auto_renew").is_false() || primary.is_none() { .None } else { end }
+        empty: true, primary, dataConfidence: EXACT, cost, extraWindows: extras
+        identity: login(if !name.is_empty() { "${title_words(name.replace("_", " "))} plan" } else { title_words(balance.get("accounting_method").str() ?? "") })
+    }
+}
+
+pub fn sofya(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://sofya.co/v1/auth/me")?
+    if usual_brief(r, "Sofya returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Sofya returned an unrecognized account credit response.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let rows: Vec<Row> = []
+    for (name, label) in [("credits", "Available credits"), ("plan_credits", "Plan credits"), ("purchased_credits", "Purchased credits")] {
+        if j.get(name).absent() { continue }
+        let .Some(x) = j.get(name).amount() else { fail bad }
+        rows.push(row(label, number_in(x, 0, 6)))
+    }
+    if rows.len() == 0 { fail bad }
+    let free = j.get("is_free_tier")
+    if !free.absent() && !free.is_bool() { fail bad }
+    let reset = j.get("credits_reset_at")
+    if !reset.absent() {
+        let .Some(t) = timestamp(reset.str() ?? "") else { fail bad }
+        if free.is_true() { rows.push(row("Monthly reset", iso(t).replace("T", " ").replace(".000Z", " UTC").replace("Z", " UTC"))) }
+    }
+    Snapshot {
+        details: [section("Account credits", rows)], dataConfidence: EXACT
+        identity: login(if free.is_true() { "Free tier" } else if free.is_false() { "Pay as you go" } else { "API" })
+    }
+}

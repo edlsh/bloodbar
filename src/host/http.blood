@@ -1,0 +1,184 @@
+namespace bloodbar
+
+pub const VERSION: str = "0.2.0"
+
+/// Why a provider gave no usage. `kind` is one of CodexBar's failure names, or
+/// "transport" when no answer arrived.
+pub struct Failure {
+    kind: str
+    message: str
+    retry: Option<f64> = .None
+}
+priv fn failure(kind: str, message: str) -> Failure { Failure { kind: kind.clone(), message: message.clone() } }
+pub fn expired(message: str) -> Failure { failure("authentication-expired", message) }
+pub fn missing(message: str) -> Failure { failure("missing-credential", message) }
+pub fn denied(message: str) -> Failure { failure("permission-denied", message) }
+pub fn limited(message: str) -> Failure { failure("rate-limited", message) }
+pub fn down(message: str) -> Failure { failure("provider-unavailable", message) }
+pub fn garbled(message: str) -> Failure { failure("parse-failure", message) }
+pub fn offline(message: str) -> Failure { failure("network-failure", message) }
+pub fn api(message: str) -> Failure { failure("api-failure", message) }
+/// A script error in the original: no message of its own.
+pub fn broken(message: str) -> Failure { failure("error", message) }
+pub fn Failure.after(f: Failure, seconds: f64) -> Failure { Failure { kind: f.kind.clone(), message: f.message.clone(), retry: .Some(seconds) } }
+
+pub struct Header { name: str, value: str }
+pub fn header(name: str, value: str) -> Header { Header { name: name.clone(), value: value.clone() } }
+
+/// One request. It can hold a secret, so it has no Show or Json.
+pub struct Ask {
+    url: str
+    method: str = "GET"
+    headers: Vec<Header> = []
+    body: str = ""
+    // The body is base64 for bytes that are not text.
+    binary: bool = false
+    seconds: u64 = 15
+    // Try once more after a dropped connection or a busy server.
+    again: bool = false
+    // The browser session whose cookies to send.
+    session: str = ""
+    // The longest answer to read, in bytes.
+    limit: u64 = 5242880
+}
+pub fn ask(url: str) -> Ask { Ask { url: url.clone() } }
+pub fn post_json(url: str, body: str) -> Ask { Ask { url: url.clone(), method: "POST", body: body.clone() } }
+/// Names in alphabetical order, as CodexBar sends them.
+pub fn post_form(url: str, fields: Vec<Header>) -> Ask {
+    let parts: Vec<str> = []
+    for f in fields { parts.push("${form_encode(f.name)}=${form_encode(f.value)}") }
+    parts.sort()
+    Ask {
+        url: url.clone(), method: "POST", body: std.text.join(parts, "&")
+        headers: [header("Content-Type", "application/x-www-form-urlencoded")]
+    }
+}
+pub fn form_encode(s: str) -> str {
+    encode(s).replace("!", "%21").replace("'", "%27").replace("(", "%28").replace(")", "%29").replace("*", "%2A").replace("~", "%7E")
+}
+pub fn Ask.with(move a: Ask, name: str, value: str) -> Ask {
+    a.headers.push(header(name, value))
+    a
+}
+pub fn Ask.within(move a: Ask, seconds: u64) -> Ask { a.seconds = seconds; a }
+pub fn Ask.retried(move a: Ask) -> Ask { a.again = true; a }
+pub fn Ask.as_session(move a: Ask, id: str) -> Ask { a.session = id.clone(); a }
+priv fn Ask.sets(a: Ask, name: str) -> bool {
+    for h in a.headers { if h.name.lower() == name.lower() { return true } }
+    false
+}
+
+/// `bytes` is base64, and only set when the body is not text.
+pub struct Reply { status: u64, headers: Vec<Header> = [], body: str = "", url: str = "", bytes: str = "" }
+pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+/// The header's text, or nothing. Names are in lower case.
+pub fn Reply.header(r: Reply, name: str) -> Option<str> {
+    for h in r.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+pub fn Reply.doc(r: Reply) -> Option<std.json.Doc> from { r } {
+    let .Ok(d) = try std.json.Doc.parse(r.body) else { return .None }
+    .Some(d)
+}
+/// The parsed body, or the given failure.
+pub fn Reply.json(r: Reply, otherwise: Failure) -> std.json.Doc from { r } fails { Failure } { read(r.body, otherwise)? }
+pub fn read(text: str, otherwise: Failure) -> std.json.Doc from { text } fails { Failure } {
+    let .Ok(d) = try std.json.Doc.parse(text) else { fail otherwise.clone() }
+    d
+}
+/// Seconds from a Retry-After header, written as a number or a date.
+pub fn Reply.wait(r: Reply, now: f64) -> Option<f64> {
+    let s = trim(r.header("retry-after") ?? "")
+    if s.is_empty() { return .None }
+    let n = to_number(s)
+    if std.f64.is_finite(n) { return if n >= 0.0 { .Some(n) } else { .None } }
+    let at = parse_date(s, 0.0) ?? return .None
+    .Some(std.f64.ceil(if at > now { (at - now) / 1000.0 } else { 0.0 }))
+}
+
+/// Part of the message when an answer is longer than BloodBar reads.
+pub const TOO_LARGE: str = "response exceeded"
+
+/// The network. A status is an answer; Failure means that none arrived.
+pub shareable service Http { fn send(a: Ask) -> Reply fails { Failure } }
+/// Small facts to keep between refreshes, such as an address that took many requests to find. No secrets.
+pub shareable service Memory {
+    fn recall(key: str) -> str
+    fn keep(key: str, value: str)
+}
+pub struct Ran { found: bool = false, code: u8 = 1, out: str = "", err: str = "" }
+/// Files and programs that agents keep on this Mac.
+pub shareable service Tool {
+    /// The file's text, or "" when it is missing, unreadable or longer than the limit.
+    fn read(path: str, limit: u64) -> str
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran
+    /// Sends lines to a program and collects its lines until the answer with the last ID arrives.
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str>
+}
+pub bundle Net = { Http, Memory, Tool, std.sys.Clock }
+
+pub struct Session { id: str, header: str, domain: str = "", source: str = "", origin: str = "", cached: Option<f64> = .None }
+
+pub struct Setting { name: str, value: str }
+
+/// What a provider may use. Secrets stay out of every message.
+pub struct Ctx {
+    id: str
+    now: f64
+    settings: Vec<Setting> = []
+    // Sent with every request.
+    auth: Vec<Header> = []
+    sessions: Vec<Session> = []
+    zone: str = "UTC"
+}
+/// A setting without outer spaces, or "".
+pub fn Ctx.setting(c: Ctx, name: str) -> str {
+    for s in c.settings { if s.name == name { return trim(s.value) } }
+    ""
+}
+pub fn Ctx.cookies(c: Ctx, id: str) -> str {
+    for s in c.sessions { if s.id == id { return s.header.clone() } }
+    ""
+}
+
+priv fn transient(status: u64) -> bool { status == 408 || status == 429 || (status >= 500 && status <= 504 && status != 501) }
+
+pub fn Ctx.send(c: Ctx, move a: Ask) -> Reply needs { Net } fails { Failure } {
+    if !a.sets("Accept") { a.headers.push(header("Accept", "application/json")) }
+    if a.method == "POST" && !a.sets("Content-Type") { a.headers.push(header("Content-Type", "application/json")) }
+    for h in c.auth { if !a.sets(h.name) { a.headers.push(header(h.name, h.value)) } }
+    if !a.session.is_empty() && !a.sets("Cookie") { a.headers.push(header("Cookie", c.cookies(a.session))) }
+    let first = try Http.send(a)
+    let again = a.again && a.method == "GET" && match first {
+        .Ok(r) => transient(r.status)
+        .Err(_) => true
+    }
+    if again {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500000000 })
+        first = try Http.send(a)
+    }
+    first?
+}
+pub fn Ctx.get(c: Ctx, url: str) -> Reply needs { Net } fails { Failure } { c.send(ask(url))? }
+/// A request whose failure only loses extra detail.
+pub fn Ctx.extra(c: Ctx, move a: Ask) -> Option<Reply> needs { Net } {
+    if a.seconds > 5 { a.seconds = 5 }
+    let .Ok(r) = try c.send(move a) else { return .None }
+    if r.ok() { .Some(r) } else { .None }
+}
+
+/// The Mac's offset from UTC at that moment, in milliseconds.
+pub fn offset(t: f64) -> f64 needs { std.sys.Clock } {
+    if !valid_date(t) || std.f64.abs(t) > 9000000000000.0 { return 0.0 }
+    let at = std.time.Timestamp { ns: std.f64.floor(t).to_i64() * 1000000 }
+    (std.sys.Clock.zone_offset(at) ?? 0).to_f64() * 1000.0
+}
+/// Date.parse(text).
+pub fn date(s: str) -> Option<f64> needs { std.sys.Clock } {
+    let plain = parse_date(s, 0.0) ?? return .None
+    let moved = parse_date(s, 1.0) ?? return .None
+    if plain == moved { return .Some(plain) }
+    .Some(plain - offset(plain - offset(plain)))
+}
+/// "Dec 28" on this Mac's calendar.
+pub fn local_month_day(t: f64) -> str needs { std.sys.Clock } { month_day(t + offset(t)) }

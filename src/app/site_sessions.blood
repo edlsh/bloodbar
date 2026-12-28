@@ -1,0 +1,254 @@
+namespace bloodbar
+
+// The signed-in sessions for a provider's site: pasted by the user, from the environment, or from a browser.
+
+/// One argument of a copied shell command: $$'…', '…', "…" or bare.
+priv fn shell_word(g: Vec<str>, first: u64) -> str {
+    let plain = g.get_cloned(first + 1) ?? ""
+    if !plain.is_empty() { return plain }
+    let ansi = g.get_cloned(first) ?? ""
+    let raw = if !ansi.is_empty() { ansi.clone() } else { g.get_cloned(first + 2) ?? "" }
+    if raw.is_empty() { raw = g.get_cloned(first + 3) ?? "" }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) != '\\' { i += 1; continue }
+        out.push(raw[from..i])
+        if i + 1 >= raw.len() { return out }
+        let b = raw.byte(i + 1)
+        from = i + 1
+        if b == '\n' { from = i + 2 } else if !ansi.is_empty() && (b == 'n' || b == 'r' || b == 't') {
+            out.push(if b == 'n' { "\n" } else if b == 'r' { "\r" } else { "\t" })
+            from = i + 2
+        }
+        i += 2
+    }
+    if from < raw.len() { out.push(raw[from..raw.len()]) }
+    out
+}
+priv const SHELL_WORD: str = r#"(?:\$'((?:\\.|[^'\\])*)'|'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s\\'"]+))"#
+/// The address of a "Copy as cURL" capture, or "".
+pub fn curl_address(raw: str) -> str {
+    // A raw string does not fill in names.
+    let g = groups("(?s)(?:^|\\s)curl\\s+$SHELL_WORD", raw)
+    if g.len() < 5 { "" } else { shell_word(g, 1) }
+}
+/// The headers of a capture. Names are in lower case.
+pub fn curl_headers(raw: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for g in all_groups("(?s)(?:^|\\s)(?:-H|--header)(?:\\s+|=)?$SHELL_WORD", raw) {
+        let line = shell_word(g, 1)
+        let at = line.find(":") ?? 0
+        if at == 0 { continue }
+        let value = trim(line[at + 1..line.len()])
+        if !value.is_empty() { out.push(header(trim(line[0..at]).lower(), value)) }
+    }
+    out
+}
+priv fn named_header(all: Vec<Header>, name: str) -> str {
+    for h in all { if h.name == name { return h.value.clone() } }
+    ""
+}
+/// JSON with the listed headers only.
+priv fn kept_headers(all: Vec<Header>, names: Vec<str>) -> str {
+    let m: Map<str, str> = Map.new()
+    for h in all { if names.contains(h.name) { m.insert(h.name.clone(), h.value.clone()) } }
+    std.json.encode(m)
+}
+/// The Cookie header in whatever the user pasted: the header itself, a request, or a cURL capture.
+pub fn cookie_text(raw: str) -> str {
+    let s = trim(raw)
+    if !curl_address(s).is_empty() {
+        let own = named_header(curl_headers(s), "cookie")
+        if !own.is_empty() { return own }
+    }
+    for p in [
+        r"(?i)-H\s*'Cookie:\s*([^']+)'", r#"(?i)-H\s*"Cookie:\s*([^"]+)""#, r"(?i)\bcookie:\s*'([^']+)'", r#"(?i)\bcookie:\s*"([^"]+)""#, r"(?i)\bcookie:\s*([^\r\n]+)"
+        r"(?i)(?:^|\s)(?:--cookie|-b)\s*'([^']+)'", r#"(?i)(?:^|\s)(?:--cookie|-b)\s*"([^"]+)""#, r"(?i)(?:^|\s)-b([^\s=]+=[^\s]+)", r"(?i)(?:^|\s)(?:--cookie|-b)\s+([^\s]+)"
+    ] {
+        if pick(p, s) is .Some(found) { return clean(found) }
+    }
+    clean(s)
+}
+
+// The cookie that a pasted value without a name belongs to.
+priv fn bare_cookie(id: str) -> str {
+    match id {
+        "notion" => "token_v2"
+        "ollama" => "__Secure-session"
+        "commandcode" => "__Secure-commandcode_prod_.session_token"
+        _ => ""
+    }
+}
+priv fn is_site(host: str, domain: str) -> bool { host == domain || host.ends_with(".$domain") }
+
+/// The session in a pasted text. A capture can also give settings; one for another site is refused.
+pub fn pasted_session(w: Wiring, site: Site, raw: str, mut r: Resolved) -> Option<Session> {
+    let page = site.pages.get_cloned(0) ?? ""
+    let host = host_of(curl_address(raw))
+    let captured = curl_headers(raw)
+    let text = cookie_text(raw)
+    r.put("COOKIE_MODE", "manual")
+    match w.id {
+        "zoommate" => {
+            text = named_header(captured, "cookie")
+            let auth = named_header(captured, "authorization")
+            if !has(r"^https://(ai|zoommate)\.zoom\.us/ai-computer/api/v1/credits/status$", curl_address(raw)) || auth.is_empty() {
+                r.refuse("Paste a cURL capture of the HTTPS ZoomMate credits/status request.")
+                return .None
+            }
+            r.put("AUTHORIZATION", auth)
+            r.put("HOST", host)
+            r.put("HEADERS", kept_headers(captured, ["user-agent", "accept", "accept-language", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site"]))
+            page = host.clone()
+        }
+        "notion" => if !host.is_empty() {
+            r.put("HEADERS", kept_headers(captured, ["accept", "accept-language", "notion-audit-log-platform", "notion-client-version", "referer", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "user-agent", "x-notion-active-user-header"]))
+        }
+        "qoder" => {
+            let named = host.clone()
+            if named.is_empty() { named = (pick(r"(?im)^host:\s*([^\s:]+)", raw) ?? pick(r"(?i)(?:^|;)\s*domain=\.?([^\s;]+)", raw) ?? "").lower() }
+            if is_site(named, "qoder.com.cn") { page = "qoder.com.cn" } else if !named.is_empty() && !is_site(named, "qoder.com") { r.refuse("The pasted request is not for Qoder."); return .None }
+        }
+        // One header is for the console of the chosen region.
+        "alibaba" => page = if r.get("ALIBABA_CODING_PLAN_REGION") == "cn" { "bailian.console.aliyun.com" } else { "modelstudio.console.alibabacloud.com" }
+        "alibabatokenplan" => page = if r.get("ALIBABA_TOKEN_PLAN_REGION").starts_with("intl") { "modelstudio.console.alibabacloud.com" } else { "bailian.console.aliyun.com" }
+        "helmcode" => {
+            if !host.is_empty() { r.refuse("Paste only the Cookie header for Helmcode, not a cURL capture."); return .None }
+            page = r.get("PASTED_SITE")
+        }
+        "factory" => {
+            // A bearer token travels as the cookie that the site keeps it in.
+            let token = pick(r"(?i)(?:^|authorization:\s*)bearer\s+([^\s'\x22]+)", trim(raw)) ?? ""
+            if token.is_empty() && !text.contains("=") { token = text.clone() }
+            if !token.is_empty() { text = "access-token=$token" }
+        }
+        _ => ()
+    }
+    let name = bare_cookie(w.id)
+    if !name.is_empty() && !text.is_empty() && !text.contains("=") && !text.contains(";") { text = "$name=$text" }
+    if has(r"[\r\n\x00]", text) { r.refuse("${w.name}: the pasted text is not one Cookie header."); return .None }
+    if text.is_empty() && w.id != "zoommate" { return .None }
+    .Some(Session { id: "pasted", header: text, domain: page.clone(), source: "Manual", origin: "https://$page" })
+}
+
+/// Whether a header has the cookie, whole or split into numbered parts.
+priv fn holds(header: str, name: str) -> bool { !cookie(header, name).is_empty() || !cookie(header, "$name.0").is_empty() }
+priv fn session_like(header: str) -> bool {
+    for part in header.split(";") {
+        let n = trim(part[0..part.find("=") ?? 0]).lower()
+        if n == "access_token" { return true }
+        if n.starts_with("csrf") || n.starts_with("_ga") || n.starts_with("_gid") || n.starts_with("tracking") || n.starts_with("analytics") { continue }
+        if n.contains("session") || n.contains("auth") || n.contains("sid") || n.contains("jwt") { return true }
+    }
+    false
+}
+// "Chrome/Default" from "Chrome/Default/example.com".
+priv fn profile_of(s: Session) -> str { if s.id.ends_with("/${s.domain}") { s.id[0..s.id.len() - s.domain.len() - 1].clone() } else { s.id.clone() } }
+/// One session per profile with the cookies of all domains. The domain listed first wins.
+pub fn join_sessions(all: Vec<Session>, page: str) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for s in all {
+        let who = profile_of(s)
+        let at = out.len()
+        for i in 0..out.len() { if out[i].id == who { at = i } }
+        if at == out.len() { out.push(Session { id: who, header: s.header.clone(), domain: page.clone(), source: s.source.clone(), origin: "https://$page" }); continue }
+        for part in s.header.split(";") {
+            let p = trim(part)
+            let n = p[0..p.find("=") ?? 0].clone()
+            if !n.is_empty() && !out[at].header.starts_with("$n=") && !out[at].header.contains("; $n=") { out[at].header.push("; $p") }
+        }
+    }
+    out
+}
+/// The sessions that have the cookies the site needs, best first.
+pub fn fitting_sessions(id: str, site: Site, move all: Vec<Session>) -> Vec<Session> {
+    let list = if site.joined.len() > 0 { join_sessions(all, site.pages[0]) } else { all }
+    let out: Vec<Session> = []
+    for first in [true, false] {
+        for s in list {
+            // CodexBar looks in Chrome before the others for these.
+            if (id != "abacus" && id != "ollama") || s.id.starts_with("Chrome/") { if !first { continue } } else if first { continue }
+            let good = true
+            for n in site.required { if !holds(s.header, n) { good = false } }
+            if site.any_of.len() > 0 {
+                let one = false
+                for n in site.any_of { if holds(s.header, n) { one = true } }
+                if !one { good = false }
+            }
+            if id == "abacus" && (out.len() >= 5 || !session_like(s.header)) { good = false }
+            if good { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+pub struct Found { sessions: Vec<Session> = [], hint: str = "" }
+/// Whether a browser can hold the provider's sign-in, as cookies or in its local storage.
+pub fn by_browser(w: Wiring) -> bool { w.site.is_some() || storage_need(w.id, "").is_some() }
+// Adds the sign-ins that a site keeps in local storage. No Keychain is involved.
+priv fn with_stored(w: Wiring, s: Settings, mut r: Resolved, at: Place, move out: Found) -> Found needs { std.sys.Fs, std.sys.Clock } {
+    let area = r.get("KIMI_REGION")
+    if !cookies_on(w, s) || storage_need(w.id, area).is_none() { return out }
+    if w.id == "deepseek" && !r.get("DEEPSEEK_PLATFORM_TOKEN").is_empty() { return out }
+    let scan = storage_for(w.id, area, at.home, ["/Applications", "${at.home}/Applications"])
+    if w.id == "deepseek" {
+        let choice = stored_deepseek(scan, r.get("DEEPSEEK_PROFILE"))
+        r.put("DEEPSEEK_PLATFORM_TOKEN", choice.token)
+        if choice.token.is_empty() && choice.choices.len() > 0 {
+            let names: Vec<str> = []
+            for c in choice.choices { names.push(c.id.clone()) }
+            out.hint = "DeepSeek is signed in under several browser profiles. Set Browser Profile to one of: ${std.text.join(names, ", ")}."
+        }
+    } else { out.sessions = stored_sessions(w.id, scan, out.sessions, now_ms()) }
+    if out.sessions.len() == 0 && out.hint.is_empty() && scan.refused.len() > 0 {
+        out.hint = "macOS did not let BloodBar read ${std.text.join(scan.refused, ", ")}. Allow Full Disk Access for BloodBar in System Settings, Privacy & Security."
+    }
+    out
+}
+/// Whether browser sign-ins may be read for the provider.
+pub fn cookies_on(w: Wiring, s: Settings) -> bool {
+    if !by_browser(w) { return false }
+    match s.cookies.lookup(w.id) { .Some(x) => x == "on", .None => if w.site is .Some(site) { !site.off } else { true } }
+}
+/// Pasted text wins, then the environment, then the browsers.
+pub fn find_sessions(w: Wiring, s: Settings, mut r: Resolved, at: Place, prompt: bool, mut keys: BrowserKeys) -> Found needs { Vault, Crypt } {
+    let .Some(site) = w.site else { return with_stored(w, s, mut r, at, Found {}) }
+    let raw = r.get("COOKIE_HEADER")
+    r.put("COOKIE_HEADER", "")
+    if raw.is_empty() { raw = at.first(site.env) }
+    if !raw.is_empty() {
+        if w.id == "zed" { r.put("SOURCE", "web") }
+        let one = pasted_session(w, site, raw, mut r)
+        return Found { sessions: if one is .Some(x) { [x] } else { [] } }
+    }
+    if !cookies_on(w, s) { return Found {} }
+    if w.id == "zed" { r.put("SOURCE", "web") }
+    let only = site.browsers.clone()
+    if w.id == "langdock" {
+        // The user picks the profile, because each can belong to another workspace.
+        if r.get("PROFILE").is_empty() { r.refuse("Choose the browser and its profile (such as Default) for Langdock in BloodBar."); return Found {} }
+        only = [r.get("BROWSER")]
+    }
+    // A key makes the browser an extra, which is not worth a question from macOS.
+    let keyed = false
+    for f in w.fields { if f.secret && f.name != "COOKIE_HEADER" && !r.get(f.name).is_empty() { keyed = true } }
+    let scan = browser_scan(at.home, CookieWant {
+        domains: if site.joined.len() > 0 { site.joined.clone() } else { site.pages.clone() }, names: site.names.clone()
+        required: if site.joined.len() > 0 { [] } else { site.required.clone() }, prompt: prompt && !keyed, now: now_ms()
+        only, path: if w.id == "typesafe" { "/api/billing/overview" } else { "" }
+    }, mut keys)
+    let out = Found { sessions: fitting_sessions(w.id, site, move scan.sessions) }
+    if w.id == "langdock" {
+        let profile = "/${r.get("PROFILE")}/"
+        let others: Vec<str> = []
+        for x in out.sessions { let parts = x.id.split("/"); if !x.id.contains(profile) && parts.len() > 1 { others.push(parts[1].clone()) } }
+        out.sessions.retain { x => x.id.contains(profile) }
+        if out.sessions.len() == 0 && others.len() > 0 { out.hint = "Langdock is signed in under another profile: ${std.text.join(others, ", ")}." }
+    }
+    if out.sessions.len() == 0 {
+        for state in [BrowserState.Locked, .Unreadable] { for b in scan.reports { if out.hint.is_empty() && b.state == state { out.hint = b.hint.clone() } } }
+    }
+    with_stored(w, s, mut r, at, move out)
+}

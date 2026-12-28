@@ -1,0 +1,417 @@
+namespace bloodbar
+
+// API keys with their own budgets and limits.
+
+priv fn sub2api_bad(message: str) -> Failure { garbled("Could not parse sub2api usage: $message") }
+priv fn sub2api_number(j: J, field: str) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.num() else { fail sub2api_bad("$field has an invalid type") }
+    .Some(x)
+}
+priv fn sub2api_need(j: J, field: str) -> f64 fails { Failure } { sub2api_number(j, field)? ?? fail sub2api_bad("$field is required") }
+priv fn sub2api_text(j: J, field: str) -> Option<str> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(s) = j.str() else { fail sub2api_bad("$field has an invalid type") }
+    .Some(s)
+}
+priv fn sub2api_date(j: J, field: str) -> Option<f64> needs { std.sys.Clock } fails { Failure } {
+    let .Some(s) = sub2api_text(j, field)? else { return .None }
+    let .Some(t) = date(s) else { fail sub2api_bad("$field is not a valid date") }
+    .Some(t)
+}
+priv fn unit_money(x: f64, unit: str) -> str { if unit.upper() == "USD" { "$$${number_in(x, 2, 2)}" } else { "${fixed(x, 2)} $unit" } }
+priv fn sub2api_window(used: f64, cap: Option<f64>, minutes: Option<f64>, unit: str) -> Option<Limit> {
+    let top = cap ?? 0.0
+    if top <= 0.0 { return .None }
+    .Some(Limit { usedPercent: pct(used, top), windowMinutes: minutes, resetDescription: .Some("${unit_money(used, unit)} / ${unit_money(top, unit)}") })
+}
+priv fn sub2api_totals(mut rows: Vec<Row>, title: str, j: J, field: str) fails { Failure } {
+    if j.absent() { return }
+    if !j.is_obj() { fail sub2api_bad("$field must be an object") }
+    let requests = sub2api_number(j.get("requests"), "$field.requests")? ?? 0.0
+    let tokens = sub2api_number(j.get("total_tokens"), "$field.total_tokens")? ?? 0.0
+    if std.f64.trunc(requests) != requests || std.f64.trunc(tokens) != tokens { fail sub2api_bad("$field counts must be integers") }
+    let cost = sub2api_number(j.get("actual_cost"), "$field.actual_cost")? ?? 0.0
+    rows.push(row("$title requests", number(requests)))
+    rows.push(row2("$title tokens", number(tokens), unit_money(cost, "USD")))
+}
+pub fn sub2api(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("SUB2API_BASE_URL")
+    if base.is_empty() { fail missing("Set the sub2api base URL in Settings or SUB2API_BASE_URL.") }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if !base.ends_with("/v1") && !base.ends_with("/v1/usage") { base = "$base/v1" }
+    if !base.ends_with("/usage") { base = "$base/usage" }
+    let r = ctx.get("$base?days=30&timezone=${encode(ctx.zone)}") catch { f => fail offline("sub2api network error: ${f.message}") }
+    let refused = expired("sub2api rejected the API key. Check that the key is active and assigned to a group.")
+    if r.status == 401 || r.status == 403 { fail refused }
+    if !r.ok() { let message = "sub2api API returned HTTP ${r.status}."; fail usual(r, message) ?? api(message) }
+    let d = r.json(sub2api_bad("response was not valid JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail sub2api_bad("response must be an object") }
+    let _ = sub2api_text(j.get("mode"), "mode")?
+    if !j.get("isValid").absent() && !j.get("isValid").is_bool() { fail sub2api_bad("isValid has an invalid type") }
+    let _ = sub2api_text(j.get("status"), "status")?
+    let plan = sub2api_text(j.get("planName"), "planName")?
+    let _ = sub2api_number(j.get("remaining"), "remaining")?
+    let balance = sub2api_number(j.get("balance"), "balance")?
+    let unit = sub2api_text(j.get("unit"), "unit")? ?? ""
+    if j.get("isValid").is_false() { fail refused }
+    let out = Snapshot { dataConfidence: EXACT, identity: .Some(Identity { organization: plan.clone(), loginMethod: plan }) }
+    let quota = j.get("quota")
+    if !quota.absent() {
+        if !quota.is_obj() { fail sub2api_bad("quota must be an object") }
+        let cap = sub2api_need(quota.get("limit"), "quota.limit")?
+        let used = sub2api_need(quota.get("used"), "quota.used")?
+        let _ = sub2api_need(quota.get("remaining"), "quota.remaining")?
+        let own = sub2api_text(quota.get("unit"), "quota.unit")? ?? ""
+        if unit.is_empty() { unit = own.clone() }
+        let shown = if !own.is_empty() { own } else if !unit.is_empty() { unit.clone() } else { "USD" }
+        out.primary = sub2api_window(used, .Some(cap), .None, shown)
+    }
+    if unit.is_empty() { unit = "USD" }
+    let s = j.get("subscription")
+    if !s.absent() {
+        if !s.is_obj() { fail sub2api_bad("subscription must be an object") }
+        let n: Vec<Option<f64>> = []
+        for name in ["daily_usage_usd", "weekly_usage_usd", "monthly_usage_usd", "daily_limit_usd", "weekly_limit_usd", "monthly_limit_usd"] { n.push(sub2api_number(s.get(name), "subscription.$name")?) }
+        out.subscriptionExpiresAt = sub2api_date(s.get("expires_at"), "subscription.expires_at")?
+        out.primary = sub2api_window(n[0] ?? 0.0, n[3], .Some(1440.0), "USD")
+        out.secondary = sub2api_window(n[1] ?? 0.0, n[4], .Some(10080.0), "USD")
+        out.tertiary = sub2api_window(n[2] ?? 0.0, n[5], .Some(43200.0), "USD")
+    }
+    let rates = j.get("rate_limits")
+    if !rates.absent() && !rates.is_list() { fail sub2api_bad("rate_limits must be an array") }
+    for x in rates.list() {
+        let at = "rate_limits[${out.extraWindows.len()}]"
+        if !x.is_obj() { fail sub2api_bad("$at must be an object") }
+        let name = sub2api_text(x.get("window"), "$at.window")? ?? ""
+        if name.is_empty() { fail sub2api_bad("$at.window is required") }
+        let cap = sub2api_need(x.get("limit"), "$at.limit")?
+        let used = sub2api_need(x.get("used"), "$at.used")?
+        let _ = sub2api_need(x.get("remaining"), "$at.remaining")?
+        let low = name.lower()
+        out.extraWindows.push(Extra {
+            id: name.clone(), title: match low { "5h" => "5 hour limit", "1d" => "Daily limit", "7d" => "7 day limit", _ => "$name limit" }
+            window: Limit {
+                usedPercent: pct(used, cap), windowMinutes: match low { "5h" => .Some(300.0), "1d" => .Some(1440.0), "7d" => .Some(10080.0), _ => .None }
+                resetsAt: sub2api_date(x.get("reset_at"), "$at.reset_at")?, resetDescription: .Some("${unit_money(used, "USD")} / ${unit_money(cap, "USD")}")
+            }
+        })
+    }
+    let usage = j.get("usage")
+    if !usage.absent() && !usage.is_obj() { fail sub2api_bad("usage must be an object") }
+    let rows: Vec<Row> = []
+    if balance is .Some(x) { rows.push(row("Balance", unit_money(x, unit))) }
+    sub2api_totals(mut rows, "Today", usage.get("today"), "usage.today")?
+    sub2api_totals(mut rows, "All time", usage.get("total"), "usage.total")?
+    if rows.len() > 0 { out.details.push(section("Usage summary", rows)) }
+    if out.subscriptionExpiresAt.is_none() { out.subscriptionExpiresAt = sub2api_date(j.get("expires_at"), "expires_at")? }
+    out
+}
+
+priv struct Budget { id: str, title: str, known: bool, hard: bool, spent: f64, reserved: f64, remaining: f64, limit: f64, window: Limit }
+priv fn aixy_bad(message: str) -> Failure { garbled("Aixy: $message") }
+priv fn aixy_object(j: J) fails { Failure } { if !j.is_obj() { fail aixy_bad("expected an object") } }
+priv fn aixy_text(j: J) -> str fails { Failure } { j.text() ?? fail aixy_bad("invalid text") }
+priv fn aixy_number(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let s = j.str() ?? "0"
+    let x = if j.is_str() { j.loose() ?? -1.0 } else { j.num() ?? -1.0 }
+    if !is_plain(s) || s.starts_with("-") || x < 0.0 { fail aixy_bad("invalid amount") }
+    .Some(x)
+}
+priv fn aixy_count(j: J) -> f64 fails { Failure } {
+    let x = aixy_number(j)? ?? 0.5
+    if std.f64.trunc(x) != x || x > MAX_SAFE { fail aixy_bad("invalid count") }
+    x
+}
+priv fn aixy_date(j: J) -> Option<f64> needs { std.sys.Clock } fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(t) = date(j.text() ?? "") else { fail aixy_bad("invalid date") }
+    .Some(t)
+}
+/// JavaScript's === for two JSON values.
+pub fn J.same(a: J, b: J) -> bool { !a.is_obj() && !a.is_list() && a.kind_name() == b.kind_name() && a.show() == b.show() }
+priv fn aixy_label(s: str) -> str {
+    match s { "organization" => "Organization", "project" => "Project", "team" => "Team", "user" => "User", "api_key" => "Key", "daily" => "Daily", "weekly" => "Weekly", "monthly" => "Monthly", "lifetime" => "Lifetime", _ => "" }
+}
+priv fn is_interval(s: str) -> bool { s == "daily" || s == "weekly" || s == "monthly" || s == "lifetime" }
+priv fn aixy_budget(b: J, id: str, key_id: str, project: J) -> Budget needs { std.sys.Clock } fails { Failure } {
+    let scope = aixy_text(b.get("scope"))?
+    let interval = aixy_text(b.get("interval"))?
+    if aixy_label(scope).is_empty() || aixy_label(interval).is_empty() || is_interval(scope) || !is_interval(interval) { fail aixy_bad("invalid budget scope or interval") }
+    let mode = b.get("enforcement").str() ?? ""
+    let hard = mode == "hard"
+    if !hard && mode != "monitor" { fail aixy_bad("invalid enforcement") }
+    if !b.get("shared").is_bool() { fail aixy_bad("invalid shared scope") }
+    let cap = aixy_number(b.get("limit_usd"))? ?? 0.0
+    if cap <= 0.0 { fail aixy_bad("invalid budget limit") }
+    if b.get("applies_to").len() == 0 { fail aixy_bad("budget belongs to another key") }
+    for x in b.get("applies_to").list() {
+        aixy_object(x)?
+        if x.get("api_key_id").str() != .Some(key_id.clone()) || !x.get("project_id").same(project) { fail aixy_bad("budget belongs to another key") }
+    }
+    let live = b.get("availability")
+    aixy_object(live)?
+    let status = aixy_text(live.get("status"))?
+    if status != "available" && status != "unavailable" && status != "not_enforced" { fail aixy_bad("invalid availability") }
+    let spend = aixy_text(b.get("spend_status"))?
+    if spend != "available" && spend != "unavailable" { fail aixy_bad("invalid spend status") }
+    let known = if hard { status == "available" } else { b.get("spend_status").str() == .Some("available") }
+    if hard { known = live.get("status").str() == .Some("available") }
+    let spent = aixy_number(if hard { live.get("spent_usd") } else { b.get("spend_usd") })?
+    let reserved: Option<f64> = if hard { aixy_number(live.get("reserved_usd"))? } else { .Some(0.0) }
+    let remaining = aixy_number(if hard { live.get("remaining_usd") } else { b.get("remaining_usd") })?
+    if known && (spent.is_none() || reserved.is_none() || remaining.is_none()) { fail aixy_bad("incomplete budget balance") }
+    let used = (spent ?? 0.0) + (reserved ?? 0.0)
+    let start = aixy_date(b.get("starts_at"))?
+    let end = aixy_date(b.get("resets_at"))?
+    let minutes: Option<f64> = .None
+    if start is .Some(a) { if end is .Some(z) {
+        if z <= a { fail aixy_bad("invalid budget period") }
+        let m = (z - a) / 60000.0
+        if std.f64.trunc(m) == m { minutes = .Some(m) }
+    } }
+    let title = first_chars("${aixy_label(scope)} · ${aixy_label(interval)} · ${if b.get("shared").is_true() { "Shared" } else { "Personal" }} · ${if hard { "Hard" } else { "Monitor" }}", 120)
+    Budget {
+        id: "aixy-$id", title, known, hard, spent: spent ?? 0.0, reserved: reserved ?? 0.0, remaining: remaining ?? 0.0, limit: cap
+        window: Limit { usedPercent: if known { pct(used, cap) } else { 0.0 }, windowMinutes: minutes, resetsAt: end, resetDescription: .Some("$title · ${if known { "${usd(remaining ?? 0.0)} remaining" } else { "Unavailable" }}") }
+    }
+}
+pub fn aixy(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("AIXY_BASE_URL")
+    if base.is_empty() { base = "https://api.aixy-gateway.com" }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.contains("?") || base.contains("#") { fail api("Aixy Base URL must not contain a query or fragment.") }
+    if base.ends_with("/v1") { base = base[0..base.len() - 3].clone() }
+    let r = ctx.get("$base/v1/usage")?
+    let message = "Aixy usage request failed (HTTP ${r.status})."
+    match r.status {
+        401 => fail expired("Aixy rejected the API key. Check its expiry or revocation.")
+        403 => fail denied("Aixy denied access to this key's usage.")
+        404 => fail api("This Aixy installation does not provide the usage endpoint. Update the gateway or check its Base URL.")
+        _ => ()
+    }
+    if !r.ok() { fail usual(r, message) ?? api(message) }
+    let d = r.json(aixy_bad("invalid usage JSON"))?
+    let root = J.of(d)
+    aixy_object(root)?
+    if root.get("object").str() != .Some("key.usage") || root.get("currency").str() != .Some("USD") { fail aixy_bad("unsupported usage contract") }
+    let seen_at = aixy_date(root.get("as_of"))? ?? fail aixy_bad("missing observation time")
+    let k = root.get("key")
+    aixy_object(k)?
+    let key_id = aixy_text(k.get("id"))?
+    if !root.get("budgets").is_list() { fail aixy_bad("invalid budgets") }
+    if root.get("budgets").len() > 64 { fail aixy_bad("too many budgets") }
+    let ids: Vec<str> = []
+    let budgets: Vec<Budget> = []
+    for b in root.get("budgets").list() {
+        aixy_object(b)?
+        let id = aixy_text(b.get("id"))?
+        if ids.contains(id) { fail aixy_bad("duplicate budget") }
+        budgets.push(aixy_budget(b, id, key_id, k.get("project_id"))?)
+        ids.push(id)
+    }
+    budgets.sort_by { a, b =>
+        if a.hard != b.hard { if a.hard { .Less } else { .Greater } } else if a.known != b.known { if a.known { .Less } else { .Greater } }
+        else if a.window.usedPercent != b.window.usedPercent { if a.window.usedPercent > b.window.usedPercent { .Less } else { .Greater } } else { a.id.cmp(b.id) }
+    }
+    let name = if k.get("name").absent() { key_id.clone() } else { aixy_text(k.get("name"))? }
+    let project = if k.get("project_name").absent() { aixy_text(k.get("project_id"))? } else { aixy_text(k.get("project_name"))? }
+    let out = Snapshot { dataConfidence: .Some("unknown"), identity: .Some(Identity { accountID: .Some(key_id), loginMethod: .Some("API key") }) }
+    out.details.push(section("Aixy key", [row("Key", first_chars(name, 120)), row("Project", first_chars(project, 120)), row("Observed", iso(seen_at))]))
+    let rows: Vec<Row> = []
+    let shown: u64 = 0
+    for b in budgets {
+        let line = row(b.title, "Unavailable")
+        if b.known {
+            line = row2(b.title, "${usd(b.remaining)} / ${usd(b.limit)} remaining", "${usd(b.spent)} spent${if b.hard { " · ${usd(b.reserved)} reserved" } else { "" }}")
+            line.progress = .Some(b.window.usedPercent / 100.0)
+            line.usageValue = .Some(b.spent + b.reserved)
+        }
+        rows.push(line)
+        if rows.len() == 24 { out.details.push(section("Applicable budgets", rows)); rows = [] }
+        if b.known && shown < 2 {
+            if shown == 0 { out.primary = .Some(b.window.clone()) } else { out.secondary = .Some(b.window.clone()) }
+            shown += 1
+        } else { out.extraWindows.push(Extra { id: b.id.clone(), title: b.title.clone(), usageKnown: b.known, window: b.window.clone() }) }
+    }
+    if rows.len() > 0 { out.details.push(section("Applicable budgets", rows)) }
+    let usage = root.get("usage")
+    if usage.absent() {
+        out.details.push(section("Last 7 days · this key", [row("Usage", "Unavailable")]))
+        return out
+    }
+    aixy_object(usage)?
+    if usage.get("window").str() != .Some("7d") { fail aixy_bad("unsupported reporting period") }
+    let requests = aixy_count(usage.get("requests"))?
+    let tokens = aixy_count(usage.get("total_tokens"))?
+    let attributed = aixy_count(usage.get("attributed_requests"))?
+    let partial = aixy_count(usage.get("partial_requests"))?
+    let spend = aixy_number(usage.get("spend_usd"))?
+    if attributed > requests || partial > attributed || ((spend ?? 0.0) > 0.0 && attributed == 0.0) { fail aixy_bad("invalid attribution coverage") }
+    if spend is .Some(x) {
+        out.cost = .Some(Cost { used: x, period: .Some("Last 7 days · attributed") })
+        out.dataConfidence = .Some("estimated")
+    }
+    out.details.push(section("Last 7 days · this key", [
+        row("Requests", number(requests)), row("Tokens", number(tokens)), row("Attributed spend", if spend is .Some(x) { usd(x) } else { "Unavailable" })
+        row2("Cost coverage", "${show_num(attributed)} / ${show_num(requests)} requests", "${show_num(partial)} partial")
+    ]))
+    out
+}
+
+// Synthetic answers in many shapes, so numbers are found by any of their known names.
+priv const SYN_USED_PCT: [str; 7] = ["percentUsed", "usedPercent", "usagePercent", "usage_percent", "used_percent", "percent_used", "percent"]
+priv const SYN_LEFT_PCT: [str; 4] = ["percentRemaining", "remainingPercent", "remaining_percent", "percent_remaining"]
+priv const SYN_LIMIT: [str; 13] = ["limit", "messageLimit", "message_limit", "messages", "maxRequests", "max_requests", "requestLimit", "request_limit", "quota", "max", "total", "capacity", "allowance"]
+priv const SYN_USED: [str; 11] = ["used", "usage", "usedMessages", "used_messages", "messagesUsed", "messages_used", "requests", "requestCount", "request_count", "consumed", "spent"]
+priv const SYN_LEFT: [str; 4] = ["remaining", "left", "available", "balance"]
+priv const SYN_RESET: [str; 18] = [
+    "resetAt", "reset_at", "resetsAt", "resets_at", "renewAt", "renew_at", "renewsAt", "renews_at", "nextTickAt", "next_tick_at", "nextRegenAt", "next_regen_at"
+    "periodEnd", "period_end", "expiresAt", "expires_at", "endAt", "end_at"
+]
+priv const SYN_PLAN: [str; 8] = ["plan", "planName", "plan_name", "subscription", "subscriptionPlan", "tier", "package", "packageName"]
+priv struct SynQuota { window: Limit, cost: Option<Cost> }
+
+pub fn J.first_number(j: J, names: [str]) -> Option<f64> {
+    for n in names { let x = j.get(n).loose(); if x.is_some() { return x } }
+    .None
+}
+pub fn J.first_text(j: J, names: [str]) -> Option<str> {
+    for n in names { let x = j.get(n).text(); if x.is_some() { return x } }
+    .None
+}
+priv fn syn_money(j: J, names: [str]) -> Option<f64> {
+    for n in names {
+        let v = j.get(n)
+        let x = if v.is_str() { to_number(trim(v.show()).replace("$$", "").replace(",", "")) } else { v.num() ?? std.f64.NAN }
+        if std.f64.is_finite(x) { return .Some(x) }
+    }
+    .None
+}
+priv fn syn_date(j: J) -> Option<f64> needs { std.sys.Clock } fails { Failure } {
+    for n in SYN_RESET {
+        let v = j.get(n)
+        let x = v.loose() ?? 0.0
+        if x > 1000000000000.0 { return real_date(x)? }
+        if x > 1000000000.0 { return real_date(x * 1000.0)? }
+        let t = date(v.str() ?? "")
+        if t.is_some() { return t }
+    }
+    .None
+}
+priv fn syn_minutes(j: J) -> Option<f64> {
+    if j.first_number(["windowMinutes", "window_minutes", "periodMinutes", "period_minutes"]) is .Some(x) { return .Some(round(x)) }
+    if j.first_number(["windowHours", "window_hours", "periodHours", "period_hours"]) is .Some(x) { return .Some(round(x * 60.0)) }
+    if j.first_number(["windowDays", "window_days", "periodDays", "period_days"]) is .Some(x) { return .Some(round(x * 1440.0)) }
+    if j.first_number(["windowSeconds", "window_seconds", "periodSeconds", "period_seconds"]) is .Some(x) { return .Some(round(x / 60.0)) }
+    let s = j.first_text(["window", "windowLabel", "window_label", "period", "periodLabel", "period_label"]) ?? return .None
+    let g = groups("^([0-9]*\\.?[0-9]+)(m|h|d)(?:in|ins|inute|inutes|r|rs|our|ours|ay|ays)?$", squeeze(s).lower().replace(" ", ""))
+    if g.len() < 3 || !has("(?:minutes?|mins?|m|hours?|hrs?|h|days?|d)$", squeeze(s).lower()) { return .None }
+    .Some(round(to_number(g[1]) * (match g[2] { "m" => 1.0, "h" => 60.0, _ => 1440.0 })))
+}
+priv fn syn_span(minutes: Option<f64>) -> Option<str> {
+    let m = minutes ?? 0.0
+    if m <= 0.0 { return .None }
+    let days = m / 1440.0
+    let hours = m / 60.0
+    if std.f64.trunc(days) == days { return .Some("${show_num(days)} day${if days == 1.0 { "" } else { "s" }} window") }
+    if std.f64.trunc(hours) == hours { return .Some("${show_num(hours)} hour${if hours == 1.0 { "" } else { "s" }} window") }
+    .Some("${show_num(m)} minute${if m == 1.0 { "" } else { "s" }} window")
+}
+priv fn syn_is_quota(j: J) -> bool {
+    j.is_obj() && (j.first_number(SYN_LIMIT).is_some() || j.first_number(SYN_USED).is_some() || j.first_number(SYN_LEFT).is_some() || j.first_number(SYN_USED_PCT).is_some() || j.first_number(SYN_LEFT_PCT).is_some())
+}
+// Shares of one or less are fractions, unless the field always holds percent.
+priv fn syn_percent(x: Option<f64>, points: bool) -> Option<f64> {
+    let v = x ?? return .None
+    .Some(if !points && v <= 1.0 { v * 100.0 } else { v })
+}
+priv fn syn_quota(j: J, points: bool) -> Option<SynQuota> needs { std.sys.Clock } fails { Failure } {
+    let used = syn_percent(j.first_number(SYN_USED_PCT), points)
+    if used.is_none() { if syn_percent(j.first_number(SYN_LEFT_PCT), points) is .Some(x) { used = .Some(100.0 - x) } }
+    if used.is_none() {
+        let cap = j.first_number(SYN_LIMIT)
+        let spent = j.first_number(SYN_USED)
+        let left = j.first_number(SYN_LEFT)
+        if cap.is_none() { cap = sum(spent, left) }
+        if spent.is_none() { if cap is .Some(a) { if left is .Some(b) { spent = .Some(a - b) } } }
+        if cap is .Some(a) { if spent is .Some(b) { if a > 0.0 { used = .Some(pct(b, a)) } } }
+    }
+    let share = clamp(used ?? return .None, 0.0, 100.0)
+    let minutes = syn_minutes(j)
+    let reset = syn_date(j)?
+    let tick = or(j.first_number(["nextRegenPercent", "next_regen_percent"]), syn_percent(j.first_number(["tickPercent", "tick_percent", "nextTickPercent", "next_tick_percent"]), false))
+    let cost: Option<Cost> = .None
+    if syn_money(j, ["maxCredits", "max_credits"]) is .Some(cap) {
+        let left = syn_money(j, ["remainingCredits", "remaining_credits"])
+        let spent = syn_money(j, ["usedCredits", "used_credits"]) ?? (if left is .Some(x) { most(0.0, cap - x) } else { share / 100.0 * cap })
+        cost = .Some(Cost { used: spent, limit: cap, period: .Some("Weekly"), resetsAt: reset, nextRegenAmount: syn_money(j, ["nextRegenCredits", "next_regen_credits"]) })
+    }
+    .Some(SynQuota { cost, window: Limit { usedPercent: share, windowMinutes: minutes, resetsAt: reset, resetDescription: if reset.is_some() { .None } else { syn_span(minutes) }, nextRegenPercent: tick } })
+}
+// Adds every quota at any depth; how many there were, readable or not.
+priv fn syn_collect(j: J, mut out: Vec<SynQuota>) -> u64 needs { std.sys.Clock } fails { Failure } {
+    if syn_is_quota(j) {
+        if syn_quota(j, false)? is .Some(q) { out.push(q) }
+        return 1
+    }
+    let n: u64 = 0
+    for x in j.list() { n += syn_collect(x, mut out)? }
+    let keys = j.keys()
+    keys.sort()
+    for k in keys { n += syn_collect(j.get(k), mut out)? }
+    n
+}
+pub fn synthetic(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.synthetic.new/v2/quotas")?
+    let bad = broken("Failed to parse Synthetic response: expected an object or array")
+    let d = r.json(bad)?
+    if r.status == 401 || r.status == 403 { fail broken("Invalid Synthetic API credentials") }
+    if r.status != 200 { fail broken("Synthetic API error: HTTP ${r.status}") }
+    let root = J.of(d)
+    if !root.is_obj() && !root.is_list() { fail bad }
+    let data = root.get("data")
+    let slots: Vec<Option<SynQuota>> = [.None, .None, .None]
+    let named = false
+    let weekly = false
+    for place in [root, data] {
+        for (name, i) in [("planWeeklyLimit", 1u64), ("rollingFiveHourLimit", 0), ("weeklyTokenLimit", 1), ("search", 2)] {
+            let x = if name == "search" { place.get(name).get("hourly") } else { place.get(name) }
+            if !syn_is_quota(x) { continue }
+            if name == "planWeeklyLimit" { if !weekly { slots = [.None, syn_quota(x, true)?, slots[2].clone()]; weekly = true; named = true }; continue }
+            if weekly && i < 2 { continue }
+            if slots[i].is_none() { slots[i] = syn_quota(x, false)? }
+            named = true
+        }
+    }
+    if !named {
+        slots = []
+        let found: Vec<SynQuota> = []
+        if root.is_list() { let _ = syn_collect(root, mut found)? }
+        else {
+            let n: u64 = 0
+            for place in [root, data] {
+                for name in ["quotas", "quota", "limits", "usage", "entries", "subscription", "data"] {
+                    if n > 0 || (name == "data" && slots.len() > 0) { continue }
+                    n = syn_collect(place.get(name), mut found)?
+                }
+                slots.push(.None)
+            }
+            slots = []
+        }
+        for q in found { slots.push(.Some(q.clone())) }
+    }
+    let out = Snapshot {}
+    let any = false
+    for i in 0..slots.len() {
+        let .Some(q) = slots[i] else { continue }
+        any = true
+        match i { 0 => { out.primary = .Some(q.window.clone()) }, 1 => { out.secondary = .Some(q.window.clone()) }, 2 => { out.tertiary = .Some(q.window.clone()) }, _ => () }
+        if out.cost.is_none() { out.cost = q.cost.clone() }
+    }
+    if !any { fail broken("Failed to parse Synthetic response: Missing quota data.") }
+    out.identity = login(or_text(root.first_text(SYN_PLAN), data.first_text(SYN_PLAN)) ?? "")
+    out
+}

@@ -1,0 +1,418 @@
+namespace bloodbar
+
+// Providers that CodexBar implements in Swift and that need only a key or a local command.
+
+/// ISO text with an offset, or seconds or milliseconds as a number or text.
+pub fn flex_date(j: J) -> Option<f64> {
+    if timestamp(trim(j.str() ?? "")) is .Some(t) { return .Some(t) }
+    let x = j.loose() ?? return .None
+    let t = if x > 10000000000.0 { x } else { x * 1000.0 }
+    if valid_date(t) { .Some(t) } else { .None }
+}
+/// The status as a failure, with one wording for a refused key and one for the rest.
+pub fn refused(r: Reply, sign_in: str, other: str) -> Option<Failure> {
+    if r.ok() { return .None }
+    if r.status == 401 || r.status == 403 { return .Some(expired(sign_in)) }
+    .Some(usual(r, other) ?? api(other))
+}
+/// Sends a request and gives a dropped connection the provider's name.
+pub fn Ctx.reach(c: Ctx, move a: Ask, name: str) -> Reply needs { Net } fails { Failure } {
+    c.send(move a) catch { f => fail offline("$name network error: ${f.message}") }
+}
+/// 5% used and so on, from an amount and its limit; nothing without a limit.
+pub fn share_of(used: f64, limit: f64) -> f64 { if limit > 0.0 { clamp(used / limit * 100.0, 0.0, 100.0) } else { 0.0 } }
+
+priv const WARP_QUERY: str = "query GetRequestLimitInfo($$requestContext: RequestContext!) { user(requestContext: $$requestContext) { __typename ... on UserOutput { user { requestLimitInfo { isUnlimited nextRefreshTime requestLimit requestsUsedSinceLastRefresh } bonusGrants { requestCreditsGranted requestCreditsRemaining expiration } workspaces { bonusGrantsInfo { grants { requestCreditsGranted requestCreditsRemaining expiration } } } } } } }"
+priv struct WarpBonus { left: f64 = 0.0, total: f64 = 0.0, end: f64 = std.f64.INFINITY, expiring: f64 = 0.0 }
+priv fn warp_count(j: J) -> f64 { std.f64.trunc(if j.is_num() { j.num() ?? 0.0 } else if all_digits((j.str() ?? "").replace("-", "")) { j.loose() ?? 0.0 } else { 0.0 }) }
+priv fn warp_grants(mut b: WarpBonus, list: J) {
+    for g in list.list() {
+        let left = warp_count(g.get("requestCreditsRemaining"))
+        b.left += left
+        b.total += warp_count(g.get("requestCreditsGranted"))
+        if left <= 0.0 { continue }
+        let end = timestamp(g.get("expiration").str() ?? "") ?? continue
+        if std.f64.floor(end / 1000.0) == std.f64.floor(b.end / 1000.0) { b.expiring += left } else if end < b.end { b.end = end; b.expiring = left }
+    }
+}
+priv fn warp_errors(j: J) -> str {
+    let out: Vec<str> = []
+    for e in j.list() { if or_text(e.get("message").text(), e.text()) is .Some(s) { if out.len() < 3 { out.push(s) } } }
+    std.text.join(out, " | ")
+}
+pub fn warp(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let version = "15.0.0"
+    let os = "{\"category\":\"macOS\",\"name\":\"macOS\",\"version\":\"$version\"}"
+    let body = "{\"query\":${std.json.encode(WARP_QUERY)},\"variables\":{\"requestContext\":{\"clientContext\":{},\"osContext\":$os}},\"operationName\":\"GetRequestLimitInfo\"}"
+    let r = ctx.reach(post_json("https://app.warp.dev/graphql/v2?op=GetRequestLimitInfo", body).with("x-warp-client-id", "warp-app").with("x-warp-os-category", "macOS")
+        .with("x-warp-os-name", "macOS").with("x-warp-os-version", version).with("User-Agent", "Warp/1.0"), "Warp")?
+    let text = if r.doc().is_some() { r.body.clone() } else { "null" }
+    let d = read(text, garbled(""))?
+    let j = J.of(d)
+    if r.status != 200 {
+        let why = warp_errors(j.get("errors"))
+        if why.is_empty() { why = or_text(j.get("error").text(), j.get("message").text()) ?? "HTTP ${r.status}" }
+        let message = "Warp API error (${r.status}): ${first_chars(why.replace("\n", " "), 200)}"
+        fail usual(r, message) ?? api(message)
+    }
+    if !j.is_obj() { fail garbled("Failed to parse Warp response: Root JSON is not an object.") }
+    if j.get("errors").len() > 0 { let why = warp_errors(j.get("errors")); fail api("Warp API error (200): ${if why.is_empty() { "GraphQL request failed." } else { why }}") }
+    let user = j.get("data").get("user").get("user")
+    let info = user.get("requestLimitInfo")
+    if !info.is_obj() { fail garbled("Failed to parse Warp response: Unable to extract requestLimitInfo from response.") }
+    let bonus = WarpBonus {}
+    warp_grants(mut bonus, user.get("bonusGrants"))
+    for w in user.get("workspaces").list() { warp_grants(mut bonus, w.get("bonusGrantsInfo").get("grants")) }
+    let open = info.get("isUnlimited").is_true() || (info.get("isUnlimited").num() ?? 0.0) != 0.0
+    match trim(info.get("isUnlimited").str() ?? "").lower() { "true" | "1" | "yes" => { open = true }, _ => () }
+    let cap = warp_count(info.get("requestLimit"))
+    let used = warp_count(info.get("requestsUsedSinceLastRefresh"))
+    let secondary: Option<Limit> = .None
+    if bonus.total > 0.0 || bonus.left > 0.0 {
+        secondary = .Some(Limit {
+            usedPercent: share_of(bonus.total - bonus.left, bonus.total)
+            resetDescription: if bonus.left > 0.0 && bonus.expiring > 0.0 { .Some("${show_num(bonus.expiring)} credits expires on ${local_month_day(bonus.end)}") } else { .None }
+        })
+    }
+    Snapshot {
+        secondary, dataConfidence: EXACT
+        primary: .Some(if open { Limit { usedPercent: 0.0, resetDescription: .Some("Unlimited") } } else {
+            Limit { usedPercent: share_of(used, cap), resetsAt: timestamp(info.get("nextRefreshTime").str() ?? ""), resetDescription: .Some("${show_num(used)}/${show_num(cap)} credits") }
+        })
+    }
+}
+
+priv fn codebuff_send(ctx: Ctx, move a: Ask) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.reach(a.within(15), "Codebuff")?
+    if refused(r, "Codebuff rejected the API token. Run `codebuff login` or update the key in Settings.", "Codebuff API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(garbled("Could not parse Codebuff usage: Invalid JSON"))?
+    if r.status != 200 || !J.of(d).is_obj() { fail garbled("Could not parse Codebuff usage: Invalid JSON") }
+    r
+}
+pub fn codebuff(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("CODEBUFF_API_KEY")
+    if secret.is_empty() {
+        let text = Tool.read("${ctx.setting("HOME")}/.config/manicode/credentials.json", 65536)
+        if (try std.json.Doc.parse(text)) is .Ok(d) { secret = or_text(J.of(d).get("default").get("authToken").text(), J.of(d).get("authToken").text()) ?? "" }
+    }
+    if secret.is_empty() { fail missing("Run `codebuff login`, or set CODEBUFF_API_KEY.") }
+    let base = ctx.setting("CODEBUFF_API_URL")
+    if base.is_empty() { base = "https://www.codebuff.com" }
+    if !base.starts_with("https://") { fail api("CODEBUFF_API_URL must be an https address.") }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let r = codebuff_send(ctx, post_json("$base/api/v1/usage", "{\"fingerprintId\":\"bloodbar-usage\"}").with("Authorization", "Bearer $secret"))?
+    let d = r.json(garbled(""))?
+    let u = J.of(d)
+    let extra = Reply { status: 200, body: "{}" }
+    // Only a CLI login can read the subscription.
+    if ctx.setting("CODEBUFF_API_KEY").is_empty() { if (try codebuff_send(ctx, ask("$base/api/user/subscription").with("Authorization", "Bearer $secret"))) is .Ok(s) { extra.body = s.body.clone() } }
+    let sd = extra.json(garbled(""))?
+    let s = J.of(sd)
+    let plan = s.get("subscription")
+    let used = or(u.get("usage").loose(), u.get("used").loose())
+    let total = or(u.get("quota").loose(), u.get("limit").loose())
+    let left = or(u.get("remainingBalance").loose(), u.get("remaining").loose())
+    let top = or(total, sum(used, left)) ?? 0.0
+    let spent = used ?? (if left is .Some(x) { most(0.0, top - x) } else { 0.0 })
+    let primary: Option<Limit> = .None
+    if top > 0.0 || used.is_some() || left.is_some() { primary = .Some(Limit { usedPercent: if top > 0.0 { share_of(spent, top) } else { 100.0 }, resetsAt: flex_date(u.get("next_quota_reset")) }) }
+    let rate = s.get("rateLimit")
+    let cap = or(rate.get("weeklyLimit").loose(), rate.get("limit").loose()) ?? 0.0
+    let secondary: Option<Limit> = .None
+    if cap > 0.0 { secondary = .Some(Limit { usedPercent: share_of(or(rate.get("weeklyUsed").loose(), rate.get("used").loose()) ?? 0.0, cap), windowMinutes: .Some(10080.0), resetsAt: flex_date(rate.get("weeklyResetsAt")) }) }
+    let parts: Vec<str> = []
+    let tier = ""
+    for x in [plan.get("displayName"), s.get("displayName"), plan.get("tier"), s.get("tier"), plan.get("scheduledTier")] {
+        if tier.is_empty() { tier = if x.is_num() { x.show() } else { x.text() ?? "" } }
+    }
+    if !tier.is_empty() { parts.push(title_words(tier)) }
+    if left is .Some(x) { parts.push("${number_in(x, 0, if x >= 1000.0 { 0 } else { 1 })} remaining") }
+    let topup = if u.get("autoTopupEnabled").is_bool() { u.get("autoTopupEnabled").is_true() } else { u.get("auto_topup_enabled").is_true() }
+    if topup { parts.push("auto top-up") }
+    Snapshot {
+        primary, secondary, dataConfidence: EXACT, empty: true
+        identity: .Some(Identity { email: or_text(s.get("email").str(), s.get("user").get("email").str()), loginMethod: some(std.text.join(parts, " · ")) })
+    }
+}
+
+/// Text without terminal colors.
+pub fn plain_text(s: str) -> str {
+    let out = ""
+    for g in all_groups("\\x1b\\[[0-9;?]*[A-Za-z]|\\x1b[^\\[]|[^\\x1b]+", s) { if !g[0].starts_with("\u{1b}") { out.push(g[0]) } }
+    out
+}
+pub fn coderabbit(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let path = ctx.setting("CODERABBIT_CLI_PATH")
+    let run = Tool.run(if path.is_empty() { "coderabbit" } else { path }, ["usage"], 15, 131072)
+    if !run.found { fail missing("CodeRabbit CLI not found. Install it and run `coderabbit auth login`.") }
+    let text = plain_text("${run.out}\n${run.err}")
+    let signed_out = has("(?i)not authenticated|please log in|auth login|authentication required|unauthorized|no session found", text)
+    if run.code != 0 { fail if signed_out { missing("Run `coderabbit auth login` in a terminal.") } else { api("CodeRabbit CLI failed (exit ${run.code}).") } }
+    let fields: Map<str, str> = Map.new()
+    for line in text.split("\n") {
+        let at = line.find(":") ?? continue
+        let label = trim(line[0..at]).lower()
+        let value = trim(line[at + 1..line.len()])
+        if !value.is_empty() && !fields.contains(label) { fields.insert(label, value) }
+    }
+    let reviews = fields.lookup("your reviews") ?? ""
+    let rows: Vec<Row> = []
+    if all_digits(reviews) { rows.push(row("Reviews", show_num(to_number(reviews)))) }
+    if fields.lookup("usage billing") is .Some(s) { rows.push(row("Usage billing", s)) }
+    if fields.lookup("period resets") is .Some(s) { rows.push(row("Period resets", s)) }
+    if rows.len() == 0 { fail if signed_out { missing("Run `coderabbit auth login` in a terminal.") } else { garbled("CodeRabbit CLI returned an unrecognized usage report.") } }
+    Snapshot {
+        details: [section("Billing", rows)], dataConfidence: EXACT
+        identity: .Some(Identity { organization: fields.lookup("organization"), loginMethod: fields.lookup("plan"), accountID: fields.lookup("user") })
+    }
+}
+
+// Azure has no usage endpoint for a key, so this asks the deployment for one short answer to prove it works.
+pub fn azureopenai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let endpoint = ctx.setting("AZURE_OPENAI_ENDPOINT")
+    let deployment = ctx.setting("AZURE_OPENAI_DEPLOYMENT_NAME")
+    if endpoint.is_empty() { fail missing("Set AZURE_OPENAI_ENDPOINT to your resource address.") }
+    if deployment.is_empty() { fail missing("Set AZURE_OPENAI_DEPLOYMENT_NAME to your deployment.") }
+    if !endpoint.contains("://") { endpoint = "https://$endpoint" }
+    let host = pick(r"(?i)^https://([^/?#:@\s]+)(?::\d+)?(?:[/?#]|$)", endpoint) ?? fail api("AZURE_OPENAI_ENDPOINT must be an https address.")
+    let version = ctx.setting("AZURE_OPENAI_API_VERSION")
+    if version.is_empty() { version = "2024-10-21" }
+    let v1 = version.lower() == "v1"
+    let (base, _) = split_base(endpoint)
+    let low = base.lower()
+    if v1 { if !low.ends_with("/openai/v1") { base.push(if low.ends_with("/openai") { "/v1" } else { "/openai/v1" }) } }
+    else if !low.ends_with("/openai") { base.push("/openai") }
+    let ping = "\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]"
+    let a = if v1 { post_json("$base/chat/completions", "{$ping,\"model\":${std.json.encode(deployment)},\"max_completion_tokens\":64}") }
+        else { post_json("$base/deployments/${encode(deployment)}/chat/completions?api-version=${encode(version)}", "{$ping,\"max_tokens\":1}") }
+    let r = ctx.reach(a.within(20), "Azure OpenAI")?
+    if !r.ok() {
+        let body = squeeze(r.body)
+        let message = "Azure OpenAI API error: HTTP ${r.status}${if body.is_empty() { "" } else { ": ${first_chars(body, 240)}" }}"
+        fail usual(r, message) ?? api(message)
+    }
+    let bad = garbled("Azure OpenAI response parse error.")
+    let d = r.json(bad)?
+    if !J.of(d).is_obj() || !(J.of(d).get("model").absent() || J.of(d).get("model").is_str()) { fail bad }
+    let label = "Deployment: $deployment"
+    let model = J.of(d).get("model").text()
+    Snapshot {
+        primary: .Some(Limit { usedPercent: 0.0, resetDescription: .Some(if model is .Some(m) { "$label · Model: $m" } else { label.clone() }) })
+        identity: .Some(Identity { organization: .Some(host.lower()), loginMethod: .Some(label) }), dataConfidence: .Some("unknown")
+    }
+}
+
+priv fn bobcoins(x: f64) -> str { all_digits_of(x, if std.f64.trunc(x) == x { 0 } else { 2 }) }
+priv fn bob_summary(used: f64, cap: Option<f64>) -> str { if cap is .Some(top) { "${bobcoins(used)} / ${bobcoins(top)} Bobcoins" } else { "${bobcoins(used)} Bobcoins used" } }
+priv fn bob_get(ctx: Ctx, move a: Ask) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.reach(a.within(20).with("Content-Type", "application/json").with("User-Agent", "BloodBar"), "IBM Bob")?
+    if refused(r, "IBM Bob rejected the API key. Check that it is active and can read subscription usage.", "IBM Bob API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    r
+}
+pub fn ibmbob(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("BOBSHELL_API_KEY")
+    let bad = garbled("Could not parse IBM Bob usage.")
+    let sign = if token_claims(secret) == "{}" { "Apikey $secret" } else { "Bearer $secret" }
+    let base = "https://api.us-east.bob.ibm.com"
+    let r = bob_get(ctx, ask("$base/admin/v1/profile").with("Authorization", sign))?
+    let d = r.json(bad)?
+    if !J.of(d).get("instances").is_list() { fail bad }
+    let rows: Vec<Row> = []
+    let plans: Vec<str> = []
+    let used = 0.0
+    let cap: Option<f64> = .Some(0.0)
+    let reset: Option<f64> = .None
+    for i in J.of(d).get("instances").list() {
+        let id = i.get("instance_id").str() ?? fail bad
+        let user = i.get("user_id").str() ?? ""
+        if !i.get("teams").is_list() { fail bad }
+        if user.is_empty() { continue }
+        let place = trim(i.get("region_domain").str() ?? "")
+        let host = if place.is_empty() { "api.us-east.bob.ibm.com" } else if place.lower().starts_with("api.") { place } else { "api.$place" }
+        if !has(r"(?i)^(?:[a-z0-9-]+\.)*bob\.ibm\.com$", host) { fail api("IBM Bob returned an untrusted regional API host: $host.") }
+        let name = i.either("instance_name", "name").text() ?? id
+        let plan = i.get("plan_name").text() ?? ""
+        let raw = i.get("refresh_at")
+        let end: Option<f64> = if raw.is_num() { if (raw.num() ?? 0.0) > 0.0 { .Some((raw.num() ?? 0.0) * 1000.0) } else { .None } } else { timestamp(trim(raw.str() ?? "")) }
+        for t in i.get("teams").list() {
+            let team = t.get("id").str() ?? fail bad
+            if team.is_empty() { continue }
+            let b = bob_get(ctx, ask("https://$host/admin/v1/teams/${encode(team)}/users/${encode(user)}").with("Authorization", sign).with("x-instance-id", id).with("x-team-id", team))?
+            let bd = b.json(bad)?
+            let spent = most(0.0, J.of(bd).get("usage").num() ?? fail bad)
+            let top = or(J.of(bd).get("budget_limit").num(), t.get("budget_limit").num())
+            if (top ?? -1.0) < 0.0 { top = .None }
+            let label = t.get("name").text() ?? team
+            rows.push(row2(if label == name { label } else { "$name · $label" }, bob_summary(spent, top), plan))
+            used += spent
+            cap = sum(cap, top)
+            if end is .Some(x) { reset = earlier(reset, x) }
+            if !plan.is_empty() && !plans.contains(plan) { plans.push(plan.clone()) }
+        }
+    }
+    if rows.len() == 0 { fail denied("IBM Bob returned no subscription instances or teams for this API key.") }
+    plans.sort()
+    Snapshot {
+        primary: .Some(Limit { usedPercent: share_of(used, cap ?? 0.0), windowMinutes: .Some(43200.0), resetsAt: reset, resetDescription: .Some(bob_summary(used, cap)) })
+        details: [section("Bobcoin usage", rows)], identity: .Some(Identity { organization: some(std.text.join(plans, ", ")), loginMethod: .Some("API key") }), dataConfidence: EXACT
+    }
+}
+
+priv fn groq_rate(ctx: Ctx, base: str, query: str) -> f64 needs { Net } fails { Failure } {
+    let r = ctx.reach(ask("$base/metrics/prometheus/api/v1/query?query=${encode(query)}"), "Groq")?
+    let body = trim(first_chars(r.body, 500))
+    if refused(r, "Groq metrics access denied: $body", "Groq metrics API error: HTTP ${r.status}: $body") is .Some(f) { fail f }
+    let bad = garbled("Groq metrics parse error: invalid metric sample")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.get("status").is_str() { fail bad }
+    if j.get("status").str() != .Some("success") { fail api("Groq metrics API error: ${j.get("error").str() ?? "query failed"}") }
+    if !j.get("data").get("result").is_list() { fail bad }
+    let total = 0.0
+    for s in j.get("data").get("result").list() {
+        let v = s.get("value")
+        let x = v.at(1).loose() ?? -1.0
+        if v.len() != 2 || v.at(0).loose().is_none() || x < 0.0 { fail bad }
+        total += x
+    }
+    total
+}
+priv fn groq_window(rate: f64, unit: str) -> Option<Limit> {
+    let x = rate * 60.0
+    .Some(Limit { usedPercent: 0.0, windowMinutes: .Some(5.0), resetDescription: .Some("${all_digits_of(x, if x >= 100.0 { 0 } else if x >= 10.0 { 1 } else { 2 })} $unit/min") })
+}
+pub fn groq(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("GROQ_API_URL")
+    if base.is_empty() { base = "https://api.groq.com/v1" }
+    if !base.starts_with("https://") { fail api("GROQ_API_URL must be an https address.") }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let requests = groq_rate(ctx, base, "sum(model_project_id_status_code:requests:rate5m)")?
+    let input = groq_rate(ctx, base, "sum(model_project_id:tokens_in:rate5m)")?
+    let output = groq_rate(ctx, base, "sum(model_project_id:tokens_out:rate5m)")?
+    let cached = groq_rate(ctx, base, "sum(model_project_id:prompt_cache_hits:rate5m)")?
+    Snapshot { primary: groq_window(requests, "req"), secondary: groq_window(input + output, "tok"), tertiary: if cached > 0.0 { groq_window(cached, "cache") } else { .None }, identity: login("Prometheus metrics") }
+}
+
+/// 950, 1.5K, 23K, 4.5M
+pub fn short_count(x: f64) -> str {
+    for (from, unit) in [(1000000000.0f64, "B"), (1000000.0, "M"), (1000.0, "K")] {
+        if std.f64.abs(x) < from { continue }
+        let v = x / from
+        let s = fixed(v, if std.f64.abs(v) >= 10.0 { 0 } else { 1 })
+        return "${if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }}$unit"
+    }
+    number_in(x, 0, 0)
+}
+priv fn wayfinder_get(ctx: Ctx, base: str, path: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.send(ask("$base/$path").within(5)) catch { _ => fail offline("Could not reach the Wayfinder gateway. Start it with `wayfinder-router serve` (default http://127.0.0.1:8088) or fix the Gateway URL in Settings.") }
+    if !r.ok() { fail usual(r, "Wayfinder gateway returned HTTP ${r.status}.") ?? api("Wayfinder gateway returned HTTP ${r.status}.") }
+    r
+}
+pub fn wayfinder(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("WAYFINDER_BASE_URL")
+    if base.is_empty() { base = "http://127.0.0.1:8088" }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let hr = wayfinder_get(ctx, base, "healthz")?
+    let mr = wayfinder_get(ctx, base, "router/models")?
+    let sr = wayfinder_get(ctx, base, "v1/savings?period=30d")?
+    let hd = hr.json(garbled("Could not parse Wayfinder gateway response: /healthz"))?
+    let md = mr.json(garbled("Could not parse Wayfinder gateway response: /router/models"))?
+    let sd = sr.json(garbled("Could not parse Wayfinder gateway response: /v1/savings"))?
+    let health = J.of(hd)
+    let models = J.of(md)
+    let s = J.of(sd)
+    let status = health.get("status").str() ?? fail garbled("Could not parse Wayfinder gateway response: /healthz")
+    if !models.get("models").is_list() { fail garbled("Could not parse Wayfinder gateway response: /router/models") }
+    let requests = s.get("requests").whole() ?? fail garbled("Could not parse Wayfinder gateway response: /v1/savings")
+    let off = health.get("offline").is_true()
+    let dry = models.get("dry_run").is_true()
+    let n = models.get("models").len()
+    let count = if n == 1 { "1 model" } else { "$n models" }
+    let rows: Vec<Row> = [row("Gateway", "$status · $count${if off { " · offline" } else { "" }}${if dry { " · dry run" } else { "" }}")]
+    let routes: Vec<Weighed> = []
+    for k in s.get("by_route").keys() { routes.push(Weighed { name: k.clone(), size: s.get("by_route").get(k).get("requests").whole() ?? 0.0 }) }
+    routes.sort_by { a, b => if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { a.name.cmp(b.name) } }
+    let mix: Vec<str> = []
+    for x in routes { if mix.len() < 5 { mix.push("${x.name}: ${short_count(x.size)}") } }
+    if requests > 0.0 && mix.len() > 0 { rows.push(row("Routed", std.text.join(mix, " · "))) }
+    let saved = s.get("saved").num() ?? 0.0
+    if requests > 0.0 && saved > 0.0 {
+        let p = s.get("saved_pct").num() ?? 0.0
+        let share = "${printf(p, if std.f64.trunc(p) == p { 0 } else { 1 })}% vs highest-cost route"
+        rows.push(row("Saved", if s.get("priced").is_true() { "${if saved < 0.01 { "<$$0.01" } else { currency(saved, "USD") }} · $share" } else { share }))
+    }
+    if (try wayfinder_get(ctx, base, "metrics")) is .Ok(m) {
+        let name = "wayfinder_router_decision_latency_seconds"
+        let sums = all_groups("(?m)^${name}_sum(?:[ {].*)? ([^ \\n]+)$", m.body)
+        let counts = all_groups("(?m)^${name}_count(?:[ {].*)? ([^ \\n]+)$", m.body)
+        if sums.len() > 0 && counts.len() > 0 {
+            let total = to_number(sums[sums.len() - 1][1])
+            let k = to_number(counts[counts.len() - 1][1])
+            if k > 0.0 && std.f64.is_finite(total) { rows.push(row("Avg decision", "${printf(total / k * 1000.0, 1)} ms")) }
+        }
+    }
+    let gone = health.get("missing_keys").len()
+    let label = if off { "Offline mode" } else if dry { "Dry run" } else if status == "degraded" { if gone == 0 { "Degraded" } else if gone == 1 { "Degraded — 1 key missing" } else { "Degraded — $gone keys missing" } } else { "Local gateway" }
+    Snapshot { details: [section("Usage", rows)], identity: .Some(Identity { organization: .Some("$count · local gateway"), loginMethod: .Some(label) }), dataConfidence: EXACT }
+}
+
+priv fn commandcode_get(ctx: Ctx, path: str, cookies: str, secret: str) -> Reply needs { Net } fails { Failure } {
+    let a = ask("https://api.commandcode.ai${if secret.is_empty() { "/internal" } else { "/alpha" }}$path").within(15)
+    let r = ctx.reach(if secret.is_empty() {
+        a.with("Cookie", cookies).with("Accept", "application/json, text/plain, */*").with("Accept-Language", "en-US,en;q=0.9").with("User-Agent", CHROME_AGENT).with("Origin", "https://commandcode.ai").with("Referer", "https://commandcode.ai/")
+    } else { a.with("Authorization", "Bearer $secret") }, "Command Code")?
+    if refused(r, if secret.is_empty() { "Command Code session expired. Sign in at commandcode.ai." } else { "Command Code rejected the API key." }, "Command Code API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    r
+}
+priv fn commandcode_window(j: J, minutes: f64) -> Option<Limit> {
+    let cap = j.get("cap").loose() ?? 0.0
+    if cap <= 0.0 { return .None }
+    let at = j.get("resetAt")
+    .Some(Limit { usedPercent: share_of(j.get("used").loose() ?? 0.0, cap), windowMinutes: .Some(minutes), resetsAt: if (at.loose() ?? 1.0) > 0.0 { flex_date(at) } else { .None } })
+}
+priv fn commandcode_money(x: f64) -> str { if x < 100.0 { usd(x) } else { compact_money(x) } }
+/// $0.95, $150, $1,250
+pub fn compact_money(x: f64) -> str {
+    if x != 0.0 && std.f64.abs(x) < 1.0 { return currency(x, "USD") }
+    "${if x <= -0.5 { "-" } else { "" }}$$${rounded(std.f64.abs(x), 0, true)}"
+}
+pub fn commandcode(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("COMMANDCODE_API_KEY")
+    if secret.is_empty() && ctx.sessions.len() == 0 { fail missing("Sign in at commandcode.ai, or set COMMANDCODE_API_KEY.") }
+    let cookies = if ctx.sessions.len() > 0 { ctx.sessions[0].header.clone() } else { "" }
+    let r = commandcode_get(ctx, "/billing/credits", cookies, secret)?
+    let d = r.json(garbled("Could not parse Command Code usage: Credits: invalid JSON"))?
+    let c = J.of(d).get("credits")
+    let left = c.get("monthlyCredits").loose() ?? fail garbled("Could not parse Command Code usage: Credits: missing monthlyCredits")
+    let bought = c.get("purchasedCredits").loose() ?? 0.0
+    let limits = if J.of(d).get("windowLimits").is_obj() { J.of(d).get("windowLimits") } else { c.get("windowLimits") }
+    let body = ""
+    if (try commandcode_get(ctx, "/billing/subscriptions", cookies, secret)) is .Ok(s) { body = s.body.clone() }
+    let plan_doc = read(if body.is_empty() { "null" } else { body }, garbled("")) catch { _ => read("null", garbled(""))? }
+    let p = J.of(plan_doc)
+    let id = p.get("data").get("planId").str() ?? ""
+    let known = p.get("success").is_true() && (p.get("data").is_null() || (p.get("data").is_obj() && !id.is_empty()))
+    if !known { id = "" }
+    let (name, included) = match id.lower() {
+        "individual-go" | "individual-go-v1" => ("Go", 10.0f64)
+        "individual-goat" => ("GOAT", 70.0f64)
+        "individual-pro" => ("Pro", 30.0f64)
+        "individual-pro-v1" => ("Pro", 80.0f64)
+        "individual-max" => ("Max", 150.0f64)
+        "individual-ultra" => ("Ultra", 300.0f64)
+        _ => (id.clone(), 0.0f64)
+    }
+    let granted = c.get("monthlyCreditsGranted").loose() ?? 0.0
+    let total = if granted > 0.0 { granted } else { included }
+    let used = most(0.0, least(total, total - left))
+    let end = p.get("data").get("currentPeriodEnd")
+    let renews: Option<f64> = if known && (end.loose() ?? 1.0) > 0.0 { flex_date(end) } else { .None }
+    let tertiary: Option<Limit> = .None
+    if total > 0.0 { tertiary = .Some(Limit { usedPercent: share_of(used, total), windowMinutes: .Some(43200.0), resetsAt: renews }) }
+    else if id.is_empty() && known && (left > 0.0 || bought > 0.0) { tertiary = .Some(Limit { usedPercent: 0.0, windowMinutes: .Some(43200.0), resetsAt: renews }) }
+    let parts: Vec<str> = []
+    if !name.is_empty() { parts.push(name.clone()) }
+    if total > 0.0 { parts.push("${commandcode_money(used)} of ${commandcode_money(total)}") } else if !id.is_empty() || left > 0.0 { parts.push("${commandcode_money(left)} remaining") }
+    if bought > 0.0 { parts.push("+ ${commandcode_money(bought)} credits") }
+    Snapshot { primary: commandcode_window(limits.get("fiveHour"), 300.0), secondary: commandcode_window(limits.get("weekly"), 10080.0), tertiary, empty: true, identity: login(std.text.join(parts, " · ")), dataConfidence: EXACT }
+}

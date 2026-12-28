@@ -1,0 +1,499 @@
+namespace bloodbar
+
+// Self-hosted gateways and team budgets.
+
+priv fn litellm_bad(message: str) -> Failure { garbled("LiteLLM parse error: $message") }
+priv fn litellm_object(j: J) fails { Failure } { if !j.is_obj() { fail litellm_bad("expected an object") } }
+priv fn litellm_text(j: J) -> Option<str> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(s) = j.str() else { fail litellm_bad("invalid scalar") }
+    .Some(s)
+}
+priv fn litellm_name(j: J) -> str fails { Failure } { trim(litellm_text(j)? ?? "") }
+priv fn litellm_number(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.num() else { fail litellm_bad("invalid scalar") }
+    .Some(x)
+}
+priv fn litellm_date(j: J) -> Option<f64> needs { std.sys.Clock } fails { Failure } { date(litellm_text(j)? ?? "") }
+priv fn litellm_get(ctx: Ctx, base: str, path: str, query: str) -> Reply needs { Net } fails { Failure } {
+    ctx.get("$base/$path$query") catch { f => fail offline("LiteLLM network error: ${f.message}") }
+}
+priv fn litellm_check(r: Reply, path: str) fails { Failure } {
+    if !r.ok() {
+        let message = "LiteLLM API error: HTTP ${r.status}${if path.ends_with("/report") { "" } else { ": ${trim(first_chars(r.body, 500))}" }}"
+        fail usual(r, message) ?? api(message)
+    }
+    if r.doc().is_none() { fail litellm_bad("invalid JSON") }
+}
+priv fn litellm_hidden(r: Reply) -> bool { r.status == 401 || r.status == 403 || r.status == 404 }
+
+priv struct TeamBudget { id: Option<str>, alias: Option<str>, window: Option<Limit>, cost: Option<Cost> }
+priv fn litellm_amounts(scope: str, alias: Option<str>, used: f64, cap: f64, reset: Option<f64>) -> TeamBudget {
+    let label = if scope == "Personal" { "" } else if alias is .Some(a) { "Team $a: " } else { "Team: " }
+    let out = TeamBudget { id: .None, alias: alias.clone(), window: .None, cost: .None }
+    if cap > 0.0 { out.window = .Some(Limit { usedPercent: clamp(used / cap * 100.0, 0.0, 100.0), resetsAt: reset, resetDescription: .Some("$label${usd(used)} / ${usd(cap)}") }) }
+    if used > 0.0 || cap > 0.0 { out.cost = .Some(Cost { used, limit: cap, period: .Some("$scope ${if cap > 0.0 { "budget" } else { "spend" }}"), resetsAt: reset }) }
+    out
+}
+priv fn litellm_budget(j: J, team: bool, need_id: bool) -> TeamBudget needs { std.sys.Clock } fails { Failure } {
+    litellm_object(j)?
+    let id: Option<str> = .None
+    let alias: Option<str> = .None
+    if team {
+        id = litellm_text(j.get("team_id"))?
+        if need_id && id.is_none() { fail litellm_bad("missing team_id") }
+        let _ = litellm_text(j.get("budget_duration"))?
+        alias = litellm_text(j.get("team_alias"))?
+    }
+    let used = litellm_number(j.get("spend"))? ?? 0.0
+    let cap = most(0.0, litellm_number(j.get("max_budget"))? ?? 0.0)
+    let out = litellm_amounts(if team { "Team" } else { "Personal" }, alias, used, cap, litellm_date(j.get("budget_reset_at"))?)
+    out.id = id
+    out
+}
+// Which entry of a member list belongs to this user, or the list's length.
+priv fn litellm_member(list: J, user: str, team: str) -> u64 fails { Failure } {
+    for x in list.list() { litellm_object(x)? }
+    let i: u64 = 0
+    for x in list.list() {
+        if litellm_text(x.get("user_id"))? == .Some(user.clone()) && (x.get("team_id").absent() || litellm_text(x.get("team_id"))? == .Some(team.clone())) { return i }
+        i += 1
+    }
+    i
+}
+// The user's own budget inside the team, when the account itself has none.
+priv fn litellm_own(ctx: Ctx, base: str, teams: J, user: str, team: str) -> Option<TeamBudget> needs { Net } fails { Failure } {
+    let at: u64 = 0
+    for t in teams.list() {
+        if litellm_text(t.get("team_id"))? == .Some(team.clone()) { break }
+        at += 1
+    }
+    let members = teams.at(at).get("team_memberships")
+    let mine = members.at(litellm_member(members, user, team)?)
+    let own_table = mine.get("litellm_budget_table")
+    if !own_table.absent() { litellm_object(own_table)? }
+    let spend = litellm_number(mine.get("spend"))?
+    let cap = litellm_number(own_table.get("max_budget"))?
+    let reset = own_table.get("budget_reset_at").json()
+    if cap.is_none() || spend.is_none() {
+        let r = litellm_get(ctx, base, "team/info", "?team_id=${encode(team)}")?
+        if litellm_hidden(r) { return .None }
+        litellm_check(r, "team/info")?
+        let d = r.json(litellm_bad("invalid JSON"))?
+        let root = J.of(d)
+        if !root.absent() { litellm_object(root)? }
+        let info = root.get("team_info")
+        litellm_object(info)?
+        let id = litellm_text(info.get("team_id"))?
+        if id.is_none() { id = litellm_text(root.get("team_id"))? }
+        if id.is_some() && id != .Some(team.clone()) { return .None }
+        let others = if info.get("team_memberships").absent() { root.get("team_memberships") } else { info.get("team_memberships") }
+        let same = others.at(litellm_member(others, user, team)?)
+        if cap.is_none() {
+            let first = same.get("litellm_budget_table")
+            if !first.absent() { litellm_object(first)? }
+            let table = if first.get("max_budget").absent() { info.get("team_member_budget_table") } else { first }
+            if !table.absent() { litellm_object(table)? }
+            cap = litellm_number(table.get("max_budget"))?
+            reset = table.get("budget_reset_at").json()
+        }
+        if spend.is_none() { spend = litellm_number(same.get("spend"))? }
+    }
+    let top = cap ?? 0.0
+    let used = spend ?? return .None
+    if top <= 0.0 { return .None }
+    let reset_doc = read(reset, litellm_bad("invalid JSON"))?
+    .Some(litellm_amounts("Personal", .None, used, top, litellm_date(J.of(reset_doc))?))
+}
+priv struct ModelUse { name: str, counts: Vec<f64> }
+priv fn litellm_count(j: J) -> f64 fails { Failure } { j.count() ?? fail litellm_bad("invalid activity count") }
+priv fn litellm_models(ctx: Ctx, base: str, user: str) -> Vec<Section> needs { Net } fails { Failure } {
+    let bad = litellm_bad("invalid activity page")
+    let end = iso_day(ctx.now)
+    let start = iso_day(ctx.now - 29.0 * DAY)
+    let totals: Vec<ModelUse> = []
+    for page in 1..4 {
+        let r = ctx.send(ask("$base/user/daily/activity?user_id=${encode(user)}&start_date=$start&end_date=$end&page=$page&page_size=1000").within(2))?
+        if r.status != 200 { fail bad }
+        let d = r.json(bad)?
+        let root = J.of(d)
+        if !root.get("results").is_list() || root.get("results").len() > 31 { fail bad }
+        for x in root.get("results").list() {
+            let day = x.get("date").str() ?? ""
+            if !starts_as_date("${day}T") || day.len() != 10 || day < start || day > end { fail bad }
+            let models = x.get("breakdown").get("models")
+            litellm_object(models)?
+            for name in models.keys() {
+                let entry = models.get(name)
+                let metrics = if entry.get("metrics").absent() { entry } else { entry.get("metrics") }
+                if !is_label(name) || !entry.is_obj() || !metrics.is_obj() { fail bad }
+                let at = totals.len()
+                for i in 0..totals.len() { if totals[i].name == name { at = i } }
+                if at == totals.len() { totals.push(ModelUse { name: name.clone(), counts: [0.0, 0.0, 0.0, 0.0] }) }
+                let i: u64 = 0
+                for field in ["prompt_tokens", "completion_tokens", "total_tokens", "api_requests"] {
+                    let sum = totals[at].counts[i] + litellm_count(metrics.get(field))?
+                    if sum > MAX_SAFE { fail bad }
+                    totals[at].counts[i] = sum
+                    i += 1
+                }
+                if totals.len() > 1000 { fail bad }
+            }
+        }
+        let about = root.get("metadata")
+        if !about.absent() { litellm_object(about)? }
+        if !about.get("page").absent() && litellm_count(about.get("page"))? != page.to_f64() { fail bad }
+        let pages = if about.get("total_pages").absent() { 1.0 } else { litellm_count(about.get("total_pages"))? }
+        if !about.get("has_more").absent() && !about.get("has_more").is_bool() { fail bad }
+        if about.get("has_more").is_true() || page.to_f64() < pages { continue }
+        totals.sort_by { a, b => if a.counts[2] > b.counts[2] { .Less } else if a.counts[2] < b.counts[2] { .Greater } else { by_name(a.name, b.name) } }
+        let rows: Vec<Row> = []
+        for m in totals {
+            if rows.len() < 20 { rows.push(row2(m.name, "${show_num(m.counts[2])} tokens · ${show_num(m.counts[3])} requests", "Input ${show_num(m.counts[0])} · Output ${show_num(m.counts[1])}")) }
+        }
+        return if rows.len() > 0 { [section("Model activity · 30d UTC", rows)] } else { [] }
+    }
+    fail bad
+}
+priv fn litellm_report(ctx: Ctx, base: str) -> Snapshot needs { Net } fails { Failure } {
+    let end = iso_day(ctx.now)
+    let start = "${end[0..7]}-01"
+    let scope = "Key"
+    let path = "key/spend/report"
+    let r = litellm_get(ctx, base, path, "?start_date=$start&end_date=$end")?
+    if litellm_hidden(r) {
+        scope = "User"
+        path = "user/spend/report"
+        r = litellm_get(ctx, base, path, "?start_date=$start&end_date=$end")?
+    }
+    litellm_check(r, path)?
+    let d = r.json(litellm_bad("invalid JSON"))?
+    if J.of(d).len() == 0 { fail litellm_bad("empty or invalid spend report") }
+    let used = 0.0
+    for x in J.of(d).list() {
+        litellm_object(x)?
+        let cost = litellm_number(x.get("total_cost"))? ?? -1.0
+        if cost < 0.0 { fail litellm_bad("invalid total_cost") }
+        used += cost
+    }
+    Snapshot { cost: .Some(Cost { used, period: .Some("$scope spend only ($start–$end UTC)") }) }
+}
+pub fn litellm(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let (base, suffix) = split_base(ctx.setting("LITELLM_BASE_URL"))
+    let plain = ""
+    std.url.decode_component(base, mut plain) catch { _ => { plain = base.clone() } }
+    if plain.ends_with("/v1") {
+        let cut = base.len()
+        while cut > 0 && base.byte(cut - 1) != '/' { cut -= 1 }
+        base = base[0..(if cut > 0 { cut - 1 } else { 0 })].clone()
+    }
+    let kr = litellm_get(ctx, base, "key/info", suffix)?
+    if litellm_hidden(kr) { return litellm_report(ctx, base)? }
+    litellm_check(kr, "key/info")?
+    let no_json = litellm_bad("invalid JSON")
+    let key_doc = kr.json(no_json)?
+    litellm_object(J.of(key_doc))?
+    let k = J.of(key_doc).get("info")
+    litellm_object(k)?
+    let user_id = litellm_name(k.get("user_id"))?
+    let team_id = litellm_name(k.get("team_id"))?
+    let _ = litellm_text(k.get("key_name"))?
+    let _ = litellm_number(k.get("spend"))?
+    let expires = litellm_date(k.get("expires"))?
+    if user_id.is_empty() && team_id.is_empty() { fail litellm_bad("LiteLLM key info did not include a user_id or team_id.") }
+    if user_id.is_empty() {
+        let r = litellm_get(ctx, base, "team/info", "?team_id=${encode(team_id)}")?
+        litellm_check(r, "team/info")?
+        let d = r.json(no_json)?
+        let root = J.of(d)
+        litellm_object(root)?
+        let other = litellm_name(root.get("team_id"))?
+        let team = litellm_budget(root.get("team_info"), true, false)?
+        let own = trim(team.id ?? "")
+        let id = if own.is_empty() { other } else { own }
+        if !id.is_empty() && id != team_id { fail litellm_bad("team_id did not match /key/info") }
+        return Snapshot { secondary: team.window.clone(), cost: team.cost.clone(), subscriptionExpiresAt: expires, identity: .Some(Identity { organization: team.alias.clone(), loginMethod: .Some("api") }) }
+    }
+    let r = litellm_get(ctx, base, "user/info", "?user_id=${encode(user_id)}")?
+    litellm_check(r, "user/info")?
+    let d = r.json(no_json)?
+    let root = J.of(d)
+    litellm_object(root)?
+    let user = root.get("user_info")
+    litellm_object(user)?
+    let other = litellm_text(root.get("user_id"))?
+    let answered = or_text(litellm_text(user.get("user_id"))?, other)
+    if answered.is_some() && answered != .Some(user_id.clone()) { fail litellm_bad("user_id did not match /key/info") }
+    let email = litellm_name(user.get("user_email"))?
+    let alias = litellm_name(user.get("user_alias"))?
+    let about = user.get("metadata")
+    if !about.absent() { litellm_object(about)? }
+    if email.is_empty() { email = alias }
+    if email.is_empty() { email = about.get("preferred_username").text() ?? "" }
+    let personal = litellm_budget(user, false, false)?
+    let list = root.get("teams")
+    if !list.absent() && !list.is_list() { fail litellm_bad("invalid teams") }
+    for t in list.list() { litellm_object(t)? }
+    let team: Option<TeamBudget> = .None
+    for t in list.list() {
+        let b = litellm_budget(t, true, true)?
+        if team.is_none() && !team_id.is_empty() && b.id == .Some(team_id.clone()) { team = .Some(b) }
+    }
+    if !team_id.is_empty() && personal.window.is_none() { if (try litellm_own(ctx, base, list, user_id, team_id)) is .Ok(own) { if own is .Some(b) { personal = b.clone() } } }
+    let details: Vec<Section> = []
+    if ctx.setting("LITELLM_MODEL_USAGE_ENABLED") == "true" { if (try litellm_models(ctx, base, user_id)) is .Ok(s) { details = s } }
+    let secondary: Option<Limit> = .None
+    let organization: Option<str> = .None
+    if team is .Some(t) { secondary = t.window.clone(); organization = t.alias.clone() }
+    Snapshot {
+        primary: personal.window.clone(), secondary, cost: personal.cost.clone(), details, subscriptionExpiresAt: expires
+        identity: .Some(Identity { email: .Some(email), organization, loginMethod: .Some("api") })
+    }
+}
+
+priv struct Timing { seconds: Option<f64> = .None, resets: Option<f64> = .None, label: str = "", minutes: Option<f64> = .None }
+priv struct Scoped { id: str, title: str, body: str }
+priv struct ScopedBudget { id: str, scope: str, title: str, source: str, limit: f64, used: f64, timing: Timing, models: str }
+priv struct ModelCost { raw: str, short: str, provider: str, cost: Option<f64>, tokens: Option<f64> }
+priv fn bifrost_bad(message: str) -> Failure { garbled("Bifrost: $message") }
+priv fn bifrost_array(j: J) fails { Failure } {
+    if j.absent() { return }
+    if !j.is_list() { fail bifrost_bad("expected an array") }
+    for x in j.list() { if !x.is_obj() { fail bifrost_bad("expected an object") } }
+}
+priv fn bifrost_text(j: J) -> str fails { Failure } {
+    if !j.absent() && !j.is_str() { fail bifrost_bad("invalid string") }
+    j.text() ?? ""
+}
+priv fn bifrost_number(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.num() else { fail bifrost_bad("invalid number") }
+    .Some(x)
+}
+// The parts that hold something.
+priv fn dotted(parts: [str], mark: str) -> str {
+    let out: Vec<str> = []
+    for p in parts { if !p.is_empty() { out.push(p.clone()) } }
+    std.text.join(out, mark)
+}
+// "1d", "1M" or Go's "1h30m" in seconds.
+priv fn bifrost_seconds(raw: str) -> Option<f64> {
+    let whole = groups(r"^([0-9]+(?:\.[0-9]+)?)([dwMQY])$", raw)
+    let x = 0.0
+    if whole.len() > 2 {
+        x = to_number(whole[1]) * (match whole[2] { "d" => 86400.0, "w" => 604800.0, "M" => 2592000.0, "Q" => 7776000.0, _ => 31536000.0 })
+    } else {
+        let joined = ""
+        for g in all_groups(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)", raw) {
+            joined.push(g[0])
+            x += to_number(g[1]) * (match g[2] { "h" => 3600.0, "m" => 60.0, "s" => 1.0, "ms" => 0.001, "ns" => 0.000000001, _ => 0.000001 })
+        }
+        if joined != raw { return .None }
+    }
+    if std.f64.is_finite(x) && x > 0.0 { .Some(x) } else { .None }
+}
+priv fn bifrost_timing(ctx: Ctx, reset: J, last: J) -> Timing needs { std.sys.Clock } fails { Failure } {
+    let raw = bifrost_text(reset)?
+    let seconds = bifrost_seconds(raw)
+    let since = date(bifrost_text(last)?)
+    let out = Timing { seconds }
+    out.label = match raw { "1h" => "Hourly", "1d" => "Daily", "1w" => "Weekly", "1M" => "Monthly", "1Q" => "Quarterly", "1Y" => "Yearly", _ => "" }
+    if raw.is_empty() || has("[dwMQY]$", raw) { return out }
+    let s = seconds ?? return out
+    if since is .Some(start) {
+        let next = start + (most(0.0, std.f64.floor((ctx.now - start) / (s * 1000.0))) + 1.0) * (s * 1000.0)
+        if valid_date(next) { out.resets = .Some(std.f64.trunc(next)) }
+    }
+    let minutes = std.f64.floor(s / 60.0)
+    if minutes > 0.0 && minutes <= MAX_SAFE { out.minutes = .Some(minutes) }
+    out
+}
+priv fn without(pattern: str, s: str) -> str {
+    let (a, z) = place_of(pattern, s) ?? return s.clone()
+    "${s[0..a]}${s[z..s.len()]}"
+}
+priv fn bifrost_model(raw: str) -> str {
+    let s = without(r"(?i)^(us-gov|us|eu|apac|global)\.", raw)
+    s = without(r"(?i)^(ai21|amazon|anthropic|cohere|deepseek|luma|meta|mistral|openai|qwen|stability|twelvelabs|writer)\.", s)
+    s = without(r"[ \t-]+$", without(r"[-\s](?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})$", without("-v[0-9]+:[0-9]+$", s)))
+    if s.is_empty() { raw.clone() } else { s }
+}
+priv fn bifrost_tokens(x: f64) -> str {
+    let size = std.f64.abs(x)
+    for (from, by, unit) in [(999500000.0f64, 1000000000.0f64, "B"), (999500.0, 1000000.0, "M"), (1000.0, 1000.0, "K")] {
+        if size < from { continue }
+        let s = fixed(size / by, if size / by >= 10.0 { 0 } else { 1 })
+        if s.ends_with(".0") { s = s[0..s.len() - 2].clone() }
+        return "${if x < 0.0 { "-" } else { "" }}$s$unit"
+    }
+    show_num(x)
+}
+priv fn bifrost_budgets(ctx: Ctx, scopes: Vec<Scoped>) -> Vec<ScopedBudget> needs { std.sys.Clock } fails { Failure } {
+    let out: Vec<ScopedBudget> = []
+    for s in scopes {
+        let sd = read(s.body, bifrost_bad("invalid quota JSON"))?
+        let body = J.of(sd)
+        bifrost_array(body.get("budgets"))?
+        for b in body.get("budgets").list() {
+            let id = bifrost_text(b.get("id"))?
+            if id.is_empty() { continue }
+            let amount = bifrost_number(b.get("override_amount"))? ?? 0.0
+            let mode = bifrost_text(b.get("override_mode"))?
+            let cycles = bifrost_number(b.get("override_cycles_remaining"))? ?? 0.0
+            if std.f64.trunc(cycles) != cycles { fail bifrost_bad("invalid override cycles") }
+            let more = if amount > 0.0 && (mode == "forever" || (mode == "cycles" && cycles > 0.0)) { amount } else { 0.0 }
+            let source = bifrost_text(b.get("source_name"))?
+            bifrost_array(b.get("per_model_usage"))?
+            out.push(ScopedBudget {
+                id, scope: s.id.clone(), title: s.title.clone(), source, limit: (bifrost_number(b.get("max_limit"))? ?? 0.0) + more
+                used: bifrost_number(b.get("current_usage"))? ?? 0.0, timing: bifrost_timing(ctx, b.get("reset_duration"), b.get("last_reset"))?, models: b.get("per_model_usage").json()
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        let x = a.timing.seconds ?? std.f64.INFINITY
+        let y = b.timing.seconds ?? std.f64.INFINITY
+        if x < y { .Less } else if x > y { .Greater } else { a.id.cmp(b.id) }
+    }
+    out
+}
+priv fn bifrost_models(list: J) -> Vec<Row> fails { Failure } {
+    let models: Vec<ModelCost> = []
+    for m in list.list() {
+        let tokens = bifrost_number(m.get("total_tokens"))?
+        let _ = bifrost_number(m.get("total_requests"))?
+        let raw = bifrost_text(m.get("model"))?
+        if raw.is_empty() { raw = "Model" }
+        let provider = bifrost_text(m.get("provider"))?
+        let cost = bifrost_number(m.get("total_cost"))?
+        let count: Option<f64> = .None
+        if tokens is .Some(x) { if std.f64.abs(x) < 9223372036854775808.0 { count = .Some(std.f64.trunc(x)) } }
+        if (cost ?? 0.0) == 0.0 && (count ?? 0.0) == 0.0 { continue }
+        models.push(ModelCost { short: bifrost_model(raw), raw, provider, cost, tokens: count })
+    }
+    models.sort_by { a, b =>
+        let x = a.cost ?? 0.0
+        let y = b.cost ?? 0.0
+        let s = a.tokens ?? 0.0
+        let t = b.tokens ?? 0.0
+        if x != y { if x > y { .Less } else { .Greater } } else if s != t { if s > t { .Less } else { .Greater } } else { a.raw.cmp(b.raw) }
+    }
+    let shown = if models.len() > 5 { 5 } else { models.len() }
+    let providers: Vec<str> = []
+    for i in 0..shown { if !models[i].provider.is_empty() && !providers.contains(models[i].provider) { providers.push(models[i].provider.clone()) } }
+    let rows: Vec<Row> = []
+    for i in 0..shown {
+        let m = models[i]
+        let same: u64 = 0
+        for k in 0..shown { if models[k].short == m.short { same += 1 } }
+        let label = dotted([if providers.len() > 1 { m.provider.clone() } else { "" }, if same > 1 { m.raw.clone() } else { m.short.clone() }], " · ")
+        let line = row2(first_chars(label, 120), if m.cost is .Some(x) { usd(x) } else { "—" }, if m.tokens is .Some(x) { "${bifrost_tokens(x)} tokens" } else { "" })
+        line.usageValue = m.cost
+        rows.push(line)
+    }
+    if models.len() > 5 { rows.push(row("Other models", "${models.len() - 5}")) }
+    rows
+}
+pub fn bifrost(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let (base, suffix) = split_base(ctx.setting("BIFROST_BASE_URL"))
+    let r = ctx.get("$base/api/governance/virtual-keys/quota$suffix") catch { _ => fail offline("Bifrost quota request could not reach the configured gateway.") }
+    if r.status == 401 { fail expired("Bifrost rejected the virtual key.") }
+    if r.status == 403 { fail denied("Bifrost denied access to this virtual key's quota.") }
+    if !r.ok() { let message = "Bifrost quota request failed (HTTP ${r.status})."; fail usual(r, message) ?? api(message) }
+    let d = r.json(bifrost_bad("invalid quota JSON"))?
+    let root = J.of(d)
+    if !root.is_obj() { fail bifrost_bad("expected an object") }
+    let active = root.get("is_active")
+    if !active.absent() && !active.is_bool() { fail bifrost_bad("invalid key activity") }
+    let scopes: Vec<Scoped> = [Scoped { id: "", title: "", body: r.body.clone() }]
+    for (field, kind) in [("provider_configs", "provider"), ("model_configs", "model")] {
+        bifrost_array(root.get(field))?
+        let i: u64 = 0
+        for x in root.get(field).list() {
+            let name = bifrost_text(x.get("provider"))?
+            if kind == "provider" && name.is_empty() { name = "${i + 1}" }
+            if kind == "model" {
+                let model = bifrost_text(x.get("model_name"))?
+                name = dotted([name, if model.is_empty() { "${i + 1}" } else { model }], " · ")
+            }
+            scopes.push(Scoped { id: "$kind-$i-", title: "${capital(kind)} $name", body: x.json() })
+            i += 1
+        }
+    }
+    let budgets = bifrost_budgets(ctx, scopes)?
+    let out = Snapshot {}
+    let scoped: Vec<Extra> = []
+    let listed = false
+    for b in budgets {
+        if !b.scope.is_empty() { listed = true }
+        if b.limit <= 0.0 { continue }
+        let title = first_chars(dotted([b.title.clone(), if b.source.is_empty() { "Budget" } else { b.source.clone() }], " · "), 120)
+        let w = Limit {
+            usedPercent: pct(b.used, b.limit), windowMinutes: b.timing.minutes, resetsAt: b.timing.resets
+            resetDescription: .Some(dotted([first_chars(b.source, 24), b.timing.label.clone(), "${usd(b.used)} / ${usd(b.limit)}"], " · "))
+        }
+        let e = Extra { id: "bifrost-${b.scope}budget-${b.id}", title, window: w.clone() }
+        if !b.scope.is_empty() { scoped.push(e) } else if out.primary.is_none() { out.primary = .Some(w) } else if out.secondary.is_none() { out.secondary = .Some(w) } else { out.extraWindows.push(e) }
+    }
+    for e in scoped { out.extraWindows.push(e.clone()) }
+    let rated = false
+    for s in scopes {
+        let sd = read(s.body, bifrost_bad("invalid quota JSON"))?
+        let body = J.of(sd)
+        bifrost_array(body.get("rate_limits"))?
+        let one = body.get("rate_limit")
+        let many = body.get("rate_limits").list()
+        if many.len() == 0 && !one.absent() {
+            if !one.is_obj() { fail bifrost_bad("expected an object") }
+            many = [one]
+        }
+        let i: u64 = 0
+        for x in many {
+            rated = true
+            let source = bifrost_text(x.get("source_name"))?
+            for (name, title) in [("token", "Tokens"), ("request", "Requests")] {
+                let cap = bifrost_number(x.get("${name}_max_limit"))? ?? 0.0
+                let used = bifrost_number(x.get("${name}_current_usage"))? ?? 0.0
+                if cap <= 0.0 && bifrost_text(x.get("${name}_reset_duration"))?.is_empty() { continue }
+                let t = bifrost_timing(ctx, x.get("${name}_reset_duration"), x.get("${name}_last_reset"))?
+                out.extraWindows.push(Extra {
+                    id: "bifrost-${s.id}${name}s-$i", title: first_chars(dotted([s.title.clone(), source.clone(), title.clone()], " "), 120), usageKnown: cap > 0.0
+                    window: Limit { usedPercent: if cap > 0.0 { pct(used, cap) } else { 0.0 }, windowMinutes: t.minutes, resetsAt: t.resets, resetDescription: .Some(t.label.clone()) }
+                })
+            }
+            i += 1
+        }
+    }
+    if active.is_false() {
+        if budgets.len() == 0 && !rated { fail denied("Bifrost virtual key is inactive and has no budgets or rate limits to display.") }
+        let all: Vec<Extra> = [Extra { id: "bifrost-key-inactive", title: "Key inactive", usageKnown: false, window: Limit { usedPercent: 0.0 } }]
+        for e in out.extraWindows { all.push(e.clone()) }
+        out.extraWindows = all
+    }
+    let who = Identity { email: .Some(bifrost_text(root.get("virtual_key_name"))?), loginMethod: .Some("api") }
+    for b in budgets {
+        if !b.scope.is_empty() { continue }
+        let used_doc = read(b.models, bifrost_bad("invalid quota JSON"))?
+        let rows = bifrost_models(J.of(used_doc))?
+        if rows.len() > 0 { out.details.push(section("Models", rows)) }
+        let period = if !b.timing.label.is_empty() { b.timing.label.clone() } else if b.limit > 0.0 { "Budget" } else { "Spend" }
+        out.cost = .Some(Cost { used: b.used, limit: most(0.0, b.limit), period: .Some(period), resetsAt: b.timing.resets })
+        who.organization = .Some(b.source.clone())
+        break
+    }
+    out.identity = .Some(who)
+    if budgets.len() > 1 || listed {
+        let rows: Vec<Row> = []
+        for b in budgets {
+            if rows.len() == 24 { break }
+            let label = dotted([b.title.clone(), if b.source.is_empty() { "Budget ${b.id}" } else { b.source.clone() }], " · ")
+            let line = row2(first_chars(label, 120), if b.limit > 0.0 { "${usd(b.used)} / ${usd(b.limit)}" } else { usd(b.used) }, b.timing.label)
+            line.usageValue = .Some(b.used)
+            if b.limit > 0.0 { line.progress = .Some(pct(b.used, b.limit) / 100.0) }
+            rows.push(line)
+        }
+        out.details.push(section("Budgets", rows))
+    }
+    out
+}

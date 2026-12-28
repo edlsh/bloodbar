@@ -1,0 +1,122 @@
+#!/usr/bin/env bun
+// Writes src/app/wiring_data.blood and src/providers/registry.blood from tools/wiring/*.json.
+//   catalog.json   names, window labels and pages of all providers, printed by tools/compare/oracle/Catalog.swift
+//   wiring.json    what each provider needs: settings, environment names, browser sites, sources
+//   plans.json     how each ported function signs its requests
+// With --all it fails while a provider of the catalog is not ported.
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const here = dirname(Bun.main);
+const load = (name) => JSON.parse(readFileSync(join(here, "wiring", name), "utf8"));
+const catalog = load("catalog.json");
+const wiring = load("wiring.json");
+const plans = load("plans.json");
+const problems = [];
+const waiting = [];
+
+const text = (s) => '"' + String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", " ").replaceAll("$", "$$$$") + '"';
+const list = (a) => "[" + (a ?? []).map(text).join(", ") + "]";
+const functionName = (id) => id.replaceAll("-", "_");
+const make = (type, parts) => type + " { " + Object.entries(parts).filter(([, v]) => v !== undefined && v !== "" && v !== false && v !== "[]").map(([k, v]) => k + ": " + v).join(", ") + " }";
+const some = (s) => (s ? text(s) : undefined);
+const RULES = { https: "https", "https-or-loopback-http": "loopback", "https-or-private-http": "private", fixed: "fixed" };
+
+// The app works these out from another program's files, a pasted capture, or a second setting; nobody types them.
+const computed = (id, f) => (f.from === "file" && !f.env?.length) || id + "." + f.name === "lumo.UID";
+// Functions that use only the first browser session. CodexBar runs them again with the next profile.
+const single = new Set(["hyper", "replicate", "t3chat", "typesafe", "commandcode", "zed", "qwencloud", "notion", "alibaba", "alibabatokenplan"]);
+// One header holds the cookies of all domains.
+const joined = new Set(["factory", "mistral", "notion"]);
+// What "when" and "then" of the routes in wiring.json mean.
+const routeRules = {
+  sakana: { needs: "SAKANA_COOKIE" },
+  "vercel-budget": { needs: "VERCEL_ACCESS_TOKEN" },
+  "qwencloud-team": { next: true },
+};
+// Settings that only BloodBar has.
+const extra = {
+  langdock: [
+    { name: "BROWSER", label: "Browser", choices: [{ value: "edge" }, { value: "chrome" }, { value: "safari" }], default: "chrome" },
+    { name: "PROFILE", label: "Browser profile, such as Default" },
+  ],
+  helmcode: [{ name: "PASTED_SITE", label: "Site of the pasted header", choices: [{ value: "cloud-api.helmcode.com" }, { value: "cloud-api.nan.builders" }], default: "cloud-api.helmcode.com" }],
+};
+
+function field(id, f) {
+  const settable = !["mode", "home", "constant", "app_version", "chrome_version", "optional_usage"].includes(f.from) && !computed(id, f);
+  if (settable && !f.label && f.from !== "file") problems.push(id + ": " + f.name + " needs a label");
+  if (f.allow && !RULES[f.allow]) problems.push(id + ": " + f.name + " has an unknown address rule");
+  const choices = f.values ? [f.values.on, f.values.off] : (f.choices ?? []).map((c) => c.value);
+  if (id === "zoommate" && f.name === "HOST") choices.push("ai.zoom.us", "zoommate.zoom.us");
+  if (f.allow === "fixed" && !choices.length) problems.push(id + ": " + f.name + " needs its choices");
+  return make("Field", {
+    name: text(f.name), label: settable ? some(f.label) : undefined, env: list(f.env), env_first: f.env_first, secret: f.secret,
+    default: some(f.default), from: some(f.from), allow: some(RULES[f.allow]), bare_host: f.bare_host, choices: list(choices),
+  });
+}
+function site(id, c) {
+  return ".Some(" + make("Site", {
+    pages: list(c.sites.map((s) => s.domain)), names: list(c.names), required: list(c.required), any_of: list(c.any_of),
+    joined: joined.has(id) ? list(c.domains) : undefined, env: list(c.env), browsers: list(c.browsers), off: c.source === "off", single: single.has(id),
+  }) + ")";
+}
+
+const arms = [];
+for (const c of catalog) {
+  const w = wiring[c.id];
+  if (!w) {
+    problems.push(c.id + ": no wiring");
+    continue;
+  }
+  const routes = (w.routes ?? []).filter((r) => r.id in plans || (waiting.push(r.id), false));
+  if (!(w.routes ? routes.length : c.id in plans)) {
+    if (!w.routes) waiting.push(c.id);
+    continue;
+  }
+  if (!w.settings) problems.push(c.id + ": ported, but its settings are missing");
+  const fields = [...(w.settings ?? []), ...(extra[c.id] ?? [])];
+  const cookies = w.cookies?.sites?.length ? w.cookies : undefined;
+  if (cookies?.paste) fields.push({ name: "COOKIE_HEADER", label: cookies.paste, secret: true });
+  const modes = w.routes ? ["auto", ...new Set(routes.flatMap((r) => r.modes).filter((m) => m !== "auto"))] : (w.modes ?? []);
+  const lines = fields.map((f) => field(c.id, f));
+  const rules = routes.map((r) => make("Route", {
+    id: text(r.id), modes: list(r.modes.filter((m) => m !== "auto" || r.auto)), needs: some(routeRules[r.id]?.needs), next: routeRules[r.id]?.next,
+  }));
+  arms.push("        " + text(c.id) + " => .Some(" + make("Wiring", {
+    id: text(c.id), name: text(c.name), labels: list(c.labels), dashboard: some(w.dashboard || c.dashboard), sign_in: some(w.sign_in),
+    fields: lines.length ? "[\n            " + lines.join("\n            ") + "\n        ]" : undefined,
+    site: cookies && site(c.id, cookies), modes: modes.length > 1 ? list(modes) : undefined, routes: rules.length ? "[" + rules.join(", ") + "]" : undefined,
+  }) + ")");
+}
+for (const id of Object.keys(wiring)) if (!catalog.some((c) => c.id === id)) problems.push(id + ": not in the catalog");
+
+writeFileSync(
+  join(here, "../src/app/wiring_data.blood"),
+  "namespace bloodbar\n\n// Generated by tools/generate.mjs from tools/wiring. Do not edit. Names and labels are CodexBar's; see THIRD_PARTY.md.\n\n" +
+    "pub fn provider_ids() -> Vec<str> { " + list(catalog.filter((c) => !waiting.includes(c.id) || wiring[c.id]?.routes?.some((r) => r.id in plans)).map((c) => c.id)) + " }\n" +
+    "pub fn wiring(id: str) -> Option<Wiring> {\n    match id {\n" + arms.join("\n") + "\n        _ => .None\n    }\n}\n",
+);
+
+const path = join(here, "../src/providers/registry.blood");
+let registry = readFileSync(path, "utf8");
+const between = (from, to, body) => {
+  const a = registry.indexOf(from) + from.length;
+  const b = registry.indexOf(to, a);
+  if (a < from.length || b < 0) throw new Error("registry.blood lost its marker " + from);
+  registry = registry.slice(0, a) + body + registry.slice(b);
+};
+const looks = load("looks.json");
+writeFileSync(join(here, "../src/app/looks_data.blood"), "namespace bloodbar\n\n// Generated by tools/generate.mjs from tools/wiring/looks.json. Do not edit. Colours and icon names are CodexBar's; see THIRD_PARTY.md.\n\n" +
+  "pub fn look(id: str) -> Look {\n    match id {\n" + Object.entries(looks).map(([id, l]) => "        " + text(id) + " => Look { color: " + l.color + ", icon: " + text(l.icon) + (l.label ? ", label: true" : "") + (l.short ? ", short: " + text(l.short) : "") + (l.status || l.link ? ", status: " + text(l.status || l.link) : "") + " }\n").join("") + "        _ => Look { color: 0x888888, icon: \"\" }\n    }\n}\n");
+const ids = Object.keys(plans).sort();
+between("-> Option<Plan> {\n    match id {\n", "        _ => .None", ids.map((id) => "        " + text(id) + " => .Some(" + ("Plan { " + plans[id] + " }").replace("{  }", "{}") + ")\n").join(""));
+between("let s = match id {\n", "        _ => fail missing", ids.map((id) => "        " + text(id) + " => " + functionName(id) + "(ctx)?\n").join(""));
+writeFileSync(path, registry);
+
+if (process.argv.includes("--all") && waiting.length) problems.push("not ported: " + waiting.join(", "));
+if (problems.length) {
+  console.error(problems.join("\n"));
+  process.exit(1);
+}
+console.log(arms.length + " providers, " + ids.length + " ported functions" + (waiting.length ? "; still to come: " + waiting.join(", ") : ""));

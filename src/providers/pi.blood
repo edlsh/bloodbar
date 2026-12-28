@@ -1,0 +1,90 @@
+namespace bloodbar
+
+// Pi has no limits of its own. This adds up the usage that Pi and OMP wrote in their session files in the last 30 days.
+
+// The cost is the one Pi wrote down; CodexBar works it out again from a price list.
+// Reads one JSON record per line, as bytes, so that broken text cannot stop it. This takes about a second for each 60 MB. Inside a JSON string every quote is escaped, so `"usage":{` can only be a real field.
+// Prints "time, replies, tokens, cost, model" for each quarter of an hour, which is enough to split days in every time zone.
+priv const PI_AWK: str = r#"
+function after(s, key,   i) { i = index(s, key); return i ? substr(s, i + length(key)) : "" }
+function last(s, key,   out, t) { out = ""; t = after(s, key); while (t != "") { out = t; t = after(t, key) } return out }
+function word(s) { return substr(s, 1, index(s, "\"") - 1) }
+function count(s, key,   v) { v = after(s, "\"" key "\":") + 0; return v > 0 ? v : 0 }
+FNR == 1 { session = "" }
+/^\{"type":"session"/ { session = word(after($0, "\"id\":\"")); next }
+index(substr($0, 1, 600), "\"role\":\"assistant\"") && index($0, "\"usage\":{") {
+  usage = last($0, "\"usage\":{"); before = substr($0, 1, length($0) - length(usage))
+  at = after(usage, "\"timestamp\":") + 0
+  if (at > 0) { if (at < 1000000000000) at *= 1000; if (at < since) next; at = sprintf("%.0f", int(at / 900000) * 900000) }
+  else { at = word(after($0, "\"timestamp\":\"")); if (at < day) next; at = substr(at, 1, 14) sprintf("%02d", int(substr(at, 15, 2) / 15) * 15) ":00Z" }
+  id = word(after(substr($0, 1, 400), "\"id\":\""))
+  if (session != "" && id != "" && seen[session, id]++) next
+  paid = after(usage, "\"cost\":{"); counts = paid == "" ? usage : substr(usage, 1, length(usage) - length(paid))
+  sum = count(counts, "input") + count(counts, "output") + count(counts, "cacheRead") + count(counts, "cacheWrite")
+  total = count(counts, "totalTokens"); if (total < sum) total = sum
+  if (total == 0) next
+  key = at "\t" word(last(before, "\"model\":\""))
+  replies[key]++; tokens[key] += total; cost[key] += count(paid, "total")
+}
+END { for (key in replies) { split(key, k, "\t"); printf "%s\t%d\t%.0f\t%.9f\t%s\n", k[1], replies[key], tokens[key], cost[key], k[2] } }
+"#
+priv struct PiDay { tokens: f64 = 0.0, cost: f64 = 0.0 }
+priv fn pi_line(d: PiDay) -> str { if d.cost > 0.0 { "${usd(d.cost)} · ${number_in(d.tokens, 0, 0)} tokens" } else { "${number_in(d.tokens, 0, 0)} tokens" } }
+priv fn pi_folders(ctx: Ctx) -> Vec<str> {
+    let home = ctx.setting("HOME")
+    let out: Vec<str> = []
+    for (name, tail) in [("PI_CODING_AGENT_SESSION_DIR", ""), ("PI_CODING_AGENT_DIR", "/sessions")] {
+        let dir = ctx.setting(name)
+        if dir.starts_with("~/") { dir = "$home${dir[1..dir.len()]}" }
+        if out.len() == 0 && dir.starts_with("/") { out.push("$dir$tail") }
+    }
+    if out.len() == 0 { out.push("$home/.pi/agent/sessions") }
+    out.push("$home/.omp/agent/sessions")
+    out
+}
+pub fn pi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let shift = offset(ctx.now)
+    let since = (std.f64.floor((ctx.now + shift) / DAY) - 29.0) * DAY - shift
+    let files: Vec<str> = ["-H"]
+    for f in pi_folders(ctx) { files.push(f.clone()) }
+    for a in ["-type", "f", "-name", "[!.]*.jsonl", "-mtime", "-31"] { files.push(a.clone()) }
+    let args = files.clone()
+    for a in ["-exec", "/usr/bin/env", "LC_ALL=C", "/usr/bin/awk", "-v", "since=${show_num(since)}", "-v", "day=${iso(since)}", PI_AWK, "{}", "+"] { args.push(a.clone()) }
+    let run = Tool.run("/usr/bin/find", args, 30, 4194304)
+    let days: Map<str, PiDay> = Map.new()
+    let models: Map<str, f64> = Map.new()
+    let all = PiDay {}
+    let replies = 0.0
+    for line in run.out.split("\n") {
+        let p = line.split("\t")
+        if p.len() != 5 { continue }
+        let t = (if all_digits(p[0]) { opencode_decimal(p[0]) } else { timestamp(p[0]) }) ?? continue
+        if t < since || t > ctx.now + DAY { continue }
+        let n = to_number(p[2])
+        let cost = to_number(p[3])
+        let day = iso_day(t + offset(t))
+        let d = days.lookup(day) ?? PiDay {}
+        days.insert(day, PiDay { tokens: d.tokens + n, cost: d.cost + cost })
+        all.tokens += n
+        all.cost += cost
+        replies += to_number(p[1])
+        if !p[4].is_empty() { models.insert(p[4].clone(), (models.lookup(p[4]) ?? 0.0) + n) }
+    }
+    if replies == 0.0 {
+        for a in ["-print", "-quit"] { files.push(a.clone()) }
+        if trim(Tool.run("/usr/bin/find", files, 10, 65536).out).is_empty() { fail missing("No Pi sessions found in the last 30 days.") }
+        fail garbled("Pi's session files show no usage, or took longer than 30 seconds to read.")
+    }
+    let top = ""
+    let names = models.keys()
+    names.sort()
+    for m in names { if top.is_empty() || (models.lookup(m) ?? 0.0) > (models.lookup(top) ?? 0.0) { top = m.clone() } }
+    let points: Vec<Point> = []
+    let list = days.keys()
+    list.sort()
+    for k in list { points.push(Point { label: k.clone(), value: (days.lookup(k) ?? PiDay {}).tokens }) }
+    let rows: Vec<Row> = [row("Today", pi_line(days.lookup(iso_day(ctx.now + shift)) ?? PiDay {})), row("Last 30 days", pi_line(all)), row("Requests", number_in(replies, 0, 0))]
+    if !top.is_empty() { rows.push(row("Top model", first_chars(top, 120))) }
+    let chart = Chart { title: .Some("Daily tokens"), unit: .Some("tokens"), points }
+    Snapshot { details: [Section { title: .Some("Usage"), rows, chart: .Some(chart) }], dataConfidence: .Some("estimated") }
+}

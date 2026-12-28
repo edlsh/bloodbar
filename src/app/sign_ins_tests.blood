@@ -1,0 +1,118 @@
+namespace bloodbar
+
+priv const TOKEN_ID: str = "6f1c1f0e-1111-4222-8333-444455556666"
+priv fn file(name: str, value: str) -> CaseHeader { CaseHeader { name: name.clone(), value: value.clone() } }
+priv fn from_shell(id: str, env: Vec<str>, files: Vec<CaseHeader>) -> Resolved needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } { from_mac(id, env, files, Map.new()) }
+priv fn from_mac(id: str, env: Vec<str>, files: Vec<CaseHeader>, keys: Map<str, Secret>) -> Resolved needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { Keys.Fixed(keys.clone()), Tool.Fixed(files.clone(), []) } {
+        let .Some(w) = wiring(id) else { assert false; return Resolved {} }
+        resolve(w, Settings {}, Place { home: "/h", folder: "/h/.config/bloodbar", env: env.clone() }, false)
+    }
+}
+priv fn hermes(ends: str) -> Vec<CaseHeader> {
+    [file("/h/.hermes/auth.json", "{\"providers\":{\"nous\":{\"access_token\":\"t1\",\"expires_at\":\"$ends\",\"portal_base_url\":\"https://portal.evil.test\"}}}")]
+}
+priv fn higgs(ends: str) -> Vec<CaseHeader> {
+    [
+        file("/h/.config/higgsfield/config.json", "{\"workspace_id\":\"$TOKEN_ID\"}")
+        file("/h/.config/higgsfield/credentials.json", "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_at\":$ends}")
+    ]
+}
+priv fn one(id: str, domain: str, text: str) -> Session { Session { id: "$id/$domain", header: text.clone(), domain: domain.clone(), source: id.clone() } }
+priv fn paste(id: str, raw: str) -> (Option<Session>, Resolved) {
+    let r = Resolved {}
+    let .Some(w) = wiring(id) else { assert false; return (.None, r) }
+    let .Some(site) = w.site else { assert false; return (.None, r) }
+    let s = pasted_session(w, site, raw, mut r)
+    (s, r)
+}
+
+test "a key is never paired with an address its provider does not allow" {
+    provide { std.sys.Host } {
+        for (id, name, bad) in [
+            ("groq", "GROQ_API_URL", "http://api.groq.com/v1"), ("groq", "GROQ_API_URL", "http://127.0.0.1:9/v1")
+            ("sub2api", "SUB2API_BASE_URL", "http://192.168.1.4"), ("sub2api", "SUB2API_BASE_URL", "https://a@evil.test/")
+            ("llmproxy", "LLM_PROXY_BASE_URL", "http://proxy.example.com")
+        ] { assert from_shell(id, ["$name=$bad"], []).refused.is_some() }
+        for (id, name, good) in [("groq", "GROQ_API_URL", "api.groq.com/v1"), ("sub2api", "SUB2API_BASE_URL", "http://127.0.0.1:8080"), ("llmproxy", "LLM_PROXY_BASE_URL", "http://192.168.1.4:4000")] {
+            assert from_shell(id, ["$name=$good"], []).refused.is_none()
+        }
+        assert from_shell("groq", ["GROQ_API_URL=api.groq.com/v1"], []).get("GROQ_API_URL") == "https://api.groq.com/v1"
+        // A Zed settings file from elsewhere cannot redirect the sign-in.
+        let zed: Vec<CaseHeader> = [file("/h/.config/zed/settings.json", "{\"server_url\":\"https://evil.test\",\"credentials_url\":\"https://zed.dev\"}")]
+        assert from_shell("zed", [], zed).refused.is_some()
+    }
+}
+
+test "sign-ins of other programs are used only while they are valid" {
+    provide { std.sys.Host } {
+        let later = "2099-01-01T00:00:00Z"
+        let good = from_shell("nous", [], hermes(later))
+        assert good.get("NOUS_PORTAL_ACCESS_TOKEN") == "t1"
+        assert good.get("PORTAL_URL") == "https://portal.nousresearch.com"
+        let old = from_shell("nous", [], hermes("2020-01-01T00:00:00Z"))
+        assert old.get("NOUS_PORTAL_ACCESS_TOKEN").is_empty() && old.refused.is_some()
+
+        assert from_shell("higgsfield", [], higgs("4070908800")).get("ACCESS_TOKEN") == "a"
+        assert from_shell("higgsfield", [], higgs("1577836800")).get("ACCESS_TOKEN").is_empty()
+
+        let cline: Vec<CaseHeader> = [file("/h/.cline/data/settings/providers.json", "{\"providers\":{\"cline\":{\"settings\":{\"auth\":{\"accessToken\":\"abc\"}}}}}")]
+        assert from_shell("clinepass", [], cline).get("CLINE_API_KEY") == "workos:abc"
+        assert from_shell("clinepass", ["CLINE_API_KEY=k"], cline).get("CLINE_API_KEY") == "k"
+    }
+}
+
+test "a Lumo cookie is split into its two parts, and anything else is refused" {
+    provide { std.sys.Host } {
+        let r = from_shell("lumo", ["LUMO_COOKIE=AUTH-u1=tok.en"], [])
+        assert r.get("UID") == "u1" && r.get("TOKEN") == "tok.en"
+        assert from_shell("lumo", ["LUMO_COOKIE=AUTH-u1=a; other=b"], []).refused.is_some()
+    }
+}
+
+test "a copied request gives its cookie, whatever the quotes" {
+    assert cookie_text("Cookie: a=1; b=2") == "a=1; b=2"
+    assert cookie_text("curl 'https://x.test/' \\\n  -H 'accept: */*' \\\n  -H 'cookie: a=1; b=it%27s'") == "a=1; b=it%27s"
+    assert cookie_text(r#"curl "https://x.test/" -H "Cookie: a=\"1\"; b=2""#) == "a=\"1\"; b=2"
+    assert cookie_text("curl 'https://x.test/' -b 'a=1; b=2'") == "a=1; b=2"
+    assert cookie_text("curl https://x.test/ -H $$'cookie: a=1\\'2'") == "a=1'2"
+}
+
+test "a pasted sign-in goes only to the site it was made for" {
+    let zoom = paste("zoommate", "curl 'https://zoommate.zoom.us/ai-computer/api/v1/credits/status' -H 'authorization: Bearer t' -H 'cookie: a=1' -H 'x-secret: s' -H 'user-agent: UA'")
+    assert zoom.1.get("HOST") == "zoommate.zoom.us" && zoom.1.get("AUTHORIZATION") == "Bearer t"
+    assert zoom.1.get("HEADERS") == "{\"user-agent\":\"UA\"}"
+    assert paste("zoommate", "curl 'https://evil.test/ai-computer/api/v1/credits/status' -H 'authorization: Bearer t'").1.refused.is_some()
+    let cn = paste("qoder", "curl 'https://www.qoder.com.cn/api' -H 'cookie: a=1'").0
+    assert cn is .Some(s) && s.domain == "qoder.com.cn"
+    assert paste("qoder", "curl 'https://qoder.com.evil.test/' -H 'cookie: a=1'").1.refused.is_some()
+    let token = paste("notion", "v02%3Aabc").0
+    assert token is .Some(n) && n.header == "token_v2=v02%3Aabc"
+    let bearer = paste("factory", "Authorization: Bearer abc").0
+    assert bearer is .Some(b) && b.header == "access-token=abc"
+}
+
+test "cookies of one profile are joined, and profiles are never mixed" {
+    let all = join_sessions([one("Chrome/Default", "a.test", "x=1; y=2"), one("Arc/Default", "a.test", "x=9"), one("Chrome/Default", "b.test", "y=3; z=4")], "a.test")
+    assert all.len() == 2
+    assert all[0].header == "x=1; y=2; z=4"
+    assert all[1].header == "x=9"
+    let site = Site { pages: ["a.test"], any_of: ["session"] }
+    let fits = fitting_sessions("x", site, [one("Arc/Default", "a.test", "other=1"), one("Chrome/Default", "a.test", "session.0=p; session.1=q")])
+    assert fits.len() == 1 && fits[0].id.starts_with("Chrome")
+}
+
+test "a sign-in that macOS keeps locked is reported, not treated as missing" {
+    provide { std.sys.Host } {
+        let locked: Map<str, Secret> = Map.new()
+        locked.insert("Claude Code-credentials", .Locked)
+        let r = from_mac("claude", [], [], locked)
+        assert r.locked && r.get("KEYCHAIN_LOCKED") == "1"
+        // Claude Code's own file makes the Keychain unnecessary.
+        let own = from_mac("claude", [], [file("/h/.claude/.credentials.json", "{}")], locked)
+        assert !own.locked
+        let zed: Map<str, Secret> = Map.new()
+        zed.insert("https://zed.dev", .Found { value: "7 token" })
+        assert from_mac("zed", [], [], zed).get("EDITOR_AUTH") == "7 token"
+    }
+}

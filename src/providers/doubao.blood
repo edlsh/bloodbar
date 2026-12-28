@@ -1,0 +1,246 @@
+namespace bloodbar
+
+// Doubao (Volcengine Ark): plan usage from signed requests or the arkcli program, or request limits from an API key.
+
+priv const DOUBAO_ODD: str = "Doubao returned an answer that BloodBar cannot read."
+@derive(Copy)
+priv struct DoubaoWindow { used: f64, reset: Option<f64> }
+priv struct DoubaoQuota { level: str, window: DoubaoWindow }
+priv struct DoubaoProbe { status: i64, sure: bool, limit: f64, left: f64, reset: Option<f64> }
+
+// One bad field spoils the whole answer, so that a plan is never shown with a window missing.
+priv fn doubao_number(j: J) -> f64 fails { Failure } { j.num() ?? fail garbled(DOUBAO_ODD) }
+priv fn doubao_maybe(j: J) -> Option<f64> fails { Failure } { if j.absent() { .None } else { .Some(doubao_number(j)?) } }
+priv fn doubao_word(j: J) -> str fails { Failure } { j.str() ?? fail garbled(DOUBAO_ODD) }
+priv fn doubao_note(j: J) -> Option<str> fails { Failure } { if j.absent() { .None } else { .Some(doubao_word(j)?) } }
+priv fn doubao_after(t: Option<f64>, scale: f64) -> Option<f64> {
+    let ms = std.f64.round((t ?? 0.0) * scale)
+    if ms > 0.0 { .Some(ms) } else { .None }
+}
+/// arkcli writes seconds or milliseconds, depending on its version.
+priv fn doubao_either(t: Option<f64>) -> Option<f64> { doubao_after(t, if (t ?? 0.0) >= 100000000000.0 { 1.0 } else { 1000.0 }) }
+
+priv fn doubao_window(quotas: Vec<DoubaoQuota>, prefix: str, names: [str], minutes: f64) -> Option<Limit> {
+    for q in quotas {
+        for n in names {
+            if q.level.lower() == "${prefix}$n" { return .Some(Limit { usedPercent: clamp(q.window.used, 0.0, 100.0), windowMinutes: .Some(minutes), resetsAt: q.window.reset }) }
+        }
+    }
+    .None
+}
+priv fn doubao_plans(quotas: Vec<DoubaoQuota>, status: Option<str>) -> Snapshot {
+    let out = Snapshot { identity: .Some(Identity { loginMethod: status.clone() }), dataConfidence: EXACT, empty: true }
+    for p in [("", ""), ("agent_", "doubao-agent"), ("coding_team_", "doubao-coding-team"), ("agent_team_", "doubao-agent-team")] {
+        let five = doubao_window(quotas, p.0, ["session", "5-hour", "five_hour", "5h"], 300.0)
+        let week = doubao_window(quotas, p.0, ["weekly", "week"], 10080.0)
+        let month = doubao_window(quotas, p.0, ["monthly", "month"], 43200.0)
+        if p.1.is_empty() {
+            out.primary = five
+            out.secondary = week
+            out.tertiary = month
+            continue
+        }
+        if five is .Some(w) { out.extraWindows.push(Extra { id: "${p.1}-session", title: "5-hour", window: w.clone() }) }
+        if week is .Some(w) { out.extraWindows.push(Extra { id: "${p.1}-weekly", title: "Weekly", window: w.clone() }) }
+        if month is .Some(w) { out.extraWindows.push(Extra { id: "${p.1}-monthly", title: "Monthly", window: w.clone() }) }
+    }
+    out
+}
+
+/// What the service says went wrong, on one line.
+priv fn doubao_said(body: str) -> str {
+    let .Ok(d) = try std.json.Doc.parse(body) else { return "" }
+    let j = J.of(d)
+    let e = j.get("ResponseMetadata").get("Error")
+    let parts: Vec<str> = []
+    for k in ["Code", "Message"] { if e.get(k).text() is .Some(s) { parts.push(s) } }
+    doubao_short(if parts.len() > 0 { std.text.join(parts, ": ") } else { j.get("error").get("message").text() ?? j.get("message").text() ?? "" })
+}
+priv fn doubao_short(raw: str) -> str {
+    let s = trim(raw.replace("\r", " ").replace("\n", " "))
+    let g = groups(r"^.{200}", s)
+    if g.len() > 0 && g[0].len() < s.len() { "${g[0]}..." } else { s }
+}
+priv fn doubao_refused(r: Reply) -> Failure {
+    let said = doubao_said(r.body)
+    let message = "Doubao returned HTTP ${r.status}${if said.is_empty() { "" } else { ": $said" }}"
+    if r.status == 401 { return expired("Doubao refused the key. Check it in BloodBar.${if said.is_empty() { "" } else { " $said" }}") }
+    usual(r, message) ?? api(message)
+}
+
+// --- Signed requests ---
+
+/// Volcengine's version of AWS Signature V4 for a request with an empty body.
+priv fn doubao_signed(ctx: Ctx, action: str) -> Ask {
+    let id = ctx.setting("VOLCENGINE_ACCESS_KEY_ID")
+    let area = ctx.setting("VOLCENGINE_REGION")
+    if area.is_empty() { area = "cn-beijing" }
+    let stamp = "${iso(ctx.now)[0..19].clone().replace("-", "").replace(":", "")}Z"
+    let day = stamp[0..8].clone()
+    let kind = "application/x-www-form-urlencoded; charset=utf-8"
+    let empty = std.enc.hex_32(std.crypto.sha256(""))
+    let names = "content-type;host;x-content-sha256;x-date"
+    let query = "Action=$action&Version=2024-01-01"
+    let canonical = "POST\n/\n$query\ncontent-type:$kind\nhost:open.volcengineapi.com\nx-content-sha256:$empty\nx-date:$stamp\n\n$names\n$empty"
+    let scope = "$day/$area/ark/request"
+    let text = "HMAC-SHA256\n$stamp\n$scope\n${std.enc.hex_32(std.crypto.sha256(canonical))}"
+    let k = std.crypto.hmac_sha256(ctx.setting("VOLCENGINE_SECRET_ACCESS_KEY"), day)
+    for part in [area.clone(), "ark", "request", text] { k = std.crypto.hmac_sha256(k, part) }
+    Ask { url: "https://open.volcengineapi.com/?$query", method: "POST" }.within(15).with("Accept", "application/json").with("Content-Type", kind).with("X-Content-Sha256", empty).with("X-Date", stamp)
+        .with("Authorization", "HMAC-SHA256 Credential=$id/$scope, SignedHeaders=$names, Signature=${std.enc.hex_32(k)}")
+}
+priv fn doubao_agent(r: Reply) -> Vec<DoubaoQuota> fails { Failure } {
+    let d = r.json(garbled(DOUBAO_ODD))?
+    let result = J.of(d).get("Result")
+    if !result.is_obj() { fail garbled(DOUBAO_ODD) }
+    let out: Vec<DoubaoQuota> = []
+    for p in [("AFPFiveHour", "agent_5h"), ("AFPWeekly", "agent_weekly"), ("AFPMonthly", "agent_monthly")] {
+        let w = result.get(p.0)
+        if w.absent() { continue }
+        let all = doubao_number(w.get("Quota"))?
+        let used = doubao_number(w.get("Used"))?
+        let reset = doubao_after(doubao_maybe(w.get("ResetTime"))?, 1.0)
+        if all > 0.0 { out.push(DoubaoQuota { level: p.1.clone(), window: DoubaoWindow { used: share_of(used, all), reset } }) }
+    }
+    out
+}
+/// The Coding Plan, then the Agent Plan: an account can have both.
+priv fn doubao_plan(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.reach(doubao_signed(ctx, "GetCodingPlanUsage"), "Doubao")?
+    if r.status != 200 { fail doubao_refused(r) }
+    let d = r.json(garbled(DOUBAO_ODD))?
+    let result = J.of(d).get("Result")
+    if !result.is_obj() { fail garbled(DOUBAO_ODD) }
+    let status = doubao_note(result.get("Status"))?
+    let _ = doubao_maybe(result.get("UpdateTimestamp"))?
+    let list = result.get("QuotaUsage")
+    if !list.absent() && !list.is_list() { fail garbled(DOUBAO_ODD) }
+    let quotas: Vec<DoubaoQuota> = []
+    for q in list.list() {
+        quotas.push(DoubaoQuota { level: doubao_word(q.get("Level"))?, window: DoubaoWindow { used: doubao_number(q.get("Percent"))?, reset: doubao_after(doubao_maybe(q.get("ResetTimestamp"))?, 1000.0) } })
+    }
+    let coding = quotas.len() > 0
+    let a = ctx.reach(doubao_signed(ctx, "GetAFPUsage"), "Doubao") catch { f => { if coding { return doubao_plans(quotas, status) }; fail f } }
+    if a.status != 200 {
+        // 403 and 404 mean that the account has no Agent Plan.
+        if coding || a.status == 403 || a.status == 404 { return doubao_plans(quotas, status) }
+        fail doubao_refused(a)
+    }
+    match try doubao_agent(a) {
+        .Ok(more) => {
+            if !coding && more.len() > 0 { return doubao_plans(more, .None) }
+            for q in more { quotas.push(DoubaoQuota { level: q.level.clone(), window: q.window }) }
+        }
+        .Err(f) => { if !coding { fail f } }
+    }
+    doubao_plans(quotas, status)
+}
+
+// --- API key ---
+
+/// "1h30m", "250ms", a date, or seconds from now.
+priv fn doubao_reset(raw: str, now: f64) -> Option<f64> {
+    let s = trim(raw)
+    if s.is_empty() { return .None }
+    if timestamp(s) is .Some(t) { return .Some(t) }
+    let total = 0.0
+    for g in all_groups(r"(\d+(?:\.\d+)?)(ms|[dhms])", s.lower()) {
+        total += to_number(g[1]) * match g[2] { "d" => DAY, "h" => 3600000.0, "m" => 60000.0, "s" => 1000.0, _ => 1.0 }
+    }
+    if total > 0.0 { return .Some(now + total) }
+    let x = to_number(s)
+    if std.f64.is_finite(x) { .Some(now + x * 1000.0) } else { .None }
+}
+priv fn doubao_whole(r: Reply, name: str) -> Option<f64> {
+    let s = r.header(name) ?? ""
+    if has(r"^[+-]?\d+$", s) { .Some(to_number(s)) } else { .None }
+}
+priv fn doubao_probe(ctx: Ctx, secret: str) -> DoubaoProbe needs { Net } fails { Failure } {
+    let r = ctx.reach(post_json("https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions", "{\"max_tokens\":1,\"messages\":[{\"content\":\"hi\",\"role\":\"user\"}],\"model\":\"ark-code-latest\"}").within(15).with("Accept", "application/json").with("Authorization", "Bearer $secret"), "Doubao")?
+    if r.status != 200 && r.status != 429 { fail doubao_refused(r) }
+    let left = doubao_whole(r, "x-ratelimit-remaining-requests")
+    let all = doubao_whole(r, "x-ratelimit-limit-requests")
+    let sure = all.is_some() && (r.status == 429 || left.is_some())
+    DoubaoProbe { status: r.status.to_i64(), sure, limit: all ?? 0.0, left: left ?? 0.0, reset: doubao_reset(r.header("x-ratelimit-reset-requests") ?? "", ctx.now) }
+}
+priv fn doubao_spent(p: DoubaoProbe) -> bool { p.status == 200 && p.sure && p.limit > 0.0 && p.left == 0.0 }
+priv fn doubao_shown(p: DoubaoProbe, sure: bool) -> Snapshot {
+    let out = Snapshot { identity: .Some(Identity {}), dataConfidence: EXACT, empty: true }
+    if p.limit > 0.0 && sure {
+        let used = most(0.0, p.limit - p.left)
+        out.primary = .Some(Limit { usedPercent: least(100.0, used / p.limit * 100.0), resetsAt: p.reset, resetDescription: .Some("${show_num(used)}/${show_num(p.limit)} requests") })
+    }
+    out
+}
+priv fn doubao_keyed(ctx: Ctx, secret: str) -> Snapshot needs { Net } fails { Failure } {
+    let first = doubao_probe(ctx, secret)?
+    if !doubao_spent(first) { return doubao_shown(first, first.sure) }
+    // Ark sometimes says that no requests are left when that is not true, so ask again.
+    let .Ok(second) = try doubao_probe(ctx, secret) else { return doubao_shown(first, true) }
+    if second.status == 429 && !second.sure { return doubao_shown(first, true) }
+    doubao_shown(second, second.sure && !doubao_spent(second))
+}
+
+// --- The arkcli program ---
+
+priv fn doubao_cli() -> Snapshot needs { Net } fails { Failure } {
+    let sign_in = expired("arkcli is not signed in. Run arkcli auth login in a terminal, then refresh.")
+    let run = Tool.run("/usr/bin/env", ["ARKCLI_NO_UPDATE_NOTIFIER=1", "arkcli", "usage", "plan", "--format", "json"], 15, 262144)
+    if !run.found || run.code == 127 { fail missing("Add Volcengine keys or an Ark API key in BloodBar, or install arkcli and run arkcli auth login.") }
+    if run.code != 0 {
+        let said = doubao_said(run.err)
+        if said.is_empty() { said = doubao_short(run.err) }
+        let low = said.lower()
+        for s in ["not logged in", "not authenticated", "authentication required", "login required", "please login", "please log in", "arkcli auth login", "credentialinvalid", "requires volcengine ark sso sts"] { if low.contains(s) { fail sign_in } }
+        fail api("arkcli could not load usage${if said.is_empty() { "." } else { ": $said" }}")
+    }
+    let d = read(run.out, garbled(DOUBAO_ODD))?
+    let j = J.of(d)
+    let viewer = j.get("viewer")
+    if !viewer.absent() && !viewer.is_obj() { fail garbled(DOUBAO_ODD) }
+    let method = doubao_note(viewer.get("auth_method"))?
+    let items = j.get("items")
+    if !items.is_list() { fail garbled(DOUBAO_ODD) }
+    let quotas: Vec<DoubaoQuota> = []
+    let first_error = ""
+    let trouble = ""
+    for x in items.list() {
+        let product = doubao_word(x.get("product"))?.lower()
+        let said = doubao_note(x.get("error"))? ?? ""
+        let on = x.get("subscribed")
+        let periods = x.get("periods")
+        if (!on.absent() && !on.is_bool()) || (!periods.absent() && !periods.is_list()) { fail garbled(DOUBAO_ODD) }
+        let _ = doubao_maybe(x.get("updated_at"))?
+        let prefix = match product { "agent-plan" => "agent_", "coding-plan" => "", "agent-plan-team" => "agent_team_", "coding-plan-team" => "coding_team_", _ => "?" }
+        let counts = prefix != "?" && !on.is_false()
+        for p in periods.list() {
+            let t = p.get("reset_at")
+            let reset = if t.is_str() { timestamp(trim(t.str() ?? "")) } else { doubao_either(doubao_maybe(t)?) }
+            let q = DoubaoQuota { level: "$prefix${doubao_word(p.get("label"))?}", window: DoubaoWindow { used: doubao_number(p.get("percent"))?, reset } }
+            if counts { quotas.push(q) }
+        }
+        if prefix != "?" && on.is_false() && first_error.is_empty() { first_error = said.clone() }
+        if counts && periods.len() == 0 && trouble.is_empty() { trouble = if trim(said).is_empty() { "$product has no usage periods" } else { doubao_short(said) } }
+    }
+    let status: Option<str> = if method is .Some(s) { .Some(trim(s)) } else { .None }
+    if (status ?? "").lower() == "none" { fail sign_in }
+    // Part of the usage would look like all of it.
+    if !trouble.is_empty() { fail garbled("arkcli returned incomplete plan usage: $trouble") }
+    if quotas.is_empty() { fail api("arkcli reports no active Coding or Agent Plan${if first_error.is_empty() { "." } else { ": ${doubao_short(first_error)}" }}") }
+    doubao_plans(quotas, status)
+}
+pub fn doubao(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let secret = ctx.setting("ARK_API_KEY")
+    let id = !ctx.setting("VOLCENGINE_ACCESS_KEY_ID").is_empty()
+    let hidden = !ctx.setting("VOLCENGINE_SECRET_ACCESS_KEY").is_empty()
+    if mode == "cli" { return doubao_cli()? }
+    if id && hidden {
+        match try doubao_plan(ctx) { .Ok(s) => return s, .Err(f) => { if secret.is_empty() { fail f } } }
+    }
+    if !secret.is_empty() { return doubao_keyed(ctx, secret)? }
+    // Half a key pair names an account; arkcli may be signed in to another one.
+    if id || hidden { fail missing("Doubao needs both Volcengine keys: the access key ID and the secret access key. Add the other one, or clear both.") }
+    if mode == "api" { fail missing("Add an Ark API key or both Volcengine keys in BloodBar.") }
+    doubao_cli()?
+}

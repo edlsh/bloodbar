@@ -1,0 +1,202 @@
+namespace bloodbar
+
+// AWS Bedrock: this month's spend from Cost Explorer, and two weeks of Claude use from CloudWatch.
+
+priv struct BedrockKeys { id: str, secret: str, token: str = "", area: str }
+priv struct BedrockUse { input: f64 = 0.0, output: f64 = 0.0, requests: f64 = 0.0 }
+priv const BEDROCK_SETUP: str = "AWS sign-in is not set up. Add an access key ID and a secret access key in BloodBar, or choose an AWS profile."
+
+priv fn bedrock_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b / 16).to_u64()
+        let lo = (b % 16).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+priv fn bedrock_mac(key: Vec<u8>, text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.crypto.hmac_sha256(key.view_of(), std.bytes.of_str(text).view_of()) { out.push(b) }
+    out
+}
+priv fn bedrock_sum(text: str) -> str { bedrock_hex(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+// AWS Signature Version 4 for a POST to the root of a host. The connection itself adds the Host header.
+priv fn bedrock_signed(k: BedrockKeys, area: str, service: str, host: str, target: str, kind: str, body: str, now: f64) -> Ask {
+    let time = "${iso(now)[0..19].clone().replace("-", "").replace(":", "")}Z"
+    let day = time[0..8].clone()
+    let sum = bedrock_sum(body)
+    let headers: Vec<Header> = [header("content-type", kind), header("host", host), header("x-amz-content-sha256", sum), header("x-amz-date", time)]
+    if !k.token.is_empty() { headers.push(header("x-amz-security-token", k.token)) }
+    headers.push(header("x-amz-target", target))
+    let lines = "POST\n/\n\n"
+    let names: Vec<str> = []
+    for h in headers {
+        lines.push("${h.name}:${h.value}\n")
+        names.push(h.name.clone())
+    }
+    let signed = std.text.join(names, ";")
+    let scope = "$day/$area/$service/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$scope\n${bedrock_sum("$lines\n$signed\n$sum")}"
+    let key = bedrock_mac(std.bytes.of_str("AWS4${k.secret}"), day)
+    for part in [area.clone(), service.clone(), "aws4_request", text] { key = bedrock_mac(key, part) }
+    let a = post_json("https://$host", body).within(15)
+    for h in headers { if h.name != "host" { a.headers.push(h.clone()) } }
+    a.with("Authorization", "AWS4-HMAC-SHA256 Credential=${k.id}/$scope, SignedHeaders=$signed, Signature=${bedrock_hex(key.view_of())}")
+}
+
+// --- Sign-in ---
+
+priv fn bedrock_keys(ctx: Ctx) -> BedrockKeys needs { Net } fails { Failure } {
+    let id = ctx.setting("AWS_ACCESS_KEY_ID")
+    let secret = ctx.setting("AWS_SECRET_ACCESS_KEY")
+    let profile = ctx.setting("AWS_PROFILE")
+    let area = ctx.setting("AWS_REGION")
+    let mode = ctx.setting("BLOODBAR_BEDROCK_AUTH_MODE").lower()
+    let has_keys = !id.is_empty() && !secret.is_empty()
+    if mode != "keys" && (mode == "profile" || (!profile.is_empty() && !has_keys)) {
+        if profile.is_empty() { fail missing(BEDROCK_SETUP) }
+        // The AWS CLI signs in and renews: SSO, roles and saved keys all work.
+        let run = Tool.run("aws", ["configure", "export-credentials", "--profile", profile.clone(), "--format", "process"], 20, 65536)
+        if !run.found { fail missing("The AWS command was not found. Install the AWS CLI version 2, then refresh.") }
+        let bad = garbled("The AWS CLI gave no usable sign-in for profile $profile.")
+        if run.code != 0 { fail expired("The AWS CLI could not sign in with profile $profile. If it uses AWS SSO, run `aws sso login --profile $profile`, then refresh.") }
+        let d = read(run.out, bad)?
+        let j = J.of(d)
+        if area.is_empty() { area = trim(Tool.run("aws", ["configure", "get", "region", "--profile", profile.clone()], 20, 4096).out) }
+        return BedrockKeys { id: j.get("AccessKeyId").text() ?? fail bad, secret: j.get("SecretAccessKey").text() ?? fail bad, token: j.get("SessionToken").text() ?? "", area: if area.is_empty() { "us-east-1" } else { area } }
+    }
+    if !has_keys { fail missing(BEDROCK_SETUP) }
+    BedrockKeys { id, secret, token: ctx.setting("AWS_SESSION_TOKEN"), area: if area.is_empty() { "us-east-1" } else { area } }
+}
+
+// --- Cost Explorer ---
+
+priv fn bedrock_objects(j: J) -> bool {
+    if !j.is_list() { return false }
+    for x in j.list() { if !x.is_obj() { return false } }
+    true
+}
+priv fn bedrock_cost(groups: J) -> f64 {
+    let sum = 0.0
+    if !bedrock_objects(groups) { return sum }
+    for g in groups.list() {
+        let keys = g.get("Keys").list()
+        let named = keys.len() > 0
+        for k in keys { if !k.is_str() { named = false } }
+        if named && (keys[0].str() ?? "").lower().contains("bedrock") { sum += jetbrains_amount(g.get("Metrics").get("UnblendedCost").get("Amount")) ?? 0.0 }
+    }
+    sum
+}
+priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys) -> f64 needs { Net } fails { Failure } {
+    let today = civil(ctx.now)
+    let bad = unrecognized("AWS Cost Explorer")
+    let start = iso_day(utc(today.year, today.month, 1))
+    let period = "\"TimePeriod\":{\"Start\":\"$start\",\"End\":\"${iso_day(ctx.now + DAY)}\"},\"Granularity\":\"MONTHLY\",\"Metrics\":[\"UnblendedCost\"],\"GroupBy\":[{\"Type\":\"DIMENSION\",\"Key\":\"SERVICE\"}]"
+    let sum = 0.0
+    let gap = false
+    let page = ""
+    let seen: Vec<str> = []
+    loop {
+        let body = if page.is_empty() { "{$period}" } else { "{$period,\"NextPageToken\":${std.json.encode(page)}}" }
+        let r = ctx.reach(bedrock_signed(k, "us-east-1", "ce", "ce.us-east-1.amazonaws.com", "AWSInsightsIndexService.GetCostAndUsage", "application/x-amz-json-1.1", body, ctx.now), "AWS Cost Explorer")?
+        if r.status != 200 {
+            if r.doc() is .Some(d) {
+                let j = J.of(d)
+                for code in [j.get("__type"), j.get("code"), j.get("Code"), j.get("Error").get("Code")] {
+                    let parts = (code.str() ?? "").split("#")
+                    let last = parts[parts.len() - 1].clone()
+                    if r.status == 400 && last == "DataUnavailableException" { fail down("AWS has no spend to report yet. Cost Explorer can take a day after you turn it on.") }
+                    if last == "ExpiredTokenException" || last == "ExpiredToken" { fail expired("The AWS session token has expired. Add a new one in BloodBar, or choose an AWS profile.") }
+                    if last == "AccessDeniedException" { fail denied("This AWS sign-in may not read Cost Explorer. Allow ce:GetCostAndUsage for it.") }
+                }
+            }
+            let message = "AWS Cost Explorer API error: HTTP ${r.status}."
+            fail usual(r, message) ?? api(message)
+        }
+        let d = r.json(bad)?
+        let j = J.of(d)
+        if !j.is_obj() { fail bad }
+        let results = j.get("ResultsByTime")
+        if bedrock_objects(results) { for x in results.list() { sum += bedrock_cost(x.get("Groups")) } } else { gap = true }
+        page = j.get("NextPageToken").text() ?? ""
+        if page.is_empty() { if gap || !std.f64.is_finite(sum) { fail bad }; return sum }
+        if seen.contains(page) { fail bad }
+        seen.push(page.clone())
+    }
+}
+
+// --- CloudWatch ---
+
+priv fn bedrock_host(area: str) -> Option<str> {
+    if !has(r"^[a-z0-9]+(?:-[a-z0-9]+)+-[0-9]+$", area) { return .None }
+    let end = "amazonaws.com"
+    for x in [("cn-", "amazonaws.com.cn"), ("eusc-", "amazonaws.eu"), ("us-iso-", "c2s.ic.gov"), ("us-isob-", "sc2s.sgov.gov"), ("eu-isoe-", "cloud.adc-e.uk"), ("us-isof-", "csp.hci.ic.gov")] {
+        if area.starts_with(x.0) { end = x.1.clone() }
+    }
+    .Some("monitoring.$area.$end")
+}
+// Any problem here only hides the Claude figures.
+priv fn bedrock_use(ctx: Ctx, k: BedrockKeys) -> Option<BedrockUse> needs { Net } {
+    let host = bedrock_host(k.area) ?? return .None
+    let queries: Vec<str> = []
+    for q in [("inputTokens", "InputTokenCount"), ("outputTokens", "OutputTokenCount"), ("requests", "Invocations")] {
+        let search = "SUM(SEARCH('{AWS/Bedrock,ModelId} MetricName=\"${q.1}\" claude', 'Sum', 86400))"
+        queries.push("{\"Id\":\"${q.0}\",\"Expression\":${std.json.encode(search)},\"ReturnData\":true}")
+    }
+    let base = "\"StartTime\":${fixed((ctx.now - 14.0 * DAY) / 1000.0, 3)},\"EndTime\":${fixed(ctx.now / 1000.0, 3)},\"ScanBy\":\"TimestampAscending\",\"MetricDataQueries\":[${std.text.join(queries, ",")}]"
+    let total = BedrockUse {}
+    let page = ""
+    let seen: Vec<str> = []
+    while seen.len() < 20 {
+        let body = if page.is_empty() { "{$base}" } else { "{$base,\"NextToken\":${std.json.encode(page)}}" }
+        let r = ctx.send(bedrock_signed(k, k.area, "monitoring", host, "GraniteServiceVersion20100801.GetMetricData", "application/x-amz-json-1.0", body, ctx.now)) catch { _ => return .None }
+        if r.status != 200 { return .None }
+        let d = r.doc() ?? return .None
+        let j = J.of(d)
+        let notes = j.get("Messages")
+        if !j.is_obj() || (bedrock_objects(notes) && notes.list().len() > 0) { return .None }
+        let results = j.get("MetricDataResults")
+        // A part of the figures would look like a quiet two weeks, so one bad result drops them all.
+        if bedrock_objects(results) { for m in results.list() {
+            if (m.get("StatusCode").str() ?? "") != "Complete" { return .None }
+            let sum = 0.0
+            if m.get("Values").is_list() { for v in m.get("Values").list() { sum += v.amount() ?? return .None } }
+            match m.get("Id").str() ?? "" { "inputTokens" => { total.input += sum }, "outputTokens" => { total.output += sum }, "requests" => { total.requests += sum }, _ => { return .None } }
+        } }
+        page = j.get("NextToken").text() ?? ""
+        if page.is_empty() {
+            for n in [total.input, total.output, total.requests] { if n >= 9.0e18 { return .None } }
+            return .Some(BedrockUse { input: std.f64.round(total.input), output: std.f64.round(total.output), requests: std.f64.round(total.requests) })
+        }
+        if seen.contains(page) { return .None }
+        seen.push(page.clone())
+    }
+    .None
+}
+priv fn bedrock_count(n: f64) -> str {
+    if n >= 1000000.0 { "${printf(n / 1000000.0, 1)}M" } else if n >= 1000.0 { "${printf(n / 1000.0, 1)}K" } else { fixed(n, 0) }
+}
+pub fn bedrock(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let k = bedrock_keys(ctx)?
+    let spend = bedrock_spend(ctx, k)?
+    let activity = bedrock_use(ctx, k)
+    let budget = std.num.parse_f64(ctx.setting("BLOODBAR_BEDROCK_BUDGET")) ?? 0.0
+    if !std.f64.is_finite(budget) || budget < 0.0 { budget = 0.0 }
+    // The budget starts again when the month ends on this Mac's calendar.
+    let here = civil(ctx.now + offset(ctx.now))
+    let end = if here.month == 12 { utc(here.year + 1, 1, 1) } else { utc(here.year, here.month + 1, 1) }
+    let reset: Option<f64> = .Some(end - offset(end - offset(end)))
+    let parts: Vec<str> = ["Spend: $$${printf(spend, 2)}"]
+    if budget > 0.0 { parts.push("Budget: $$${printf(budget, 2)}") }
+    if activity is .Some(u) {
+        parts.push("Claude 14d: ${bedrock_count(u.input + u.output)} tokens")
+        parts.push("Requests: ${bedrock_count(u.requests)}")
+    }
+    Snapshot {
+        primary: if budget > 0.0 { .Some(Limit { usedPercent: clamp(spend / budget * 100.0, 0.0, 100.0), resetsAt: reset, resetDescription: .Some("Monthly budget") }) } else { .None }
+        cost: .Some(Cost { used: spend, limit: budget, period: .Some("Monthly"), resetsAt: reset }), identity: login(std.text.join(parts, " - "))
+    }
+}

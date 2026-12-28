@@ -1,0 +1,389 @@
+namespace bloodbar
+
+// OpenCode (Zen subscription or pay-as-you-go) and OpenCode Go. Both read opencode.ai's Console with its own session cookie,
+// and the older dashboard with the `auth` cookie while a workspace has not moved yet.
+
+priv const OPENCODE_SITE: str = "https://opencode.ai"
+priv const OPENCODE_SCALE: f64 = 100000000.0
+priv const OPENCODE_BILLING: str = "c83b78a614689c38ebee981f9b39a8b377716db85c1fd7dbab604adc02d3313d"
+priv const OPENCODE_NO_FIELDS: str = "OpenCode's answer has no usage fields."
+priv const OPENCODE_NO_PLAN: str = "No OpenCode Go subscription or supported prepaid balance is available."
+
+priv struct OpencodeWindow { used: f64, seconds: Option<f64> }
+priv struct OpencodeQuota { rolling: OpencodeWindow, weekly: Option<OpencodeWindow> = .None, monthly: Option<OpencodeWindow> = .None, renews: Option<f64> = .None }
+
+// --- values ---
+
+priv fn opencode_decimal(raw: str) -> Option<f64> {
+    if trim(raw).is_empty() { return .None }
+    let x = to_number(raw)
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+priv fn opencode_number(j: J) -> Option<f64> { if j.is_bool() { .Some(if j.is_true() { 1.0 } else { 0.0 }) } else if j.is_str() { opencode_decimal(j.str() ?? "") } else { j.num() } }
+priv fn opencode_first(j: J, keys: [str]) -> Option<f64> { for k in keys { if opencode_number(j.get(k)) is .Some(x) { return .Some(x) } }; .None }
+priv fn opencode_int(j: J, keys: [str]) -> Option<f64> {
+    for k in keys {
+        let v = j.get(k)
+        if v.is_str() { if !has(r"^\s*[+-]?[0-9]+\s*$", v.str() ?? "") { continue } }
+        if opencode_number(v) is .Some(x) { return .Some(std.f64.trunc(x)) }
+    }
+    .None
+}
+priv fn opencode_date(j: J) -> Option<f64> {
+    if opencode_number(j) is .Some(x) { return if x > 1000000000000.0 { .Some(x) } else if x > 1000000000.0 { .Some(x * 1000.0) } else { .None } }
+    timestamp(j.str() ?? "")
+}
+priv fn opencode_renewal(j: J) -> Option<f64> { opencode_date(if j.get("renewAt").exists() { j.get("renewAt") } else { j.get("renew_at") }) }
+priv fn opencode_wait(t: f64, now: f64) -> f64 { most(0.0, std.f64.trunc((t - now) / 1000.0)) }
+
+// Dashboard numbers may be fractions; the Go API and computed shares already use 0 to 100.
+priv fn opencode_percent(j: J, base: bool, fraction: bool) -> Option<f64> {
+    if opencode_first(j, ["usagePercent", "usedPercent", "percentUsed", "percent", "usage_percent", "used_percent", "utilization", "utilizationPercent", "utilization_percent", "usage"]) is .Some(x) {
+        return .Some(clamp(if fraction && x >= 0.0 && x <= 1.0 { x * 100.0 } else { x }, 0.0, 100.0))
+    }
+    let used = opencode_first(j, ["used", "usage", "consumed", "count", "usedTokens"])
+    let limit = opencode_first(j, ["limit", "total", "quota", "max", "cap", "tokenLimit"])
+    if !base {
+        used = or(used, opencode_first(j, ["usedMicroCents"]))
+        limit = or(limit, opencode_first(j, ["limitMicroCents"]))
+    }
+    let cap = limit ?? 0.0
+    if cap <= 0.0 { return .None }
+    .Some(clamp((used ?? return .None) / cap * 100.0, 0.0, 100.0))
+}
+priv fn opencode_window(j: J, now: f64, base: bool, fraction: bool) -> Option<OpencodeWindow> {
+    if !j.is_obj() { return .None }
+    let used = opencode_percent(j, base, fraction) ?? return .None
+    if opencode_int(j, ["resetInSec", "resetInSeconds", "resetSeconds", "reset_sec", "reset_in_sec", "resetsInSec", "resetsInSeconds", "resetIn", "resetSec"]) is .Some(s) { return .Some(OpencodeWindow { used, seconds: .Some(most(0.0, s)) }) }
+    for k in ["resetAt", "resetsAt", "reset_at", "resets_at", "nextReset", "next_reset", "renewAt", "renew_at"] {
+        if !j.get(k).exists() { continue }
+        if opencode_date(j.get(k)) is .Some(t) { return .Some(OpencodeWindow { used, seconds: .Some(opencode_wait(t, now)) }) }
+        if base { break }
+    }
+    .Some(OpencodeWindow { used, seconds: .Some(0.0) })
+}
+priv fn opencode_build(rolling: J, weekly: J, monthly: J, now: f64, renews: Option<f64>, base: bool, fraction: bool) -> Option<OpencodeQuota> {
+    if base && !weekly.is_obj() { return .None }
+    let first = opencode_window(rolling, now, base, fraction) ?? return .None
+    let week = opencode_window(weekly, now, base, fraction)
+    if weekly.is_obj() && week.is_none() { return .None }
+    .Some(OpencodeQuota { rolling: first, weekly: week, monthly: if base { .None } else { opencode_window(monthly, now, false, fraction) }, renews })
+}
+
+// --- the older dashboard's JSON, in all the shapes it has had ---
+
+priv fn opencode_record(j: J, name: str) -> str {
+    for k in ["${name}Usage", "$name", "${name}_usage", "${name}Window", "${name}_window"] { if j.get(k).is_obj() { return k.clone() } }
+    ""
+}
+priv fn opencode_named(j: J, now: f64, renews: Option<f64>, base: bool) -> Option<OpencodeQuota> {
+    if j.get("usage").is_obj() { if opencode_named(j.get("usage"), now, or(opencode_renewal(j.get("usage")), renews), base) is .Some(q) { return .Some(q) } }
+    opencode_build(j.get(opencode_record(j, "rolling")), j.get(opencode_record(j, "weekly")), j.get(opencode_record(j, "monthly")), now, renews, base, true)
+}
+priv fn opencode_rolling(path: str) -> bool { path.contains("rolling") || path.contains("hour") || path.contains("5h") }
+priv fn opencode_nested(j: J, now: f64, renews: Option<f64>, base: bool, depth: u64) -> Option<OpencodeQuota> {
+    let rolling = ""
+    let weekly = ""
+    let monthly = ""
+    for k in j.keys() {
+        if !j.get(k).is_obj() { continue }
+        let name = k.lower()
+        if opencode_rolling(name) { rolling = k.clone() } else if name.contains("week") { weekly = k.clone() } else if name.contains("month") { monthly = k.clone() }
+    }
+    if !rolling.is_empty() { if opencode_build(j.get(rolling), j.get(weekly), j.get(monthly), now, renews, base, true) is .Some(q) { return .Some(q) } }
+    if depth >= 3 { return .None }
+    for v in j.values() { if v.is_obj() { if opencode_nested(v, now, or(opencode_renewal(v), renews), base, depth + 1) is .Some(q) { return .Some(q) } } }
+    .None
+}
+priv struct OpencodeFound { path: str, used: f64, seconds: f64 }
+priv fn opencode_collect(j: J, path: str, now: f64, base: bool, mut out: Vec<OpencodeFound>) {
+    if j.is_obj() {
+        if opencode_window(j, now, base, true) is .Some(w) { out.push(OpencodeFound { path: path.lower(), used: w.used, seconds: w.seconds ?? 0.0 }) }
+        for k in j.keys() { opencode_collect(j.get(k), "$path.$k", now, base, mut out) }
+    }
+    for v in j.list() { opencode_collect(v, path, now, base, mut out) }
+}
+// Which of the windows not yet taken resets first (or last) and has a fitting name.
+priv fn opencode_choose(list: Vec<OpencodeFound>, taken: Vec<u64>, name: str, last: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..list.len() {
+        let p = list[i].path.clone()
+        let fits = match name { "rolling" => opencode_rolling(p), "other" => !p.contains("week") && !p.contains("month"), _ => p.contains(name) }
+        if !fits || taken.contains(i) { continue }
+        let b = best ?? { best = .Some(i); continue }
+        let sooner = list[i].seconds < list[b].seconds
+        if list[i].seconds == list[b].seconds { if list[i].used > list[b].used { best = .Some(i) } } else if sooner != last { best = .Some(i) }
+    }
+    best
+}
+priv fn opencode_unnamed(j: J, now: f64, renews: Option<f64>, base: bool) -> Option<OpencodeQuota> {
+    let list: Vec<OpencodeFound> = []
+    opencode_collect(j, "", now, base, mut list)
+    let named = opencode_choose(list, [], "rolling", false)
+    let r = (if named.is_some() { named } else { opencode_choose(list, [], if base { "" } else { "other" }, false) }) ?? return .None
+    let w = opencode_choose(list, [r], "week", true)
+    // Only the plain OpenCode page has a weekly window without a name.
+    if base && w.is_none() { w = opencode_choose(list, [r], "", true); if w.is_none() { return .None } }
+    let m: Option<u64> = if base { .None } else { opencode_choose(list, [r, w ?? r], "month", true) }
+    let weekly: Option<OpencodeWindow> = if w is .Some(i) { .Some(OpencodeWindow { used: list[i].used, seconds: .Some(list[i].seconds) }) } else { .None }
+    let monthly: Option<OpencodeWindow> = if m is .Some(i) { .Some(OpencodeWindow { used: list[i].used, seconds: .Some(list[i].seconds) }) } else { .None }
+    .Some(OpencodeQuota { rolling: OpencodeWindow { used: list[r].used, seconds: .Some(list[r].seconds) }, weekly, monthly, renews })
+}
+priv fn opencode_parse(text: str, now: f64, base: bool) -> Option<OpencodeQuota> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let j = J.of(d)
+    if !base { if opencode_console(j, now) is .Some(q) { return .Some(q) } }
+    if !j.is_obj() { return if base { opencode_unnamed(j, now, .None, base) } else { .None } }
+    let renews = opencode_renewal(j)
+    if opencode_named(j, now, renews, base) is .Some(q) { return .Some(q) }
+    for k in ["data", "result", "billing", "payload"] { if j.get(k).is_obj() { if opencode_named(j.get(k), now, or(opencode_renewal(j.get(k)), renews), base) is .Some(q) { return .Some(q) } } }
+    if opencode_nested(j, now, renews, base, 0) is .Some(q) { return .Some(q) }
+    opencode_unnamed(j, now, renews, base)
+}
+// The same fields inside a page's script.
+priv fn opencode_scan(text: str, name: str) -> (Option<f64>, Option<f64>) {
+    let used = opencode_decimal(pick(r"NAME[^}]*?usagePercent\s*:\s*([0-9]+(?:\.[0-9]+)?)".replace("NAME", name), text) ?? "")
+    (used, opencode_decimal(pick(r"NAME[^}]*?resetInSec\s*:\s*([0-9]+)".replace("NAME", name), text) ?? ""))
+}
+priv fn opencode_quota(text: str, now: f64, base: bool) -> OpencodeQuota fails { Failure } {
+    if opencode_parse(text, now, base) is .Some(q) { return q }
+    let bad = garbled(OPENCODE_NO_FIELDS)
+    let (used, seconds) = opencode_scan(text, "rollingUsage")
+    if used.is_none() || seconds.is_none() { fail bad }
+    let (week, week_left) = opencode_scan(text, "weeklyUsage")
+    let (month, month_left) = opencode_scan(text, "monthlyUsage")
+    let has_week = week.is_some() && week_left.is_some()
+    if base && !has_week { fail bad }
+    let weekly: Option<OpencodeWindow> = if has_week { .Some(OpencodeWindow { used: week ?? 0.0, seconds: week_left }) } else { .None }
+    let monthly: Option<OpencodeWindow> = if !base && (month.is_some() || month_left.is_some()) { .Some(OpencodeWindow { used: month ?? 0.0, seconds: .Some(month_left ?? 0.0) }) } else { .None }
+    OpencodeQuota { rolling: OpencodeWindow { used: used ?? 0.0, seconds }, weekly, monthly }
+}
+
+// --- the Console's JSON ---
+
+priv fn opencode_meter(j: J, now: f64, end: J) -> Option<OpencodeWindow> {
+    if !j.is_obj() { return .None }
+    let used = opencode_percent(j, false, true) ?? return .None
+    // The month's meter has no reset of its own; the billing period's end stands in for it.
+    let at = opencode_date(if j.get("resetsAt").absent() { end } else { j.get("resetsAt") })
+    .Some(OpencodeWindow { used, seconds: if at is .Some(t) { .Some(opencode_wait(t, now)) } else { .None } })
+}
+priv fn opencode_console(j: J, now: f64) -> Option<OpencodeQuota> {
+    let access = j.get("access")
+    let meters = access.get("meters")
+    let rolling = opencode_meter(meters.get("fiveHour"), now, j.get("fiveHour").get("nothing")) ?? return .None
+    let weekly = opencode_meter(meters.get("week"), now, j.get("fiveHour").get("nothing"))
+    if meters.get("week").is_obj() && weekly.is_none() { return .None }
+    .Some(OpencodeQuota { rolling, weekly, monthly: opencode_meter(meters.get("month"), now, access.get("endsAt")), renews: opencode_date(access.get("endsAt")) })
+}
+priv fn opencode_no_status(text: str) -> bool {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return false }
+    J.of(d).is_null() || J.of(d).get("access").is_null()
+}
+/// The prepaid balance; nothing for workspaces that are billed another way.
+priv fn opencode_console_balance(text: str) -> Option<f64> fails { Failure } {
+    let bad = garbled("OpenCode's Console returned an unexpected billing answer.")
+    let d = read(text, bad)?
+    let j = J.of(d)
+    let kind = j.get("billingMode").str() ?? ""
+    let mode = j.get("mode").str() ?? ""
+    if !has(r"^(?:prepaid|legacy|seat|credit)$", kind) || !has(r"^(?:pay-as-you-go|invoiceable)$", mode) { fail bad }
+    if kind != "prepaid" || mode != "pay-as-you-go" { return .None }
+    let raw = j.get("balanceMicroCents").str() ?? fail bad
+    if !has("^-?[0-9]+$", raw) || raw.contains("\n") { fail bad }
+    .Some((opencode_decimal(raw) ?? fail bad) / OPENCODE_SCALE)
+}
+
+// --- requests ---
+
+priv fn opencode_signed_out(text: str) -> bool {
+    let s = text.lower()
+    for mark in ["login", "sign in", "auth/authorize", "not associated with an account", "actor of type \"public\""] { if s.contains(mark) { return true } }
+    false
+}
+priv fn opencode_expired() -> Failure { expired("OpenCode session expired or invalid. Sign in at opencode.ai.") }
+// The Console answers 401 when signed out; the older pages say so in their text.
+priv fn opencode_text(ctx: Ctx, a: Ask, console: bool) -> str needs { Net } fails { Failure } {
+    let r = ctx.reach(a.clone(), "OpenCode")?
+    if r.status == 401 || (!console && (r.status == 403 || opencode_signed_out(r.body))) { fail opencode_expired() }
+    if r.status != 200 { fail usual(r, "OpenCode API error: HTTP ${r.status}") ?? api("OpenCode API error: HTTP ${r.status}") }
+    r.body
+}
+priv fn opencode_console_text(ctx: Ctx, path: str, workspace: str, header: str) -> str needs { Net } fails { Failure } {
+    let a = ask("$OPENCODE_SITE/console/api/$path").with("Cookie", header).with("Accept", "application/json")
+    if !workspace.is_empty() { a = a.with("x-org-id", workspace) }
+    opencode_text(ctx, a, true)?
+}
+// The older dashboard's own remote calls. `args` is a JSON list, or "" for none.
+priv fn opencode_server(ctx: Ctx, id: str, args: str, post: bool, referer: str, header: str) -> str needs { Net } fails { Failure } {
+    let url = "$OPENCODE_SITE/_server"
+    let a = if post { post_json(url, args).with("Content-Type", "application/json") } else { ask("$url?id=$id${if args.is_empty() { "" } else { "&args=${encode(args)}" }}") }
+    a = a.with("Cookie", header).with("X-Server-Id", id).with("X-Server-Instance", "server-fn:${show_num(ctx.now)}").with("User-Agent", CHROME_AGENT)
+    opencode_text(ctx, a.with("Origin", OPENCODE_SITE).with("Referer", referer).with("Accept", "text/javascript, application/json;q=0.9, */*;q=0.8"), false)?
+}
+priv fn opencode_has_old(header: str) -> bool { !cookie(header, "auth").is_empty() || !cookie(header, "__Host-auth").is_empty() }
+priv fn opencode_has_console(header: str) -> bool { !cookie(header, "__Host-console_session").is_empty() }
+// Whether the older pages may still answer after the Console failed, and which failure to show when they do not.
+priv fn opencode_retry(f: Failure, header: str) -> bool { f.message != OPENCODE_NO_PLAN && opencode_has_old(header) }
+priv fn opencode_worse(console: Failure, old: Failure, header: str) -> Failure { if console.kind != "authentication-expired" && opencode_has_console(header) { console.clone() } else { old.clone() } }
+
+priv fn opencode_ids(j: J, mut out: Vec<str>) {
+    if (j.str() ?? "").starts_with("wrk_") { out.push(j.str() ?? "") }
+    for v in j.values() { opencode_ids(v, mut out) }
+}
+priv fn opencode_first_id(text: str) -> str {
+    if pick(r#"id\s*:\s*"(wrk_[^"]+)""#, text) is .Some(id) { return id }
+    let out: Vec<str> = []
+    if (try std.json.Doc.parse(text)) is .Ok(d) { opencode_ids(J.of(d), mut out) }
+    if out.len() > 0 { out[0].clone() } else { "" }
+}
+priv fn opencode_old_workspace(ctx: Ctx, header: str) -> str needs { Net } fails { Failure } {
+    let call = "def39973159c7f0483d8793a822b8dbb10d067e12c65455fcb4608459ba0234f"
+    let id = opencode_first_id(opencode_server(ctx, call, "", false, OPENCODE_SITE, header)?)
+    if id.is_empty() { id = opencode_first_id(opencode_server(ctx, call, "[]", true, OPENCODE_SITE, header)?) }
+    if id.is_empty() { fail garbled("OpenCode returned no workspace ID.") }
+    id
+}
+priv fn opencode_console_id(s: str) -> bool { has(r"^(?:wrk_|org_)[A-Za-z0-9_-]+$", s) && !s.contains("\n") }
+priv fn opencode_console_workspace(ctx: Ctx, header: str) -> str needs { Net } fails { Failure } {
+    let bad = garbled("OpenCode's Console returned no workspace ID.")
+    let d = read(opencode_console_text(ctx, "orgs", "", header)?, bad)?
+    for o in J.of(d).list() { if !o.is_obj() { fail bad } }
+    for o in J.of(d).list() { let id = o.get("id").str() ?? ""; if opencode_console_id(id) { return id } }
+    fail bad
+}
+priv fn opencode_workspace(ctx: Ctx, header: str, base: bool) -> str needs { Net } fails { Failure } {
+    if base && !opencode_has_console(header) { return opencode_old_workspace(ctx, header)? }
+    match try opencode_console_workspace(ctx, header) {
+        .Ok(id) => id
+        .Err(f) => {
+            if !opencode_retry(f, header) { fail f }
+            opencode_old_workspace(ctx, header) catch { g => fail opencode_worse(f, g, header) }
+        }
+    }
+}
+/// A workspace ID, or one inside an address of the dashboard; "" when there is none.
+priv fn opencode_chosen(raw: str) -> str {
+    let s = trim(raw)
+    if s.starts_with("wrk_") && s.len() > 4 { return s }
+    if pick(r"(wrk_[A-Za-z0-9]+)", pick(r"/workspace/(wrk_[^/?#]+)", s) ?? s) is .Some(id) { return id }
+    if opencode_console_id(s) { return s }
+    let id = pick(r"^https://opencode\.ai/console/([^/?#]+)", s) ?? ""
+    if opencode_console_id(id) { id } else { "" }
+}
+priv fn opencode_cookies(header: str) -> str { keep_cookies(header, ["auth", "__Host-auth", "__Host-console_session"]) }
+
+// --- the result ---
+
+priv fn opencode_limit(w: OpencodeWindow, minutes: f64, now: f64) -> Limit {
+    let at: Option<f64> = if w.seconds is .Some(s) { .Some(now + s * 1000.0) } else { .None }
+    Limit { usedPercent: w.used, windowMinutes: .Some(minutes), resetsAt: at }
+}
+priv fn opencode_shown(q: OpencodeQuota, now: f64) -> Snapshot {
+    let out = Snapshot { primary: .Some(opencode_limit(q.rolling, 300.0, now)), dataConfidence: EXACT }
+    if q.weekly is .Some(w) { out.secondary = .Some(opencode_limit(w, 10080.0, now)) }
+    if q.monthly is .Some(w) { out.tertiary = .Some(opencode_limit(w, 43200.0, now)) }
+    if q.renews.is_some() { out.extraWindows = [Extra { id: "renewal", title: "Renews", window: Limit { usedPercent: 0.0, resetsAt: q.renews } }] }
+    out
+}
+
+// --- OpenCode ---
+
+priv struct OpencodeBill { used: f64, limit: Option<f64>, balance: Option<f64>, plan: bool }
+priv fn opencode_strict(j: J) -> Option<f64> { if j.is_bool() { .None } else { opencode_number(j) } }
+priv fn opencode_customer(j: J) -> Option<OpencodeBill> {
+    if j.is_obj() && !(j.get("customerID").str() ?? "").is_empty() {
+        let balance: Option<f64> = if opencode_strict(j.get("balance")) is .Some(x) { .Some(x / OPENCODE_SCALE) } else { .None }
+        // A record without a readable amount still ends the search: its spend is marked as unknown.
+        return .Some(OpencodeBill { used: (opencode_strict(j.get("monthlyUsage")) ?? std.f64.NAN) / OPENCODE_SCALE, limit: opencode_strict(j.get("monthlyLimit")), balance, plan: !j.get("subscription").absent() })
+    }
+    for v in j.values() { if opencode_customer(v) is .Some(b) { return .Some(b) } }
+    .None
+}
+// A field in JSON ("balance": 1) or in the page's script (balance:$R[3]=1).
+priv fn opencode_field(name: str, value: str) -> str { r#"(?:"NAME"|NAME)\s*:\s*(?:\$R\[\d+\]\s*=\s*)?VALUE"#.replace("NAME", name).replace("VALUE", value) }
+priv fn opencode_field_number(name: str, text: str) -> Option<f64> { opencode_decimal(pick(opencode_field(name, r"(-?[0-9]+(?:\.[0-9]+)?)"), text) ?? "") }
+priv fn opencode_has_customer(text: str) -> bool { has(opencode_field("customerID", r#""[^"]+""#), text) }
+priv fn opencode_bill(text: str) -> Option<OpencodeBill> {
+    if (try std.json.Doc.parse(text)) is .Ok(d) { if opencode_customer(J.of(d)) is .Some(b) { if std.f64.is_finite(b.used) { return .Some(b) } } }
+    if !opencode_has_customer(text) { return .None }
+    let used = opencode_field_number("monthlyUsage", text) ?? return .None
+    let balance: Option<f64> = if opencode_field_number("balance", text) is .Some(x) { .Some(x / OPENCODE_SCALE) } else { .None }
+    let plan = has(opencode_field("subscription", "[^,}]+"), text) && !has(opencode_field("subscription", "null"), text)
+    .Some(OpencodeBill { used: used / OPENCODE_SCALE, limit: opencode_field_number("monthlyLimit", text), balance, plan })
+}
+priv fn opencode_paid(used: f64, limit: Option<f64>, balance: Option<f64>, period: str) -> Snapshot {
+    let cap = limit ?? 0.0
+    let primary: Option<Limit> = if cap > 0.0 { .Some(Limit { usedPercent: clamp(used / cap * 100.0, 0.0, 100.0), windowMinutes: .Some(43200.0) }) } else { .None }
+    Snapshot { primary, cost: .Some(Cost { used, limit: cap, period: some(period), balance }), dataConfidence: EXACT }
+}
+
+priv fn opencode_nothing(text: str) -> bool { trim(text).lower() == "null" || has(r"\]\s*=\s*\[\s*\]\s*,\s*null\s*\)\s*$", trim(text)) }
+priv fn opencode_old_plan(ctx: Ctx, workspace: str, header: str) -> Snapshot needs { Net } fails { Failure } {
+    let call = "7abeebee372f304e050aaaf92be863f4a86490e382f8c79db68fd94040d691b4"
+    let none = api("This OpenCode workspace has no subscription usage.")
+    let args = "[\"$workspace\"]"
+    let page = "$OPENCODE_SITE/workspace/$workspace/billing"
+    let text = opencode_server(ctx, call, args, false, page, header)?
+    if opencode_nothing(text) { fail none }
+    let (used, _) = opencode_scan(text, "rollingUsage")
+    if opencode_parse(text, ctx.now, true).is_none() && used.is_none() {
+        text = opencode_server(ctx, call, args, true, page, header)?
+        if opencode_nothing(text) { fail none }
+    }
+    opencode_shown(opencode_quota(text, ctx.now, true)?, ctx.now)
+}
+// Workspaces without a plan pay per request; their spend is on the billing page.
+priv fn opencode_old(ctx: Ctx, workspace: str, header: str) -> Snapshot needs { Net } fails { Failure } {
+    match try opencode_old_plan(ctx, workspace, header) {
+        .Ok(out) => out
+        .Err(f) => {
+            if f.kind == "authentication-expired" || f.kind == "network-failure" { fail f }
+            match try opencode_server(ctx, OPENCODE_BILLING, "[\"$workspace\"]", false, "$OPENCODE_SITE/workspace/$workspace", header) {
+                .Ok(text) => { if opencode_bill(text) is .Some(b) { if !b.plan { return opencode_paid(b.used, b.limit, b.balance, "Monthly") } } }
+                .Err(g) => { if g.kind == "authentication-expired" { fail g } }
+            }
+            fail f
+        }
+    }
+}
+priv fn opencode_new(ctx: Ctx, workspace: str, header: str) -> Snapshot needs { Net } fails { Failure } {
+    let bad = garbled("OpenCode's Console returned unexpected usage.")
+    let text = opencode_console_text(ctx, "go/status", workspace, header)?
+    if (try std.json.Doc.parse(text)) is .Ok(d) { if opencode_console(J.of(d), ctx.now) is .Some(q) { q.monthly = .None; return opencode_shown(q, ctx.now) } }
+    if !opencode_no_status(text) { fail bad }
+    // No meters can also mean a plan that this session may not read. Only a workspace that says it has none shows its spend.
+    let org = read(opencode_console_text(ctx, "orgs/current", workspace, header)?, bad)?
+    if !J.of(org).get("hasGoSubscription").is_false() { fail garbled("OpenCode's Console did not return this subscription's usage.") }
+    let billing = opencode_console_text(ctx, "billing/status", workspace, header)?
+    let bill = read(billing, bad)?
+    if J.of(bill).get("mode").str() != .Some("pay-as-you-go") { fail garbled("This OpenCode workspace is not billed per request.") }
+    let sum = read(opencode_console_text(ctx, "usage/summary?range=30d", workspace, header)?, bad)?
+    let total = J.of(sum).get("totalCostMicroCents")
+    let used = (if total.is_str() { if all_digits(total.str() ?? "") { opencode_decimal(total.str() ?? "") } else { Option<f64>.None } } else { total.count() }) ?? fail bad
+    let balance = (try opencode_console_balance(billing)).ok() ?? .None
+    opencode_paid(used / OPENCODE_SCALE, .None, balance, "Last 30 days")
+}
+priv fn opencode_read(ctx: Ctx, header: str) -> Snapshot needs { Net } fails { Failure } {
+    let raw = trim(ctx.setting("OPENCODE_WORKSPACE_ID"))
+    let workspace = opencode_chosen(raw)
+    if workspace.is_empty() && !raw.is_empty() { fail missing("The OpenCode workspace ID is not valid. It starts with wrk_ or org_.") }
+    if workspace.is_empty() { workspace = opencode_workspace(ctx, header, true)? }
+    if !opencode_has_console(header) { return opencode_old(ctx, workspace, header)? }
+    match try opencode_new(ctx, workspace, header) {
+        .Ok(out) => out
+        .Err(f) => {
+            if !opencode_retry(f, header) { fail f }
+            opencode_old(ctx, workspace, header) catch { g => fail opencode_worse(f, g, header) }
+        }
+    }
+}
+pub fn opencode(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last = missing("Sign in at opencode.ai in $BROWSERS, or paste a Cookie header.")
+    for s in ctx.sessions {
+        let header = opencode_cookies(s.header)
+        if header.is_empty() { continue }
+        match try opencode_read(ctx, header) { .Ok(out) => return out, .Err(f) => { if f.kind != "authentication-expired" { fail f }; last = f } }
+    }
+    fail last
+}

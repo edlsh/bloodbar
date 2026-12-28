@@ -1,0 +1,93 @@
+namespace bloodbar
+
+priv const NOW: f64 = 1798468215000.0
+priv fn sample(used: f64, minutes: f64, reset: f64) -> Report {
+    Report { provider: "codex", at: NOW, source: "codex", usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: .Some(reset) }) }) }
+}
+
+priv fn one_report(r: Report) -> str { let list: Vec<Report> = [r.clone()]; std.json.encode(list) }
+
+test "a value cannot add a line to curl's configuration" {
+    let a = ask("https://example.com/x").with("Authorization", "Bearer a\"b\\c")
+    let text = curl_config(a, "")?
+    assert text.contains("header = \"Authorization: Bearer a\\\"b\\\\c\"\n")
+    assert (try curl_config(ask("https://example.com/").with("X", "a\nurl = file:///etc/passwd"), "")).is_err()
+    assert (try curl_config(ask("https://example.com/").with("X y", "a"), "")).is_err()
+    assert (try curl_config(ask("https://example.com/\"\noutput = \"x"), "")).is_err()
+}
+
+test "plain http is only for private networks" {
+    for url in ["https://a.test/", "http://127.0.0.1:8088/x", "http://192.168.1.4", "http://[::1]:9000/", "http://box.local/", "http://100.70.1.2/"] { assert allowed_url(url) }
+    for url in ["http://a.test/", "http://192.168.1.4.evil.test/", "http://127.0.0.1@evil.test/", "http://172.32.0.1/", "http://10.1.2/", "file:///etc/passwd", "ftp://10.0.0.1/"] { assert !allowed_url(url) }
+}
+
+test "curl output becomes a reply with only the last answer's headers" {
+    let out = "HTTP/1.1 100 Continue\r\nX-Old: 1\r\n\r\nHTTP/2 429 \r\nRetry-After: 7\r\nContent-Type: text/plain\r\n\r\nHTTP/1.1 is\n\nfine\n\n429 https://a.test/x"
+    let r = curl_reply(std.bytes.of_str(out))?
+    assert r.status == 429
+    assert r.url == "https://a.test/x"
+    assert r.body == "HTTP/1.1 is\n\nfine\n"
+    assert r.header("retry-after") == .Some("7")
+    assert r.header("x-old") == .None
+    let odd: Vec<u8> = std.bytes.of_str("HTTP/2 200 \r\nX-Name: ")
+    odd.push(0xE9)
+    for b in std.bytes.of_str("\r\nX-Next: 1\r\n\r\nok\n200 https://a.test/") { odd.push(b) }
+    let latin = curl_reply(odd)?
+    assert latin.body == "ok" && latin.header("x-next") == .Some("1")
+    let raw: Vec<u8> = std.bytes.of_str("HTTP/2 200 \r\n\r\n")
+    for b in [0u8, 255, 10] { raw.push(b) }
+    for b in std.bytes.of_str("\n200 https://a.test/") { raw.push(b) }
+    let binary = curl_reply(raw)?
+    assert binary.body.is_empty() && binary.bytes == "AP8K"
+}
+
+test "guard never says ok when it does not know" {
+    assert guard_quota(sample(50.0, 300.0, NOW + 60000.0), "session", 10.0, false, NOW).decision == "ok"
+    assert guard_quota(sample(95.0, 300.0, NOW + 60000.0), "session", 10.0, false, NOW).exitCode == 1
+    assert guard_quota(sample(50.0, 300.0, NOW + 60000.0), "weekly", 10.0, false, NOW).exitCode == 69
+    assert guard_quota(sample(50.0, 300.0, NOW - 1.0), "session", 10.0, false, NOW).decision == "unknown"
+    assert guard_quota(sample(50.0, 300.0, NOW + 9000000.0), "session", 10.0, false, NOW + 1000000.0).decision == "unknown"
+    assert guard_quota(Report { provider: "codex", at: NOW }, "session", 10.0, true, NOW).exitCode == 0
+}
+
+test "a failed refresh keeps good figures only when the trouble is brief" {
+    let old: Vec<Report> = [sample(50.0, 300.0, NOW)]
+    assert merge(mut old, one_report(Report { provider: "codex", at: NOW + 1.0, kind: "transport", error: "offline" }))
+    assert old[0].usage.is_some()
+    assert merge(mut old, one_report(Report { provider: "codex", at: NOW + 2.0, kind: "authentication-expired", error: "Sign in again" }))
+    assert old[0].usage.is_none()
+    assert !merge(mut old, "")
+}
+
+test "a rate limit keeps the figures and is asked again when the service allows it" {
+    let old: Vec<Report> = [sample(50.0, 300.0, NOW)]
+    assert merge(mut old, one_report(Report { provider: "codex", at: NOW + 1000.0, kind: "rate-limited", error: "Wait", retry: .Some(NOW + 120000.0) }))
+    assert old[0].usage.is_some() && old[0].at == NOW && old[0].error == "Wait"
+    let due = NOW + 300000.0
+    assert next_retry(old, ["codex"], NOW, due) == .Some(("codex", NOW + 125000.0))
+    // Not for a provider that is off, nor when the normal refresh comes first.
+    assert next_retry(old, ["claude"], NOW, due).is_none()
+    assert next_retry(old, ["codex"], NOW, NOW + 60000.0).is_none()
+    // A service that says "now" is still not asked more than once a minute.
+    old[0].retry = .Some(NOW)
+    assert next_retry(old, ["codex"], NOW, due) == .Some(("codex", NOW + 60000.0))
+    // Good figures clear the trouble.
+    assert merge(mut old, one_report(sample(60.0, 300.0, NOW)))
+    assert old[0].error.is_empty() && next_retry(old, ["codex"], NOW, due).is_none()
+}
+
+test "browser sign-in can be turned off for sites that use local storage" {
+    let .Some(w) = wiring("devin") else { assert false; return }
+    let s = Settings {}
+    assert cookies_on(w, s)
+    s.cookies.insert("devin", "off")
+    assert !cookies_on(w, s)
+}
+
+test "nearly empty and nearly full quotas are not rounded away" {
+    assert percent_text(99.7, false) == "<1%"
+    assert percent_text(0.2, false) == "99%"
+    assert percent_text(100.0, false) == "0%"
+    assert percent_text(120.0, false) == "0%"
+    assert percent_text(120.0, true) == "120%"
+}

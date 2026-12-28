@@ -1,0 +1,634 @@
+namespace bloodbar
+
+// What Codex and Claude Code used per day and model, from the session logs they keep on this Mac. The logs are gigabytes, so
+// they are read in blocks, most lines are dropped after a look at their first bytes, and a small cache file remembers every
+// file's sums and where reading stopped. cost_codex.blood and cost_claude.blood hold the counting rules of the two programs.
+
+/// One model on one day. `input` leaves out cached and written tokens, so the tokens of a day are input + cached + written +
+/// output; `reasoning` is a part of output. `cost` is an API list price estimate in dollars; nothing = no known price.
+pub struct CostDay { day: str, model: str, input: f64, cached: f64, written: f64, output: f64, reasoning: f64, requests: f64, cost: Option<f64> }
+/// `partial`: the time ran out before all files were read; the next scan goes on from there.
+pub struct CostReport { days: Vec<CostDay> = [], partial: bool = false, note: str = "" }
+
+priv const COST_BLOCK: u64 = 262144
+priv const COST_CACHE: str = "bloodbar costs 1"
+// Resume points of files that were touched this recently are kept; an older file that grows is read again from its start.
+priv const COST_WARM: f64 = 172800000.0
+
+/// Adds up the last `days` days, today included, for "codex" or "claude". `env` holds CODEX_HOME and CLAUDE_CONFIG_DIR when they
+/// are set; `folder` is BloodBar's own data folder; `now` is in milliseconds; `zone` is a name such as "America/New_York".
+pub fn cost_scan(provider: str, home: str, folder: str, env: Vec<Header>, now: f64, zone: str, days: u64, budget_ms: f64) -> CostReport needs { std.sys.Fs, std.sys.Clock } {
+    if provider != "codex" && provider != "claude" { return CostReport { note: "Costs are not available for $provider." } }
+    if home.is_empty() || !home.starts_with("/") { return CostReport { note: "The home folder is unknown." } }
+    let budget = (clamp(budget_ms, 0.0, 86400000.0) * 1000000.0).to_u64()
+    let run = CostRun { zone: cost_zone(zone), until: std.sys.Clock.now() + budget, least: budget / 4 }
+    let today = run.zone.day(now)
+    let since = today - (if days == 0 { 0 } else { days.to_i64() - 1 })
+    run.since = since
+    // The day before is read too, as CodexBar does, so files are kept for one more day than they are shown.
+    run.oldest = run.zone.start(since - 1)
+    let roots = if provider == "codex" { codex_roots(home, env) } else { claude_roots(home, env) }
+    let path = "$folder/costs-$provider.bin"
+    let sign = "$provider|$zone|${std.text.join(roots, "|")}"
+    let store = cost_load(path, sign)
+    // Claude's rows from before the period were not kept.
+    if provider == "claude" && since < store.since { store = CostStore {} }
+    store.since = since
+    run.now = now
+    run.names = store.names.clone()
+    if budget_ms > 0.0 {
+        if provider == "codex" { codex_scan(mut run, mut store, roots) } else { claude_scan(mut run, mut store, roots) }
+        if run.changed && !folder.is_empty() { store.names = run.names.clone(); let _ = try cost_save(path, sign, store) }
+    } else { run.partial = true }
+    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+    let report = CostReport { days: cost_days(provider, store, run.names, list, since, today), partial: run.partial || store.partial }
+    if store.lost > 0 { report.note = "${store.lost} continued Codex ${if store.lost == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if store.lost == 1 { "it continues" } else { "they continue" }} is missing." }
+    report
+}
+
+/// The state of one scan.
+pub struct CostRun {
+    zone: CostZone, until: u64, least: u64, now: f64 = 0.0, since: i64 = 0, oldest: f64 = 0.0
+    stop: bool = false, read: bool = false, partial: bool = false, changed: bool = false
+    names: Vec<str> = [], last: u32 = 0
+}
+/// Called when the files are listed: a quarter of the time is always left for reading.
+pub fn CostRun.begin(mut r: CostRun) needs { std.sys.Clock } {
+    let t = std.sys.Clock.now() + r.least
+    if t > r.until { r.until = t }
+}
+/// Whether the time is over. Every scan works on at least one file, or a home with very many files would never get done.
+pub fn CostRun.over(r: CostRun) -> bool needs { std.sys.Clock } { r.read && std.sys.Clock.now() >= r.until }
+pub fn CostRun.name(mut r: CostRun, s: str) -> u32 {
+    if r.last.to_u64() < r.names.len() && r.names[r.last.to_u64()] == s { return r.last }
+    for i in 0..r.names.len() { if r.names[i] == s { r.last = i.to_u32(); return r.last } }
+    r.names.push(s.clone())
+    r.last = (r.names.len() - 1).to_u32()
+    r.last
+}
+
+// ---- Sums. Prices are applied when a report is made, so a new price list needs no new scan. A price depends on more than the
+// model: on the tier, on how long the prompt was and on the date. Requests with the same answers to those are added up.
+
+priv const COST_BANDS: [f64; 5] = [128000.0, 200000.0, 256000.0, 272000.0, 512000.0]
+// The moments at which a rule or price changed, oldest first.
+priv const COST_CUTS: [f64; 5] = [COST_CLAUDE_CUT, COST_TERRA_LUNA_CUT, COST_SOL_CUT, COST_REVIEW_CUT, COST_ULTRA_CUT]
+
+@derive(Copy)
+pub struct CostSum {
+    day: i64 = 0, model: u32 = 0, tier: u8 = 0, band: u8 = 0, era: u8 = 0
+    input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, hour: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0, requests: f64 = 0.0
+}
+pub fn CostSum.placed(s: CostSum, at: f64) -> CostSum {
+    let x = s
+    let prompt = s.input + s.cached + s.written
+    x.band = 0
+    x.era = 0
+    for b in COST_BANDS { if prompt > b { x.band += 1 } }
+    for c in COST_CUTS { if at >= c { x.era += 1 } }
+    x
+}
+pub struct CostSums { list: Vec<CostSum> = [], at: Map<u64, u64> = Map.new() }
+pub fn CostSums.add(mut s: CostSums, x: CostSum) {
+    let key = ((x.day + 1000000).to_u64() << 40) | (x.model.to_u64() << 16) | (x.tier.to_u64() << 8) | (x.band.to_u64() << 4) | x.era.to_u64()
+    let i = s.at.lookup(key) ?? s.list.len()
+    if i == s.list.len() { s.at.insert(key, i); s.list.push(x); return }
+    let y = s.list[i]
+    y.input += x.input
+    y.cached += x.cached
+    y.written += x.written
+    y.hour += x.hour
+    y.output += x.output
+    y.reasoning += x.reasoning
+    y.requests += x.requests
+    s.list[i] = y
+}
+
+priv fn cost_days(provider: str, store: CostStore, names: Vec<str>, list: CostPrices, from: i64, to: i64) -> Vec<CostDay> {
+    let all = CostSums {}
+    for x in store.total { if x.day >= from && x.day <= to { all.add(x) } }
+    for f in store.files { for x in f.sums { if x.day >= from && x.day <= to { all.add(x) } } }
+    let models: Vec<CostModel> = []
+    for n in names { models.push(cost_model(provider, n, list)) }
+    let at: Map<u64, u64> = Map.new()
+    let out: Vec<CostDay> = []
+    for x in all.list {
+        let name = names[x.model.to_u64()].clone()
+        if provider == "codex" && cost_foreign(name) { continue }
+        let key = ((x.day + 1000000).to_u64() << 32) | x.model.to_u64()
+        let i = at.lookup(key) ?? out.len()
+        if i == out.len() {
+            at.insert(key, i)
+            out.push(CostDay { day: iso_day(x.day.to_f64() * DAY), model: name, input: 0.0, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, requests: 0.0, cost: .None })
+        }
+        let prompt = if x.band == 0 { 0.0 } else { COST_BANDS[x.band.to_u64() - 1] + 1.0 }
+        let when = if x.era == 0 { 0.0 } else { COST_CUTS[x.era.to_u64() - 1] }
+        let cost = models[x.model.to_u64()].cost(when, x.tier, prompt, CostTokens { input: x.input, cached: x.cached, written: x.written, written_hour: x.hour, output: x.output })
+        out[i].input += x.input
+        out[i].cached += x.cached
+        out[i].written += x.written
+        out[i].output += x.output
+        out[i].reasoning += x.reasoning
+        out[i].requests += x.requests
+        if cost is .Some(c) { out[i].cost = .Some((out[i].cost ?? 0.0) + c) }
+    }
+    out.sort_by { a, b =>
+        let by = a.day.cmp(b.day)
+        let x = a.cost ?? -1.0
+        let y = b.cost ?? -1.0
+        if by != .Equal { by } else if x > y { .Less } else if x < y { .Greater } else { a.model.cmp(b.model) }
+    }
+    out
+}
+// Models that another subscription served through Codex, such as "deepseek/x".
+priv fn cost_foreign(name: str) -> bool {
+    let i = seek(name, "/", 0) ?? return false
+    name[0..i].lower() != "openai"
+}
+
+// ---- Days. The offsets of a zone come from the system's own zone files.
+
+pub struct CostZone { at: Vec<f64> = [], by: Vec<f64> = [], first: f64 = 0.0, lo: f64 = 0.0, hi: f64 = 0.0, off: f64 = 0.0 }
+priv fn cost_u32(d: [u8], at: u64) -> u64 { (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64() }
+priv fn cost_i32(d: [u8], at: u64) -> f64 { let v = cost_u32(d, at).to_f64(); if v >= 2147483648.0 { v - 4294967296.0 } else { v } }
+priv fn cost_zone(name: str) -> CostZone needs { std.sys.Fs } {
+    let z = CostZone {}
+    if name.is_empty() || name.starts_with("/") || name.contains("..") { return z }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded("/usr/share/zoneinfo/$name", 262144) else { return z }
+    let d: [u8] = b
+    if d.len < 88 || !std.bytes.eq(d[0..4], "TZif") || d[4] < '2' { return z }
+    // An older table with short times comes first.
+    let h = 44 + cost_u32(d, 32) * 5 + cost_u32(d, 36) * 6 + cost_u32(d, 40) + cost_u32(d, 28) * 8 + cost_u32(d, 24) + cost_u32(d, 20)
+    if h + 44 > d.len { return z }
+    let times = cost_u32(d, h + 32)
+    let types = cost_u32(d, h + 36)
+    let kinds = h + 44 + times * 8
+    let infos = kinds + times
+    if types == 0 || infos + types * 6 > d.len { return z }
+    z.first = cost_i32(d, infos) * 1000.0
+    for i in 0..times {
+        let p = h + 44 + i * 8
+        z.at.push((cost_i32(d, p) * 4294967296.0 + cost_u32(d, p + 4).to_f64()) * 1000.0)
+        if d[kinds + i].to_u64() >= types { return CostZone {} }
+        z.by.push(cost_i32(d, infos + d[kinds + i].to_u64() * 6) * 1000.0)
+    }
+    z
+}
+pub fn CostZone.offset(mut z: CostZone, t: f64) -> f64 {
+    if t >= z.lo && t < z.hi { return z.off }
+    let a: u64 = 0
+    let b = z.at.len()
+    while a < b { let m = (a + b) / 2; if z.at[m] <= t { a = m + 1 } else { b = m } }
+    z.lo = if a == 0 { -9.0e15 } else { z.at[a - 1] }
+    z.hi = if a == z.at.len() { 9.0e15 } else { z.at[a] }
+    z.off = if a == 0 { z.first } else { z.by[a - 1] }
+    z.off
+}
+/// The local day of a moment, counted from 1970-01-01.
+pub fn CostZone.day(mut z: CostZone, t: f64) -> i64 { std.f64.floor((t + z.offset(t)) / DAY).to_i64() }
+/// The local day of a moment, as "2026-12-28".
+pub fn cost_day_name(t: f64, zone: str) -> str needs { std.sys.Fs } {
+    let z = cost_zone(zone)
+    iso(z.day(t).to_f64() * DAY)[0..10].clone()
+}
+/// The first moment of a local day.
+pub fn CostZone.start(mut z: CostZone, day: i64) -> f64 {
+    let t = day.to_f64() * DAY
+    let first = t - z.offset(t)
+    let second = t - z.offset(first)
+    // Two answers differ next to a clock change; the earlier one is safe for deciding which files to read.
+    least(first, second)
+}
+priv fn cost_two(d: [u8], i: u64) -> i64 { if i + 2 <= d.len && is_digit(d[i]) && is_digit(d[i + 1]) { ((d[i] - '0') * 10 + (d[i + 1] - '0')).to_i64() } else { -1 } }
+/// "2026-12-28T10:00:00.123Z", with Z or an offset such as +02:00.
+priv fn cost_time(b: [u8], s: CostSpan) -> Option<f64> {
+    if !s.is_text(b) || s.to - s.from < 22 { return .None }
+    let d = b[s.from + 1..s.to - 1]
+    let y1 = cost_two(d, 0)
+    let y2 = cost_two(d, 2)
+    let m = cost_two(d, 5)
+    let day = cost_two(d, 8)
+    let h = cost_two(d, 11)
+    let min = cost_two(d, 14)
+    let sec = cost_two(d, 17)
+    if y1 < 0 || y2 < 0 || m < 1 || m > 12 || day < 1 || h < 0 || h > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 { return .None }
+    if d[4] != '-' || d[7] != '-' || d[10] != 'T' || d[13] != ':' || d[16] != ':' || day > month_days(y1 * 100 + y2, m) { return .None }
+    let t = utc(y1 * 100 + y2, m, day) + (h * 3600 + min * 60 + sec).to_f64() * 1000.0
+    let i: u64 = 19
+    if i < d.len && d[i] == '.' {
+        let scale: f64 = 100.0
+        i += 1
+        while i < d.len && is_digit(d[i]) { if scale >= 1.0 { t += (d[i] - '0').to_f64() * scale }; scale = scale / 10.0; i += 1 }
+    }
+    if i >= d.len { return .None }
+    if d[i] == 'Z' { return .Some(t) }
+    if d[i] != '+' && d[i] != '-' { return .None }
+    let oh = cost_two(d, i + 1)
+    let om = if i + 3 >= d.len { 0 } else if d[i + 3] == ':' { cost_two(d, i + 4) } else { cost_two(d, i + 3) }
+    if oh < 0 || om < 0 { return .None }
+    let shift = (oh * 60 + om).to_f64() * 60000.0
+    .Some(if d[i] == '+' { t - shift } else { t + shift })
+}
+
+// ---- JSON, read in place: a span is a value's place in the line. An absent value is an empty span, and is safe to ask further.
+
+@derive(Copy)
+pub struct CostSpan { from: u64 = 0, to: u64 = 0 }
+@derive(Copy)
+pub struct CostPair { key: CostSpan = CostSpan {}, value: CostSpan = CostSpan {}, next: u64 = 0 }
+
+priv fn cost_gap(b: [u8], at: u64, to: u64) -> u64 {
+    let i = at
+    while i < to && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+    i
+}
+// The end of the text that starts at `at`; 0 when it does not end.
+priv fn cost_quote(b: [u8], at: u64, to: u64) -> u64 {
+    let i = at + 1
+    while i < to {
+        let q = std.bytes.find_byte2(b, i, to, '"', '\\')
+        if q >= to { return 0 }
+        if b[q] == '"' { return q + 1 }
+        i = q + 2
+    }
+    0
+}
+// The end of the value that starts at `at`; 0 when the line ends first.
+priv fn cost_end(b: [u8], at: u64, to: u64) -> u64 {
+    if at >= to { return 0 }
+    if b[at] == '"' { return cost_quote(b, at, to) }
+    let i = at
+    if b[at] == '{' || b[at] == '[' {
+        let deep: u64 = 0
+        while i < to {
+            let c = b[i]
+            if c == '"' { i = cost_quote(b, i, to); if i == 0 { return 0 }; continue }
+            i += 1
+            if c == '{' || c == '[' { deep += 1 } else if c == '}' || c == ']' { deep -= 1; if deep == 0 { return i } }
+        }
+        return 0
+    }
+    while i < to && b[i] != ',' && b[i] != '}' && b[i] != ']' && b[i] > ' ' { i += 1 }
+    if i == at || i == to { 0 } else { i }
+}
+// The key at or after `at`, inside an object, and where its value begins; the value's end is not looked for.
+priv fn cost_key(b: [u8], at: u64, to: u64) -> CostPair {
+    let k = cost_gap(b, at, to)
+    if k >= to || b[k] != '"' { return CostPair {} }
+    let ke = cost_quote(b, k, to)
+    if ke == 0 { return CostPair {} }
+    let c = cost_gap(b, ke, to)
+    if c >= to || b[c] != ':' { return CostPair {} }
+    let v = cost_gap(b, c + 1, to)
+    if v >= to { return CostPair {} }
+    CostPair { key: CostSpan { from: k, to: ke }, value: CostSpan { from: v, to } }
+}
+// The same with the whole value. A value that the line cuts off reaches to the end and is the last one.
+priv fn cost_pair(b: [u8], at: u64, to: u64) -> CostPair {
+    let p = cost_key(b, at, to)
+    if p.value.to == 0 { return p }
+    let e = cost_end(b, p.value.from, to)
+    if e == 0 { return p }
+    let n = cost_gap(b, e, to)
+    CostPair { key: p.key, value: CostSpan { from: p.value.from, to: e }, next: if n < to && b[n] == ',' { n + 1 } else { 0 } }
+}
+/// The object that is the whole line, or nothing when the line is damaged.
+pub fn cost_whole(b: [u8]) -> CostSpan {
+    let i = cost_gap(b, 0, b.len)
+    if i >= b.len || b[i] != '{' { return CostSpan {} }
+    let e = cost_end(b, i, b.len)
+    if e == 0 || cost_gap(b, e, b.len) != b.len { CostSpan {} } else { CostSpan { from: i, to: e } }
+}
+pub fn CostSpan.is_object(s: CostSpan, b: [u8]) -> bool { s.to > s.from && b[s.from] == '{' }
+pub fn CostSpan.is_text(s: CostSpan, b: [u8]) -> bool { s.to > s.from + 1 && b[s.from] == '"' && b[s.to - 1] == '"' }
+pub fn CostSpan.get(s: CostSpan, b: [u8], key: str) -> CostSpan {
+    if !s.is_object(b) { return CostSpan {} }
+    let i = s.from + 1
+    loop {
+        let p = cost_pair(b, i, s.to)
+        if p.value.to == 0 { return CostSpan {} }
+        if std.bytes.eq(b[p.key.from + 1..p.key.to - 1], key) { return p.value }
+        if p.next == 0 { return CostSpan {} }
+        i = p.next
+    }
+}
+pub fn CostSpan.members(s: CostSpan, b: [u8]) -> Vec<CostPair> {
+    let out: Vec<CostPair> = []
+    if !s.is_object(b) { return out }
+    let i = s.from + 1
+    while i > 0 { let p = cost_pair(b, i, s.to); if p.value.to == 0 { break }; out.push(p); i = p.next }
+    out
+}
+/// Whether the line ends with the object that has these members, and nothing is cut off.
+priv fn cost_closed(b: [u8], all: Vec<CostPair>) -> bool {
+    if all.is_empty() { return false }
+    let i = cost_gap(b, all[all.len() - 1].value.to, b.len)
+    i < b.len && b[i] == '}' && cost_gap(b, i + 1, b.len) == b.len
+}
+/// The value of a key among members that were read before.
+priv fn cost_of_key(all: Vec<CostPair>, b: [u8], key: str) -> CostSpan {
+    for p in all { if std.bytes.eq(b[p.key.from + 1..p.key.to - 1], key) { return p.value } }
+    CostSpan {}
+}
+pub fn CostSpan.items(s: CostSpan, b: [u8]) -> Vec<CostSpan> {
+    let out: Vec<CostSpan> = []
+    if s.to <= s.from || b[s.from] != '[' { return out }
+    let i = cost_gap(b, s.from + 1, s.to)
+    while i < s.to && b[i] != ']' {
+        let e = cost_end(b, i, s.to)
+        if e == 0 { break }
+        out.push(CostSpan { from: i, to: e })
+        i = cost_gap(b, e, s.to)
+        if i < s.to && b[i] == ',' { i = cost_gap(b, i + 1, s.to) } else { break }
+    }
+    out
+}
+pub fn CostSpan.text(s: CostSpan, b: [u8]) -> str {
+    if !s.is_text(b) { return "" }
+    let d = b[s.from + 1..s.to - 1]
+    if std.bytes.find_byte(d, 0, d.len, '\\') < d.len { return std.json.decode<str>(std.text.from_utf8_slice(b[s.from..s.to]) ?? "") ?? "" }
+    std.text.from_utf8_slice(d) ?? ""
+}
+pub fn CostSpan.num(s: CostSpan, b: [u8]) -> Option<f64> {
+    if s.to <= s.from || !(is_digit(b[s.from]) || b[s.from] == '-') { return .None }
+    if s.to - s.from < 16 && b[s.from] != '-' {
+        let x: u64 = 0
+        let whole = true
+        for i in s.from..s.to { if is_digit(b[i]) { x = x * 10 + (b[i] - '0').to_u64() } else { whole = false; break } }
+        if whole { return .Some(x.to_f64()) }
+    }
+    (try std.num.parse_f64_bytes(b[s.from..s.to])).ok()
+}
+/// The number, or -1 when there is none.
+pub fn CostSpan.real(s: CostSpan, b: [u8]) -> f64 { s.num(b) ?? -1.0 }
+/// A count of tokens: 0 when missing or negative.
+pub fn CostSpan.count(s: CostSpan, b: [u8]) -> f64 { let x = s.num(b) ?? 0.0; if x > 0.0 { std.f64.floor(x) } else { 0.0 } }
+pub fn CostSpan.is(s: CostSpan, b: [u8], word: str) -> bool { s.to > s.from && std.bytes.eq(b[s.from..s.to], word) }
+
+priv fn cost_hash(s: str) -> u64 { let h = std.hash.xxh64(s, 0); if h == 0 { 1 } else { h } }
+priv fn cost_mix(h: u64, x: u64) -> u64 { std.hash.mix64(h ^ std.hash.mix64(x ^ 0x9E3779B97F4A7C15)) }
+
+// ---- Lines. At most one line is held, and only while it may matter. A line over the limit is cut and its rest is skipped.
+
+priv const COST_CODEX: u8 = 0
+priv const COST_CLAUDE: u8 = 1
+// Codex, but only the opening record, or only the token counts.
+priv const COST_META: u8 = 2
+priv const COST_COUNTS: u8 = 3
+
+pub struct CostLines {
+    b: std.bytes.Bytes, mode: u8, cap: u64, block: u64, end: u64
+    base: u64 = 0, pos: u64 = 0, seen: u64 = 0       // the file offset of b[0]; where the line starts; where the search goes on
+    from: u64 = 0, to: u64 = 0, cut: bool = false    // the line found
+    kind: u8 = 0
+    at: u64 = 0                                      // the file offset after the last line that is done with
+    start: u64 = 0                                   // where reading began
+    line: u64 = 0                                    // lines so far
+    skip: bool = false
+}
+priv fn cost_lines(mode: u8, at: u64, end: u64) -> CostLines {
+    // The opening record is all that is wanted from many files, so those are read in small blocks.
+    let block: u64 = if mode == COST_META { 32768 } else { COST_BLOCK }
+    CostLines { b: std.bytes.Bytes.with_capacity(block * 2), mode, block, cap: if mode == COST_CLAUDE { 8388608 } else { 262144 }, end, base: at, at, start: at }
+}
+priv fn cost_kind(mode: u8, b: [u8], from: u64, to: u64) -> u8 {
+    if mode == COST_CLAUDE { return claude_kind(b, from, to) }
+    let k = codex_kind(b, from, to)
+    if mode == COST_CODEX || k == CODEX_UNSURE || (mode == COST_META && k == CODEX_META) || (mode == COST_COUNTS && k == CODEX_COUNT) { k } else { 0 }
+}
+/// Finds the next line that matters. `timed` lets the scan's budget end the reading, which sets `run.stop`.
+pub fn CostLines.next(mut l: CostLines, fd: std.os.Fd, mut run: CostRun, timed: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let len = l.b.len()
+        let nl = std.bytes.find_byte(l.b, l.seen, len, '\n')
+        if nl < len {
+            let from = l.pos
+            l.pos = nl + 1
+            l.seen = nl + 1
+            l.at = l.base + nl + 1
+            if l.skip { l.skip = false; continue }
+            l.line += 1
+            l.kind = cost_kind(l.mode, l.b, from, nl)
+            if l.kind == 0 { continue }
+            l.from = from
+            l.to = if nl - from > l.cap { from + l.cap } else { nl }
+            l.cut = nl - from > l.cap
+            return true
+        }
+        let kept = len - l.pos
+        if l.skip || (kept > 0 && cost_kind(l.mode, l.b, l.pos, len) == 0) {
+            if !l.skip { l.skip = true; l.line += 1 }
+            l.base += len
+            l.b.clear()
+        } else if kept > l.cap {
+            l.kind = cost_kind(l.mode, l.b, l.pos, len)
+            l.from = l.pos
+            l.to = l.pos + l.cap
+            l.cut = true
+            l.skip = true
+            l.line += 1
+            l.pos = len
+            l.seen = len
+            return true
+        } else if l.pos > 0 {
+            l.b.copy_within(0, l.pos, kept)
+            l.b.truncate(kept)
+            l.base += l.pos
+        }
+        l.pos = 0
+        l.seen = l.b.len()
+        let at = l.base + l.b.len()
+        if at >= l.end {
+            // The last line may be complete although its line break is not written yet.
+            if l.skip || l.b.is_empty() || cost_whole(l.b).to == 0 { return false }
+            l.kind = cost_kind(l.mode, l.b, 0, l.b.len())
+            l.from = 0
+            l.to = l.b.len()
+            l.cut = false
+            l.at = at
+            l.line += 1
+            l.pos = l.to
+            l.seen = l.to
+            return l.kind != 0
+        }
+        // Stopping before one line is done would save no progress, and the next scan would stop at the same place.
+        if timed && l.at > l.start && !l.skip && std.sys.Clock.now() >= run.until { run.stop = true; return false }
+        let want = if l.end - at < l.block { l.end - at } else { l.block }
+        if (std.sys.Fs.read_at(fd, at, want, mut l.b) ?? 0) == 0 { return false }
+    }
+}
+pub fn CostLines.view(l: CostLines) -> [u8] from { l } { l.b.view_range(l.from, l.to) }
+
+// ---- Files.
+
+@derive(Copy)
+pub struct CostStat { size: u64, time: i64, inode: u64 }
+pub struct CostFound { path: str, stat: CostStat }
+pub fn CostFound.time_ms(f: CostFound) -> f64 { f.stat.time.to_f64() / 1000000.0 }
+
+priv fn cost_stat(path: str) -> Option<CostStat> needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat(path) else { return .None }
+    if s.kind != .File { return .None }
+    // The device is part of the identity: a file number is only unique on its own disk.
+    .Some(CostStat { size: s.len, time: s.modified.ns, inode: if s.dev == 0 { s.inode } else { cost_mix(s.dev, s.inode) } })
+}
+priv fn cost_folder(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(real) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(s) = try std.sys.Fs.stat(real) else { return .None }
+    if s.kind == .Dir { .Some(real) } else { .None }
+}
+// All log files below a folder. Links to folders are not followed.
+priv fn cost_walk(dir: str, deep: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(dir) else { return }
+    for e in all {
+        if e.name.starts_with(".") { continue }
+        if e.kind == .Dir { if deep > 0 { cost_walk("$dir/${e.name}", deep - 1, mut out) } } else if e.name.lower().ends_with(".jsonl") { out.push("$dir/${e.name}") }
+    }
+}
+/// Identifies the part of a file that was read, so that a rewritten file is not mistaken for a longer one.
+priv fn cost_mark(fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = if at < 64 { at } else { 64 }
+    let _ = std.sys.Fs.read_at(fd, 0, n, mut b) ?? 0
+    let _ = std.sys.Fs.read_at(fd, at - n, n, mut b) ?? 0
+    std.hash.xxh64(b, at)
+}
+
+// ---- The cache file: whole numbers in 7-bit groups, 8-byte marks and a checksum at the end. A damaged one is ignored.
+
+/// One log file. `sums` is Codex only; `blob` holds what is needed to go on reading: Codex' counters, or Claude's requests.
+pub struct CostFile {
+    path: str, size: u64 = 0, time: i64 = 0, inode: u64 = 0
+    at: u64 = 0, mark: u64 = 0, done: bool = false
+    session: str = "", mates: u64 = 0
+    wait: str = "", kin: str = "", kin_size: u64 = 0
+    sums: Vec<CostSum> = [], blob: Vec<u8> = []
+}
+pub struct CostStore { since: i64 = 0, names: Vec<str> = [], files: Vec<CostFile> = [], total: Vec<CostSum> = [], partial: bool = false, lost: u64 = 0 }
+pub fn CostFile.same(f: CostFile, s: CostStat) -> bool { f.done && f.size == s.size && f.time == s.time && f.inode == s.inode }
+
+pub struct CostOut { b: std.bytes.Bytes = std.bytes.Bytes.new() }
+pub fn CostOut.u(mut o: CostOut, x: u64) {
+    let v = x
+    while v >= 128 { o.b.push_byte(((v & 127) | 128).to_u8()); v = v >> 7 }
+    o.b.push_byte(v.to_u8())
+}
+pub fn CostOut.i(mut o: CostOut, x: i64) { if x < 0 { o.u(((-(x + 1)).to_u64() << 1) | 1) } else { o.u(x.to_u64() << 1) } }
+pub fn CostOut.n(mut o: CostOut, x: f64) { o.i(x.to_i64()) }
+pub fn CostOut.h(mut o: CostOut, x: u64) { o.b.push_u64_le(x) }
+pub fn CostOut.flag(mut o: CostOut, x: bool) { o.b.push_byte(if x { 1 } else { 0 }) }
+pub fn CostOut.s(mut o: CostOut, x: str) { o.u(x.len()); o.b.push_str(x) }
+pub fn CostOut.sum(mut o: CostOut, x: CostSum) {
+    o.i(x.day)
+    o.u(x.model.to_u64())
+    o.b.push_byte((x.tier << 6) | (x.band << 3) | x.era)
+    for v in [x.input, x.cached, x.written, x.hour, x.output, x.reasoning, x.requests] { o.n(v) }
+}
+pub struct CostIn { b: Vec<u8>, at: u64 = 0, bad: bool = false }
+pub fn CostIn.byte(mut c: CostIn) -> u8 {
+    if c.at >= c.b.len() { c.bad = true; return 0 }
+    c.at += 1
+    c.b[c.at - 1]
+}
+pub fn CostIn.u(mut c: CostIn) -> u64 {
+    let x: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let v = c.byte().to_u64()
+        if shift > 56 { c.bad = true; return 0 }
+        x = x | ((v & 127) << shift)
+        if v < 128 { return x }
+        shift += 7
+    }
+}
+pub fn CostIn.i(mut c: CostIn) -> i64 { let x = c.u(); if (x & 1) == 1 { -((x >> 1).to_i64()) - 1 } else { (x >> 1).to_i64() } }
+pub fn CostIn.n(mut c: CostIn) -> f64 { c.i().to_f64() }
+pub fn CostIn.h(mut c: CostIn) -> u64 {
+    let x: u64 = 0
+    for i in 0..8 { x = x | (c.byte().to_u64() << (i * 8)) }
+    x
+}
+pub fn CostIn.flag(mut c: CostIn) -> bool { c.byte() == 1 }
+pub fn CostIn.raw(mut c: CostIn) -> Vec<u8> {
+    let n = c.u()
+    if c.bad || n > c.b.len() - c.at { c.bad = true; return [] }
+    c.at += n
+    c.b.slice(c.at - n, c.at)
+}
+pub fn CostIn.s(mut c: CostIn) -> str { std.text.from_utf8(c.raw()) ?? "" }
+// A count of things that take at least one byte each.
+pub fn CostIn.size(mut c: CostIn) -> u64 { let n = c.u(); if n > c.b.len() - c.at { c.bad = true; 0 } else { n } }
+pub fn CostIn.sum(mut c: CostIn) -> CostSum {
+    let x = CostSum { day: c.i(), model: c.u().to_u32() }
+    let k = c.byte()
+    x.tier = k >> 6
+    x.band = (k >> 3) & 7
+    x.era = k & 7
+    x.input = c.n()
+    x.cached = c.n()
+    x.written = c.n()
+    x.hour = c.n()
+    x.output = c.n()
+    x.reasoning = c.n()
+    x.requests = c.n()
+    if x.band > 5 || x.era > 5 { c.bad = true }
+    x
+}
+
+priv fn cost_save(path: str, sign: str, s: CostStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = CostOut {}
+    o.s(COST_CACHE)
+    o.s(sign)
+    o.i(s.since)
+    o.flag(s.partial)
+    o.u(s.lost)
+    o.u(s.names.len())
+    for n in s.names { o.s(n) }
+    o.u(s.total.len())
+    for x in s.total { o.sum(x) }
+    o.u(s.files.len())
+    for f in s.files {
+        o.s(f.path)
+        o.u(f.size)
+        o.i(f.time)
+        o.h(f.inode)
+        o.u(f.at)
+        o.h(f.mark)
+        o.flag(f.done)
+        o.s(f.session)
+        o.u(f.mates)
+        o.s(f.wait)
+        o.s(f.kin)
+        o.u(f.kin_size)
+        o.u(f.sums.len())
+        for x in f.sums { o.sum(x) }
+        o.u(f.blob.len())
+        o.b.push_bytes(f.blob)
+    }
+    o.h(std.hash.xxh64(o.b, 1))
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, o.b)?
+}
+priv fn cost_load(path: str, sign: str) -> CostStore needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456) else { return CostStore {} }
+    let c = CostIn { b: raw.into_vec() }
+    let len = c.b.len()
+    if len < 32 { return CostStore {} }
+    c.at = len - 8
+    if c.h() != std.hash.xxh64(c.b.view_of()[0..len - 8], 1) { return CostStore {} }
+    c.at = 0
+    if c.s() != COST_CACHE || c.s() != sign { return CostStore {} }
+    let s = CostStore { since: c.i(), partial: c.flag(), lost: c.u() }
+    for _ in 0..c.size() { s.names.push(c.s()) }
+    for _ in 0..c.size() { s.total.push(c.sum()) }
+    for _ in 0..c.size() {
+        let f = CostFile { path: c.s(), size: c.u(), time: c.i(), inode: c.h(), at: c.u(), mark: c.h(), done: c.flag(), session: c.s(), mates: c.u(), wait: c.s(), kin: c.s(), kin_size: c.u() }
+        for _ in 0..c.size() { f.sums.push(c.sum()) }
+        f.blob = c.raw()
+        s.files.push(f)
+        if c.bad { return CostStore {} }
+    }
+    let known = s.names.len().to_u32()
+    if c.bad || s.total.any({ x => x.model >= known }) || s.files.any({ f => f.sums.any({ x => x.model >= known }) }) { return CostStore {} }
+    s
+}

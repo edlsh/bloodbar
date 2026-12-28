@@ -1,0 +1,83 @@
+namespace bloodbar
+
+// Qwen Cloud: the Team plan first, as CodexBar does, then the personal token plan.
+
+priv const QWENCLOUD_API: str = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2"
+priv const QWENCLOUD_LOGIN: str = "Qwen Cloud needs a new sign-in. Sign in to home.qwencloud.com in your browser, or paste a new Cookie header."
+priv const QWENCLOUD_TOKENS: [str; 5] = [
+    r#""secToken"\s*:\s*"([^"]+)""#, r#""sec_token"\s*:\s*"([^"]+)""#, r#"secToken['"]?\s*[:=]\s*['"]([^'"]+)['"]"#
+    r#"sec_token['"]?\s*[:=]\s*['"]([^'"]+)['"]"#, r#"csrfToken['"]?\s*[:=]\s*['"]([^'"]+)['"]"#
+]
+priv fn qwencloud_signs_in(html: str) -> bool {
+    let low = html.lower()
+    for s in ["passport.alibabacloud.com", "signin.aliyun.com", "account.alibabacloud.com/login", "login.qwencloud.com"] { if low.contains(s) { return true } }
+    low.contains("login") && low.contains("password") && low.contains("sign in")
+}
+/// The console's token: from its page, the cookies, or the account details, in that order.
+priv fn qwencloud_token(ctx: Ctx, page: str, open: str, cookies: str) -> str needs { Net } fails { Failure } {
+    let trouble = expired(QWENCLOUD_LOGIN)
+    match try ctx.send(ask(page).within(20).with("Accept", "text/html,application/xhtml+xml").with("Cookie", cookies)) {
+        .Ok(r) => {
+            if r.status == 200 && !qwencloud_signs_in(r.body) {
+                let token = trim(alibaba_token_in(r.body, QWENCLOUD_TOKENS))
+                if !token.is_empty() { return token }
+            }
+            if r.status >= 500 && r.status <= 599 { trouble = down("Qwen Cloud returned HTTP ${r.status}. Try again later.") }
+        }
+        .Err(_) => { trouble = offline("BloodBar could not reach Qwen Cloud. Check your connection.") }
+    }
+    let own = cookie(cookies, "sec_token")
+    if !own.is_empty() { return own }
+    let r = ctx.reach(ask("$open/tool/user/info.json").within(20).with("Accept", "application/json, text/plain, */*").with("Cookie", cookies), "Qwen Cloud")?
+    if r.status == 200 {
+        let text = alibabatokenplan_opened(r.body)
+        if (try std.json.Doc.parse(text)) is .Ok(d) { if alibaba_text(J.of(d), ["secToken", "sec_token", "csrfToken", "token"]) is .Some(s) { return s } }
+    }
+    fail trouble
+}
+priv fn qwencloud_post(ctx: Ctx, url: str, name: str, token: str, page: str, open: str, cookies: str) -> str needs { Net } fails { Failure } {
+    let guest = cookie(cookies, "cna")
+    let host = pick(r"^https://(\[[^\]]*\]|[^:/?#]+)", page) ?? "home.qwencloud.com"
+    let corner = "{\"feTraceId\":\"${alibaba_trace(ctx.now, name)}\",\"feURL\":${std.json.encode(page)},\"protocol\":\"V2\",\"console\":\"ONE_CONSOLE\",\"productCode\":\"p_efm\",\"domain\":${std.json.encode(host)},\"consoleSite\":\"QWENCLOUD\",\"userNickName\":\"\",\"userPrincipalName\":\"\",\"xsp_lang\":\"en-US\"${if guest.is_empty() { "" } else { ",\"X-Anonymous-Id\":${std.json.encode(guest)}" }}}"
+    let data = "{${if name == "subscription" { "\"commodityCode\":\"sfm_tokenplansolo_public_intl\"," } else { "" }}\"cornerstoneParam\":$corner}"
+    let fields: Vec<Header> = [
+        header("product", "sfm_bailian"), header("action", "IntlBroadScopeAspnGateway"), header("sec_token", token), header("region", "ap-southeast-1"), header("language", "en-US")
+        header("params", "{\"Api\":\"$QWENCLOUD_API/$name\",\"V\":\"1.0\",\"Data\":$data}")
+    ]
+    let a = post_form(url, fields).within(30).with("Accept", "application/json, text/plain, */*").with("Cookie", cookies).with("Origin", open).with("Referer", page).with("X-Requested-With", "XMLHttpRequest")
+    let csrf = alibaba_csrf(cookies)
+    if !csrf.is_empty() { a = a.with("x-xsrf-token", csrf).with("x-csrf-token", csrf) }
+    let r = ctx.reach(a, "Qwen Cloud")?
+    if r.status == 401 || r.status == 403 { fail expired(QWENCLOUD_LOGIN) }
+    if r.status != 200 { fail usual(r, "Qwen Cloud returned HTTP ${r.status}.") ?? api("Qwen Cloud returned HTTP ${r.status}.") }
+    r.body.clone()
+}
+priv fn qwencloud_personal(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let cookies = alibaba_cookies(ctx, "home.qwencloud.com")
+    if cookies.is_empty() { fail missing("Sign in to home.qwencloud.com in your browser, or paste a Cookie header.") }
+    let own = if ctx.setting("QWEN_CLOUD_HOST").is_empty() { "" } else { alibaba_address(ctx.setting("QWEN_CLOUD_HOST")) }
+    if own.ends_with("/") { own = own[0..own.len() - 1].clone() }
+    let whole = if ctx.setting("QWEN_CLOUD_QUOTA_URL").is_empty() { "" } else { alibaba_address(ctx.setting("QWEN_CLOUD_QUOTA_URL")) }
+    let open = if own.is_empty() { "https://home.qwencloud.com" } else { own.clone() }
+    let page = "$open/billing/subscription/token-plan-individual"
+    let token = qwencloud_token(ctx, page, alibaba_origin(open), cookies)?
+    let rpc = if own.is_empty() { "https://cs-data.qwencloud.com" } else { own }
+    let answers: Vec<str> = []
+    for name in ["usage", "subscription", "quota-config"] {
+        let url = if whole.is_empty() { "$rpc/data/api.json?action=IntlBroadScopeAspnGateway&product=sfm_bailian&api=$QWENCLOUD_API/$name&_v=undefined" } else { whole.clone() }
+        let body = try qwencloud_post(ctx, url, name, token, page, open, cookies)
+        // The plan's name and limits are extra detail.
+        answers.push(match body { .Ok(s) => s.clone(), .Err(f) => { if name == "usage" { fail f }; "" } })
+    }
+    if alibabatokenplan_windows(alibabatokenplan_opened(answers[0]), answers[1], answers[2], .None, false) is .Some(s) { return s }
+    alibabatokenplan_team(answers[0]) catch { f => fail if f.kind == "authentication-expired" { expired(QWENCLOUD_LOGIN) } else { failure(f.kind, f.message.replace("Alibaba Token Plan", "Qwen Cloud")) } }
+}
+pub fn qwencloud(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if ctx.sessions.is_empty() { fail missing("Sign in to home.qwencloud.com in your browser, or paste a Cookie header.") }
+    // Another host has only the personal plan's addresses.
+    if !ctx.setting("QWEN_CLOUD_HOST").is_empty() || !ctx.setting("QWEN_CLOUD_QUOTA_URL").is_empty() { return qwencloud_personal(ctx)? }
+    match try qwencloud_team(ctx) {
+        .Ok(s) => { if s.primary.is_some() { return s }; qwencloud_personal(ctx)? }
+        .Err(f) => qwencloud_personal(ctx) catch { _ => fail f }
+    }
+}

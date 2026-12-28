@@ -1,0 +1,609 @@
+namespace bloodbar
+
+// Web apps read through a signed-in browser session, several through more than one request.
+
+/// Text, or nothing where the value is missing; any other kind of value refuses the answer.
+pub fn only_text(j: J) -> Option<str> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(s) = j.str() else { fail Failure { kind: "invalid-snapshot", message: "A label must be text." } }
+    .Some(s)
+}
+/// Seconds to wait when the header is a plain number, at most ten; otherwise one.
+pub fn plain_wait(r: Reply) -> f64 {
+    let raw = trim(r.header("retry-after") ?? "")
+    if is_plain(raw) && !raw.starts_with("-") { least(10.0, to_number(raw)) } else { 1.0 }
+}
+/// "2026-12-28" on this Mac's calendar.
+pub fn local_day(t: f64) -> str needs { std.sys.Clock } { iso_day(t + offset(t)) }
+
+priv const MUSE: str = "https://muse.ai"
+priv fn museai_signed_out(r: Reply) -> bool {
+    r.status == 401 || r.status == 403 || (r.header("location") ?? "").starts_with("https://auth.muse.ai/")
+        || has(r#"\\*"prelude\\*":\{\\*"user\\*":\{\\*"kind\\*":\\*"loggedOut\\*""#, r.body)
+}
+priv fn museai_stale(r: Reply) -> bool { !museai_signed_out(r) && (r.status == 400 || r.status == 404 || r.status == 409) }
+priv fn museai_lost() -> Failure { garbled("Could not find a working muse.ai subscription action. muse.ai may have changed. Refresh to retry.") }
+priv fn museai_post(ctx: Ctx, cookies: str, action: str) -> Reply needs { Net } fails { Failure } {
+    let a = post_json("$MUSE/", "[{\"includeAgreement\":true}]").with("Cookie", cookies).with("Accept", "text/x-component").with("Next-Action", action).with("Origin", MUSE)
+    ctx.send(a.with("Sec-Fetch-Site", "same-origin").with("Sec-Fetch-Mode", "cors").with("Sec-Fetch-Dest", "empty").with("Content-Type", "text/plain;charset=UTF-8").with("User-Agent", CHROME_AGENT))?
+}
+priv fn museai_paths(text: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in all_groups(r"static/(?:immutable/)?chunks/[A-Za-z0-9_~.-]+\.js", text) {
+        if out.len() < limit && !out.contains("/_next/${g[0]}") { out.push("/_next/${g[0]}") }
+    }
+    out
+}
+priv fn museai_chunks(ctx: Ctx, paths: Vec<str>, from: u64) -> str needs { Net } {
+    let parts: Vec<str> = []
+    for i in from..(if from + 8 < paths.len() { from + 8 } else { paths.len() }) {
+        match try ctx.send(ask("$MUSE${paths[i]}").with("Accept", "*/*").with("User-Agent", CHROME_AGENT)) {
+            .Ok(r) => parts.push(if r.status == 200 { r.body.clone() } else { "" })
+            .Err(_) => parts.push("")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+priv fn museai_action(text: str) -> str { pick(r#""([0-9a-f]{40,})",[^"]{0,200}"fetchSubscriptionAction""#, text) ?? "" }
+// Finds the ID of the page's subscription request in its scripts. Nothing means signed out.
+priv fn museai_discover(ctx: Ctx, cookies: str) -> Option<str> needs { Net } fails { Failure } {
+    let page = ctx.send(ask("$MUSE/").with("Cookie", cookies).with("Accept", "text/html").with("User-Agent", CHROME_AGENT))?
+    if museai_signed_out(page) { return .None }
+    if page.status != 200 { fail api("muse.ai returned HTTP ${page.status}.") }
+    let paths = museai_paths(page.body, 192)
+    let text = ""
+    let loader: Option<str> = .None
+    let i: u64 = 0
+    while i < paths.len() {
+        let batch = museai_chunks(ctx, paths, i)
+        i += 8
+        let id = museai_action(batch)
+        if !id.is_empty() { return .Some(id) }
+        if loader.is_some() { continue }
+        text.push("\n$batch")
+        if text.len() > 12582912 { fail museai_lost() }
+        let part = pick(r"\.A\((\d+)\)\.then\(\(\{[^}]*Settings", text) ?? continue
+        let g = groups("[,{\\[]$part,\\w+=>\\{\\w+\\.v\\(\\w+=>Promise\\.all\\(\\[([^\\]]*)", text)
+        if g.len() > 1 { loader = .Some(g[1].clone()) }
+    }
+    let more = museai_paths(loader ?? "", 32)
+    i = 0
+    while i < more.len() {
+        let id = museai_action(museai_chunks(ctx, more, i))
+        if !id.is_empty() { return .Some(id) }
+        i += 8
+    }
+    fail museai_lost()
+}
+priv fn museai_tokens(j: J) -> Option<str> { if j.absent() { .None } else { pick(r"\(([^()]+ tokens left)\)", j.show()) } }
+priv fn museai_seconds(j: J) -> Option<f64> fails { Failure } {
+    let .Some(x) = j.num() else { return .None }
+    real_date(x * 1000.0)?
+}
+pub fn museai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let action = Memory.recall("museai.action")
+    let found: Option<Reply> = .None
+    let refused = false
+    for s in ctx.sessions {
+        if !action.is_empty() {
+            let r = museai_post(ctx, s.header, action)?
+            if !museai_stale(r) {
+                if museai_signed_out(r) { refused = true; continue }
+                found = .Some(r)
+                break
+            }
+        }
+        Memory.keep("museai.action", "")
+        action = museai_discover(ctx, s.header)? ?? ""
+        if action.is_empty() { refused = true; continue }
+        let r = museai_post(ctx, s.header, action)?
+        if museai_stale(r) { fail museai_lost() }
+        if museai_signed_out(r) { refused = true; continue }
+        found = .Some(r)
+        break
+    }
+    let .Some(r) = found else {
+        if refused { fail expired("muse.ai session expired. Sign in at muse.ai and refresh.") }
+        fail missing("No muse.ai session found. Sign in at muse.ai. Supported browsers: $BROWSERS. Or set a manual Cookie header.")
+    }
+    if r.status != 200 { fail api("muse.ai returned HTTP ${r.status}.") }
+    let text = "null"
+    for line in r.body.split("\n") {
+        let row_text = pick(r"^[0-9a-f]+:(\{.*\})\s*$", line) ?? continue
+        let .Ok(d) = try std.json.Doc.parse(row_text) else { continue }
+        if J.of(d).get("success").is_true() { text = J.of(d).get("subscription").json() }
+    }
+    let bad = garbled("Unexpected muse.ai response.")
+    let d = read(text, bad)?
+    let sub = J.of(d)
+    let used = sub.get("usage").get("percentUsed").num() ?? fail bad
+    Memory.keep("museai.action", action)
+    let details: Vec<Section> = []
+    let balance = sub.get("topupBalance").num()
+    let total = sub.get("topupTotal").num() ?? 0.0
+    if balance is .Some(x) { if total > 0.0 {
+        let value = museai_tokens(sub.get("topupRowValueLabel"))
+        if value.is_none() { value = only_text(sub.get("topupRowValueLabel"))? }
+        let line = row(only_text(sub.get("topupRowLabel"))? ?? "Additional tokens", value ?? "${usd(x / 1000000.0)} left")
+        line.progress = .Some(clamp((total - x) / total, 0.0, 1.0))
+        details.push(Section { rows: [line] })
+    } }
+    let tier = sub.get("tier").get("name")
+    Snapshot {
+        primary: .Some(Limit {
+            usedPercent: clamp(used, 0.0, 100.0), windowMinutes: .Some(10080.0), resetsAt: museai_seconds(sub.get("usage").get("resetsAt"))?
+            resetDescription: museai_tokens(sub.get("usageRowValueLabel"))
+        })
+        details, subscriptionRenewsAt: museai_seconds(sub.get("agreement").get("currentPeriodEndTime"))?, dataConfidence: .Some("percentOnly")
+        identity: .Some(Identity { loginMethod: only_text(if tier.absent() { sub.get("usageRowLabel") } else { tier })? })
+    }
+}
+
+priv const TYPESAFE_LOGIN: str = r"(?i)(?:^|[/?#])(?:login|sign-?in|signin|auth|oauth|sso)(?:[/?#]|$)"
+priv fn typesafe_unreadable() -> str { "TypeSafe billing overview could not be read. Open https://console.typesafe.ai/billing to check access; if the page opens, report the integration failure." }
+priv fn typesafe_to_login(location: str) -> bool {
+    let target = trim(location)
+    if target.is_empty() { return false }
+    if !has(r"(?i)^(?:https?:)?//", target) { return has(TYPESAFE_LOGIN, target) }
+    let host = (pick(r"(?i)^(?:https?:)?//([^/?#]+?)(?::\d+)?(?:[/?#]|$)", target) ?? "").lower()
+    !(host == "typesafe.ai" || host.ends_with(".typesafe.ai")) || has(TYPESAFE_LOGIN, target)
+}
+pub fn typesafe(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if ctx.sessions.len() == 0 { fail missing("Sign in to console.typesafe.ai. Supported browsers: $BROWSERS. Or paste a Cookie header.") }
+    let r = ctx.send(ask("https://console.typesafe.ai/api/billing/overview").within(10).with("Cookie", ctx.sessions[0].header).with("Origin", "https://console.typesafe.ai")
+        .with("Referer", "https://console.typesafe.ai/billing").with("Sec-Fetch-Site", "same-origin").with("Sec-Fetch-Mode", "cors").with("Sec-Fetch-Dest", "empty")
+        .with("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"))?
+    let signed_out = expired("TypeSafe session expired. Sign in again or paste a fresh Cookie header.")
+    let unreadable = api(typesafe_unreadable())
+    if r.status == 403 && has("(?i)cross-origin request refused", r.body) { fail unreadable }
+    if r.status == 401 || r.status == 403 { fail signed_out }
+    if r.status >= 300 && r.status < 400 { fail if typesafe_to_login(r.header("location") ?? "") { signed_out } else { unreadable } }
+    if r.status == 429 { fail limited("TypeSafe rate limit reached.").after(plain_wait(r)) }
+    if r.status == 408 || r.status >= 500 { fail down("TypeSafe billing is unavailable.").after(plain_wait(r)) }
+    if !r.ok() { fail api("TypeSafe returned HTTP ${r.status}.") }
+    let body = trim(r.body)
+    if body.starts_with("<") { fail if has(r"(?i)(?:login|sign[-\s]?in|\(auth\))", body) { signed_out } else { unreadable } }
+    let bad = garbled(typesafe_unreadable())
+    let d = read(body, bad)?
+    let bill = J.of(d).get("billing")
+    let spent = bill.get("spent").num() ?? fail bad
+    let balance = bill.get("balance").num() ?? fail bad
+    let cycle = bill.get("cycleLabel").text()
+    let raw = bill.get("plan").text() ?? ""
+    let words: Vec<str> = []
+    for w in raw.replace("-", "_").split("_") { if !w.is_empty() { words.push(capital(w.lower())) } }
+    let plan = if raw == "free_plan" { "Free" } else { std.text.join(words, " ") }
+    let rows: Vec<Row> = [row(if cycle is .Some(c) { "Spent ($c)" } else { "Spent" }, usd(spent))]
+    if !plan.is_empty() { rows.push(row("Plan", plan)) }
+    let space = 24 - rows.len()
+    let credits: Vec<Row> = []
+    let n: u64 = 0
+    for c in bill.get("credits").list() {
+        let amount = c.get("amount").num() ?? continue
+        let left = c.get("remaining").num() ?? continue
+        let end = date(c.get("expiresAt").str() ?? "") ?? continue
+        if left <= 0.0 { continue }
+        n += 1
+        if credits.len() < space { credits.push(row("Credit", "${number(left)} of ${number(amount)}, expires ${local_month_day(end)}")) }
+    }
+    if n > space {
+        let _ = credits.pop() ?? row("", "")
+        credits.push(row("Additional credits", "${n - (space - 1)}"))
+    }
+    for c in credits { rows.push(c.clone()) }
+    Snapshot {
+        cost: .Some(Cost { used: spent, balance: .Some(balance), period: cycle }), details: [section("Billing", rows)]
+        identity: login("Balance: ${usd(balance)}"), dataConfidence: EXACT
+    }
+}
+
+priv fn qwen_bad(field: str) -> Failure { garbled("Unsupported Qwen Cloud Team $field. Check Usage Dashboard.") }
+priv fn qwen_check(r: Reply) fails { Failure } {
+    match r.status {
+        301 | 302 | 303 | 307 | 308 | 401 | 403 => fail expired("Qwen Cloud Team session expired. Sign in again.")
+        429 => fail limited("Qwen Cloud Team rate limit reached.")
+        200 => ()
+        s => fail api("Qwen Cloud Team returned HTTP $s.")
+    }
+    let d = r.json(qwen_bad("response"))?
+    if !J.of(d).is_obj() { fail qwen_bad("response") }
+    let code = J.of(d).get("code").str() ?? ""
+    if code == "ConsoleNeedLogin" || code == "BailianGateway.Login.NotLogined" || code == "NO_LOGIN" { fail expired("Qwen Cloud Team login required.") }
+}
+priv fn qwen_number(j: J) -> f64 fails { Failure } {
+    let s = j.str() ?? "0"
+    let x = if j.is_str() { j.loose() ?? -1.0 } else { j.num() ?? -1.0 }
+    if !is_plain(s) || x < 0.0 || x > MAX_SAFE { fail qwen_bad("credit count") }
+    x
+}
+priv fn qwen_call(ctx: Ctx, session: str, token: str, product: str, action: str, params: str, place: str) -> Reply needs { Net } fails { Failure } {
+    let base = "https://home.qwencloud.com"
+    let fields: Vec<Header> = [header("product", product), header("action", action), header("sec_token", token), header("region", place), header("params", params)]
+    if action == "GetSeatSubscriptionSummary" { fields.push(header("language", "zh-CN")) }
+    let r = ctx.send(post_form("$base/data/api.json?product=$product&action=$action", fields).as_session(session).within(8).with("Referer", "$base/analytics/token-plan/team").with("Origin", base))?
+    qwen_check(r)?
+    let d = r.json(qwen_bad("response"))?
+    let j = J.of(d)
+    if j.get("successResponse").is_false() || j.get("data").get("Success").is_false() { fail api("Qwen Cloud Team $action failed.") }
+    if (!j.get("successResponse").is_true() && j.get("code").str() != .Some("200")) || !j.get("data").is_obj() { fail qwen_bad("gateway envelope") }
+    r
+}
+pub fn qwencloud_team(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if ctx.sessions.len() == 0 { fail missing("No Qwen Cloud Team session cookies available.") }
+    let session = ctx.sessions[0].id.clone()
+    let info = ctx.send(ask("https://home.qwencloud.com/tool/user/info.json").as_session(session).within(8).with("Referer", "https://home.qwencloud.com/analytics/token-plan/team"))?
+    qwen_check(info)?
+    let info_doc = info.json(qwen_bad("response"))?
+    let token = J.of(info_doc).get("data").get("secToken").str() ?? ""
+    if trim(token).is_empty() { fail expired("Qwen Cloud Team login required.") }
+    let human = qwen_call(ctx, session, token, "ea-service", "LoadHumanInfo", "{}", "ap-southeast-1")?
+    let human_doc = human.json(qwen_bad("response"))?
+    let seller = J.of(human_doc).get("data").get("Data").get("SellerInfoDto").get("Nbid")
+    let params = "{\"productCode\":\"sfm_tokenplanteams_dp_intl\"}"
+    if !seller.absent() && seller.str() != .Some("") {
+        if seller.text().is_none() { fail qwen_bad("billing selector") }
+        params = "{\"productCode\":\"sfm_tokenplanteams_dp_intl\",\"Nbid\":${std.json.encode(seller.str() ?? "")}}"
+    }
+    let r = qwen_call(ctx, session, token, "BssOpenAPI-V3", "GetSeatSubscriptionSummary", params, "cn-hangzhou")?
+    let d = r.json(qwen_bad("response"))?
+    let data = J.of(d).get("data").get("Data")
+    if data.is_null() { return Snapshot { empty: true } }
+    if !data.is_obj() { fail qwen_bad("subscription") }
+    if data.keys().len() == 0 { return Snapshot { empty: true } }
+    let list = data.get("SubscriptionGroupList")
+    if !list.is_list() { fail qwen_bad("subscription groups") }
+    if list.len() == 0 { return Snapshot { empty: true } }
+    let start = qwen_number(data.get("StartTime"))?
+    let end = qwen_number(data.get("EndTime"))?
+    if std.f64.trunc(start) != start || std.f64.trunc(end) != end || start <= 0.0 || end <= start { fail qwen_bad("subscription period") }
+    if ctx.now < start || ctx.now >= end { return Snapshot { empty: true } }
+    if data.get("ProductCode").str() != .Some("sfm_tokenplanteams_dp_intl") { fail qwen_bad("subscription product") }
+    if list.len() != 1 { fail qwen_bad("multiple credit pools") }
+    let team = list.at(0)
+    if !team.is_obj() { fail qwen_bad("subscription group") }
+    if !team.get("EquityList").is_list() { fail qwen_bad("credit equity") }
+    let pools: u64 = 0
+    let total = 0.0
+    let left = 0.0
+    for e in team.get("EquityList").list() { if e.get("EquityCode").str() == .Some("credit_value") { pools += 1 } }
+    if pools != 1 { fail qwen_bad("credit equity") }
+    for e in team.get("EquityList").list() {
+        if e.get("EquityCode").str() != .Some("credit_value") { continue }
+        total = qwen_number(e.get("TotalValue"))?
+        left = qwen_number(e.get("SurplusValue"))?
+    }
+    if total <= 0.0 || left > total { fail qwen_bad("credit count") }
+    let used = total - left
+    let rows: Vec<Row> = [row("Credits", "${number_in(used, 0, 2)} / ${number_in(total, 0, 2)} credits used"), row("Remaining", "${number_in(left, 0, 2)} credits")]
+    let assigned = team.get("SubscriptionAssignedNumber").count() ?? std.f64.INFINITY
+    let seats = team.get("SubscriptionTotalNumber").count() ?? -1.0
+    if seats >= assigned { rows.push(row("Seats", "${show_num(assigned)} / ${show_num(seats)}")) }
+    let reset: Option<f64> = .None
+    if !team.get("NextCycleFlushTime").absent() {
+        let t = qwen_number(team.get("NextCycleFlushTime"))?
+        if std.f64.trunc(t) != t || t <= 0.0 { fail qwen_bad("cycle reset") }
+        reset = real_date(t)?
+    }
+    let kind = team.get("SpecType").str() ?? ""
+    Snapshot {
+        primary: .Some(Limit { usedPercent: pct(used, total), resetsAt: reset, resetDescription: .Some("Team") }), details: [section("Team Token Plan", rows)]
+        identity: login(if has("^[a-z][a-z0-9_-]{0,39}$", kind) { "${capital(kind)} Team" } else { "Team Token Plan" })
+    }
+}
+
+// Where the answer keeps its usage: 1 in the newer place, 2 in the older one, 0 nowhere.
+priv fn gemini_place(viewer: J) -> u64 {
+    if viewer.get("if_can_see_usage_limits").get("rpcs").get("getUsageInfo").exists() { return 1 }
+    if viewer.get("rpcs").get("getUsageInfo").exists() { 2 } else { 0 }
+}
+priv fn gemini_refused(error: J) -> bool {
+    let code = error.get("extensions").get("status").get("code").num() ?? 0.0
+    code == 7.0 || code == 16.0
+}
+// Google hides the usage of accounts that may not see it.
+priv fn gemini_hidden(entry: J) -> bool {
+    if !entry.get("data").get("viewer").get("if_can_see_usage_limits").is_null() { return false }
+    let n: u64 = 0
+    for e in entry.get("errors").list() {
+        if e.get("path").at(0).str() != .Some("viewer") || e.get("path").at(1).str() != .Some("if_can_see_usage_limits") { continue }
+        if !gemini_refused(e) { return false }
+        n += 1
+    }
+    n > 0
+}
+priv fn gemini_window(pools: J, kind: str, minutes: f64) -> Option<Limit> needs { std.sys.Clock } {
+    for p in pools.list() {
+        if p.get("poolType").str() != .Some(kind.clone()) { continue }
+        let used = p.get("percentageUsed").amount() ?? return .None
+        let raw = p.get("gxu").get("windowRefreshesAt").str() ?? ""
+        return .Some(Limit { usedPercent: least(100.0, used * 100.0), windowMinutes: .Some(minutes), resetsAt: if starts_as_date(raw) { date(raw) } else { .None } })
+    }
+    .None
+}
+pub fn gemini_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let bad = garbled("Gemini app usage response changed. Update BloodBar or report this.")
+    let index = ctx.setting("ACCOUNT_INDEX")
+    if !index.is_empty() && !(index.len() == 1 && all_digits(index)) { fail missing("Choose a Gemini account from /u/0 to /u/9.") }
+    let prefixes: Vec<str> = if index.is_empty() { ["", "/u/1", "/u/2", "/u/3"] } else { ["/u/$index"] }
+    let query = "?query_signature=${encode("2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=")}&variables=${encode("{\"g1Request\":{\"entrypoints\":[\"GEMINI_USAGE_SETTINGS_UPGRADE_BANNER\"]},\"workspaceRequest\":{\"recommendationsForSurfaceRequests\":[]},\"includeUsageLimits\":true}")}"
+    for s in ctx.sessions {
+        for prefix in prefixes {
+            let r = ctx.send(ask("https://gemini.google.com$prefix/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery$query").as_session(s.id).with("Referer", "https://gemini.google.com/usage").retried())?
+            let moved = match r.status { 301 | 302 | 303 | 307 | 308 => r.header("location") ?? "", _ => "" }
+            if has(r"(?i)^https://(?:www\.)?google\.com/sorry(?:/|[?#]|$)", moved) { fail down("Google requires browser verification. Open gemini.google.com/usage in your signed-in browser, then refresh.") }
+            if has(r"(?i)^https://accounts\.google\.com(?:/|$)", moved) || r.status == 401 || r.status == 403 || (r.status == 200 && trim(r.body).starts_with("<")) { break }
+            if r.status == 429 { fail limited("Gemini app usage is rate limited.") }
+            if r.status >= 500 { fail down("Gemini app usage is temporarily unavailable.") }
+            if r.status != 200 { fail api("Gemini app returned HTTP ${r.status}.") }
+            let body = trim(r.body)
+            if body.starts_with(")]}'") { body = trim(body[4..body.len()]) }
+            let d = read(body, bad)?
+            let all = J.of(d)
+            if !all.is_list() { fail bad }
+            let entries: Vec<J> = []
+            for e in all.list() { if e.get("data").get("viewer").exists() { entries.push(e.clone()) } }
+            if entries.len() == 0 { fail bad }
+            let k: u64 = 0
+            let known = false
+            for i in 0..entries.len() { if !known && gemini_place(entries[i].get("data").get("viewer")) > 0 { k = i; known = true } }
+            for i in 0..entries.len() { if !known && gemini_hidden(entries[i]) { k = i; known = true } }
+            let entry = entries[k]
+            let viewer = entry.get("data").get("viewer")
+            if viewer.is_null() { break }
+            let place = gemini_place(viewer)
+            if place == 0 {
+                if gemini_hidden(entry) { continue }
+                fail bad
+            }
+            let usage = if place == 1 { viewer.get("if_can_see_usage_limits").get("rpcs").get("getUsageInfo") } else { viewer.get("rpcs").get("getUsageInfo") }
+            if usage.is_null() {
+                let path = if place == 1 { "['viewer','if_can_see_usage_limits','rpcs','getUsageInfo']" } else { "['viewer','rpcs','getUsageInfo']" }
+                let n: u64 = 0
+                for e in entry.get("errors").list() {
+                    if e.get("path").canonical() != path { continue }
+                    if !gemini_refused(e) { fail bad }
+                    n += 1
+                }
+                if n == 0 { fail bad }
+                continue
+            }
+            if !usage.get("pools").is_list() { fail bad }
+            let primary = gemini_window(usage.get("pools"), "GXU_FIVE_HOURLY", 300.0)
+            let secondary = gemini_window(usage.get("pools"), "GXU_WEEKLY", 10080.0)
+            if primary.is_none() && secondary.is_none() { fail down("This Google account reports no Gemini app usage windows.") }
+            return Snapshot { primary, secondary, identity: login(if usage.get("subscriptionTier").str() == .Some("TIER1") { "Pro" } else { "" }), dataConfidence: EXACT }
+        }
+    }
+    if ctx.sessions.len() > 0 { fail expired("Sign in again at gemini.google.com/usage.") }
+    fail missing("Sign in at gemini.google.com/usage. Supported browsers: $BROWSERS. Or paste its Cookie header.")
+}
+
+priv fn google_bad() -> Failure { garbled("Google Developer Program returned an unrecognized response. Update BloodBar and try again.") }
+// A quoted value in the page's embedded data.
+priv fn google_value(page: str, key: str) -> str fails { Failure } {
+    let g = groups("\"$key\":(\"(?:[^\"\\\\]|\\\\.)*\")", page)
+    if g.len() < 2 { return "" }
+    let d = read(g[1], google_bad())?
+    J.of(d).str() ?? ""
+}
+// True when this account is not signed in.
+priv fn google_denied(r: Reply) -> bool fails { Failure } {
+    if (r.status >= 300 && r.status < 400) || r.status == 401 || r.status == 403 { return true }
+    if r.status == 429 { fail limited("Google Developer Program is rate limiting requests. Try again later.") }
+    if r.status >= 500 { fail down("Google Developer Program request failed. Try refreshing later.") }
+    if r.status != 200 { fail api("Google Developer Program request failed. Try refreshing later.") }
+    false
+}
+priv fn google_date(j: J) -> Option<f64> fails { Failure } {
+    let s = j.at(0).safe() ?? 0.0
+    if s > 0.0 { real_date(s * 1000.0)? } else { .None }
+}
+priv struct Money { amount: f64, currency: str }
+priv fn google_money(j: J) -> Money fails { Failure } {
+    let code = j.at(0).str() ?? ""
+    if !has("^[A-Z]{3}$", code) { fail google_bad() }
+    let units = if j.at(1).absent() { 0.0 } else { j.at(1).safe() ?? fail google_bad() }
+    let nanos = if j.at(2).absent() { 0.0 } else { j.at(2).safe() ?? fail google_bad() }
+    Money { amount: units + nanos / 1e9, currency: code }
+}
+priv struct Credits { total: f64 = 0.0, left: f64 = 0.0, currency: str = "", expires: Option<f64> = .None, granted: Option<f64> = .None, accounts: Vec<str> = [], unapplied: bool = false, applied: bool = false }
+priv fn google_credits(text: str, now: f64) -> Credits fails { Failure } {
+    let bad = google_bad()
+    let d = read(text, bad)?
+    let root = J.of(d)
+    if !root.is_list() || !(root.at(0).absent() || root.at(0).is_list()) { fail bad }
+    let out = Credits {}
+    for b in root.at(0).list() { if !b.is_list() { fail bad } }
+    for b in root.at(0).list() {
+        if b.at(0).num() != .Some(19.0) { continue }
+        let offer = b.at(9)
+        let billing = offer.at(6)
+        if !(offer.absent() || offer.is_list()) || !(billing.absent() || billing.is_list()) { fail bad }
+        if billing.at(1).absent() { out.unapplied = true; continue }
+        out.applied = true
+        let expiry = google_date(offer.at(1))?
+        if expiry is .Some(t) { if t <= now { continue } }
+        let granted = google_money(billing.at(0))?
+        let left = google_money(billing.at(1))?
+        if granted.amount <= 0.0 || left.currency != granted.currency || (!out.currency.is_empty() && out.currency != granted.currency) { fail bad }
+        out.currency = granted.currency.clone()
+        out.total += granted.amount
+        out.left += most(0.0, left.amount)
+        if left.amount > 0.0 { if expiry is .Some(t) { out.expires = .Some(least(out.expires ?? t, t)) } }
+        if google_date(offer.at(16))? is .Some(t) { out.granted = .Some(most(out.granted ?? t, t)) }
+        if billing.at(2).str() is .Some(name) {
+            let short_name = if name.starts_with("billingAccounts/") { name[16..name.len()].clone() } else { name.clone() }
+            if !out.accounts.contains(short_name) { out.accounts.push(short_name) }
+        }
+    }
+    out
+}
+pub fn googledeveloper(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let origin = "https://me.developers.google.com"
+    let sign_in = "No Google Developer Program session cookies found. Sign in at me.developers.google.com/benefits or paste a Cookie header."
+    let unapplied = ""
+    let applied = false
+    let signed_in = false
+    for s in ctx.sessions {
+        let emails: Vec<str> = []
+        for account in 0..8 {
+            let page = ctx.send(ask("$origin/benefits?authuser=$account").as_session(s.id).with("Accept", "text/html").retried())?
+            if google_denied(page)? { break }
+            let token = google_value(page.body, "SNlM0e")?
+            let email = google_value(page.body, "oPEP7c")?
+            if token.is_empty() || email.is_empty() || emails.contains(email) { break }
+            let form: Vec<Header> = [header("f.req", "[[[\"Ro0AYc\",\"[]\",null,\"generic\"]]]"), header("at", token)]
+            let r = ctx.send(post_form("$origin/_/GoogleDeveloperProfile/data/batchexecute?rpcids=Ro0AYc&source-path=%2Fbenefits&hl=en&authuser=$account&rt=c", form)
+                .as_session(s.id).with("Origin", origin).with("Referer", "$origin/benefits"))?
+            if google_denied(r)? { break }
+            emails.push(email.clone())
+            signed_in = true
+            let answered = false
+            let text = ""
+            for line in r.body.split("\n") {
+                if !line.starts_with("[") { continue }
+                let d = read(line, google_bad())?
+                for e in J.of(d).list() {
+                    if answered || e.at(0).str() != .Some("wrb.fr") || e.at(1).str() != .Some("Ro0AYc") { continue }
+                    answered = true
+                    text = if e.at(2).is_str() { "=${e.at(2).show()}" } else { "" }
+                }
+            }
+            if !answered { fail google_bad() }
+            if text.is_empty() { continue }
+            let c = google_credits(text[1..text.len()].clone(), ctx.now)?
+            if c.unapplied && unapplied.is_empty() { unapplied = email.clone() }
+            if c.applied { applied = true }
+            if c.currency.is_empty() { continue }
+            let amounts = "${currency(c.left, c.currency)} of ${currency(c.total, c.currency)} left"
+            let rows: Vec<Row> = []
+            if c.accounts.len() > 0 { rows.push(row("Billing account", std.text.join(c.accounts, ", "))) }
+            if c.granted is .Some(t) { rows.push(row("Granted", local_day(t))) }
+            return Snapshot {
+                primary: .Some(Limit { usedPercent: pct(c.total - c.left, c.total), resetDescription: .Some(if c.expires is .Some(t) { "$amounts · Expires ${local_day(t)}" } else { amounts }) })
+                cost: .Some(Cost { used: c.left, currency: c.currency.clone(), period: .Some("Monthly credits"), balance: .Some(c.left) })
+                details: [section("Billing", rows)], identity: .Some(Identity { email: .Some(email), loginMethod: .Some("Browser session") }), dataConfidence: EXACT
+            }
+        }
+        if signed_in { break }
+    }
+    if !unapplied.is_empty() && !applied {
+        return Snapshot {
+            details: [section("Cloud credits", [row2("Status", "Not applied", "me.developers.google.com/benefits")])]
+            identity: .Some(Identity { email: .Some(unapplied), loginMethod: .Some("Browser session") }), dataConfidence: EXACT
+        }
+    }
+    if signed_in { fail denied("No Cloud credit found. Check your Google Developer Program benefits.") }
+    if ctx.sessions.len() > 0 { fail expired("Google session expired or invalid. $sign_in") }
+    fail missing("$sign_in Supported browsers: $BROWSERS. Use Manual for other browsers.")
+}
+
+// LongCat mixes numbers, text and flags. The result can be infinite or not a number.
+priv fn longcat_number(j: J) -> Option<f64> {
+    if j.is_num() { return j.num() }
+    if j.is_bool() { return .Some(if j.is_true() { 1.0 } else { 0.0 }) }
+    let s = j.str() ?? ""
+    if trim(s).is_empty() { return .None }
+    if has("(?i)^[+-]?nan$", s) { return .Some(std.f64.NAN) }
+    if has("(?i)^[+-]?inf(?:inity)?$", s) { return .Some(if s.starts_with("-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY }) }
+    let x = to_number(s)
+    if std.f64.is_nan(x) { .None } else { .Some(x) }
+}
+priv fn longcat_text(j: J) -> Option<str> { if j.is_str() || j.is_num() { .Some(j.show()) } else { .None } }
+priv fn longcat_bad(message: str) -> Failure { garbled("Invalid LongCat response: $message") }
+// The JSON text of the answer's data.
+priv fn longcat_get(ctx: Ctx, session: str, path: str, by_post: bool) -> str needs { Net } fails { Failure } {
+    let signed_out = expired("LongCat session is invalid or expired. Sign in again.")
+    let url = "https://longcat.chat$path"
+    let a = if by_post { post_json(url, "{}") } else { ask(url) }
+    let r = ctx.send(a.as_session(session).with("Accept", "application/json, text/plain, */*").with("Origin", "https://longcat.chat").with("Referer", "https://longcat.chat/platform/usage")
+        .with("Accept-Language", "en-US,en;q=0.9").with("User-Agent", CHROME_AGENT))?
+    if r.status == 401 || r.status == 403 || (r.status >= 300 && r.status < 400) { fail signed_out }
+    if r.status != 200 { fail api("LongCat HTTP ${r.status} for $path") }
+    let d = r.json(longcat_bad("not a JSON object"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail longcat_bad("not a JSON object") }
+    if j.get("code").exists() {
+        let raw = longcat_number(j.get("code")) ?? std.f64.NAN
+        if !std.f64.is_finite(raw) || raw >= 9223372036854775808.0 || raw < -9223372036854775808.0 { fail longcat_bad("response code was not a valid integer") }
+        let code = std.f64.trunc(raw)
+        if code == 401.0 || code == 403.0 { fail signed_out }
+        if code != 0.0 && code != 200.0 { fail api(or_text(longcat_text(j.get("message")), longcat_text(j.get("msg"))) ?? "LongCat code ${show_num(code)}") }
+    }
+    let data = if j.get("data").exists() { j.get("data") } else { j }
+    if !data.is_obj() { fail longcat_bad("data was not an object") }
+    data.json()
+}
+priv fn longcat_date(j: J) -> Option<f64> needs { std.sys.Clock } {
+    let x = longcat_number(j) ?? 0.0
+    if x > 1000000000.0 {
+        let t = if x > 1000000000000.0 { x } else { x * 1000.0 }
+        return if valid_date(t) { .Some(std.f64.trunc(t)) } else { .None }
+    }
+    date(j.str() ?? "")
+}
+priv fn longcat_whole(x: f64) -> str {
+    let t = std.f64.trunc(x)
+    if std.f64.abs(t) < 1e21 { return if t == 0.0 { "0" } else { fixed(t, 0) } }
+    let s = show_num(t)
+    let e = s.find("e+") ?? return s
+    let head = s[0..e].clone()
+    let dot = head.find(".") ?? head.len()
+    let more = if dot < head.len() { head.len() - dot - 1 } else { 0 }
+    "${head.replace(".", "")}${std.text.repeat("0", to_number(s[e + 2..s.len()]).to_u64() - more)}"
+}
+priv fn longcat_one(ctx: Ctx, session: str) -> Snapshot needs { Net } fails { Failure } {
+    let broken_json = longcat_bad("not a JSON object")
+    let account_text = longcat_get(ctx, session, "/api/v1/user-current", false)?
+    let account_doc = read(account_text, broken_json)?
+    let account = J.of(account_doc)
+    let packs_text = longcat_get(ctx, session, "/api/pay/quota/metering/token-packs/summary", true) catch { _ => "{}" }
+    let packs_doc = read(packs_text, broken_json)?
+    let lot = J.of(packs_doc).get("currentLot")
+    let total = longcat_number(lot.get("totalToken")) ?? 0.0
+    let used = longcat_number(lot.get("consumedToken")) ?? 0.0
+    if (longcat_text(lot.get("status")) ?? "").upper() != "ACTIVE" || !(total > 0.0) {
+        let text = longcat_get(ctx, session, "/api/lc-platform/v1/tokenUsage", false)?
+        let d = read(text, broken_json)?
+        let usage = if J.of(d).get("usage").is_obj() { J.of(d).get("usage") } else { J.of(d) }
+        total = longcat_number(usage.get("totalToken")) ?? fail longcat_bad("tokenUsage was missing totalToken")
+        used = longcat_number(usage.get("usedToken")) ?? (total - (longcat_number(usage.get("availableToken")) ?? total))
+    }
+    let fuel_text = longcat_get(ctx, session, "/api/lc-platform/v1/pending-fuel-packages", false) catch { _ => "{}" }
+    let fuel_doc = read(fuel_text, broken_json)?
+    let fuel = J.of(fuel_doc)
+    let top = longcat_number(fuel.get("totalQuota")) ?? 0.0
+    let left = 0.0
+    let known = false
+    let reset: Option<f64> = .None
+    for p in fuel.get("list").list() {
+        if longcat_number(p.get("availableToken")) is .Some(x) { left += x; known = true }
+        if longcat_date(p.get("expireTime")) is .Some(t) { reset = .Some(least(reset ?? t, t)) }
+    }
+    if !known { left = top }
+    let spent = if used < 0.0 { 0.0 } else { used }
+    let fuel_spent = if top - left < 0.0 { 0.0 } else { top - left }
+    let primary: Option<Limit> = .None
+    let secondary: Option<Limit> = .None
+    if std.f64.is_finite(total) && total > 0.0 && std.f64.is_finite(spent) {
+        primary = .Some(Limit { usedPercent: pct(spent, total), resetDescription: .Some("${longcat_whole(spent)}/${longcat_whole(total)}") })
+    }
+    if std.f64.is_finite(top) && top > 0.0 && std.f64.is_finite(left) && std.f64.is_finite(fuel_spent) {
+        secondary = .Some(Limit { usedPercent: pct(fuel_spent, top), resetsAt: reset, resetDescription: .Some("Fuel pack: ${longcat_whole(left)}/${longcat_whole(top)}") })
+    }
+    Snapshot {
+        empty: primary.is_none() && secondary.is_none(), primary, secondary
+        identity: .Some(Identity { organization: or_text(longcat_text(account.get("name")), longcat_text(account.get("nickName"))) })
+    }
+}
+pub fn longcat(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last: Option<Failure> = .None
+    for s in ctx.sessions {
+        match try longcat_one(ctx, s.id) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" { fail f }; last = .Some(f) }
+        }
+    }
+    if last is .Some(f) { fail f }
+    fail missing("No LongCat session cookies found in browsers.")
+}

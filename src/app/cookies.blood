@@ -1,0 +1,624 @@
+namespace bloodbar
+
+// Signed-in sessions from the browsers on this Mac, read the way CodexBar and SweetCookieKit read them.
+// Nothing is copied or written. Cookie values leave this file only in Session.header, never in a report.
+
+/// CommonCrypto, because std.crypto has no AES-CBC.
+pub shareable extern service Crypt {
+    fn crypt(op: u32, algorithm: u32, options: u32, @ptr key: [u8], key_len: std.ffi.CSize, @ptr iv: [u8],
+        @ptr data: [u8], len: std.ffi.CSize, @ptr mut out: [u8], room: std.ffi.CSize, mut moved: u64) -> i32 = "CCCrypt"
+}
+
+pub bundle CookieFiles = { std.sys.Fs, std.sys.Process, Crypt }
+
+@derive(Copy, Eq)
+pub enum BrowserState {
+    Found
+    // Matching cookies exist, but the Keychain wants approval first.
+    Locked
+    // The files or the cookies cannot be read. The hint says what to do.
+    Unreadable
+    // Not installed, or no matching unexpired cookies.
+    Absent
+}
+/// Safe to show: no cookie names or values.
+pub struct BrowserReport { browser: str, state: BrowserState, hint: str = "", full_disk_access: bool = false }
+pub struct BrowserScan { sessions: Vec<Session> = [], reports: Vec<BrowserReport> = [] }
+
+/// Which cookies to look for. A cookie split into "name.0", "name.1" and so on counts as "name".
+pub struct CookieWant {
+    domains: Vec<str>
+    // Limits the cookies; empty means all.
+    names: Vec<str> = []
+    // A session without all of these is left out.
+    required: Vec<str> = []
+    // Lets macOS ask for approval, at most once per refresh.
+    prompt: bool = false
+    now: f64
+    // The only browsers to read, such as "chrome" or "edge"; empty means all.
+    only: Vec<str> = []
+    // The page to be read: cookies for other paths are left out. Empty takes every path.
+    path: str = ""
+}
+/// What one refresh has learned from the Keychain, so that many providers cost one look and one prompt. Never store it.
+pub struct BrowserKeys { ready: Map<str, Vec<u8>> = Map.new(), locked: Vec<str> = [], missing: Vec<str> = [], asked: bool = false }
+
+/// One session per browser profile and wanted domain, in CodexBar's browser order, with a report for every browser.
+pub fn browser_scan(home: str, want: CookieWant, mut keys: BrowserKeys) -> BrowserScan needs { CookieFiles, Keys } {
+    cookie_scan(home, ["/Applications", "$home/Applications"], want, mut keys)
+}
+
+// `value` is empty while the cookie is still sealed. Never give this type Show or Json.
+pub struct BrowserCookie {
+    host: str
+    name: str
+    path: str
+    value: str
+    expires: Option<f64> = .None
+    sealed: Vec<u8> = []
+    version: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum CookieEngine { Safari, Chromium, Firefox }
+priv struct CookieBrowser { name: str, engine: CookieEngine, apps: Vec<str>, folder: str, keys: Vec<str> }
+priv fn cookie_chromium(name: str, app: str, folder: str, keys: Vec<str>) -> CookieBrowser {
+    CookieBrowser { name: name.clone(), engine: .Chromium, apps: [app.clone()], folder: folder.clone(), keys: keys.clone() }
+}
+
+// SweetCookieKit's default import order, without the Claude app. Keys are "service|account".
+priv fn cookie_browsers() -> Vec<CookieBrowser> {
+    [
+        CookieBrowser { name: "Safari", engine: .Safari, apps: [], folder: "", keys: [] }
+        cookie_chromium("Chrome", "Google Chrome", "Google/Chrome", ["Chrome Safe Storage|Chrome"])
+        cookie_chromium("Microsoft Edge", "Microsoft Edge", "Microsoft Edge", ["Microsoft Edge Safe Storage|Microsoft Edge"])
+        cookie_chromium("Brave", "Brave Browser", "BraveSoftware/Brave-Browser", ["Brave Safe Storage|Brave"])
+        cookie_chromium("Arc", "Arc", "Arc/User Data", ["Arc Safe Storage|Arc"])
+        cookie_chromium("Dia", "Dia", "Dia/User Data", ["Dia Safe Storage|Dia"])
+        cookie_chromium("ChatGPT Atlas", "ChatGPT Atlas", "com.openai.atlas/browser-data/host",
+            ["ChatGPT Atlas Safe Storage|ChatGPT Atlas", "ChatGPT Atlas Safe Storage|com.openai.atlas", "com.openai.atlas Safe Storage|com.openai.atlas"])
+        cookie_chromium("Chromium", "Chromium", "Chromium", ["Chromium Safe Storage|Chromium"])
+        cookie_chromium("Helium", "Helium", "net.imput.helium",
+            ["Helium Storage Key|Helium", "Helium Safe Storage|Helium", "net.imput.helium Safe Storage|net.imput.helium"])
+        cookie_chromium("Vivaldi", "Vivaldi", "Vivaldi", ["Vivaldi Safe Storage|Vivaldi"])
+        cookie_chromium("Yandex Browser", "Yandex", "Yandex/YandexBrowser", ["Yandex Safe Storage|Yandex"])
+        // All Firefox channels share one folder.
+        CookieBrowser { name: "Firefox", engine: .Firefox, apps: ["Firefox", "Firefox Developer Edition", "Firefox Nightly"], folder: "Firefox", keys: [] }
+        CookieBrowser { name: "Zen", engine: .Firefox, apps: ["Zen"], folder: "zen", keys: [] }
+        cookie_chromium("Chrome Beta", "Google Chrome Beta", "Google/Chrome Beta", [])
+        cookie_chromium("Chrome Canary", "Google Chrome Canary", "Google/Chrome Canary", [])
+        cookie_chromium("Chrome Dev", "Google Chrome Dev", "Google/Chrome Dev", ["Chrome Safe Storage|Chrome"])
+        cookie_chromium("Arc Beta", "Arc Beta", "Arc Beta/User Data", ["Arc Safe Storage|Arc Beta"])
+        cookie_chromium("Arc Canary", "Arc Canary", "Arc Canary/User Data", ["Arc Safe Storage|Arc Canary"])
+        cookie_chromium("Brave Beta", "Brave Browser Beta", "BraveSoftware/Brave-Browser-Beta", [])
+        cookie_chromium("Brave Nightly", "Brave Browser Nightly", "BraveSoftware/Brave-Browser-Nightly", [])
+        cookie_chromium("Microsoft Edge Beta", "Microsoft Edge Beta", "Microsoft Edge Beta", [])
+        cookie_chromium("Microsoft Edge Canary", "Microsoft Edge Canary", "Microsoft Edge Canary", [])
+        cookie_chromium("Comet", "Comet", "Comet", ["Comet Safe Storage|Comet"])
+        cookie_chromium("Aside", "Aside", "Aside", ["Aside Safe Storage|Aside"])
+        cookie_chromium("Opera", "Opera", "com.operasoftware.Opera", ["Opera Safe Storage|Opera"])
+        cookie_chromium("Opera Neon", "Opera Neon", "com.operasoftware.OperaNeon", ["Opera Safe Storage|Opera"])
+        cookie_chromium("Ego Lite", "ego lite", "Citro Labs/ego lite", ["ego safe storage|ego"])
+        cookie_chromium("Brave Origin", "Brave Origin", "BraveSoftware/Brave-Origin", ["Brave Safe Storage|Brave"])
+    ]
+}
+// Browsers without a known item of their own try every known one, in SweetCookieKit's order.
+priv const COOKIE_ANY_KEY: [str; 11] = ["Chrome", "Chromium", "Brave", "Arc", "Arc Beta", "Arc Canary", "ChatGPT Atlas", "Helium", "Microsoft Edge", "Vivaldi", "Yandex Browser"]
+priv const COOKIE_MORE_KEYS: [str; 6] = ["Dia", "Comet", "Aside", "Opera", "Opera Neon", "Ego Lite"]
+priv fn cookie_keys(b: CookieBrowser, all: Vec<CookieBrowser>) -> Vec<str> {
+    if b.keys.len() > 0 { return b.keys.clone() }
+    let out: Vec<str> = []
+    for part in [COOKIE_ANY_KEY[0..11], COOKIE_MORE_KEYS[0..6]] {
+        for name in part { for x in all { if x.name == name { for k in x.keys { if !out.contains(k) { out.push(k.clone()) } } } } }
+    }
+    out
+}
+
+// ---- Matching. Pure.
+
+priv fn cookie_host(host: str) -> str {
+    let h = trim(host).lower()
+    if h.starts_with(".") { h[1..h.len()].clone() } else { h }
+}
+
+/// How close a cookie's domain is to the wanted one; 0 means that it does not belong. The same domain is closest, then its
+/// parents (only for cookies that the site shares with subdomains, written with a dot), then its subdomains.
+pub fn cookie_rank(host: str, wanted: str) -> u64 {
+    let own = cookie_host(host)
+    let want = cookie_host(wanted)
+    if own.is_empty() || want.is_empty() { return 0 }
+    // A numeric address has no parents.
+    let numeric = true
+    for i in 0..want.len() { if !std.text.is_ascii_digit(want.byte(i)) && want.byte(i) != '.' { numeric = false } }
+    if own == want || (!numeric && trim(host).starts_with(".") && own.contains(".") && want.ends_with(".$own")) { return 1 + own.len() }
+    if own.ends_with(".$want") { 1 } else { 0 }
+}
+
+// Characters that no browser stores in a cookie and that would break the request header.
+priv fn cookie_clean(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < ' ' || s.byte(i) == ';' || s.byte(i) == 127 { return false } }
+    true
+}
+
+// "session" from "session.0", a part of a cookie that was too long for one.
+priv fn cookie_whole(name: str) -> str { pick(r"^(.+)\.[0-9]+$", name) ?? name.clone() }
+// Whether a browser would send a cookie of this path with a request for the page.
+priv fn cookie_reaches(own: str, page: str) -> bool {
+    page.is_empty() || own.is_empty() || own == page || (page.starts_with(own) && (own.ends_with("/") || page.byte(own.len()) == '/'))
+}
+
+pub fn cookie_wanted(c: BrowserCookie, want: CookieWant) -> bool {
+    if c.name.is_empty() || !cookie_clean(c.name) || !cookie_clean(c.value) { return false }
+    if want.names.len() > 0 && !want.names.contains(c.name) && !want.names.contains(cookie_whole(c.name)) { return false }
+    if !cookie_reaches(c.path, want.path) { return false }
+    if c.expires is .Some(at) && at < want.now { return false }
+    for d in want.domains { if cookie_rank(c.host, d) > 0 { return true } }
+    false
+}
+
+/// The Cookie header for one domain, or "" when a required cookie is missing. Cookies keep the order of the browser's file; of
+/// several with one name the closest domain wins, then the first.
+pub fn cookie_header(cookies: Vec<BrowserCookie>, domain: str, required: Vec<str>) -> str {
+    let names: Vec<str> = []
+    let ranks: Vec<u64> = []
+    let values: Vec<str> = []
+    for c in cookies {
+        let rank = cookie_rank(c.host, domain)
+        if rank == 0 { continue }
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == c.name { at = i } }
+        if at == names.len() {
+            names.push(c.name.clone())
+            ranks.push(rank)
+            values.push(c.value.clone())
+        } else if rank > ranks[at] {
+            ranks[at] = rank
+            values[at] = c.value.clone()
+        }
+    }
+    for r in required { if !names.contains(r) && !names.contains("$r.0") { return "" } }
+    let parts: Vec<str> = []
+    for i in 0..names.len() { parts.push("${names[i]}=${values[i]}") }
+    std.text.join(parts, "; ")
+}
+
+/// Joins the stores of one profile: one cookie per name, domain and path, the one that lasts longest.
+pub fn cookie_merge(cookies: Vec<BrowserCookie>) -> Vec<BrowserCookie> {
+    let out: Vec<BrowserCookie> = []
+    for c in cookies {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].name == c.name && out[i].host == c.host && out[i].path == c.path { at = i } }
+        if at == out.len() { out.push(c.clone()); continue }
+        let later = match c.expires { .Some(t) => t > (out[at].expires ?? 0.0), .None => false }
+        if later { out[at] = c.clone() }
+    }
+    out
+}
+
+// Domains reach SQL, so anything but a plain host name is left out.
+priv fn cookie_domain(d: str) -> str {
+    let h = cookie_host(d)
+    for i in 0..h.len() { if !std.text.is_ascii_alnum(h.byte(i)) && h.byte(i) != '.' && h.byte(i) != '-' { return "" } }
+    h
+}
+priv fn cookie_filter(column: str, domains: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for d in domains {
+        let h = cookie_domain(d)
+        if h.is_empty() { continue }
+        parts.push("$column LIKE '$h' OR $column LIKE '%.$h'")
+        while seek(h, ".", 0) is .Some(dot) {
+            h = h[dot + 1..h.len()].clone()
+            if h.contains(".") { parts.push("$column LIKE '.$h'") }
+        }
+    }
+    if parts.len() == 0 { "0" } else { std.text.join(parts, " OR ") }
+}
+
+// ---- Chromium.
+
+pub fn chromium_key(password: str) -> Vec<u8> {
+    std.crypto.pbkdf2_hmac_sha1(std.bytes.of_str(password), b"saltysalt", 1003, 16) ?? []
+}
+
+/// The text of a "v10" value: AES-128-CBC with an IV of spaces. Since version 24 it starts with the SHA-256 of the cookie's domain.
+pub fn chromium_open(sealed: [u8], key: [u8], host: str, version: u64) -> Option<str> needs { Crypt } {
+    if key.len() != 16 || sealed.len() < 19 || (sealed.len() - 3) % 16 != 0 || !std.bytes.starts_with(sealed, b"v10") { return .None }
+    let n = sealed.len() - 3
+    let iv: [u8; 16] = [32; 16]
+    let out: Vec<u8> = Vec.filled<u8>(n, 0)
+    let moved: u64 = 0
+    let size = std.ffi.CSize.from_u64(n)
+    // Decrypt, AES, PKCS#7 padding.
+    let status = Crypt.crypt(1, 0, 1, key, std.ffi.CSize.from_u64(16), iv, sealed[3..sealed.len()], size, mut out.items.slice_mut(0, n), size, mut moved)
+    if status != 0 || moved > n { return .None }
+    let from: u64 = 0
+    if version >= 24 {
+        let hash = std.crypto.sha256(std.bytes.of_str(host))
+        if moved < 32 || !std.bytes.eq(out.view_of()[0..32], hash) { return .None }
+        from = 32
+    }
+    (try std.text.from_utf8_slice(out.view_of()[from..moved])).ok()
+}
+
+priv enum BrowserKey {
+    Ready { key: Vec<u8> }
+    Locked
+    Missing
+}
+priv fn cookie_password(label: str, prompt: bool) -> Secret needs { Keys } {
+    let parts = label.split("|")
+    Keys.password(parts[0], parts[1], prompt)
+}
+// The key of one browser, looked up once per refresh.
+priv fn cookie_key(name: str, labels: Vec<str>, prompt: bool, mut keys: BrowserKeys) -> BrowserKey needs { Keys } {
+    if keys.ready.lookup(name) is .Some(k) { return .Ready { key: k } }
+    if keys.missing.contains(name) { return .Missing }
+    let may_ask = prompt && !keys.asked
+    if keys.locked.contains(name) && !may_ask { return .Locked }
+    let ask = may_ask
+    let got = cookie_browser_key(labels, mut ask)
+    if may_ask && !ask { keys.asked = true }
+    match got {
+        .Ready(k) => keys.ready.insert(name.clone(), k.clone())
+        .Locked => if !keys.locked.contains(name) { keys.locked.push(name.clone()) }
+        .Missing => keys.missing.push(name.clone())
+    }
+    got
+}
+// Looks quietly first. A second prompt after a refusal would only annoy, so `ask` is spent by the first one.
+priv fn cookie_browser_key(labels: Vec<str>, mut ask: bool) -> BrowserKey needs { Keys } {
+    let locked = ""
+    for l in labels {
+        match cookie_password(l, false) {
+            .Found(p) => return .Ready { key: chromium_key(p) }
+            .Locked => if locked.is_empty() { locked = l.clone() }
+            _ => {}
+        }
+    }
+    if locked.is_empty() { return .Missing }
+    if !ask { return .Locked }
+    ask = false
+    match cookie_password(locked, true) {
+        .Found(p) => .Ready { key: chromium_key(p) }
+        _ => .Locked
+    }
+}
+
+// ---- Files.
+
+priv const COOKIE_BYTES: u64 = 67108864
+
+priv fn cookie_refused(e: std.sys.IoError) -> bool { e.kind is .Denied | .NotPermitted }
+priv fn cookie_file_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Lines of a query, or nothing when the file cannot be read. When the browser holds the lock, the file is opened as immutable.
+/// So it is when a write-ahead log has no index file, because SQLite would create one in the profile.
+priv fn cookie_query(path: str, sql: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let modes: Vec<str> = if !cookie_file_there("$path-wal") || cookie_file_there("$path-shm") { ["mode=ro", "immutable=1"] } else { ["immutable=1"] }
+    for mode in modes {
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = ["-init", "/dev/null", "-batch", "-noheader", "-list", "-readonly", "file:${encode(path).replace("%2F", "/")}?$mode", sql.clone()]
+        cmd.env = .Some([])
+        cmd.timeout_ns = 10000000000
+        let .Ok(r) = try std.sys.run_bytes(cmd, COOKIE_BYTES) else { continue }
+        if !(r.status is .Code(0)) || r.truncated || r.timed_out { continue }
+        if (try std.text.from_utf8_slice(r.stdout)) is .Ok(s) { return .Some(s.lines()) }
+    }
+    .None
+}
+priv fn cookie_hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+priv fn cookie_hex_text(s: str) -> str { std.text.from_utf8(cookie_hex(s)) ?? "" }
+
+priv fn chromium_cookies(path: str, domains: Vec<str>) -> Option<Vec<BrowserCookie>> needs { std.sys.Fs, std.sys.Process } {
+    let head = cookie_query(path, "SELECT value FROM meta WHERE key = 'version'") ?? return .None
+    if head.len() == 0 { return .None }
+    let version = std.num.parse_u64(head[0]) ?? return .None
+    // Cookies of embedded sites are kept apart since version 15 and do not belong to a normal visit.
+    let whole = if version >= 15 { " AND top_frame_site_key = ''" } else { "" }
+    let rows = cookie_query(path, "SELECT hex(host_key), hex(name), hex(path), expires_utc, hex(value), hex(encrypted_value) FROM cookies WHERE (${cookie_filter("host_key", domains)})$whole ORDER BY rowid") ?? return .None
+    let out: Vec<BrowserCookie> = []
+    for row in rows {
+        let f = row.split("|")
+        if f.len() != 6 || (f[4].is_empty() && f[5].is_empty()) { continue }
+        // Microseconds since 1601; 0 lasts until the browser closes.
+        let at = (std.num.parse_i64(f[3]) ?? 0).to_f64() / 1000.0 - 11644473600000.0
+        let expires: Option<f64> = if at > 0.0 { .Some(at) } else { .None }
+        let sealed: Vec<u8> = if f[4].is_empty() { cookie_hex(f[5]) } else { [] }
+        out.push(BrowserCookie { host: cookie_hex_text(f[0]), name: cookie_hex_text(f[1]), path: cookie_hex_text(f[2]), value: cookie_hex_text(f[4]), expires, sealed, version })
+    }
+    .Some(out)
+}
+
+priv fn firefox_cookies(dir: str, domains: Vec<str>) -> Option<Vec<BrowserCookie>> needs { std.sys.Fs, std.sys.Process } {
+    let path = "$dir/cookies.sqlite"
+    let head = cookie_query(path, "PRAGMA user_version; SELECT name FROM pragma_table_info('moz_cookies')") ?? return .None
+    if head.len() < 2 { return .None }
+    // Seconds before version 16, then milliseconds.
+    let unit = if (std.num.parse_u64(head[0]) ?? 0) >= 16 { 1.0 } else { 1000.0 }
+    let whole = ""
+    // Leave out containers, private windows and embedded sites.
+    if head.contains("originAttributes") { whole.push(" AND originAttributes = ''") }
+    if head.contains("isPartitionedAttributeSet") { whole.push(" AND isPartitionedAttributeSet = 0") }
+    let rows = cookie_query(path, "SELECT hex(host), hex(name), hex(path), expiry, hex(value) FROM moz_cookies WHERE (${cookie_filter("host", domains)})$whole ORDER BY rowid") ?? return .None
+    let out: Vec<BrowserCookie> = []
+    for row in rows {
+        let f = row.split("|")
+        if f.len() != 5 { continue }
+        let at = (std.num.parse_i64(f[3]) ?? 0).to_f64() * unit
+        let expires: Option<f64> = if at > 0.0 { .Some(at) } else { .None }
+        out.push(BrowserCookie { host: cookie_hex_text(f[0]), name: cookie_hex_text(f[1]), path: cookie_hex_text(f[2]), value: cookie_hex_text(f[4]), expires })
+    }
+    // Cookies that last until Firefox closes are only in its session file. Only fall back when a file is missing:
+    // a damaged current file must not bring back older sign-ins.
+    for file in ["sessionstore-backups/recovery.jsonlz4", "sessionstore.jsonlz4", "sessionstore-backups/recovery.baklz4"] {
+        if !cookie_file_there("$dir/$file") { continue }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded("$dir/$file", COOKIE_BYTES) else { break }
+        let text = cookie_moz_text(bytes) ?? break
+        for c in firefox_session(text, unit) {
+            let known = false
+            for x in out { if x.host == c.host && x.name == c.name && x.path == c.path { known = true } }
+            if !known { out.push(c.clone()) }
+        }
+        break
+    }
+    .Some(out)
+}
+
+/// Mozilla's LZ4 file: "mozLz40\0", the size, one LZ4 block.
+pub fn cookie_moz_text(d: [u8]) -> Option<str> {
+    if d.len() <= 12 || !std.bytes.starts_with(d, b"mozLz40\x00") { return .None }
+    let size = std.bytes.load_u32_le(d, 8).to_u64()
+    if size == 0 || size > COOKIE_BYTES { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 12
+    while i < d.len() {
+        let token = d[i].to_u64()
+        i += 1
+        let n = token >> 4
+        if n == 15 {
+            loop {
+                if i >= d.len() { return .None }
+                let more = d[i].to_u64()
+                i += 1
+                n += more
+                if more != 255 { break }
+            }
+        }
+        if n > d.len() - i || n > size - out.len() { return .None }
+        for k in i..i + n { out.push(d[k]) }
+        i += n
+        // The last part has no copy.
+        if i == d.len() { break }
+        if d.len() - i < 2 { return .None }
+        let back = d[i].to_u64() + d[i + 1].to_u64() * 256
+        i += 2
+        if back == 0 || back > out.len() { return .None }
+        let m = token % 16
+        if m == 15 {
+            loop {
+                if i >= d.len() { return .None }
+                let more = d[i].to_u64()
+                i += 1
+                m += more
+                if more != 255 { break }
+            }
+        }
+        m += 4
+        if m > size - out.len() { return .None }
+        for _ in 0..m {
+            let b = out[out.len() - back]
+            out.push(b)
+        }
+    }
+    if out.len() != size { return .None }
+    (try std.text.from_utf8(out)).ok()
+}
+
+/// The cookies of Firefox's session file, without containers, private windows and embedded sites.
+pub fn firefox_session(text: str, unit: f64) -> Vec<BrowserCookie> {
+    let out: Vec<BrowserCookie> = []
+    let .Ok(doc) = try std.json.Doc.parse(text) else { return out }
+    for c in J.of(doc).get("cookies").list() {
+        let apart = c.get("isPartitioned").exists() && !c.get("isPartitioned").is_false()
+        let marks = c.get("originAttributes")
+        if marks.exists() && !marks.is_obj() { apart = true }
+        for k in marks.keys() {
+            let plain = match k {
+                "userContextId" | "privateBrowsingId" => marks.get(k).num() == .Some(0.0)
+                "firstPartyDomain" | "partitionKey" | "geckoViewSessionContextId" => marks.get(k).str() == .Some("")
+                _ => false
+            }
+            if !plain { apart = true }
+        }
+        if apart { continue }
+        let host = c.get("host").str() ?? continue
+        let value = c.get("value").str() ?? continue
+        let expires: Option<f64> = if c.get("expiry").exists() { .Some((c.get("expiry").num() ?? continue) * unit) } else { .None }
+        out.push(BrowserCookie { host, name: c.get("name").str() ?? "", path: c.get("path").str() ?? "", value, expires })
+    }
+    out
+}
+
+/// Safari's Cookies.binarycookies, or nothing when it is damaged.
+pub fn safari_cookies(d: [u8]) -> Option<Vec<BrowserCookie>> {
+    if d.len() < 8 || !std.bytes.starts_with(d, b"cook") { return .None }
+    let pages = std.bytes.load_u32_be(d, 4).to_u64()
+    if pages > (d.len() - 8) / 4 { return .None }
+    let out: Vec<BrowserCookie> = []
+    let at = 8 + pages * 4
+    for p in 0..pages {
+        let size = std.bytes.load_u32_be(d, 8 + p * 4).to_u64()
+        if size < 8 || size > d.len() - at { return .None }
+        let page = d[at..at + size]
+        let count = std.bytes.load_u32_le(page, 4).to_u64()
+        if count > (size - 8) / 4 { return .None }
+        for i in 0..count {
+            let from = std.bytes.load_u32_le(page, 8 + i * 4).to_u64()
+            if from + 56 > size { continue }
+            let n = std.bytes.load_u32_le(page, from).to_u64()
+            if n < 56 || n > size - from { continue }
+            let c = page[from..from + n]
+            let host = cookie_safari_text(c, 16)
+            let name = cookie_safari_text(c, 20)
+            if host.is_empty() || name.is_empty() { continue }
+            // Seconds since 2001.
+            let t = std.f64.from_bits(std.bytes.load_u64_le(c, 40))
+            let expires: Option<f64> = if t > 0.0 { .Some((t + 978307200.0) * 1000.0) } else { .None }
+            out.push(BrowserCookie { host, name, path: cookie_safari_text(c, 24), value: cookie_safari_text(c, 28), expires })
+        }
+        at += size
+    }
+    .Some(out)
+}
+priv fn cookie_safari_text(c: [u8], field: u64) -> str {
+    let from = std.bytes.load_u32_le(c, field).to_u64()
+    let end = from
+    while end < c.len() && c[end] != 0 { end += 1 }
+    if end <= from { return "" }
+    std.text.from_utf8_slice(c[from..end]) ?? ""
+}
+
+// ---- Profiles.
+
+priv struct CookieProfile { name: str, files: Vec<str> }
+priv struct CookieProfiles { found: Vec<CookieProfile> = [], refused: bool = false }
+
+priv fn cookie_folders(path: str, mut refused: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match try std.sys.Fs.list(path) {
+        .Ok(entries) => for e in entries { if e.kind is .Dir && !e.name.starts_with(".") { out.push(e.name.clone()) } }
+        .Err(e) => if cookie_refused(e) { refused = true }
+    }
+    out.sort()
+    out
+}
+priv fn cookie_profiles(b: CookieBrowser, home: str) -> CookieProfiles needs { std.sys.Fs } {
+    let out = CookieProfiles {}
+    match b.engine {
+        .Safari => {
+            let inside = "$home/Library/Containers/com.apple.Safari/Data/Library"
+            let rest: Vec<CookieProfile> = [CookieProfile { name: "Legacy", files: ["$home/Library/Cookies/Cookies.binarycookies"] }]
+            // Safari's own profiles, which can be in two places.
+            for root in ["$inside/WebKit/WebsiteDataStore", "$home/Library/WebKit/WebsiteDataStore"] {
+                for name in cookie_folders(root, mut out.refused) {
+                    let file = "$root/$name/Cookies/Cookies.binarycookies"
+                    let at = rest.len()
+                    for i in 0..rest.len() { if rest[i].name == name { at = i } }
+                    if at < rest.len() { rest[at].files.push(file) } else { rest.push(CookieProfile { name: name.clone(), files: [file] }) }
+                }
+            }
+            // CodexBar sorts by label: "Safari", then "Safari (name)".
+            rest.sort_by { a, b => a.name.cmp(b.name) }
+            out.found.push(CookieProfile { name: "Default", files: ["$inside/Cookies/Cookies.binarycookies"] })
+            for p in rest { out.found.push(p.clone()) }
+        }
+        .Chromium => {
+            let root = "$home/Library/Application Support/${b.folder}"
+            for name in cookie_folders(root, mut out.refused) {
+                if name != "Default" && !name.starts_with("Profile ") && !name.starts_with("user-") { continue }
+                let files: Vec<str> = []
+                for f in ["$root/$name/Network/Cookies", "$root/$name/Cookies"] { if cookie_file_there(f) { files.push(f.clone()) } }
+                if files.len() > 0 { out.found.push(CookieProfile { name: name.clone(), files }) }
+            }
+        }
+        .Firefox => {
+            let root = "$home/Library/Application Support/${b.folder}/Profiles"
+            for name in cookie_folders(root, mut out.refused) {
+                if cookie_file_there("$root/$name/cookies.sqlite") { out.found.push(CookieProfile { name: name.clone(), files: ["$root/$name"] }) }
+            }
+        }
+    }
+    out
+}
+
+// "edge" means Microsoft Edge.
+priv fn cookie_chosen(name: str, only: Vec<str>) -> bool {
+    if only.len() == 0 { return true }
+    for n in only { if name.lower() == n.lower() || name.lower() == "microsoft ${n.lower()}" { return true } }
+    false
+}
+/// The scan itself. `apps` are the folders to look for browsers in: an uninstalled browser's old profile is not a session.
+pub fn cookie_scan(home: str, apps: Vec<str>, want: CookieWant, mut keys: BrowserKeys) -> BrowserScan needs { CookieFiles, Keys } {
+    let out = BrowserScan {}
+    if !home.starts_with("/") { return out }
+    let all = cookie_browsers()
+    let ids: Vec<str> = []
+    let seen: Vec<str> = []
+    for b in all {
+        if !cookie_chosen(b.name, want.only) { continue }
+        let here = b.engine == .Safari
+        for dir in apps { for app in b.apps { if !here && cookie_file_there("$dir/$app.app") { here = true } } }
+        if !here { out.reports.push(BrowserReport { browser: b.name.clone(), state: .Absent }); continue }
+        let profiles = cookie_profiles(b, home)
+        let refused = profiles.refused
+        let broken = false
+        let sealed = false
+        let locked = false
+        let keyless = false
+        let found = false
+        let key: Option<Vec<u8>> = .None
+        for p in profiles.found {
+            let cookies: Vec<BrowserCookie> = []
+            for file in p.files {
+                let read: Option<Vec<BrowserCookie>> = match b.engine {
+                    .Chromium => chromium_cookies(file, want.domains)
+                    .Firefox => firefox_cookies(file, want.domains)
+                    .Safari => match try std.sys.Fs.read_regular_bounded(file, COOKIE_BYTES) {
+                        .Ok(bytes) => safari_cookies(bytes)
+                        .Err(e) => {
+                            if cookie_refused(e) { refused = true }
+                            if cookie_refused(e) || e.kind is .NotFound | .NotDir { .Some([]) } else { .None }
+                        }
+                    }
+                }
+                if read is .Some(list) { for c in list { if cookie_wanted(c, want) { cookies.push(c.clone()) } } } else { broken = true }
+            }
+            // Never bother the Keychain for a profile that could not give a session anyway.
+            let enough = false
+            for d in want.domains { if !cookie_header(cookies, d, want.required).is_empty() { enough = true } }
+            if !enough { continue }
+            let open: Vec<BrowserCookie> = []
+            for c in cookies {
+                if c.sealed.len() == 0 { open.push(c.clone()); continue }
+                if key.is_none() && !locked && !keyless {
+                    match cookie_key(b.name, cookie_keys(b, all), want.prompt, mut keys) {
+                        .Ready(k) => key = .Some(k.clone())
+                        .Locked => locked = true
+                        .Missing => keyless = true
+                    }
+                }
+                let .Some(k) = key else { break }
+                let value = chromium_open(c.sealed, k, c.host, c.version) ?? continue
+                if cookie_clean(value) { open.push(BrowserCookie { host: c.host.clone(), name: c.name.clone(), path: c.path.clone(), value, expires: c.expires }) }
+            }
+            if locked || keyless { continue }
+            let merged = cookie_merge(open)
+            let any = false
+            for d in want.domains {
+                let h = cookie_header(merged, d, want.required)
+                if h.is_empty() { continue }
+                any = true
+                // The same sign-in in another profile would only repeat the request.
+                if seen.contains("$d $h") { continue }
+                seen.push("$d $h")
+                let id = "${b.name}/${p.name}/$d"
+                while ids.contains(id) { id.push("+") }
+                ids.push(id.clone())
+                out.sessions.push(Session { id, header: h, domain: d.clone(), source: "Browser Profile", origin: "https://$d" })
+            }
+            if any { found = true } else { sealed = true }
+        }
+        let n = b.name
+        let r = BrowserReport { browser: n.clone(), state: if found { .Found } else if locked { .Locked } else if refused || broken || keyless || sealed { .Unreadable } else { .Absent } }
+        r.hint = if r.state == .Found || r.state == .Absent { "" }
+            else if locked { "$n's cookies need your approval in the Keychain. Choose Allow Keychain Access in the BloodBar menu, or paste a Cookie header." }
+            else if refused && b.engine == .Safari { "Safari's cookies need Full Disk Access. Turn on BloodBar in System Settings, Privacy & Security, Full Disk Access, then refresh." }
+            else if refused { "macOS does not let BloodBar read $n's profile. Turn on $n under BloodBar in System Settings, Privacy & Security, Files & Folders, then refresh." }
+            else if keyless { "$n has no cookie password in the Keychain. Open $n once and refresh, or paste a Cookie header." }
+            else { "$n's cookies could not be read. Refresh again, or paste a Cookie header." }
+        r.full_disk_access = r.state == .Unreadable && refused && b.engine == .Safari
+        out.reports.push(move r)
+    }
+    out
+}

@@ -1,0 +1,496 @@
+namespace bloodbar
+
+// Spend, budgets and invoices.
+
+pub fn row2(label: str, value: str, extra: str) -> Row { Row { label: label.clone(), value: value.clone(), secondaryValue: some(extra) } }
+/// Visible ASCII without spaces.
+pub fn is_visible(s: str, longest: u64) -> bool {
+    if s.is_empty() || s.len() > longest { return false }
+    for i in 0..s.len() { if s.byte(i) < 0x21 || s.byte(i) > 0x7e { return false } }
+    true
+}
+/// The same address with /v1 before the last part, unless it already ends in it. Keeps a query.
+pub fn v1_url(base: str, last: str) -> str {
+    let (path, suffix) = split_base(base)
+    let plain = ""
+    std.url.decode_component(path, mut plain) catch { _ => { plain = path.clone() } }
+    "$path${if plain.ends_with("/v1") { "" } else { "/v1" }}/$last$suffix"
+}
+/// The same day and time some months later, or the month's last day, on UTC's calendar or this Mac's.
+pub fn add_months(t: f64, months: i64, zone: str) -> f64 needs { std.sys.Clock } {
+    let shift = if zone == "UTC" { 0.0 } else { offset(t) }
+    let c = civil(t + shift)
+    let first = civil(utc(c.year, c.month + months, 1))
+    let last = month_days(first.year, first.month)
+    let day = if c.day > last { last } else { c.day }
+    let moved = utc(first.year, first.month, day) + (t + shift - std.f64.floor((t + shift) / DAY) * DAY)
+    if zone == "UTC" { moved } else { moved - offset(moved - shift) }
+}
+
+priv fn vercel_budget_bad() -> Failure { garbled("Vercel returned an unrecognized personal budget.") }
+priv fn vercel_budget_get(ctx: Ctx, url: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.get(url)?
+    if usual_brief(r, "Vercel API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    r
+}
+pub fn vercel_budget(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let bad = vercel_budget_bad()
+    let team = ctx.setting("VERCEL_TEAM_ID")
+    if team.is_empty() { fail missing("Set the Vercel Team ID to read your personal budget.") }
+    if !is_name(team, 128) { fail denied("Invalid Vercel Team ID. Enter the team ID or slug without spaces.") }
+    let ur = vercel_budget_get(ctx, "https://api.vercel.com/v2/user")?
+    let user_doc = ur.json(bad)?
+    let user = J.of(user_doc).get("user")
+    let id = user.get("id").str() ?? ""
+    if id.is_empty() { fail bad }
+    // Spend, limit and period of each budget; a budget made for this person beats a default one.
+    let own: Vec<(f64, f64, str)> = []
+    let defaults: Vec<(f64, f64, str)> = []
+    let cursors: Vec<str> = []
+    let page: u64 = 0
+    loop {
+        let after = if page == 0 { "" } else { "&cursor=${encode(cursors[cursors.len() - 1])}" }
+        let r = vercel_budget_get(ctx, "https://api.vercel.com/ai-gateway/budgets/list?teamId=${encode(team)}&scopeType=user&limit=200$after")?
+        let d = r.json(bad)?
+        let j = J.of(d)
+        if !j.get("budgets").is_list() { fail bad }
+        for b in j.get("budgets").list() {
+            let scope = b.get("scopeId").str() ?? ""
+            if b.get("scopeType").str() != .Some("user") || (scope != id && scope != "usr_$id") { continue }
+            if !b.get("active").is_bool() || !b.get("archived").is_bool() { fail bad }
+            let by_default = b.get("source").exists()
+            if by_default && b.get("source").str() != .Some("default") { fail bad }
+            if b.get("active").is_false() || b.get("archived").is_true() { continue }
+            let one = (b.get("currentSpend").amount() ?? -1.0, b.get("limitAmount").num() ?? -1.0, b.get("refreshPeriod").str() ?? "")
+            if by_default { defaults.push(one) } else { own.push(one) }
+        }
+        let next = j.get("nextCursor")
+        if next.absent() { break }
+        let cursor = next.str() ?? ""
+        if cursor.is_empty() || cursors.contains(cursor) || page >= 19 { fail bad }
+        cursors.push(cursor)
+        page += 1
+    }
+    let who: Option<Identity> = .Some(Identity { email: user.get("email").str(), organization: .Some(team), loginMethod: .Some("Access token"), accountID: .Some(id) })
+    let list = if own.len() > 0 { own } else { defaults }
+    if list.len() > 1 { fail bad }
+    if list.len() == 0 {
+        return Snapshot { details: [section("Personal budget", [row("No personal budget configured", "—")])], identity: who, dataConfidence: EXACT }
+    }
+    let (spent, cap, period) = list[0]
+    if cap <= 0.0 || spent < 0.0 { fail bad }
+    let c = civil(ctx.now)
+    let day = utc(c.year, c.month, c.day)
+    let monday = day - std.f64.floor(((day / DAY + 3.0) / 7.0 - std.f64.floor((day / DAY + 3.0) / 7.0)) * 7.0 + 0.5) * DAY
+    let span: (f64, f64) = match period {
+        "daily" => (day, day + DAY)
+        "weekly" => (monday, monday + 7.0 * DAY)
+        "monthly" => (utc(c.year, c.month, 1), utc(c.year, c.month + 1, 1))
+        "none" => (0.0f64, 0.0f64)
+        _ => fail bad
+    }
+    let (start, end) = span
+    Snapshot {
+        primary: .Some(Limit {
+            usedPercent: spent / cap * 100.0, windowMinutes: if end > 0.0 { .Some((end - start) / 60000.0) } else { .None }
+            resetsAt: if end > 0.0 { .Some(end) } else { .None }, resetDescription: .Some("${usd(spent)} / ${usd(cap)}")
+        })
+        details: [section("Personal budget", [row("Spend", usd(spent)), row("Limit", usd(cap)), row("Remaining", usd(most(0.0, cap - spent)))])]
+        identity: who, dataConfidence: EXACT
+    }
+}
+
+priv fn abacus_check(r: Reply) fails { Failure } {
+    let sign_in = expired("Unauthorized. Please log in to Abacus AI.")
+    if r.status == 401 || r.status == 403 { fail sign_in }
+    if r.status != 200 { fail api("Abacus AI API error: HTTP ${r.status}") }
+    let d = r.json(garbled("Could not parse Abacus AI usage: invalid JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled("Could not parse Abacus AI usage: invalid response") }
+    if j.get("success").is_true() && j.get("result").is_obj() { return }
+    let message = if j.get("error").is_str() { (j.get("error").str() ?? "").lower() } else { "unknown error" }
+    for mark in ["expired", "session", "login", "authenticate", "unauthorized", "unauthenticated", "forbidden"] { if message.contains(mark) { fail sign_in } }
+    fail garbled("Could not parse Abacus AI usage: $message")
+}
+priv fn abacus_credits(x: f64) -> str {
+    let scale = if x >= 1000.0 { 1.0 } else { 10.0 }
+    let scaled = x * scale
+    let low = std.f64.floor(scaled)
+    let odd = std.f64.trunc(low / 2.0) * 2.0 != low
+    let whole = if scaled - low == 0.5 { if odd { low + 1.0 } else { low } } else { round(scaled) }
+    number_in(whole / scale, 0, if x >= 1000.0 { 0 } else { 1 })
+}
+priv fn abacus_one(ctx: Ctx, s: Session) -> Snapshot needs { Net } fails { Failure } {
+    let wait = to_number(ctx.setting("REQUEST_TIMEOUT"))
+    let r = ctx.send(ask("https://apps.abacus.ai/api/_getOrganizationComputePoints").with("Cookie", s.header).with("Content-Type", "application/json").within(if wait >= 1.0 { least(wait, 120.0).to_u64() } else { 15 }))?
+    let extra: Option<Reply> = if r.ok() { ctx.extra(post_json("https://apps.abacus.ai/api/_getBillingInfo", "{}").with("Cookie", s.header).with("Content-Type", "application/json")) } else { .None }
+    abacus_check(r)?
+    let bad = garbled("Could not parse Abacus AI usage: Missing credit fields in compute points response")
+    let d = r.json(bad)?
+    let points = J.of(d).get("result")
+    let total = points.get("totalComputePoints").num() ?? fail bad
+    let left = points.get("computePointsLeft").num() ?? fail bad
+    let billing = Reply { status: 200, body: "{}" }
+    if extra is .Some(b) { if (try abacus_check(b)).is_ok() { billing.body = b.body.clone() } }
+    let bill_doc = billing.json(bad)?
+    let bill = J.of(bill_doc).get("result")
+    let next = bill.get("nextBillingDate").str() ?? ""
+    let reset: Option<f64> = if starts_as_date(next) { date(next) } else { .None }
+    let minutes = 43200.0
+    if reset is .Some(t) { minutes = most(1.0, std.f64.trunc((t - add_months(t, -1, ctx.zone)) / 60000.0)) }
+    let used = total - left
+    Snapshot {
+        primary: .Some(Limit {
+            usedPercent: if total > 0.0 { pct(used, total) } else { 0.0 }, windowMinutes: .Some(minutes), resetsAt: reset
+            resetDescription: .Some("${abacus_credits(used)} / ${abacus_credits(total)} credits")
+        })
+        identity: login(bill.get("currentTier").str() ?? "")
+    }
+}
+pub fn abacus(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last: Option<Failure> = .None
+    let tries: u64 = 0
+    for s in ctx.sessions {
+        match try abacus_one(ctx, s) {
+            .Ok(out) => return out
+            .Err(f) => { last = .Some(f) }
+        }
+        tries += 1
+        if tries == 5 { break }
+    }
+    if last is .Some(f) { fail f }
+    fail missing("No Abacus AI session found. Sign in to apps.abacus.ai. Supported browsers: $BROWSERS. Or paste a Cookie header in manual mode.")
+}
+
+priv fn lithosai_bad(field: str) -> Failure { garbled("Could not parse LithosAI $field.") }
+priv fn lithosai_get(ctx: Ctx, s: Session, path: str, organization: str) -> Reply needs { Net } fails { Failure } {
+    let a = ask("https://console.lithosai.cloud$path").as_session(s.id).with("X-Console-Csrf", cookie(s.header, "__Host-console_csrf"))
+    let r = ctx.send(if organization.is_empty() { a } else { a.with("X-Organization-Id", organization) })?
+    match r.status {
+        200 => ()
+        401 => fail expired("LithosAI session expired. Sign in again.")
+        403 => fail denied("LithosAI console access was denied.")
+        429 => fail limited("LithosAI console requests are rate limited.")
+        n if n >= 500 => fail down("LithosAI console is unavailable.")
+        n => fail api("LithosAI console returned HTTP $n.")
+    }
+    let d = r.json(lithosai_bad("JSON response"))?
+    if !J.of(d).is_obj() { fail lithosai_bad("response object") }
+    r
+}
+priv fn lithosai_money(x: f64) -> str { if x > 0.0 && x < 0.01 { "Less than $$0.01" } else { currency(x, "USD") } }
+// Today's and this month's spend.
+priv fn lithosai_spend(ctx: Ctx, s: Session, organization: str) -> (f64, f64) needs { Net } fails { Failure } {
+    let end = iso_day(ctx.now)
+    let start = "${end[0..7]}-01"
+    let r = lithosai_get(ctx, s, "/api/billing/spend?start=$start&end=$end", organization)?
+    let d = r.json(lithosai_bad("spend range"))?
+    let j = J.of(d)
+    if j.get("start").str() != .Some(start.clone()) || j.get("end").str() != .Some(end.clone()) || !j.get("days").is_list() { fail lithosai_bad("spend range") }
+    let today = 0.0
+    let month = 0.0
+    for x in j.get("days").list() {
+        let day = x.get("day").str() ?? ""
+        if !starts_as_date("${day}T") || day < start || day > end { fail lithosai_bad("spend day") }
+        let nanos = x.get("nanos").count() ?? fail lithosai_bad("spend amount")
+        month += nanos
+        if day == end { today += nanos }
+    }
+    if month > MAX_SAFE { fail lithosai_bad("integer amount") }
+    (today / 1e9, month / 1e9)
+}
+priv fn lithosai_one(ctx: Ctx, s: Session) -> Snapshot needs { Net } fails { Failure } {
+    let mr = lithosai_get(ctx, s, "/api/me", "")?
+    let me_doc = mr.json(lithosai_bad("JSON response"))?
+    let me = J.of(me_doc)
+    let organization = me.get("activeOrganization")
+    if !organization.is_obj() { fail lithosai_bad("response object") }
+    let id = organization.get("id").text() ?? fail lithosai_bad("active organization")
+    if !is_name(id, 128) { fail lithosai_bad("organization ID") }
+    let br = lithosai_get(ctx, s, "/api/billing", id)?
+    let bill_doc = br.json(lithosai_bad("JSON response"))?
+    let bill = J.of(bill_doc)
+    let balance = (bill.get("balanceNanos").safe() ?? fail lithosai_bad("integer amount")) / 1e9
+    let rows: Vec<Row> = [text_row("Balance", lithosai_money(balance), balance)]
+    for (field, label, on, off) in [("hasCard", "Payment card", "Added", "Not added"), ("onHold", "Account status", "On hold", "Active")] {
+        if !bill.get(field).is_bool() { fail lithosai_bad(field) }
+        rows.push(row(label, if bill.get(field).is_true() { on } else { off }))
+    }
+    if !me.get("user").is_obj() { fail lithosai_bad("response object") }
+    match try lithosai_spend(ctx, s, id) {
+        .Ok(x) => {
+            rows.push(row("Today (UTC)", lithosai_money(x.0)))
+            rows.push(row("This month (UTC)", lithosai_money(x.1)))
+        }
+        .Err(f) => { if f.kind == "authentication-expired" { fail f }; rows.push(row("Spend", "Unavailable")) }
+    }
+    Snapshot {
+        cost: .Some(Cost { used: balance, period: .Some("Prepaid credits") }), details: [section("Billing", rows)], dataConfidence: EXACT
+        identity: .Some(Identity { email: me.get("user").get("email").text(), organization: organization.get("name").text(), loginMethod: .Some("Browser session") })
+    }
+}
+pub fn lithosai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused = false
+    for s in ctx.sessions {
+        if cookie(s.header, "__Host-console_session").is_empty() || cookie(s.header, "__Host-console_csrf").is_empty() { continue }
+        match try lithosai_one(ctx, s) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = true }
+        }
+    }
+    if refused { fail expired("LithosAI session expired. Sign in again or paste fresh cookies.") }
+    fail missing("Sign in to console.lithosai.cloud. Supported browsers: $BROWSERS. Or paste its Cookie header.")
+}
+
+priv fn xai_get(ctx: Ctx, move a: Ask) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.send(move a)?
+    if r.doc().is_none() { fail broken("xAI returned a response that was not valid JSON.") }
+    r
+}
+priv fn xai_cents(j: J) -> Option<f64> {
+    let s = j.str() ?? ""
+    let digits = if s.starts_with("-") { s[1..s.len()].clone() } else { s.clone() }
+    let x = to_number(s)
+    if all_digits(digits) && std.f64.abs(x) <= MAX_SAFE { .Some(x) } else { .None }
+}
+// What the next invoice will add to the balance's use.
+priv fn xai_due(ctx: Ctx, root: str) -> Option<f64> needs { Net } {
+    let .Ok(r) = try xai_get(ctx, ask("$root/postpaid/invoice/preview").within(5)) else { return .None }
+    if !r.ok() { return .None }
+    let d = r.doc() ?? return .None
+    let invoice = J.of(d).get("coreInvoice")
+    let due = xai_cents(invoice.get("amountAfterVat")) ?? return .None
+    let paid = if invoice.get("prepaidCreditsUsed").absent() { 0.0 } else { xai_cents(invoice.get("prepaidCreditsUsed").get("val")) ?? return .None }
+    if std.f64.abs(due - paid) <= MAX_SAFE { .Some((due - paid) / 100.0) } else { .None }
+}
+priv struct DaySpend { days: Vec<Point>, partial: bool }
+priv fn xai_history(ctx: Ctx, root: str) -> Option<DaySpend> needs { Net } fails { Failure } {
+    let from = (std.f64.floor(ctx.now / DAY) - 29.0) * DAY
+    let now = iso(ctx.now)[0..19].clone().replace("T", " ")
+    let body = "{\"analyticsRequest\":{\"timeRange\":{\"startTime\":\"${iso_day(from)} 00:00:00\",\"endTime\":\"$now\",\"timezone\":\"Etc/GMT\"},\"timeUnit\":\"TIME_UNIT_DAY\",\"values\":[{\"name\":\"usd\",\"aggregation\":\"AGGREGATION_SUM\"}],\"groupBy\":[],\"filters\":[]}}"
+    let .Ok(r) = try xai_get(ctx, post_json("$root/usage", body)) else { return .None }
+    if r.status == 401 || r.status == 403 { fail xai_refused() }
+    if !r.ok() { return .None }
+    let d = r.doc() ?? return .None
+    let j = J.of(d)
+    if !j.get("timeSeries").is_list() { return .None }
+    let days: Vec<Point> = []
+    for s in j.get("timeSeries").list() {
+        if !s.get("dataPoints").is_list() { return .None }
+        for p in s.get("dataPoints").list() {
+            let t = p.get("timestamp").num() ?? date(p.get("timestamp").str() ?? "") ?? return .None
+            let x = p.get("values").at(0).amount() ?? return .None
+            if !valid_date(t) { return .None }
+            let day = iso_day(t)
+            let known = false
+            for i in 0..days.len() { if days[i].label == day { days[i].value = days[i].value + x; known = true } }
+            if !known { days.push(Point { label: day, value: x }) }
+        }
+    }
+    days.sort_by { a, b => a.label.cmp(b.label) }
+    .Some(DaySpend { days, partial: j.get("limitReached").is_true() })
+}
+priv fn xai_refused() -> Failure { expired("xAI rejected the Management API key. Create one in the xAI Console under Settings > Management Keys; inference API keys are not accepted.") }
+pub fn xai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let team = ctx.setting("XAI_TEAM_ID")
+    if team.is_empty() || team.contains("/") || team == "." || team == ".." { fail missing("Missing or invalid xAI team ID") }
+    let root = "https://management-api.x.ai/v1/billing/teams/${encode(team)}"
+    let r = xai_get(ctx, ask("$root/prepaid/balance"))?
+    if r.status == 401 || r.status == 403 { fail xai_refused() }
+    if r.status == 404 { fail api("xAI returned 404 for this team. Check the team ID, and that the Management key belongs to the same team.") }
+    if r.status == 429 { fail limited("xAI Management API rate limit exceeded. Usage will refresh on the next cycle.") }
+    if !r.ok() { fail api("xAI Management API returned HTTP ${r.status}.") }
+    let bad = garbled("Could not parse xAI billing data: balance total.val is not a cent amount")
+    let d = r.json(bad)?
+    let raw = trim(J.of(d).get("total").get("val").str() ?? "")
+    if !is_plain(raw) { fail bad }
+    let balance = 0.0 - to_number(raw) / 100.0
+    let due = xai_due(ctx, root)
+    let history = xai_history(ctx, root)?
+    let rows: Vec<Row> = [row("Prepaid balance", "$$${fixed(balance, 2)}")]
+    if due is .Some(x) { rows.push(row("Live remaining (est.)", "$$${fixed(balance - x, 2)}")) }
+    let total = 0.0
+    let partial = false
+    let chart: Option<Chart> = .None
+    if history is .Some(h) {
+        for p in h.days { total += p.value }
+        partial = h.partial
+        chart = .Some(Chart { title: .Some("Daily spend"), unit: .Some("USD"), points: h.days.clone() })
+    }
+    rows.push(row(if partial { "Last 30 days (partial)" } else { "Last 30 days" }, "$$${fixed(total, 2)}"))
+    Snapshot {
+        cost: .Some(Cost { used: balance, period: .Some("Prepaid credits") }), identity: login("Management API"), dataConfidence: .Some(if partial { "estimated" } else { "exact" })
+        details: [Section { title: .Some("Billing summary"), rows, chart }]
+    }
+}
+
+priv fn fireworks_bad(message: str) -> Failure { garbled("Could not parse Fireworks usage: $message") }
+priv fn fireworks_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 || s == "." || s == ".." { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !std.text.is_ascii_alpha(b) && !is_digit(b) && b != '.' && b != '_' && b != '-' { return false } }
+    true
+}
+priv fn fireworks_get(ctx: Ctx, path: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.send(ask("https://api.fireworks.ai/v1/accounts$path").within(15))?
+    if r.status == 401 || r.status == 403 { fail expired("Fireworks rejected the API key. Create a new key at app.fireworks.ai and update Settings.") }
+    if r.status == 429 { fail limited("Fireworks rate limit exceeded. Usage will refresh on the next cycle.") }
+    if r.status != 200 && r.status != 404 { fail api("Fireworks billing API returned HTTP ${r.status}.") }
+    if r.status == 200 && r.doc().is_none() { fail fireworks_bad("invalid billing JSON") }
+    r
+}
+priv fn fireworks_accounts(ctx: Ctx) -> Vec<str> needs { Net } fails { Failure } {
+    let slugs: Vec<str> = []
+    let seen: Vec<str> = []
+    let token = ""
+    for _ in 0..100 {
+        let r = fireworks_get(ctx, if token.is_empty() { "" } else { "?pageToken=${encode(token)}" })?
+        if r.status != 200 { fail api("Fireworks billing API returned HTTP ${r.status}.") }
+        let d = r.json(fireworks_bad("invalid billing JSON"))?
+        let j = J.of(d)
+        if !j.is_obj() || !(j.get("accounts").absent() || j.get("accounts").is_list()) { fail fireworks_bad("invalid accounts response") }
+        for a in j.get("accounts").list() {
+            if !a.is_obj() { fail fireworks_bad("invalid account") }
+            let name = ""
+            for k in ["accountId", "id", "name"] {
+                if !a.get(k).absent() && !a.get(k).is_str() { fail fireworks_bad("invalid account name") }
+                if name.is_empty() { name = a.get(k).text() ?? "" }
+            }
+            let slug = ""
+            for part in name.split("/") { if !part.is_empty() { slug = part.clone() } }
+            if fireworks_slug(slug) && !slugs.contains(slug) { slugs.push(slug) }
+        }
+        if !j.get("nextPageToken").absent() && !j.get("nextPageToken").is_str() { fail fireworks_bad("invalid page token") }
+        token = trim(j.get("nextPageToken").str() ?? "")
+        if token.is_empty() { slugs.sort(); return slugs }
+        if seen.contains(token) { fail fireworks_bad("repeated accounts page token") }
+        seen.push(token.clone())
+    }
+    fail fireworks_bad("accounts pagination exceeded 100 pages")
+}
+priv fn fireworks_choose(slugs: Vec<str>, configured: str) -> str fails { Failure } {
+    if slugs.len() == 0 {
+        if configured.is_empty() { fail api("No Fireworks accounts are visible to this API key. Check the key in app.fireworks.ai or run 'firectl whoami'.") }
+        fail api("Fireworks account slug '$configured' not found for this API key. Leave the slug blank to auto-discover it, choose it in the app.fireworks.ai account switcher, or run 'firectl whoami'.")
+    }
+    if slugs.len() != 1 {
+        fail api("This Fireworks API key can access multiple accounts: ${std.text.join(slugs, ", ")}. Set the account slug in Settings or FIREWORKS_ACCOUNT_SLUG; find it in the app.fireworks.ai account switcher or with 'firectl whoami'.")
+    }
+    slugs[0].clone()
+}
+// Nothing when the account does not exist; an empty snapshot when it has no priced usage.
+priv fn fireworks_summary(ctx: Ctx, slug: str) -> Option<Snapshot> needs { Net } fails { Failure } {
+    let from = iso(ctx.now - 30.0 * DAY)
+    let to = iso(ctx.now)
+    let r = fireworks_get(ctx, "/$slug/billing/summary?startTime=${encode("${from[0..19]}Z")}&endTime=${encode("${to[0..19]}Z")}")?
+    if r.status == 404 { return .None }
+    let d = r.json(fireworks_bad("invalid billing JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() || !(j.get("lineItems").absent() || j.get("lineItems").is_list()) { fail fireworks_bad("invalid billing summary") }
+    let code = ""
+    let total = 0.0
+    for x in j.get("lineItems").list() {
+        if !x.is_obj() { fail fireworks_bad("invalid line item") }
+        let cost = x.get("totalCost")
+        if cost.absent() { continue }
+        let units = cost.get("units")
+        let nanos = cost.get("nanos")
+        let unit = cost.get("currencyCode")
+        if !cost.is_obj() || !(units.absent() || units.is_str()) || !(nanos.absent() || nanos.safe().is_some()) || !(unit.absent() || unit.is_str()) { fail fireworks_bad("invalid rated cost") }
+        if units.text().is_none() || nanos.absent() || unit.text().is_none() { continue }
+        let whole = units.loose() ?? continue
+        let this = unit.text() ?? ""
+        if code.is_empty() { code = this.clone() }
+        if this == code { total += whole + (nanos.num() ?? 0.0) / 1e9 }
+    }
+    if code.is_empty() { return .Some(Snapshot { empty: true }) }
+    .Some(Snapshot { cost: .Some(Cost { used: total, currency: code, period: .Some("Last 30 days") }) })
+}
+pub fn fireworks(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let configured = ctx.setting("ACCOUNT_SLUG")
+    if !configured.is_empty() && !fireworks_slug(configured) { fail api("Invalid Fireworks account slug '$configured'. Please double-check the account slug in Settings.") }
+    let slug = if configured.is_empty() { fireworks_choose(fireworks_accounts(ctx)?, "")? } else { configured.clone() }
+    let usage = fireworks_summary(ctx, slug)?
+    if !configured.is_empty() {
+        if usage is .Some(s) { if s.empty && !fireworks_accounts(ctx)?.contains(slug) { let _ = fireworks_choose([], configured)? } }
+        else {
+            slug = fireworks_choose(fireworks_accounts(ctx)?, configured)?
+            usage = fireworks_summary(ctx, slug)?
+        }
+    }
+    let .Some(s) = usage else { fail api("Fireworks billing API returned HTTP 404.") }
+    s
+}
+
+priv fn replicate_check(r: Reply) fails { Failure } {
+    if r.status == 401 || r.status == 403 { fail expired("Replicate session expired. Sign in again or paste a fresh Cookie header.") }
+    let raw = trim(r.header("retry-after") ?? "")
+    let wait = if is_plain(raw) && !raw.starts_with("-") { least(10.0, to_number(raw)) } else { 1.0 }
+    if r.status == 429 { fail limited("Replicate rate limit reached.").after(wait) }
+    if r.status == 408 || r.status >= 500 { fail down("Replicate billing is unavailable.").after(wait) }
+    if !r.ok() { fail api("Replicate returned HTTP ${r.status}.") }
+}
+priv fn replicate_bad(field: str) -> Failure { garbled("Replicate billing response format changed: $field") }
+priv fn replicate_money(j: J) -> Option<f64> {
+    let s = trim(j.str() ?? "")
+    if is_plain(s) && !s.starts_with("-") && std.f64.is_finite(to_number(s)) { .Some(to_number(s)) } else { .None }
+}
+// The kind and name of the account in the page's embedded data, nearest the top first.
+priv fn replicate_account(page: str) -> Option<(str, str)> {
+    let visited: u64 = 0
+    for g in all_groups(r"(?i)<script\b([^>]*)>([\s\S]*?)</script\s*>", page) {
+        if visited >= 4000 { break }
+        if !has(r#"(?i)\bid\s*=\s*(?:"react-component-props[^"']*"|'react-component-props[^"']*')"#, g[1]) || !has(r#"(?i)\btype\s*=\s*(?:"application/json"|'application/json')"#, g[1]) { continue }
+        let .Ok(d) = try std.json.Doc.parse(g[2]) else { continue }
+        let queue: Vec<J> = [J.of(d)]
+        let i: u64 = 0
+        while i < queue.len() && visited < 4000 {
+            let item = queue[i]
+            let a = item.get("account")
+            let kind = a.get("kind").str() ?? ""
+            if kind == "user" || kind == "organization" { if a.get("username").text() is .Some(name) { return .Some((kind, name)) } }
+            for x in item.values() { if queue.len() < 4000 && (x.is_obj() || x.is_list()) { queue.push(x.clone()) } }
+            i += 1
+            visited += 1
+        }
+    }
+    .None
+}
+pub fn replicate(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if ctx.sessions.len() == 0 { fail missing("Sign in to replicate.com. Supported browsers: $BROWSERS. Or paste a Cookie header.") }
+    let cookies = ctx.sessions[0].header.clone()
+    let page = ctx.send(ask("https://replicate.com/account/billing").with("Cookie", cookies).with("Accept", "text/html").within(8))?
+    replicate_check(page)?
+    let .Some(account) = replicate_account(page.body) else {
+        if has(r"(?i)<title>\s*Sign in\s*\|\s*Replicate\s*</title>", page.body) && has(r#"(?i)<a\b[^>]*\bhref=["']/login/github/(?:\?[^"']*)?["']"#, page.body) {
+            fail expired("Replicate session expired. Sign in again or paste a fresh Cookie header.")
+        }
+        fail replicate_bad("unrecognized billing account props")
+    }
+    let (kind, name) = account
+    let base = "https://replicate.com/api/${if kind == "organization" { "organizations" } else { "users" }}/${encode(name)}"
+    let r = ctx.send(ask("$base/invoices").with("Cookie", cookies).within(8))?
+    replicate_check(r)?
+    let d = r.json(replicate_bad("invalid JSON"))?
+    let invoices = J.of(d).get("invoices")
+    if !invoices.is_list() { fail replicate_bad("missing invoices") }
+    let used: Option<f64> = .None
+    let open = false
+    for x in invoices.list() {
+        if x.get("type").str() != .Some("monthly-usage") { continue }
+        let end = x.get("ended_before")
+        if !end.absent() && (date(end.str() ?? "") ?? 0.0) <= ctx.now { continue }
+        used = replicate_money(x.get("total_cost_before_adjustments"))
+        open = true
+        break
+    }
+    if !open { fail replicate_bad("no current monthly-usage invoice") }
+    let .Some(spent) = used else { fail replicate_bad("missing or invalid total_cost_before_adjustments") }
+    let balance: Option<f64> = .None
+    if ctx.extra(ask("$base/unused-credit").with("Cookie", cookies).within(2)) is .Some(c) { if c.doc() is .Some(cd) { balance = replicate_money(J.of(cd).get("unused_credit")) } }
+    let rows: Vec<Row> = [row("Spent this month", usd(spent))]
+    if balance is .Some(x) { rows.push(row("Credit balance", usd(x))) }
+    Snapshot {
+        cost: .Some(Cost { used: spent, balance, period: .Some("This month") }), details: [section("Billing", rows)], dataConfidence: EXACT
+        identity: .Some(Identity { organization: if kind == "organization" { .Some(name.clone()) } else { .None }, accountID: .Some(name) })
+    }
+}

@@ -1,0 +1,167 @@
+namespace bloodbar
+
+// The quota feed for T3 Code: one page on this Mac's own address, behind a token. It shows what the menu app fetched last
+// and never asks a provider, so a program that reads it often costs nothing.
+
+pub const FEED_PORT: u16 = 59744
+
+@derive(std.Json)
+pub struct FeedWindow {
+    id: str
+    label: str
+    kind: str
+    usedPercent: f64
+    @std.Json(omit_empty) resetsAt: Option<str> = .None
+}
+// The reader shows the text before " · " as the name and the rest as a remark.
+@derive(std.Json)
+pub struct FeedAccount { id: str, label: str, windows: Vec<FeedWindow> = [] }
+@derive(std.Json)
+pub struct Feed { version: u64 = 1, accounts: Vec<FeedAccount> = [] }
+
+priv fn feed_kind(slot: str, label: str, minutes: f64) -> str {
+    if minutes == 300.0 { return "session" }
+    if minutes == 10080.0 { return "weekly" }
+    if minutes >= 40320.0 && minutes <= 44640.0 { return "monthly" }
+    let text = " ${slot.lower()} ${label.lower()} "
+    if has("[^a-z0-9](weekly|7[- ]?days?|7d)[^a-z0-9]", text) { return "weekly" }
+    if has("[^a-z0-9]monthly[^a-z0-9]", text) { return "monthly" }
+    if has("[^a-z0-9](5[- ]?hours?|5h)[^a-z0-9]", text) { return "session" }
+    if slot == "session" && minutes == 0.0 && !has("credits|balance|budget", text) { "session" } else { "other" }
+}
+priv fn feed_window(mut out: Vec<FeedWindow>, slot: str, label: str, w: Limit, now: f64) {
+    if !std.f64.is_finite(w.usedPercent) || w.usedPercent < 0.0 { return }
+    if (w.resetsAt ?? std.f64.INFINITY) <= now { return }
+    let reset: Option<str> = .None
+    if w.resetsAt is .Some(t) { reset = .Some(iso(t)) }
+    out.push(FeedWindow { id: "$slot:${out.len()}", label: label.clone(), kind: feed_kind(slot, label, w.windowMinutes ?? 0.0), usedPercent: clamp(w.usedPercent, 0.0, 100.0), resetsAt: reset })
+}
+priv fn feed_trouble(kind: str) -> str {
+    match kind {
+        "missing-credential" | "authentication-expired" => "Needs a sign-in in BloodBar"
+        "rate-limited" => "Rate limited"
+        "transport" | "network-failure" => "Could not connect"
+        _ => "Unavailable in BloodBar"
+    }
+}
+/// The enabled providers in menu order. No account names, addresses or error texts leave the app.
+pub fn feed_accounts(s: Settings, reports: Vec<Report>, now: f64) -> Feed {
+    let out = Feed {}
+    let oldest = most(1800000.0, s.refreshSeconds.to_f64() * 2500.0)
+    for id in s.providers {
+        let w = wiring(id) ?? continue
+        let name = if id == "factory" { "Factory (Droid)" } else { w.name.clone() }
+        let a = FeedAccount { id: "$id:1:#${hex6(look(id).color)}", label: name.clone() }
+        let r: Option<Report> = .None
+        for x in reports { if x.provider == id { r = .Some(x.clone()) } }
+        let note = ""
+        if r is .Some(x) {
+            if x.usage is .Some(u) {
+                if now - x.at > oldest { note = "Out of date" } else {
+                    let names = window_labels(w, u, now)
+                    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+                    let kinds = ["session", "weekly", "tertiary"]
+                    let seen: u64 = 0
+                    for i in 0..3 { if slots[i] is .Some(l) { seen += 1; feed_window(mut a.windows, kinds[i], window_title(l, names[i]), l, now) } }
+                    for e in u.extraWindows { if e.usageKnown { seen += 1; feed_window(mut a.windows, e.id, e.title, e.window, now) } }
+                    if a.windows.len() == 0 {
+                        note = if seen > 0 { "Awaiting reset update" } else { "No quota reported" }
+                        if seen == 0 { if u.cost is .Some(c) {
+                            if c.limit > 0.0 { a.windows.push(FeedWindow { id: "budget", label: "Budget", kind: "other", usedPercent: clamp(c.used / c.limit * 100.0, 0.0, 100.0) }) } else if c.balance is .Some(b) { note = "${money_in(b, c.currency)} left" } else { note = "${money_in(c.used, c.currency)} spent · No cap reported" }
+                        } }
+                    }
+                }
+            } else { note = feed_trouble(x.kind) }
+        } else { note = "Waiting for the first refresh" }
+        if a.windows.len() == 0 { a.label = "$name · $note" }
+        out.accounts.push(a)
+    }
+    if out.accounts.len() == 0 { out.accounts.push(FeedAccount { id: "status", label: "BloodBar · No providers are on" }) }
+    out
+}
+priv fn hex6(x: u32) -> str {
+    let out = ""
+    for i in 0..6 { let n = ((x >> ((5 - i.to_u32()) * 4)) & 15).to_u64(); out.push("0123456789ABCDEF"[n..n + 1]) }
+    out
+}
+pub fn feed_digest(token: str) -> str {
+    let out = ""
+    for b in std.crypto.sha256(std.bytes.of_str("Bearer $token").view_of()) { for n in [(b >> 4).to_u64(), (b & 15).to_u64()] { out.push("0123456789abcdef"[n..n + 1]) } }
+    out
+}
+/// The status for a request's head. A web page cannot read the feed: browsers send Origin or another Host.
+pub fn feed_status(head: str, digest: str, port: u16) -> u64 {
+    let lines = head.split("\r\n")
+    let host = ""
+    let token = ""
+    let hosts: u64 = 0
+    let tokens: u64 = 0
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name = lines[i][0..colon].clone().lower()
+        let value = trim(lines[i][colon + 1..lines[i].len()])
+        match name {
+            "origin" => return 404
+            "host" => { host = value; hosts += 1 }
+            "authorization" => { token = value; tokens += 1 }
+            _ => {}
+        }
+    }
+    if lines[0] != "GET /limits HTTP/1.1" || hosts != 1 || host != "127.0.0.1:$port" { return 404 }
+    if digest.len() != 64 || tokens != 1 || !token.starts_with("Bearer ") { return 401 }
+    if std.crypto.ct_eq(std.bytes.of_str(feed_digest(token[7..token.len()].clone())).view_of(), std.bytes.of_str(digest).view_of()) { 200 } else { 401 }
+}
+
+priv fn feed_reply(status: u64, body: str) -> str {
+    let word = if status == 200 { "OK" } else if status == 401 { "Unauthorized" } else { "Not Found" }
+    "HTTP/1.1 $status $word\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+pub bundle Serving = { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll }
+priv const LISTENER: u64 = 1
+priv const PARENT: u64 = 2
+priv const CLIENT: u64 = 3
+// One client at a time, with two seconds to send its question.
+priv fn answer(folder: str, port: u16, mut poll: std.sys.Poller, client: std.os.Fd) needs { Serving } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, client.borrow().raw_fd(), std.sys.Token { raw: CLIENT }, std.sys.Interest.of(.Readable))?
+    let text = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.sys.Clock.now() + 2000000000
+    let head = ""
+    while head.is_empty() {
+        let now = std.sys.Clock.now()
+        if now >= until || text.len() > 16384 { return }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now))?
+        let ready = false
+        for e in events { if e.token.raw == CLIENT { ready = true } else if e.token.raw == PARENT { return } }
+        if !ready { continue }
+        if std.sys.Net.recv_upto(client, mut text, 8192)? == 0 { return }
+        let all = text.to_str() ?? return
+        if (try all.find("\r\n\r\n")) is .Ok(n) { head = all[0..n].clone() }
+    }
+    let .Some(s) = load_settings(folder) else { return }
+    let status = feed_status(head, s.feedKey, port)
+    let body = if status == 200 { std.json.encode(feed_accounts(s, all_reports(folder), std.sys.Clock.wall().ns.to_f64() / 1000000.0)) } else { "" }
+    std.sys.Net.set_nonblocking(client, false)?
+    std.sys.Net.send(client, std.bytes.of_str(feed_reply(status, body)).view_of())?
+}
+/// Serves until the menu app, which holds the other end of standard input, is gone.
+pub fn serve_feed(folder: str, port: u16) -> u8 needs { Serving } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port }, std.sys.ListenOptions {}) catch { _ => return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    let poll = std.sys.Poll.open() catch { _ => return 1 }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    if (try std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))).is_err() { return 1 }
+    if (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))).is_err() { return 1 }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        if (try std.sys.Poll.wait(mut poll, mut events, .None)).is_err() { continue }
+        let knock = false
+        for e in events { if e.token.raw == PARENT { return 0 } else if e.token.raw == LISTENER { knock = true } }
+        if !knock { continue }
+        let .Ok(client) = try std.sys.Net.accept_nonblocking(listener) else { continue }
+        let _ = try answer(folder, port, mut poll, client)
+        std.sys.Net.close_quiet(move client)
+    }
+}

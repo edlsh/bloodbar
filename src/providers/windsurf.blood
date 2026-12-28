@@ -1,0 +1,195 @@
+namespace bloodbar
+
+// Windsurf answers in protobuf. Only the few fields that hold quotas are read.
+
+priv struct ProtoField { number: u64, kind: u64, value: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+priv fn proto_number(b: [u8], mut at: u64) -> Option<u64> {
+    let out: u64 = 0
+    for n in 0..10 {
+        if at >= b.len { return .None }
+        let x = b[at].to_u64()
+        at += 1
+        // A larger number does not fit. No quota field needs one.
+        if n == 9 && x != 0 { return .None }
+        out = out | ((x & 127) << (n * 7).to_u32())
+        if x < 128 { return .Some(out) }
+    }
+    .None
+}
+/// The fields of one message, or nothing when it is damaged.
+priv fn proto_fields(b: [u8]) -> Option<Vec<ProtoField>> {
+    let out: Vec<ProtoField> = []
+    let at: u64 = 0
+    while at < b.len {
+        let key = proto_number(b, mut at) ?? return .None
+        let f = ProtoField { number: key >> 3, kind: key & 7 }
+        if f.number == 0 { return .None }
+        match f.kind {
+            0 => { f.value = proto_number(b, mut at) ?? return .None }
+            1 | 5 => { at += if f.kind == 1 { 8 } else { 4 } }
+            2 => {
+                let size = proto_number(b, mut at) ?? return .None
+                if size > b.len - at { return .None }
+                f.from = at
+                at += size
+                f.to = at
+            }
+            _ => return .None
+        }
+        if at > b.len { return .None }
+        out.push(f)
+    }
+    .Some(out)
+}
+priv fn windsurf_request(token: str) -> str {
+    let text = std.bytes.of_str(token)
+    let out: Vec<u8> = [10]
+    let size = text.len()
+    while size >= 128 { out.push(((size & 127) | 128).to_u8()); size = size >> 7 }
+    out.push(size.to_u8())
+    for b in text { out.push(b) }
+    out.push(16)
+    out.push(1)
+    let sealed: Vec<u8> = []
+    for _ in 0..std.enc.base64_encoded_len(out.len(), .Standard) { sealed.push(0) }
+    let _ = std.enc.base64_encode_into(out, .Standard, mut sealed)
+    std.text.from_utf8_lossy(sealed)
+}
+
+priv struct WindsurfAuth { token: str, first: str, account: str, org: str }
+priv fn windsurf_names(i: u64) -> Vec<str> {
+    match i {
+        0 => ["devin_session_token", "devinSessionToken", "sessionToken"]
+        1 => ["devin_auth1_token", "devinAuth1Token", "auth1Token"]
+        2 => ["devin_account_id", "devinAccountId", "accountID", "accountId"]
+        _ => ["devin_primary_org_id", "devinPrimaryOrgId", "primaryOrgID", "primaryOrgId"]
+    }
+}
+priv fn windsurf_bare(s: str) -> str { trim(pick(r#"^["']*([\s\S]*?)["']*$"#, trim(s)) ?? "") }
+/// The four values the site keeps in local storage, as JSON or as "name=value" lines.
+priv fn windsurf_auth(raw: str) -> Option<WindsurfAuth> {
+    let found: Vec<str> = ["", "", "", ""]
+    let s = trim(raw)
+    if s.starts_with("{") {
+        match try read(s, garbled("")) {
+            .Ok(d) => { for i in 0..4 { for name in windsurf_names(i) { if found[i].is_empty() { found[i] = stored_text(J.of(d).get(name).str() ?? "") } } } }
+            .Err(_) => {}
+        }
+    }
+    if found.contains("") {
+        found = ["", "", "", ""]
+        let flat = s.replace("\n", ";").replace(",", ";").replace("{", "").replace("}", "")
+        for part in flat.split(";") {
+            let g = groups(r"^([^=:]*)[=:]([\s\S]*)$", part)
+            if g.len() < 3 { continue }
+            let key = windsurf_bare(g[1])
+            for i in 0..4 { if windsurf_names(i).contains(key) { found[i] = windsurf_bare(g[2]) } }
+        }
+    }
+    if found.contains("") { return .None }
+    .Some(WindsurfAuth { token: found[0].clone(), first: found[1].clone(), account: found[2].clone(), org: found[3].clone() })
+}
+
+priv fn windsurf_window(left: Option<f64>, reset: Option<f64>) -> Option<Limit> {
+    let at: Option<f64> = if reset is .Some(t) { .Some(t * 1000.0) } else { .None }
+    .Some(Limit { usedPercent: clamp(100.0 - (left ?? 0.0), 0.0, 100.0), resetsAt: at })
+}
+priv fn windsurf_who(plan: Option<str>, end: Option<f64>) -> Option<Identity> needs { std.sys.Clock } {
+    let until: Option<str> = .None
+    if end is .Some(t) { until = .Some("Expires ${local_month_day(t)}, ${civil(t + offset(t)).year}") }
+    .Some(Identity { loginMethod: plan.clone(), organization: until })
+}
+priv fn windsurf_answer(b: [u8]) -> Option<Snapshot> needs { std.sys.Clock } {
+    let out = Snapshot { identity: windsurf_who(.None, .None) }
+    for top in proto_fields(b) ?? return .None {
+        if top.number != 1 || top.kind != 2 { continue }
+        let status = b[top.from..top.to]
+        let plan: Option<str> = .None
+        let end: Option<f64> = .None
+        let left: Vec<Option<f64>> = [.None, .None]
+        let reset: Vec<Option<f64>> = [.None, .None]
+        for f in proto_fields(status) ?? return .None {
+            if f.kind == 2 && (f.number == 1 || f.number == 3) {
+                let part = status[f.from..f.to]
+                let seconds = 0.0
+                if f.number == 1 { plan = .None }
+                for x in proto_fields(part) ?? return .None {
+                    if f.number == 1 && x.number == 2 && x.kind == 2 { plan = .Some(std.text.from_utf8_slice(part[x.from..x.to]) catch { _ => return .None }) }
+                    if f.number == 3 && x.number == 1 && x.kind == 0 { seconds = x.value.to_f64() }
+                }
+                if f.number == 3 { end = .Some(seconds * 1000.0) }
+            }
+            if f.kind != 0 { continue }
+            match f.number {
+                14 | 15 => { left[f.number - 14] = .Some(f.value.to_f64()) }
+                17 | 18 => { reset[f.number - 17] = if f.value > 0 { .Some(f.value.to_f64()) } else { .None } }
+                _ => {}
+            }
+        }
+        // An empty quota has no percentage, but it still has a reset time.
+        out.primary = if left[0].is_some() || reset[0].is_some() { windsurf_window(left[0], reset[0]) } else { .None }
+        out.secondary = if left[1].is_some() || reset[1].is_some() { windsurf_window(left[1], reset[1]) } else { .None }
+        out.identity = windsurf_who(plan, end)
+    }
+    .Some(out)
+}
+priv fn windsurf_web(ctx: Ctx, a: WindsurfAuth) -> Snapshot needs { Net } fails { Failure } {
+    let call = post_json("https://windsurf.com/_backend/exa.seat_management_pb.SeatManagementService/GetPlanStatus", windsurf_request(a.token))
+        .with("Content-Type", "application/proto").with("Connect-Protocol-Version", "1").with("Origin", "https://windsurf.com").with("Referer", "https://windsurf.com/profile")
+        .with("x-auth-token", a.token).with("x-devin-session-token", a.token).with("x-devin-auth1-token", a.first).with("x-devin-account-id", a.account).with("x-devin-primary-org-id", a.org)
+    call.binary = true
+    let r = ctx.reach(call, "Windsurf")?
+    if r.status == 400 || r.status == 401 || r.status == 403 { fail expired("Windsurf refused this browser session. Sign in to app.devin.ai or windsurf.com again.") }
+    if r.status != 200 { fail usual(r, "Windsurf returned HTTP ${r.status}.") ?? api("Windsurf returned HTTP ${r.status}.") }
+    let raw = std.bytes.of_str(r.body)
+    if !r.bytes.is_empty() { raw = std.enc.base64_decode_vec(std.bytes.of_str(r.bytes), .Standard) catch { _ => fail unrecognized("Windsurf") } }
+    windsurf_answer(raw) ?? fail unrecognized("Windsurf")
+}
+priv fn windsurf_count(u: J, all: str, used: str, left: str, unit: str) -> Option<Limit> {
+    let total = u.get(all).int64() ?? return .None
+    if total <= 0.0 { return .None }
+    let n = u.get(used).int64()
+    if n.is_none() { if u.get(left).int64() is .Some(x) { n = .Some(total - x) } }
+    let done = clamp(n ?? return .None, 0.0, total)
+    .Some(Limit { usedPercent: done / total * 100.0, resetDescription: .Some("${show_num(done)} / ${show_num(total)} $unit") })
+}
+
+pub fn windsurf(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let trouble: Option<Failure> = .None
+    if mode != "cli" {
+        let own = ctx.setting("WINDSURF_SESSION")
+        let all: Vec<WindsurfAuth> = []
+        if own.is_empty() {
+            for s in ctx.sessions { if windsurf_auth(s.header) is .Some(a) { all.push(a) } }
+        } else if windsurf_auth(own) is .Some(a) { all.push(a) } else {
+            trouble = .Some(missing("The Windsurf session is not complete. It needs devin_session_token, devin_auth1_token, devin_account_id and devin_primary_org_id."))
+        }
+        for i in 0..all.len() {
+            let again = false
+            for n in 0..i { again = again || all[n].token == all[i].token }
+            if again { continue }
+            match try windsurf_web(ctx, all[i]) {
+                .Ok(s) => return s
+                .Err(f) => { let next = f.kind == "authentication-expired"; trouble = .Some(f); if !next { break } }
+            }
+        }
+        if mode == "web" { fail trouble ?? missing("No Windsurf session found. Sign in to app.devin.ai or windsurf.com in Chrome.") }
+    }
+    let none = trouble ?? missing("No Windsurf plan found. Open Windsurf and sign in, or sign in to windsurf.com in Chrome.")
+    let text = editor_item("${ctx.setting("HOME")}/Library/Application Support/Windsurf/User/globalStorage/state.vscdb", "windsurf.settings.cachedPlanInfo") ?? fail none
+    let bad = garbled("Could not read the plan that Windsurf stored. Open Windsurf to refresh it.")
+    let d = read(text, bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    let q = j.get("quotaUsage")
+    let u = j.get("usage")
+    let day = q.get("dailyRemainingPercent").num()
+    let week = q.get("weeklyRemainingPercent").num()
+    Snapshot {
+        primary: if day.is_some() { windsurf_window(day, q.get("dailyResetAtUnix").int64()) } else { windsurf_count(u, "messages", "usedMessages", "remainingMessages", "messages") }
+        secondary: if week.is_some() { windsurf_window(week, q.get("weeklyResetAtUnix").int64()) } else { windsurf_count(u, "flowActions", "usedFlowActions", "remainingFlowActions", "flow actions") }
+        identity: windsurf_who(j.get("planName").str(), j.get("endTimestamp").int64())
+    }
+}

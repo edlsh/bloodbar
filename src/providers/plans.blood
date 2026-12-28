@@ -1,0 +1,508 @@
+namespace bloodbar
+
+// Plan allowances, team pools and routed usage.
+
+priv fn sakana_date(s: str) -> Option<f64> {
+    let g = groups(r"(?i)^(\w+) (\d{1,2}), (\d{4}) at (\d{1,2}):(\d{2}) (AM|PM)$", s)
+    if g.len() < 7 { return .None }
+    let m = month_of(g[1])
+    let day = to_number(g[2]).to_i64()
+    let year = to_number(g[3]).to_i64()
+    let hour = to_number(g[4])
+    let minute = to_number(g[5])
+    if m == 0 || g[1].len() != MONTHS[(m - 1).to_u64()].len() || hour < 1.0 || hour > 12.0 || minute > 59.0 || day < 1 || day > month_days(year, m) { return .None }
+    let h = (if hour == 12.0 { 0.0 } else { hour }) + (if g[6].upper() == "PM" { 12.0 } else { 0.0 })
+    .Some(utc(year, m, day) + (h * 60.0 + minute) * 60000.0)
+}
+priv fn sakana_part(page: str, label: str, minutes: f64) -> Option<Limit> fails { Failure } {
+    let (_, from) = place_of("(?i)<p[^>]*>\\s*$label\\s*</p>", page) ?? return .None
+    let rest = page[from..page.len()].clone()
+    let end = rest.len()
+    if place_of(r#"(?i)<p[^>]*>\s*(?:5-hour|Weekly)\s*</p>|<div[^>]*data-slot=(?:"card"|'card'|"card-title"|'card-title')[^>]*>"#, rest) is .Some(at) { end = at.0 }
+    let body = trim(rest[0..end])
+    if body.is_empty() { return .None }
+    let used = to_number(pick(r"(?i)<p[^>]*>\s*([0-9]+(?:\.[0-9]+)?)% used\s*</p>", body) ?? "x")
+    if !(used >= 0.0 && used <= 100.0) { fail garbled("Failed to parse Sakana billing page: Invalid $label usage percentage.") }
+    .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: sakana_date(pick(r"(?i)<p[^>]*>\s*Resets on ([^<]+?)\s*</p>", body) ?? "") })
+}
+priv fn sakana_amount(pattern: str, page: str) -> Option<f64> {
+    let s = pick(pattern, page) ?? return .None
+    .Some(to_number(s.replace(",", "")))
+}
+priv fn sakana_home(r: Reply) -> bool { has(r"(?i)^https://console\.sakana\.ai(?::443)?/", r.url) }
+// "Credit balance" is followed within 900 characters by the amount.
+priv fn sakana_balance(page: str) -> Option<f64> {
+    let (_, from) = place_of(r"(?i)<h2[^>]*>\s*Credit balance\s*</h2>", page) ?? return .None
+    let rest = page[from..page.len()].clone()
+    let amount = r#"(?i)<p[^>]*tabular-nums[^"]*"[^>]*>\$?([0-9][0-9,]*(?:\.[0-9]+)?)</p>"#
+    let (at, _) = place_of(amount, rest) ?? return .None
+    if at > 900 { .None } else { sakana_amount(amount, rest) }
+}
+pub fn sakana(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let url = "https://console.sakana.ai/billing"
+    let wait = to_number(ctx.setting("TIMEOUT"))
+    let seconds: u64 = if wait >= 1.0 { least(wait, 120.0).to_u64() } else { 15 }
+    let r = ctx.send(ask(url).with("Accept", "text/html,application/xhtml+xml").with("Accept-Language", "en-US,en;q=0.9").within(seconds))?
+    let extra: Option<Reply> = if r.ok() && ctx.setting("OPTIONAL_USAGE") != "false" {
+        ctx.extra(ask("$url?tab=payAsYouGo").with("Accept", "text/html,application/xhtml+xml").with("Accept-Language", "en-US,en;q=0.9").within(seconds))
+    } else { .None }
+    if r.status == 401 || r.status == 403 || (r.status >= 300 && r.status < 400) || !sakana_home(r) { fail expired("Sakana login is required.") }
+    if r.status != 200 { fail api("Sakana billing fetch failed (HTTP ${r.status}).") }
+    let page = r.body.clone()
+    if page.is_empty() { fail garbled("Failed to parse Sakana billing page: Billing page response was empty.") }
+    let primary = sakana_part(page, "5-hour", 300.0)?
+    let secondary = sakana_part(page, "Weekly", 10080.0)?
+    if primary.is_none() && secondary.is_none() { fail garbled("Failed to parse Sakana billing page: Usage limit windows were not found.") }
+    let labels: Vec<str> = []
+    for pattern in [
+        r#"(?i)<div[^>]*data-slot="card-title"[^>]*>[\s\S]*?<span>\s*([^<]+?)\s*</span>"#
+        r#"(?i)<div[^>]*data-slot="card-title"[^>]*>[\s\S]*?<span>[^<]+</span>\s*<span[^>]*>\s*([^<]+?)\s*</span>"#
+    ] { if pick(pattern, page) is .Some(s) { labels.push(s) } }
+    let details: Vec<Section> = []
+    if extra is .Some(o) { if o.status == 200 && sakana_home(o) { if sakana_balance(o.body) is .Some(balance) {
+        let rows: Vec<Row> = [row("Balance", currency(balance, "USD"))]
+        if sakana_amount(r"(?i)<h2[^>]*>\s*Usage\s*</h2>\s*<span[^>]*>\s*Total(?:<!--\s*-->)?:\s*(?:<!--\s*-->)?\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*</span>", o.body) is .Some(used) {
+            let period = squeeze(pick(r#"(?i)aria-label="Usage date range"[^>]*>([\s\S]*?)</button>"#, o.body) ?? "")
+            rows.push(row2("Usage", currency(used, "USD"), first_chars(period, 120)))
+        }
+        details.push(section("Extra usage", rows))
+    } } }
+    Snapshot { primary, secondary, details, identity: login(std.text.join(labels, " ")) }
+}
+
+priv struct Pool { used: f64, limit: f64 }
+priv fn gitkraken_pool(j: J) -> Option<Pool> {
+    let used = j.get("used").amount() ?? return .None
+    let cap = j.get("limit").num() ?? return .None
+    if (cap < 0.0 && cap != -1.0) || (cap > 0.0 && !std.f64.is_finite(used / cap * 100.0)) { return .None }
+    .Some(Pool { used, limit: cap })
+}
+priv fn gitkraken_text(p: Pool) -> str {
+    if p.limit > 0.0 { return "${number_in(p.used, 0, 2)} / ${number_in(p.limit, 0, 2)} credits used" }
+    "${number_in(p.used, 0, 2)} credits used · ${if p.limit == -1.0 { "Unlimited" } else { "No allowance" }}"
+}
+priv fn gitkraken_window(p: Pool, reset: f64) -> Option<Limit> {
+    if p.limit > 0.0 { .Some(Limit { usedPercent: pct(p.used, p.limit), windowMinutes: .Some(10080.0), resetsAt: .Some(reset) }) } else { .None }
+}
+pub fn gitkraken(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if !is_visible(ctx.setting("GITKRAKEN_API_TOKEN"), 16384) { fail expired("Invalid GitKraken token. Paste only the value after Bearer.") }
+    let organization = ctx.setting("GITKRAKEN_ORG_ID")
+    if !organization.is_empty() && !is_visible(organization, 256) { fail denied("Invalid GitKraken organization ID. Enter a single ID without whitespace.") }
+    let version = ctx.setting("CLIENT_VERSION")
+    let a = ask("https://api.gitkraken.dev/v1/ai-tasks/usage").with("Client-Name", "BloodBar").with("User-Agent", "BloodBar").with("Client-Version", if version.is_empty() { "0.0.0" } else { version })
+    let r = ctx.send(if organization.is_empty() { a } else { a.with("gk-org-id", organization) })?
+    match r.status {
+        200 => ()
+        401 => fail expired("GitKraken access token expired or was rejected.")
+        403 => fail denied("GitKraken denied access to this account or organization.")
+        429 => fail limited("GitKraken rate limited usage requests.").after(brief_wait(r))
+        s if s >= 500 => fail down("GitKraken usage is temporarily unavailable.")
+        s => fail api("GitKraken returned HTTP $s.")
+    }
+    let bad = garbled("GitKraken returned an unrecognized usage response.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let own = gitkraken_pool(j.get("data")) ?? fail bad
+    if !j.get("error").absent() { fail bad }
+    let reset = timestamp(j.get("data").get("resetsOn").str() ?? "") ?? fail bad
+    let rows: Vec<Row> = [row("Personal", gitkraken_text(own))]
+    let shared = gitkraken_pool(j.get("data").get("organization"))
+    let secondary: Option<Limit> = .None
+    let capped = own.limit > 0.0
+    if shared is .Some(p) {
+        rows.push(row("Shared pool", gitkraken_text(p)))
+        let mine = j.get("data").get("sharedUsed").amount() ?? std.f64.INFINITY
+        if mine <= p.used {
+            rows.push(row("Your shared usage", "${number_in(mine, 0, 2)} credits"))
+            rows.push(row("Rest of organization", "${number_in(p.used - mine, 0, 2)} credits"))
+        }
+        secondary = gitkraken_window(p, reset)
+        if p.limit > 0.0 { capped = true }
+    }
+    if !capped { rows.push(row("Reset", iso(reset))) }
+    Snapshot { primary: gitkraken_window(own, reset), secondary, details: [section("Weekly usage", rows)], identity: login("API"), dataConfidence: EXACT }
+}
+
+priv fn zed_bad() -> Failure { garbled("Could not parse Zed usage response. Its format may have changed.") }
+priv fn zed_need(j: J) fails { Failure } { if !j.is_obj() { fail zed_bad() } }
+priv fn zed_cents(j: J) -> f64 fails { Failure } {
+    let x = j.amount() ?? fail zed_bad()
+    if x > MAX_SAFE { fail zed_bad() }
+    x / 100.0
+}
+priv fn zed_date(j: J) -> f64 needs { std.sys.Clock } fails { Failure } {
+    if j.text().is_none() { fail zed_bad() }
+    date(j.str() ?? "") ?? fail broken("Zed sent a billing date that could not be read.")
+}
+pub fn zed(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let web = ctx.setting("SOURCE") == "web"
+    let a = ask(if web { "https://cloud.zed.dev/frontend/billing/usage" } else { ctx.setting("API_URL") })
+    if web {
+        if ctx.sessions.len() == 0 { fail missing("Enable Zed browser cookies or paste a Cookie header to read token spend.") }
+        a.headers.push(header("Cookie", ctx.sessions[0].header))
+    } else {
+        if a.url.is_empty() || ctx.setting("EDITOR_AUTH").is_empty() { fail missing("Sign in from the Zed editor app with GitHub.") }
+        a.headers.push(header("Authorization", ctx.setting("EDITOR_AUTH")))
+    }
+    let r = ctx.send(a)?
+    match r.status {
+        200 => ()
+        401 | 403 => fail expired(if web { "Zed browser session expired. Sign in to zed.dev in a supported browser or update the Cookie header." } else { "Zed credentials are invalid or expired. Sign in to Zed again." })
+        429 => fail limited("Zed usage requests are rate limited.")
+        s if s >= 500 => fail down("Zed cloud API returned HTTP $s.")
+        s => fail api("Zed cloud API returned HTTP $s.")
+    }
+    let d = r.json(zed_bad())?
+    let root = J.of(d)
+    let plan = if web { root.get("plan") } else { root.get("plan").get("plan_v3") }
+    let usage = if web { root.get("current_usage") } else { root.get("plan").get("usage") }
+    let predictions = usage.get("edit_predictions")
+    if plan.text().is_none() || !predictions.is_obj() { fail zed_bad() }
+    let words: Vec<str> = []
+    for w in (plan.str() ?? "").replace("_", " ").split(" ") { if !w.is_empty() { words.push(capital(w.lower())) } }
+    let used = predictions.get("used").count() ?? fail zed_bad()
+    let raw = predictions.get("limit")
+    let out = Snapshot { dataConfidence: EXACT }
+    let who = Identity { loginMethod: .Some(std.text.join(words, " ")) }
+    if raw.str() == .Some("unlimited") || (web && raw.is_null()) { out.primary = .Some(Limit { usedPercent: 0.0, resetDescription: .Some("Unlimited") }) }
+    else {
+        let cap = (if raw.is_obj() { raw.get("limited") } else { raw }).count() ?? fail zed_bad()
+        if cap > 0.0 { out.primary = .Some(Limit { usedPercent: pct(used, cap), resetDescription: .Some("${show_num(least(used, cap))} / ${show_num(cap)} predictions") }) }
+    }
+    if web {
+        let spend = usage.get("token_spend")
+        zed_need(spend)?
+        let spent = zed_cents(spend.get("spend_in_cents"))?
+        let rows: Vec<Row> = [text_row("Spent", usd(spent), spent)]
+        if spend.get("limit_in_cents").absent() { rows.push(row("Spend limit", "Not reported")) }
+        else {
+            let cap = zed_cents(spend.get("limit_in_cents"))?
+            out.cost = .Some(Cost { used: spent, limit: cap, period: .Some("Current billing period") })
+            rows.push(row("Spend limit", usd(cap)))
+            rows.push(row("Remaining budget", usd(most(0.0, cap - spent))))
+        }
+        out.details = [section("Token spend", rows)]
+        out.identity = .Some(who)
+        return out
+    }
+    let user = root.get("user")
+    zed_need(user)?
+    let late = root.get("plan").get("has_overdue_invoices")
+    if user.get("id").count().is_none() || !user.get("github_login").is_str() || !(user.get("name").absent() || user.get("name").is_str()) || !late.is_bool() { fail zed_bad() }
+    who.email = user.get("github_login").text()
+    who.organization = user.get("name").text()
+    out.identity = .Some(who)
+    if late.is_true() {
+        out.extraWindows = [Extra { id: "zed.overdue-invoices", title: "Billing", usageKnown: false, window: Limit { usedPercent: 100.0, resetDescription: .Some("Overdue invoices") } }]
+    }
+    let period = root.get("plan").get("subscription_period")
+    if period.absent() { return out }
+    zed_need(period)?
+    let start = zed_date(period.get("started_at"))?
+    let end = zed_date(period.get("ended_at"))?
+    let left = (end - ctx.now) / 1000.0
+    let hours = std.f64.floor(left / 3600.0)
+    let minutes = std.f64.floor((left - hours * 3600.0) / 60.0)
+    let days = std.f64.floor(hours / 24.0)
+    let note = if left <= 0.0 { "Cycle ended" } else if hours >= 24.0 { "Cycle ends in ${show_num(days)}d ${show_num(hours - days * 24.0)}h" }
+        else if hours > 0.0 { "Cycle ends in ${show_num(hours)}h ${show_num(minutes)}m" } else { "Cycle ends in ${show_num(minutes)}m" }
+    out.secondary = .Some(Limit { usedPercent: if end > start { pct(ctx.now - start, end - start) } else { 0.0 }, resetsAt: .Some(end), resetDescription: .Some(note) })
+    out.subscriptionRenewsAt = .Some(end)
+    out
+}
+
+priv struct Routed { name: str, requests: f64, success: f64 = 0.0, errors: f64 = 0.0, tokens: f64, cost: Option<f64> }
+priv fn llmproxy_bad(field: str) -> Failure { garbled("LLM Proxy parse error: $field") }
+priv fn llmproxy_number(j: J, whole: bool) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let x = if whole { j.whole() } else { j.num() }
+    if x.is_none() { fail llmproxy_bad("invalid number") }
+    x
+}
+priv fn llmproxy_object(j: J) fails { Failure } { if !j.is_obj() { fail llmproxy_bad("expected an object") } }
+pub fn llmproxy(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get(v1_url(ctx.setting("LLM_PROXY_BASE_URL"), "quota-stats")) catch { f => fail offline("LLM Proxy network error: ${f.message}") }
+    if !r.ok() {
+        let message = "LLM Proxy API error: HTTP ${r.status}: ${trim(first_chars(r.body, 500))}"
+        fail usual(r, message) ?? api(message)
+    }
+    let d = r.json(llmproxy_bad("invalid JSON"))?
+    let root = J.of(d)
+    llmproxy_object(root)?
+    let summary = root.get("summary")
+    if !summary.absent() { llmproxy_object(summary)? }
+    llmproxy_object(root.get("providers"))?
+    let list: Vec<Routed> = []
+    let total = 0.0
+    let active = 0.0
+    let lowest: Option<f64> = .None
+    let reset: Option<f64> = .None
+    for name in root.get("providers").keys() {
+        let s = root.get("providers").get(name)
+        llmproxy_object(s)?
+        total += llmproxy_number(s.get("credential_count"), true)? ?? 0.0
+        active += llmproxy_number(s.get("active_count"), true)? ?? 0.0
+        let _ = llmproxy_number(s.get("exhausted_count"), true)?
+        let t = s.get("tokens")
+        if !t.absent() { llmproxy_object(t)? }
+        // One unreadable group makes this provider's groups unusable, not the answer.
+        let groups_ok = s.get("quota_groups").absent() || s.get("quota_groups").is_list() || s.get("quota_groups").is_obj()
+        let groups = s.get("quota_groups").values()
+        for g in groups {
+            if !g.is_obj() || !(g.get("remaining_percent").absent() || g.get("remaining_percent").num().is_some()) || !(g.get("reset_time").absent() || g.get("reset_time").is_str()) { groups_ok = false }
+        }
+        if groups_ok { for g in groups {
+            if g.get("remaining_percent").num() is .Some(x) { lowest = .Some(least(lowest ?? x, x)) }
+            if date(g.get("reset_time").str() ?? "") is .Some(at) { if at > ctx.now { reset = .Some(least(reset ?? at, at)) } }
+        } }
+        list.push(Routed {
+            name: name.clone(), requests: llmproxy_number(s.get("total_requests"), true)? ?? 0.0, cost: llmproxy_number(s.get("approx_cost"), false)?
+            tokens: (llmproxy_number(t.get("input_cached"), true)? ?? 0.0) + (llmproxy_number(t.get("input_uncached"), true)? ?? 0.0) + (llmproxy_number(t.get("output"), true)? ?? 0.0)
+        })
+    }
+    list.sort_by { a, b => if a.requests > b.requests { .Less } else if a.requests < b.requests { .Greater } else { a.name.cmp(b.name) } }
+    let requests = 0.0
+    let tokens = 0.0
+    let sum = 0.0
+    let extras: Vec<Extra> = []
+    for p in list {
+        requests += p.requests
+        tokens += p.tokens
+        sum += p.cost ?? 0.0
+        if extras.len() == 3 { continue }
+        let price = if p.cost is .Some(x) { " · ${usd(x)}" } else { "" }
+        extras.push(Extra { id: p.name.clone(), title: p.name.clone(), window: Limit { usedPercent: 0.0, resetDescription: .Some("${number_in(p.requests, 0, 0)} req · ${number_in(p.tokens, 0, 0)} tok$price") } })
+    }
+    requests = llmproxy_number(summary.get("total_requests"), true)? ?? requests
+    tokens = llmproxy_number(summary.get("total_tokens"), true)? ?? tokens
+    let cost = or(llmproxy_number(summary.get("approx_cost"), false)?, if sum > 0.0 { .Some(sum) } else { .None })
+    Snapshot {
+        primary: if lowest is .Some(x) { .Some(Limit { usedPercent: clamp(100.0 - x, 0.0, 100.0), resetsAt: reset }) } else { .None }
+        secondary: .Some(Limit { usedPercent: 0.0, resetDescription: .Some("${number_in(requests, 0, 0)} requests") })
+        tertiary: .Some(Limit { usedPercent: 0.0, resetDescription: .Some("${number_in(tokens, 0, 0)} tokens") }), extraWindows: extras
+        cost: if cost is .Some(x) { .Some(Cost { used: x, period: .Some("Approx. spend"), resetsAt: reset }) } else { .None }
+        identity: .Some(Identity { organization: .Some("${show_num(active)}/${show_num(total)} active keys"), loginMethod: .Some("quota-stats") })
+    }
+}
+
+priv struct MunitoPeriod { spent: f64, limit: Option<f64>, shared: Option<f64>, account: Option<f64>, stopped: Option<f64> }
+priv fn munito_bad() -> Failure { garbled("Munito returned an unrecognized spend limits response.") }
+priv fn munito_money(j: J, field: str) -> f64 fails { Failure } {
+    let x = if j.is_num() || is_plain(trim(j.str() ?? "")) { j.loose() ?? -1.0 } else { -1.0 }
+    if x < 0.0 { fail garbled("Munito returned an unusable $field.") }
+    x
+}
+priv fn munito_limit(j: J, field: str) -> Option<f64> fails { Failure } { if j.absent() { .None } else { .Some(munito_money(j, field)?) } }
+priv fn munito_rows(mut rows: Vec<Row>, label: str, p: MunitoPeriod) {
+    let cap = p.limit ?? 0.0
+    let first = text_row(label, if cap > 0.0 { "${usd(p.spent)} of ${usd(cap)}" } else { usd(p.spent) }, p.spent)
+    if cap > 0.0 { first.progress = .Some(least(1.0, p.spent / cap)) }
+    rows.push(first)
+    for (name, x) in [("organization", p.shared), ("account", p.account)] {
+        if (x ?? 0.0) > 0.0 && x != p.limit { rows.push(row("$label $name limit", usd(x ?? 0.0))) }
+    }
+    if p.stopped is .Some(t) { rows.push(row("$label stopped until", iso(t))) }
+}
+pub fn munito(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.send(ask("https://api.munito.ai/admin/v1/limits").retried())?
+    let extra: Option<Reply> = if r.ok() { ctx.extra(ask("https://api.munito.ai/admin/v1/organization")) } else { .None }
+    if r.status == 403 { fail denied("Munito rejected the key: the Admin API needs a key with Read account data permission.") }
+    if usual(r, "Munito returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(munito_bad())?
+    let j = J.of(d)
+    if !j.get("periods").is_list() { fail munito_bad() }
+    let day: Option<MunitoPeriod> = .None
+    let month: Option<MunitoPeriod> = .None
+    for x in j.get("periods").list() {
+        if !x.is_obj() { fail munito_bad() }
+        let kind = x.get("period").text() ?? ""
+        if kind != "day" && kind != "month" { continue }
+        let stopped: Option<f64> = .None
+        if x.get("stopped_until").text() is .Some(s) { stopped = .Some(timestamp(s) ?? fail munito_bad()) }
+        let p = MunitoPeriod {
+            spent: munito_money(x.get("spent_usd"), "$kind spend")?, limit: munito_limit(x.get("limit_usd"), "$kind limit")?
+            shared: munito_limit(x.get("organization_limit_usd"), "$kind organization limit")?, account: munito_limit(x.get("account_limit_usd"), "$kind account limit")?, stopped
+        }
+        if kind == "day" { if day.is_none() { day = .Some(p) } } else if month.is_none() { month = .Some(p) }
+    }
+    let about = Reply { status: 200, body: "null" }
+    if extra is .Some(o) { if o.status == 200 && o.doc().is_some() { about.body = o.body.clone() } }
+    let about_doc = about.json(munito_bad())?
+    let team = J.of(about_doc)
+    let rows: Vec<Row> = []
+    if day is .Some(p) { munito_rows(mut rows, "Today", p) }
+    if month is .Some(p) { munito_rows(mut rows, "This month", p) }
+    if or_text(j.get("usage_tier").text(), team.get("usage_tier").text()) is .Some(s) { rows.push(row("Usage tier", s)) }
+    let details: Vec<Section> = []
+    if rows.len() > 0 { details.push(section("Spend limits", rows)) }
+    let more: Vec<Row> = []
+    if team.get("status").text() is .Some(s) { more.push(row("Status", capital(s))) }
+    if team.get("data_region").text() is .Some(s) { more.push(row("Data region", s)) }
+    if more.len() > 0 { details.push(section("Organization", more)) }
+    let primary: Option<Limit> = .None
+    let secondary: Option<Limit> = .None
+    let cost: Option<Cost> = .None
+    if day is .Some(p) {
+        if (p.limit ?? 0.0) > 0.0 { primary = .Some(Limit { usedPercent: pct(p.spent, p.limit ?? 0.0), windowMinutes: .Some(1440.0) }) }
+        cost = .Some(Cost { used: p.spent, limit: p.limit ?? 0.0, period: .Some("Today") })
+    }
+    if month is .Some(p) {
+        if (p.limit ?? 0.0) > 0.0 { secondary = limit(pct(p.spent, p.limit ?? 0.0)) }
+        cost = .Some(Cost { used: p.spent, limit: p.limit ?? 0.0, period: .Some("This month") })
+    }
+    Snapshot {
+        primary, secondary, cost, details, dataConfidence: EXACT
+        identity: .Some(Identity { organization: team.get("name").text(), accountID: team.get("id").text(), loginMethod: .Some("Admin API key") })
+    }
+}
+
+priv fn deepgram_bad(message: str) -> Failure { garbled("Deepgram parse error: $message") }
+priv fn deepgram_get(ctx: Ctx, url: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.get(url) catch { f => fail offline("Deepgram network error: ${f.message}") }
+    match r.status {
+        200 => ()
+        401 => fail expired("Deepgram API key is invalid or expired.")
+        403 => fail denied("Deepgram rejected access: The API key may not have access to the project or the Management API. HTTP 403")
+        429 => fail limited("Deepgram API error: HTTP 429")
+        s if s >= 500 => fail down("Deepgram API error: HTTP $s")
+        s => fail api("Deepgram API error: HTTP $s")
+    }
+    if r.doc().is_none() { fail deepgram_bad("response was not valid JSON") }
+    r
+}
+priv fn deepgram_text(j: J, field: str) -> str fails { Failure } {
+    if !j.absent() && !j.is_str() { fail deepgram_bad("$field must be a string") }
+    j.str() ?? ""
+}
+priv fn deepgram_number(j: J, field: str) -> f64 fails { Failure } {
+    if j.absent() { return 0.0 }
+    let x = if field.contains("hours") { j.num() } else { j.whole() }
+    x ?? fail deepgram_bad("$field has an invalid number")
+}
+priv fn tenths(x: f64) -> str { number_in(x, if std.f64.trunc(x) == x { 0 } else { 1 }, 1) }
+pub fn deepgram(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("DEEPGRAM_API_URL")
+    if base.is_empty() { base = "https://api.deepgram.com/v1" }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let ids: Vec<str> = []
+    let label = ctx.setting("DEEPGRAM_PROJECT_ID")
+    if !label.is_empty() { ids.push(label.clone()) }
+    else {
+        let r = deepgram_get(ctx, "$base/projects")?
+        let d = r.json(deepgram_bad("response was not valid JSON"))?
+        let list = J.of(d).get("projects")
+        if !list.is_list() { fail deepgram_bad("projects must be an array") }
+        for p in list.list() {
+            let .Some(id) = p.get("project_id").str() else { fail deepgram_bad("projects[${ids.len()}].project_id must be a string") }
+            let name = deepgram_text(p.get("name"), "projects[${ids.len()}].name")?
+            if ids.len() == 0 { label = if name.is_empty() { id.clone() } else { name } }
+            ids.push(id)
+        }
+    }
+    if ids.len() == 0 { fail api("Deepgram project ID is invalid or no projects were returned for this API key.") }
+    let fields = ["hours", "total_hours", "agent_hours", "tokens_in", "tokens_out", "tts_characters", "requests"]
+    let sums: Vec<f64> = Vec.filled<f64>(7, 0.0)
+    let start = ""
+    let end = ""
+    for id in ids {
+        let r = deepgram_get(ctx, "$base/projects/${encode(id)}/usage/breakdown")?
+        let d = r.json(deepgram_bad("response was not valid JSON"))?
+        let j = J.of(d)
+        if !j.get("results").is_list() { fail deepgram_bad("usage results must be an array") }
+        let from = deepgram_text(j.get("start"), "start")?
+        let to = deepgram_text(j.get("end"), "end")?
+        let step = j.get("resolution")
+        if !step.absent() {
+            if !step.is_obj() { fail deepgram_bad("resolution must be an object") }
+            let _ = deepgram_text(step.get("units"), "resolution.units")?
+            let _ = deepgram_number(step.get("amount"), "resolution.amount")?
+        }
+        for x in j.get("results").list() {
+            if !x.is_obj() { fail deepgram_bad("usage result must be an object") }
+            for i in 0..7 { sums[i] = sums[i] + deepgram_number(x.get(fields[i]), fields[i])? }
+        }
+        if !from.is_empty() && (start.is_empty() || from < start) { start = from }
+        if !to.is_empty() && (end.is_empty() || to > end) { end = to }
+    }
+    let rows: Vec<Row> = [row("Requests", number_in(sums[6], 0, 0))]
+    if sums[0] != 0.0 || sums[1] != 0.0 { rows.push(row2("Audio", "${tenths(sums[0])} hours", "${tenths(sums[1])} billable hours")) }
+    if sums[2] != 0.0 { rows.push(row("Agent hours", tenths(sums[2]))) }
+    if sums[3] != 0.0 || sums[4] != 0.0 { rows.push(row("Tokens", number_in(sums[3] + sums[4], 0, 0))) }
+    if sums[5] != 0.0 { rows.push(row("TTS characters", number_in(sums[5], 0, 0))) }
+    if !start.is_empty() && !end.is_empty() { rows.push(row("Period", "$start to $end")) }
+    Snapshot { identity: login(if ids.len() > 1 { "${ids.len()} projects" } else { "Project: $label" }), details: [section("Usage summary", rows)] }
+}
+
+priv fn clawrouter_bad(message: str) -> Failure { garbled("Could not parse ClawRouter usage: $message") }
+priv fn clawrouter_whole(j: J, field: str, name: str) -> f64 fails { Failure } { j.get(name).whole() ?? fail clawrouter_bad("$field.$name must be an integer") }
+priv fn clawrouter_money(j: J, name: str) -> Option<f64> fails { Failure } { if j.get(name).absent() { .None } else { .Some(clawrouter_whole(j, "budget", name)? / 1000000.0) } }
+// The month after the one a key such as "team:2026-12" ends with.
+priv fn clawrouter_reset(key: str) -> Option<f64> fails { Failure } {
+    let g = groups(r"(\d{4})-(\d{2})$", key)
+    if g.len() < 3 { return .None }
+    let m = to_number(g[2]).to_i64() + 1
+    if m > 13 { fail broken("ClawRouter sent a budget month that does not exist.") }
+    .Some(utc(to_number(g[1]).to_i64(), m, 1))
+}
+pub fn clawrouter(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("CLAWROUTER_BASE_URL")
+    if base.is_empty() { base = "https://clawrouter.openclaw.ai" }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let r = ctx.get("$base${if base.ends_with("/v1") { "" } else { "/v1" }}/usage")?
+    if r.status == 401 || r.status == 403 { fail expired("ClawRouter rejected the API key. Check the key and its policy status.") }
+    if !r.ok() { let message = "ClawRouter API returned HTTP ${r.status}."; fail usual(r, message) ?? api(message) }
+    let d = r.json(clawrouter_bad("response was not valid JSON"))?
+    let j = J.of(d)
+    let budget = j.get("budget")
+    let sum = j.get("usage").get("summary")
+    if !budget.truthy() || !sum.truthy() || !j.get("usage").get("providers").is_list() { fail clawrouter_bad("response shape is invalid") }
+    if !budget.get("configured").is_bool() || !budget.get("ledger").is_str() { fail clawrouter_bad("budget is invalid") }
+    let cap = clawrouter_money(budget, "limitMicros")?
+    let spent = clawrouter_money(budget, "spentMicros")?
+    let left = clawrouter_money(budget, "remainingMicros")?
+    let reset = clawrouter_reset(budget.get("windowKey").str() ?? "")?
+    let counts: Vec<f64> = []
+    for name in ["requestCount", "successCount", "errorCount", "inputTokens", "outputTokens", "totalTokens", "actualCostMicros"] { counts.push(clawrouter_whole(sum, "summary", name)?) }
+    let actual = counts[6] / 1000000.0
+    let list: Vec<Routed> = []
+    for x in j.get("usage").get("providers").list() {
+        if !x.get("provider").is_str() { fail clawrouter_bad("provider name must be a string") }
+        let _ = clawrouter_whole(x, "provider", "successCount")?
+        let _ = clawrouter_whole(x, "provider", "errorCount")?
+        list.push(Routed {
+            name: x.get("provider").text() ?? "Unknown", requests: clawrouter_whole(x, "provider", "requestCount")?
+            tokens: clawrouter_whole(x, "provider", "totalTokens")?, cost: .Some(clawrouter_whole(x, "provider", "actualCostMicros")? / 1000000.0)
+        })
+    }
+    list.sort_by { a, b =>
+        let x = a.cost ?? 0.0
+        let y = b.cost ?? 0.0
+        if x != y { if x > y { .Less } else { .Greater } } else if a.requests != b.requests { if a.requests > b.requests { .Less } else { .Greater } } else { a.name.lower().cmp(b.name.lower()) }
+    }
+    let out = Snapshot { dataConfidence: EXACT, identity: .Some(Identity { organization: .Some("${list.len()} routed providers"), loginMethod: .Some(if budget.get("configured").is_true() { "Managed monthly budget" } else { "Unmetered" }) }) }
+    let rows: Vec<Row> = [
+        row2("Requests", show_num(counts[0]), "${show_num(counts[1])} succeeded · ${show_num(counts[2])} failed")
+        row2("Tokens", show_num(counts[5]), "${show_num(counts[3])} input · ${show_num(counts[4])} output")
+        row("Actual cost", "$$${fixed(actual, 6)}"), row("Budget ledger", budget.get("ledger").str() ?? "")
+    ]
+    if spent.is_some() && cap.is_some() {
+        let used = spent ?? 0.0
+        let top = cap ?? 0.0
+        if top > 0.0 { out.primary = .Some(Limit { usedPercent: pct(used, top), resetsAt: reset }) }
+        out.cost = .Some(Cost { used, limit: top, period: .Some("This month"), resetsAt: reset })
+        rows.push(row2("Monthly budget", "$$${fixed(used, 6)} / $$${fixed(top, 2)}", if left is .Some(x) { "$$${fixed(x, 6)} remaining" } else { "" }))
+    } else if actual > 0.0 { out.cost = .Some(Cost { used: actual, period: .Some("This month"), resetsAt: reset }) }
+    out.details = [section("Usage", rows)]
+    if list.len() == 0 { return out }
+    let lines: Vec<Row> = []
+    let points: Vec<Point> = []
+    let other = 0.0
+    for p in list {
+        let x = p.cost ?? 0.0
+        if lines.len() < 20 { lines.push(row2(p.name, "${show_num(p.requests)} requests", "$$${fixed(x, 6)} · ${show_num(p.tokens)} tokens")) }
+        if points.len() < 119 { points.push(Point { label: p.name.clone(), value: x }) } else { other += x }
+    }
+    if list.len() > 119 { points.push(Point { label: "Other", value: other }) }
+    out.details.push(Section { title: .Some("Routed providers"), rows: lines, chart: .Some(Chart { title: .Some("Provider cost"), unit: .Some("USD"), points }) })
+    out
+}

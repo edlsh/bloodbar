@@ -1,0 +1,97 @@
+namespace bloodbar
+
+// Development tool, not part of the app: runs a provider against recorded answers from standard input,
+// one JSON case per line, and prints the requests it made and the result. See tools/compare.
+
+@derive(std.Json)
+pub struct CaseHeader { name: str, value: str }
+@derive(std.Json)
+pub struct CaseReply { matches: str, status: u64 = 200, body: str = "", url: str = "", error: str = "", bytes: str = "", headers: Vec<CaseHeader> = [] }
+@derive(std.Json)
+pub struct CaseSession { id: str, header: str, domain: str = "", source: str = "", origin: str = "", cached: Option<f64> = .None }
+@derive(std.Json)
+pub struct Case {
+    provider: str
+    now: f64
+    zone: str = "UTC"
+    settings: Vec<CaseHeader> = []
+    sessions: Vec<CaseSession> = []
+    replies: Vec<CaseReply> = []
+    // Recorded files by path, and program output by command line.
+    files: Vec<CaseHeader> = []
+    tools: Vec<CaseHeader> = []
+}
+@derive(std.Json)
+priv struct Seen { method: str, url: str, headers: Vec<str>, body: str }
+@derive(std.Json)
+priv struct Outcome { snapshot: Option<Snapshot> = .None, kind: str = "", message: str = "", retry: Option<f64> = .None }
+
+/// Answers from the case, first match first, and prints every request.
+pub layer Http.Replay(replies: Vec<CaseReply>): Http needs { std.sys.Stdio } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        let names: Vec<str> = []
+        for h in a.headers { names.push("${h.name.lower()}: ${h.value}") }
+        names.sort()
+        let line = std.json.encode(Seen { method: a.method.clone(), url: a.url.clone(), headers: names, body: if a.binary { "base64:${a.body}" } else { a.body.clone() } })
+        let _ = std.sys.Stdio.write_out("> $line\n") catch { _ => () }
+        for r in replies {
+            if !"${a.method} ${a.url}".contains(r.matches) { continue }
+            if !r.error.is_empty() { fail Failure { kind: "transport", message: r.error.clone() } }
+            let headers: Vec<Header> = []
+            for h in r.headers { headers.push(header(h.name.lower(), h.value)) }
+            return Reply { status: r.status, headers, body: r.body.clone(), url: if r.url.is_empty() { a.url.clone() } else { r.url.clone() }, bytes: r.bytes.clone() }
+        }
+        fail Failure { kind: "transport", message: "offline" }
+    }
+}
+pub layer Tool.Fixed(files: Vec<CaseHeader>, tools: Vec<CaseHeader>): Tool {
+    fn read(path: str, limit: u64) -> str {
+        for f in files { if f.name == path { return f.value.clone() } }
+        ""
+    }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
+        let line = "$program ${std.text.join(args, " ")}"
+        for t in tools { if line.contains(t.name) { return Ran { found: true, code: 0, out: t.value.clone() } } }
+        Ran {}
+    }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
+        let line = "$program ${std.text.join(args, " ")}"
+        for t in tools { if line.contains(t.name) { return t.value.split("\n") } }
+        []
+    }
+}
+pub layer Memory.Fixed(facts: Vec<Setting>): Memory {
+    fn recall(key: str) -> str {
+        for f in facts { if f.name == "memory.$key" { return f.value.clone() } }
+        ""
+    }
+    fn keep(key: str, value: str) {}
+}
+/// Real time zones, but no waiting between tries.
+pub layer std.sys.Clock.Eager: std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {}
+    ..
+}
+
+priv fn replay_one(line: str) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let .Ok(c) = try std.json.decode<Case>(line) else { std.sys.Stdio.write_out("= {\"kind\":\"bad-case\"}\n")?; return }
+    let settings: Vec<Setting> = []
+    for s in c.settings { settings.push(Setting { name: s.name.clone(), value: s.value.clone() }) }
+    let sessions: Vec<Session> = []
+    for s in c.sessions { sessions.push(Session { id: s.id.clone(), header: s.header.clone(), domain: s.domain.clone(), source: s.source.clone(), origin: s.origin.clone(), cached: s.cached }) }
+    let out = provide { Http.Replay(c.replies), Memory.Fixed(settings), Tool.Fixed(c.files, c.tools), std.sys.Clock.Eager } {
+        match try run_provider(c.provider, c.now, c.zone, settings, sessions) {
+            .Ok(s) => Outcome { snapshot: .Some(s) }
+            .Err(f) => Outcome { kind: f.kind.clone(), message: f.message.clone(), retry: f.retry }
+        }
+    }
+    std.sys.Stdio.write_out("= ${std.json.encode(out)}\n")?
+}
+
+pub fn replay.main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        for line in std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?.split("\n") {
+            if !line.is_empty() { replay_one(line)? }
+        }
+    }
+}

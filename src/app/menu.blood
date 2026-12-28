@@ -1,0 +1,543 @@
+namespace bloodbar
+
+// Minimal typed AppKit ABI. Handles never leave the main thread or their pool.
+@repr(transparent) @derive(Copy)
+pub struct Obj { priv raw: u64 }
+@repr(C) @derive(Copy)
+pub struct Rect { x: f64, y: f64, width: f64, height: f64 }
+
+pub extern service Cocoa {
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(p: u64) = "objc_autoreleasePoolPop"
+    fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    fn subclass(base: Obj, name: std.ffi.CStr, bytes: u64) -> Option<Obj> = "objc_allocateClassPair"
+    fn method(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register(cls: Obj) = "objc_registerClassPair"
+    @c_symbol("bloodbar_selected") fn action() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @objc_class("NSApplication") fn application() -> Obj
+    @objc_class("NSString") fn string() -> Obj
+    @objc_class("NSStatusBar") fn status_bar() -> Obj
+    @objc_class("NSMenu") fn menu() -> Obj
+    @objc_class("NSMenuItem") fn item() -> Obj
+    @objc_class("NSDate") fn date() -> Obj
+    @objc_class("NSAlert") fn alert() -> Obj
+    @objc_class("NSSecureTextField") fn secure_field() -> Obj
+    @objc("sharedApplication") fn shared(cls: Obj) -> Obj
+    @objc("setActivationPolicy:") fn policy(app: Obj, policy: i64) -> bool
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, yes: bool)
+    @objc("finishLaunching") fn finish(app: Obj)
+    @objc("systemStatusBar") fn system(cls: Obj) -> Obj
+    @objc("statusItemWithLength:") fn status(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Obj
+    @objc("setTitle:") fn title(obj: Obj, text: Obj)
+    @objc("setToolTip:") fn tip(obj: Obj, text: Obj)
+    @objc("setMenu:") fn set_menu(item: Obj, menu: Obj)
+    @objc("new") fn new_obj(cls: Obj) -> Obj
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("initWithFrame:") fn frame(obj: Obj, move r: Rect) -> Obj
+    @objc("release") fn release(obj: Obj)
+    @objc("stringWithUTF8String:") fn utf8(cls: Obj, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn chars(s: Obj) -> std.ffi.CStr
+    @objc_class("NSTextField") fn plain_field() -> Obj
+    @objc("stringValue") fn value(field: Obj) -> Obj
+    @objc("setStringValue:") fn set_value(field: Obj, text: Obj)
+    @objc("setMainMenu:") fn main_menu(app: Obj, menu: Obj)
+    @objc("setMessageText:") fn message(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn info(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn add_button(alert: Obj, text: Obj) -> Obj
+    @objc("setAccessoryView:") fn accessory(alert: Obj, view_obj: Obj)
+    @objc("runModal") fn run_modal(alert: Obj) -> i64
+    @objc("setAutoenablesItems:") fn auto_enable(menu: Obj, enabled: bool)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add(menu: Obj, title: Obj, action: Option<Obj>, key: Obj) -> Obj
+    @objc("separatorItem") fn separator(cls: Obj) -> Obj
+    @objc("addItem:") fn add_item(menu: Obj, item: Obj)
+    @objc("setSubmenu:") fn sub(item: Obj, submenu: Obj)
+    @objc("setState:") fn check_item(item: Obj, state: i64)
+    @objc("setTag:") fn set_tag(item: Obj, tag: i64)
+    @objc("tag") fn tag(item: Obj) -> i64
+    @objc("setTarget:") fn target(item: Obj, target: Obj)
+    @objc("setEnabled:") fn enable(item: Obj, enabled: bool)
+    @objc("setIndentationLevel:") fn indent(item: Obj, level: i64)
+    @objc("dateWithTimeIntervalSinceNow:") fn after(cls: Obj, seconds: f64) -> Obj
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
+    @objc("sendEvent:") fn send(app: Obj, event: Obj)
+    @objc("updateWindows") fn update(app: Obj)
+}
+
+// AppKit callbacks only enqueue an action. The loop acts on it after menu tracking ends.
+@c_fn("bloodbar_selected")
+pub fn selected(receiver: Obj, _cmd: Obj, sender: Obj) { provide { Cocoa } { Cocoa.set_tag(receiver, Cocoa.tag(sender)) } }
+
+pub fn ns(s: str) -> Obj needs { Cocoa } { provide { std.mem.Arena } { Cocoa.utf8(Cocoa.string(), std.ffi.CStr.from_str(s) ?? c"?") } }
+
+/// What a menu item does. The item's tag is its place in the list, from 1.
+pub enum Act {
+    Quit
+    Refresh
+    Allow
+    ShowUsed
+    BarText
+    Extras
+    Every { seconds: u64 }
+    Toggle { id: str }
+    First { id: str }
+    // Asks for a value. The name is a setting of the provider.
+    Ask { id: str, name: str }
+    // Stores a value from a list.
+    Pick { id: str, name: str, value: str }
+    Cookies { id: str }
+    Mode { id: str, mode: str }
+    Page { url: str }
+}
+priv struct Menu {
+    target: Obj
+    canvas: Obj
+    acts: Vec<Act> = []
+    // The providers of the card's pages, and the view with the card.
+    pages: Vec<str> = []
+    card: Option<Obj> = .None
+}
+priv fn Menu.text(m: Menu, menu: Obj, title: str) needs { Cocoa } { Cocoa.enable(Cocoa.add(menu, ns(first_chars(title, 160)), .None, ns("")), false) }
+priv fn Menu.item(mut m: Menu, menu: Obj, title: str, key: str, checked: bool, move act: Act) -> Obj needs { Cocoa } {
+    let item = Cocoa.add(menu, ns(title), .Some(Cocoa.selector(c"bloodbarSelected:")), ns(key))
+    m.acts.push(move act)
+    Cocoa.target(item, m.target)
+    Cocoa.set_tag(item, m.acts.len().to_i64())
+    if checked { Cocoa.check_item(item, 1) }
+    item
+}
+priv fn Menu.act(mut m: Menu, menu: Obj, title: str, key: str, checked: bool, move act: Act) needs { Cocoa } { let _ = m.item(menu, title, key, checked, move act) }
+priv fn Menu.line(m: Menu, menu: Obj) needs { Cocoa } { Cocoa.add_item(menu, Cocoa.separator(Cocoa.item())) }
+priv fn Menu.sub(m: Menu, menu: Obj, title: str) -> Obj needs { Cocoa } { m.sub_item(menu, title).1 }
+priv fn Menu.sub_item(m: Menu, menu: Obj, title: str) -> (Obj, Obj) needs { Cocoa } {
+    let item = Cocoa.add(menu, ns(title), .None, ns(""))
+    Cocoa.enable(item, true)
+    let child = Cocoa.new_obj(Cocoa.menu())
+    Cocoa.auto_enable(child, false)
+    Cocoa.sub(item, child)
+    Cocoa.release(child)
+    (item, child)
+}
+priv fn symbol(item: Obj, name: str) needs { Cocoa, Canvas } { if Canvas.symbol(Canvas.image_class(), ns(name), .None) is .Some(image) { Canvas.set_image(item, image) } }
+
+priv struct State {
+    settings: Settings
+    reports: Vec<Report> = []
+    history: Vec<Track> = []
+    // The Mac's offset from UTC in milliseconds.
+    zone: f64 = 0.0
+    note: str = ""
+    busy: bool = false
+    // The provider whose card shows.
+    chosen: str = ""
+}
+
+// A submenu that holds only a drawing.
+priv fn draw_chart(mut m: Menu, menu: Obj, name: str, sign: str, s: Scene) -> Obj needs { Cocoa, Canvas } {
+    let (item, child) = m.sub_item(menu, name)
+    symbol(item, sign)
+    let v = canvas_view(m.canvas, [s.clone()], 1)
+    let holder = Cocoa.new_obj(Cocoa.item())
+    Canvas.set_view(holder, v)
+    Cocoa.add_item(child, holder)
+    Cocoa.release(holder)
+    Cocoa.release(v)
+    item
+}
+// What belongs to one provider's page. Only the items of the page that shows are visible.
+priv fn draw_provider(mut m: Menu, menu: Obj, w: Wiring, page: u64, state: State, now: f64) needs { Cocoa, Canvas } {
+    let mine: Vec<Obj> = []
+    for r in state.reports {
+        if r.provider != w.id { continue }
+        let past = provide { Ruler.System } { history_scene(state.history, r, state.zone, now) }
+        if past is .Some(s) {
+            mine.push(draw_chart(mut m, menu, "Usage History", "chart.xyaxis.line", s))
+        }
+    }
+    if main_secret(w) is .Some(f) {
+        let item = m.item(menu, "Set ${f.label}…", "", false, .Ask { id: w.id.clone(), name: f.name.clone() })
+        symbol(item, "key")
+        mine.push(item)
+    }
+    if by_browser(w) {
+        let item = m.item(menu, "Use Browser Sign-in", "", cookies_on(w, state.settings), .Cookies { id: w.id.clone() })
+        symbol(item, "globe")
+        mine.push(item)
+    }
+    if w.dashboard.starts_with("https://") {
+        let item = m.item(menu, "Usage Dashboard", "", false, .Page { url: w.dashboard.clone() })
+        symbol(item, "chart.bar")
+        mine.push(item)
+    }
+    let status = look(w.id).status
+    if status.starts_with("https://") {
+        let item = m.item(menu, "Status Page", "", false, .Page { url: status })
+        symbol(item, "waveform.path.ecg")
+        mine.push(item)
+    }
+    let (item, more) = m.sub_item(menu, "${w.name} Settings")
+    symbol(item, "gearshape")
+    mine.push(item)
+    if state.settings.providers.get_cloned(0) != .Some(w.id.clone()) { m.act(more, "Show in Menu Bar", "", false, .First { id: w.id.clone() }) }
+    draw_fields(mut m, more, w, state.settings)
+    if w.modes.len() > 1 {
+        let source = m.sub(more, "Source")
+        let now_mode = state.settings.modes.lookup(w.id) ?? "auto"
+        for mode in w.modes { m.act(source, capital(mode), "", mode == now_mode, .Mode { id: w.id.clone(), mode: mode.clone() }) }
+    }
+    m.act(more, "Turn Off ${w.name}", "", false, .Toggle { id: w.id.clone() })
+    for x in mine { Canvas.identify(x, ns("page-$page")) }
+}
+// Every setting but the main key.
+priv fn draw_fields(mut m: Menu, more: Obj, w: Wiring, s: Settings) needs { Cocoa } {
+    let main = if main_secret(w) is .Some(f) { f.name.clone() } else { "" }
+    let count: u64 = 0
+    for f in w.fields { if f.open() && f.name != main { count += 1 } }
+    if count == 0 { return }
+    let menu = more
+    for f in w.fields {
+        if !f.open() || f.name == main { continue }
+        let now = s.values.lookup(secret_name(w.id, f.name)) ?? ""
+        if f.choices.len() > 0 {
+            let list = m.sub(menu, f.label)
+            for c in f.choices { m.act(list, c, "", c == (if now.is_empty() { f.default.clone() } else { now.clone() }), .Pick { id: w.id.clone(), name: f.name.clone(), value: c.clone() }) }
+        } else { m.act(menu, "${f.label}…", "", !now.is_empty(), .Ask { id: w.id.clone(), name: f.name.clone() }) }
+    }
+}
+// All providers by name, a few letters to a submenu.
+priv fn draw_catalog(mut m: Menu, menu: Obj, s: Settings) needs { Cocoa } {
+    let all: Vec<(str, str)> = []
+    for id in provider_ids() { if wiring(id) is .Some(w) { all.push((w.name.clone(), id.clone())) } }
+    all.sort_by { a, b => by_name(a.0, b.0) }
+    for (label, from, to) in [("A – B", "0", "c"), ("C", "c", "d"), ("D – G", "d", "h"), ("H – L", "h", "m"), ("M – P", "m", "q"), ("Q – T", "q", "u"), ("U – Z", "u", "~")] {
+        let part = m.sub(menu, label)
+        for (name, id) in all {
+            let low = name.lower()
+            if low >= from && low < to { m.act(part, name, "", s.providers.contains(id), .Toggle { id: id.clone() }) }
+        }
+    }
+}
+// The card and the items of its pages.
+priv fn draw_pages(mut m: Menu, menu: Obj, scenes: Vec<Scene>, page: u64, state: State, now: f64) needs { Cocoa, Canvas } {
+    let card = canvas_view(m.canvas, scenes, page)
+    let item = Cocoa.new_obj(Cocoa.item())
+    Canvas.set_view(item, card)
+    Cocoa.add_item(menu, item)
+    Cocoa.release(item)
+    Cocoa.release(card)
+    m.card = .Some(card)
+    m.line(menu)
+    for i in 0..m.pages.len() { if wiring(m.pages[i]) is .Some(w) { draw_provider(mut m, menu, w, i + 1, state, now) } }
+    show_page(card, page)
+    m.line(menu)
+}
+/// The pages in a menu of their own, for src/preview. Its items do nothing.
+pub fn preview_menu(canvas: Obj, scenes: Vec<Scene>, ids: Vec<str>, page: u64) -> Obj needs { Cocoa, Canvas } {
+    let menu = Cocoa.new_obj(Cocoa.menu())
+    Cocoa.auto_enable(menu, false)
+    let m = Menu { target: menu, canvas, pages: [] }
+    m.pages = ids.clone()
+    draw_pages(mut m, menu, scenes, page, State { settings: Settings {} }, 0.0)
+    menu
+}
+priv fn render(status: Obj, mut m: Menu, mut state: State, now: f64) needs { Cocoa, Canvas } {
+    // The page may have changed while the menu was open.
+    if m.card is .Some(v) { let n = shown_page(v); if n >= 1 && n <= m.pages.len() { state.chosen = m.pages[n - 1].clone() } }
+    m.acts = []
+    m.pages = []
+    m.card = .None
+    let menu = Cocoa.new_obj(Cocoa.menu())
+    defer Cocoa.release(menu)
+    Cocoa.auto_enable(menu, false)
+    let locked = false
+    if !state.note.is_empty() { m.text(menu, state.note); m.line(menu) }
+    m.pages = menu_pages(state.settings)
+    let page: u64 = 1
+    for i in 0..m.pages.len() { if m.pages[i] == state.chosen { page = i + 1 } }
+    for x in state.reports { if x.error.contains("Keychain") && m.pages.contains(x.provider) { locked = true } }
+    if m.pages.len() > 0 {
+        let scenes = provide { Ruler.System } { menu_scenes(m.pages, state.reports, now, state.settings, state.busy) }
+        draw_pages(mut m, menu, scenes, page, state, now)
+        let spending = provide { Ruler.System } { spending_scene(state.settings, state.reports) }
+        if spending is .Some(s) { let _ = draw_chart(mut m, menu, "Spending", "dollarsign.circle", s); m.line(menu) }
+    } else { m.text(menu, "Turn on a provider below"); m.line(menu) }
+    draw_button(Cocoa.button(status), state, m.pages, now)
+    draw_catalog(mut m, m.sub(menu, "Providers"), state.settings)
+    let display = m.sub(menu, "Display")
+    m.act(display, "Show Percentage in Menu Bar", "", state.settings.barText, .BarText)
+    m.act(display, "Show Percentage Used", "", state.settings.showUsed, .ShowUsed)
+    m.act(display, "Show Extra Usage", "", state.settings.optionalUsage, .Extras)
+    let every = m.sub(menu, "Refresh Every")
+    for n in [60u64, 300, 900, 1800, 3600] { m.act(every, if n == 60 { "1 minute" } else { "${n / 60} minutes" }, "", state.settings.refreshSeconds == n, .Every { seconds: n }) }
+    if locked { m.act(menu, "Allow Keychain Access…", "", false, .Allow) }
+    m.line(menu)
+    if state.busy { m.text(menu, "Refreshing…") } else { m.act(menu, "Refresh Now", "r", false, .Refresh) }
+    m.act(menu, "Quit BloodBar", "q", false, .Quit)
+    Cocoa.set_menu(status, menu)
+}
+// The first provider's figures as an icon, with the percentage on request.
+priv fn draw_button(button: Obj, state: State, pages: Vec<str>, now: f64) needs { Cocoa, Canvas } {
+    let first: Option<Report> = .None
+    let id = ""
+    for x in pages { if id.is_empty() && x != OVERVIEW { id = x.clone() } }
+    for x in state.reports { if x.provider == id { first = .Some(x.clone()) } }
+    let image = template_image(meter_icon(id, first, now, state.settings.showUsed))
+    Canvas.set_image(button, image)
+    Cocoa.release(image)
+    let words = "BloodBar"
+    let title = ""
+    if first is .Some(x) {
+        if wiring(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
+        if state.settings.barText { title = " ${headline(x, now, state.settings.showUsed)}" }
+    }
+    Canvas.image_side(button, if title.is_empty() { 1 } else { 2 })
+    Cocoa.title(button, ns(title))
+    Cocoa.tip(button, ns(words))
+    Canvas.spoken_label(button, ns(words))
+}
+
+// ⌘V and the other editing keys work only through a main menu, even one that is never seen.
+priv fn edit_menu(app: Obj) needs { Cocoa } {
+    let bar = Cocoa.new_obj(Cocoa.menu())
+    defer Cocoa.release(bar)
+    let edit = Cocoa.new_obj(Cocoa.menu())
+    defer Cocoa.release(edit)
+    let _ = Cocoa.add(edit, ns("Cut"), .Some(Cocoa.selector(c"cut:")), ns("x"))
+    let _ = Cocoa.add(edit, ns("Copy"), .Some(Cocoa.selector(c"copy:")), ns("c"))
+    let _ = Cocoa.add(edit, ns("Paste"), .Some(Cocoa.selector(c"paste:")), ns("v"))
+    let _ = Cocoa.add(edit, ns("Select All"), .Some(Cocoa.selector(c"selectAll:")), ns("a"))
+    Cocoa.sub(Cocoa.add(bar, ns("Edit"), .None, ns("")), edit)
+    Cocoa.main_menu(app, bar)
+}
+// Asks for a value in a small window. A secret goes straight to the Keychain; anything else to the settings.
+priv fn ask_value(app: Obj, w: Wiring, f: Field, mut s: Settings) -> str needs { Cocoa, Security } {
+    let place = secret_name(w.id, f.name)
+    let alert = Cocoa.new_obj(Cocoa.alert())
+    defer Cocoa.release(alert)
+    let field = Cocoa.frame(Cocoa.alloc(if f.secret { Cocoa.secure_field() } else { Cocoa.plain_field() }), Rect { x: 0.0, y: 0.0, width: 320.0, height: 24.0 })
+    defer Cocoa.release(field)
+    if !f.secret { Cocoa.set_value(field, ns(s.values.lookup(place) ?? "")) }
+    Cocoa.message(alert, ns("${w.name}: ${f.label}"))
+    Cocoa.info(alert, ns(if f.secret { "${w.sign_in}\nIt is stored in your login Keychain." } else if f.default.is_empty() { "Leave it empty to remove it." } else { "Leave it empty to use ${f.default}." }))
+    let _ = Cocoa.add_button(alert, ns("Save"))
+    let _ = Cocoa.add_button(alert, ns("Cancel"))
+    if f.secret { let _ = Cocoa.add_button(alert, ns("Delete")) }
+    Cocoa.accessory(alert, field)
+    Cocoa.activate(app, true)
+    let answer = Cocoa.run_modal(alert)
+    if answer == 1002 { return if keychain_delete(KEYCHAIN_SERVICE, place) { "${w.name}: deleted" } else { "macOS did not delete the key" } }
+    if answer != 1000 { return "" }
+    let value = trim(Cocoa.chars(Cocoa.value(field)).to_str() ?? "")
+    if !f.secret {
+        if value.is_empty() { let _ = s.values.remove(place) } else { s.values.insert(place, value) }
+        return "${w.name}: saved"
+    }
+    if value.is_empty() { return "" }
+    if keychain_set(KEYCHAIN_SERVICE, place, value) { "${w.name}: saved" } else { "macOS did not save the key" }
+}
+
+// Changes the settings. True when the providers have to be asked again.
+priv fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { std.sys.Fs, std.sys.Process, Cocoa, Security } {
+    state.note = ""
+    // The command line may have changed the file.
+    let next = load_settings(at.folder) ?? state.settings.clone()
+    let again = false
+    match act {
+        .Refresh => { again = true }
+        .ShowUsed => { next.showUsed = !next.showUsed }
+        .BarText => { next.barText = !next.barText }
+        .Extras => { next.optionalUsage = !next.optionalUsage; again = true }
+        .Every(seconds) => { next.refreshSeconds = seconds }
+        .Toggle(id) => { let on = !next.providers.contains(id); set_enabled(mut next, id, on); again = on }
+        .First(id) => {
+            let order: Vec<str> = [id.clone()]
+            for p in next.providers { if p != id { order.push(p.clone()) } }
+            next.providers = order
+        }
+        .Mode { id, mode } => { if wiring(id) is .Some(w) { let _ = set_mode(mut next, w, mode) }; again = true }
+        .Ask { id, name } => {
+            let w = wiring(id) ?? return false
+            for f in w.fields { if f.name == name { state.note = ask_value(app, w, f, mut next) } }
+            again = !state.note.is_empty()
+        }
+        .Pick { id, name, value } => { next.values.insert(secret_name(id, name), value.clone()); again = true }
+        .Cookies(id) => {
+            let w = wiring(id) ?? return false
+            next.cookies.insert(id.clone(), if cookies_on(w, next) { "off" } else { "on" })
+            again = true
+        }
+        .Page(url) => {
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = [url.clone()]
+            cmd.timeout_ns = 5000000000
+            let _ = try std.sys.Process.run_status(cmd)
+        }
+        _ => ()
+    }
+    if !save_settings(at.folder, next) { state.note = "Could not save the settings" }
+    state.settings = next
+    again
+}
+
+priv fn pump(app: Obj, seconds: f64) needs { Cocoa } {
+    if Cocoa.next(app, std.u64.MAX, Cocoa.after(Cocoa.date(), seconds), ns("kCFRunLoopDefaultMode"), true) is .Some(event) { Cocoa.send(app, event) }
+    Cocoa.update(app)
+}
+
+// A refresh runs in a short-lived copy of this program, so this process never holds answers, pages or parsers.
+priv fn start_refresh(program: str, at: Place, allow: bool, only: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = [if allow { "allow" } else { "usage" }, "--json"]
+    if !only.is_empty() { cmd.args.push("--provider"); cmd.args.push(only.clone()) }
+    cmd.env = .Some(at.env.clone())
+    cmd.timeout_ns = 300000000000
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+// Newer figures replace older ones. After a brief trouble the last good figures stay and say how old they are.
+// The quota feed runs in its own small copy, which ends when this process is gone.
+priv fn start_feed(program: str, at: Place) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["feed", "serve"]
+    cmd.env = .Some(at.env.clone())
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+// When the settings were last written, by the settings window, the command line or this menu.
+priv fn settings_stamp(folder: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat("$folder/config.json")) is .Ok(s) { s.modified.ns.to_u64() } else { 0 } }
+priv fn merge(mut old: Vec<Report>, text: str) -> bool {
+    let .Ok(fresh) = try std.json.decode<Vec<Report>>(text) else { return false }
+    for r in fresh {
+        let at = old.len()
+        for i in 0..old.len() { if old[i].provider == r.provider { at = i } }
+        if at == old.len() { old.push(r.clone()) } else if r.usage.is_none() && old[at].usage.is_some() && brief_trouble(r.kind) {
+            old[at].kind = r.kind.clone()
+            old[at].error = r.error.clone()
+            old[at].retry = r.retry
+            if r.costs.is_some() { old[at].costs = r.costs.clone(); old[at].activity = r.activity.clone() }
+        } else { old[at] = r.clone() }
+    }
+    true
+}
+// The last figures and troubles, for the feed and so that a restart does not begin with nothing. No keys or cookies are in them.
+priv fn keep_reports(folder: str, reports: Vec<Report>) needs { std.sys.Fs } {
+    if reports.len() > 0 { let _ = try std.sys.Fs.write_atomic("$folder/reports.json", std.json.encode(reports)) }
+}
+pub fn all_reports(folder: str) -> Vec<Report> needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/reports.json", 4194304) else { return [] }
+    (try std.json.decode_bytes<Vec<Report>>(b)).ok() ?? []
+}
+pub fn kept_reports(folder: str, now: f64) -> Vec<Report> needs { std.sys.Fs } {
+    all_reports(folder).filter { r => r.usage.is_some() && r.at <= now && now - r.at < 604800000.0 }
+}
+/// The provider whose service allows another question before the next refresh, and when.
+pub fn next_retry(reports: Vec<Report>, ids: Vec<str>, now: f64, due: f64) -> Option<(str, f64)> {
+    let best: Option<(str, f64)> = .None
+    for r in reports {
+        let t = r.retry ?? continue
+        // A little later than asked, and not more than once a minute.
+        let at = most(t + 5000.0, r.at + 60000.0)
+        if !ids.contains(r.provider) || at >= due || at < now - 600000.0 { continue }
+        if best is .Some(b) { if b.1 <= at { continue } }
+        best = .Some((r.provider.clone(), at))
+    }
+    best
+}
+
+pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa, Canvas, Security, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let outer = Cocoa.pool()
+    defer Cocoa.drain(outer)
+    let app = Cocoa.shared(Cocoa.application())
+    let _ = Cocoa.policy(app, 1)
+    Cocoa.finish(app)
+    edit_menu(app)
+    let .Some(cls) = Cocoa.subclass(Cocoa.item(), c"BloodBarTarget", 0) else { return 1 }
+    if !Cocoa.method(cls, Cocoa.selector(c"bloodbarSelected:"), Cocoa.action(), c"v@:@") { return 1 }
+    Cocoa.register(cls)
+    let canvas = canvas_class() ?? return 1
+    let m = Menu { target: Cocoa.new_obj(cls), canvas }
+    let status = Cocoa.status(Cocoa.system(Cocoa.status_bar()), -1.0)
+    let state = State { settings: settings.clone(), reports: kept_reports(at.folder, std.sys.Clock.wall().ns.to_f64() / 1000000.0), history: load_history(at.folder) }
+    // At most one refresh runs at a time.
+    let running = Vec.new_linear<std.sys.IoChild>()
+    let text = std.bytes.Bytes.new()
+    let feed = Vec.new_linear<std.sys.IoChild>()
+    let feed_due: f64 = 0.0
+    let stamp = settings_stamp(at.folder)
+    let due: f64 = 0.0
+    let redraw: f64 = 0.0
+    let allow = false
+    let windows: u64 = 0
+    loop {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let tag = Cocoa.tag(m.target)
+        if tag != 0 {
+            Cocoa.set_tag(m.target, 0)
+            let act = m.acts.get_cloned(tag.to_u64() - 1) ?? .Refresh
+            if act is .Quit { break }
+            if act is .Allow { allow = true; due = 0.0 } else if change(mut state, app, act, at) { due = 0.0 }
+            redraw = 0.0
+        }
+        let written = settings_stamp(at.folder)
+        if written != stamp {
+            stamp = written
+            if load_settings(at.folder) is .Some(s) {
+                // Only what changes an answer is worth asking the providers again.
+                if asks_again(state.settings, s) { due = 0.0 }
+                state.settings = s
+                redraw = 0.0
+            }
+        }
+        if (try feed.pop_linear()) is .Ok(c) {
+            let over = match try c.try_wait() { .Ok(.None) => false, _ => true }
+            if over || state.settings.feedKey.is_empty() { std.sys.IoChild.abort(move c); feed_due = now + 30000.0 } else { feed.push_linear(move c) }
+        } else if !state.settings.feedKey.is_empty() && now >= feed_due {
+            if start_feed(program, at) is .Some(c) { feed.push_linear(move c) }
+            feed_due = now + 30000.0
+        }
+        let retry = next_retry(state.reports, state.settings.providers, now, due)
+        let only = if retry is .Some(x) { if x.1 <= now && now < due { x.0.clone() } else { "" } } else { "" }
+        if !only.is_empty() && running.len() == 0 {
+            if start_refresh(program, at, false, only) is .Some(c) { running.push_linear(move c) }
+            for i in 0..state.reports.len() { if state.reports[i].provider == only { state.reports[i].retry = .None } }
+            text.clear()
+        }
+        if running.len() == 0 && now >= due && state.settings.providers.len() > 0 {
+            if start_refresh(program, at, allow, "") is .Some(c) { running.push_linear(move c) }
+            allow = false
+            text.clear()
+            state.busy = running.len() > 0
+            due = now + state.settings.refreshSeconds.to_f64() * 1000.0
+            redraw = 0.0
+        }
+        if (try running.pop_linear()) is .Ok(c) {
+            // Zero bytes within the wait means that the copy has finished.
+            match try c.read_stdout_within(mut text, 1000000) {
+                .Ok(n) if n > 0 => { running.push_linear(move c) }
+                .Err(e) if e.kind is .TimedOut => { running.push_linear(move c) }
+                _ => {
+                    let _ = try std.sys.IoChild.close_exit(move c)
+                    state.busy = false
+                    if !merge(mut state.reports, text.to_str() ?? "") { state.note = "The last refresh did not finish" } else {
+                        state.note = ""
+                        keep_reports(at.folder, state.reports)
+                        note_reports(mut state.history, state.reports)
+                        save_history(at.folder, state.history)
+                    }
+                    text = std.bytes.Bytes.new()
+                    redraw = 0.0
+                }
+            }
+        }
+        if now >= redraw {
+            windows = plain_colors(app, windows)
+            state.zone = offset(now)
+            render(status, mut m, mut state, now)
+            redraw = now + 30000.0
+        }
+        pump(app, if running.len() > 0 { 0.2 } else { clamp((least(least(redraw, due), if retry is .Some(x) { x.1 } else { due }) - now) / 1000.0, 1.0, 30.0) })
+    }
+    running.drain_with { move c => std.sys.IoChild.abort(move c) }
+    feed.drain_with { move c => std.sys.IoChild.abort(move c) }
+    0
+}

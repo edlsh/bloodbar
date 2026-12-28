@@ -1,0 +1,882 @@
+namespace bloodbar
+
+// Sign-ins that websites keep in a Chromium browser's local storage, a LevelDB folder in each profile. Read the way CodexBar and
+// SweetCookieKit read them. Nothing is created, locked or changed, and local storage needs no Keychain. Values leave this file only
+// in StorageItem, Session and StoredToken: never give these types Show or Json.
+
+pub struct StorageItem { key: str, value: str }
+/// What one site keeps in one browser profile, newest first. For a desktop app, `profile` is "app".
+pub struct StorageEntry { browser: str, profile: str, origin: str, items: Vec<StorageItem> = [] }
+pub struct StorageScan {
+    entries: Vec<StorageEntry> = []
+    /// Browsers and apps whose folders macOS did not let BloodBar read.
+    refused: Vec<str> = []
+    /// Browsers and apps with a damaged file. What could be read is still in `entries`.
+    unreadable: Vec<str> = []
+}
+/// What a provider needs from local storage. `app` is the folder of a desktop app that has the same storage.
+pub struct StorageNeed { origins: Vec<str>, keys: Vec<str> = [], only: Vec<str> = [], app: str = "" }
+
+/// `area` is Kimi's, "international" or anything else for China. A token of one site is never tried on the other.
+pub fn storage_need(id: str, area: str) -> Option<StorageNeed> {
+    match id {
+        // The refresh token next to it stays unread: using it would sign the browser out.
+        "factory" => .Some(StorageNeed { origins: ["https://app.factory.ai", "https://auth.factory.ai"], keys: ["workos:access-token"], only: STORAGE_FACTORY.to_vec() })
+        "deepseek" => .Some(StorageNeed { origins: ["https://platform.deepseek.com"], keys: ["userToken"] })
+        // The names of Devin's keys hold the organization, and MiniMax uses many names.
+        "devin" => .Some(StorageNeed { origins: ["https://app.devin.ai"], app: "Devin" })
+        "minimax" => .Some(StorageNeed { origins: [
+            "https://platform.minimax.io", "https://www.minimax.io", "https://minimax.io", "https://platform.minimax.cn", "https://www.minimax.cn", "https://minimax.cn"
+            "https://platform.minimaxi.com", "https://www.minimaxi.com", "https://minimaxi.com"
+        ] })
+        "windsurf" => .Some(StorageNeed { origins: ["https://app.devin.ai", "https://windsurf.com"], keys: STORAGE_WINDSURF.to_vec() })
+        "kimi" => .Some(if area == "international" { StorageNeed { origins: ["https://www.kimi.ai"], keys: ["access_token"] } } else { StorageNeed { origins: ["https://www.kimi.com"], keys: ["access_token"], app: "kimi-desktop" } })
+        _ => .None
+    }
+}
+// CodexBar looks for Factory in these browsers only, in this order.
+priv const STORAGE_FACTORY: [str; 10] = ["Chrome", "Chrome Beta", "Chrome Canary", "Arc", "Arc Beta", "Arc Canary", "Dia", "ChatGPT Atlas", "Chromium", "Helium"]
+priv const STORAGE_WINDSURF: [str; 4] = ["devin_session_token", "devin_auth1_token", "devin_account_id", "devin_primary_org_id"]
+
+// ---- LevelDB. Every length is checked against what is there, and every loop uses up bytes or `work`.
+
+priv const LEVEL_PAGE: u64 = 32768
+// A site may keep 10 MiB, so no honest block is larger than this.
+priv const LEVEL_BLOCK: u64 = 12582912
+priv const LEVEL_RECORD: u64 = 33554432
+priv const LEVEL_MANIFEST: u64 = 8388608
+priv const LEVEL_TABLES: u64 = 16384
+priv const LEVEL_ITEMS: u64 = 4096
+priv const LEVEL_KEY: u64 = 65536
+// No sign-in is as long as this.
+priv const LEVEL_VALUE: u64 = 1048576
+priv const LEVEL_LAST: u64 = 72057594037927935
+// Bytes to unpack for one profile, and bytes to keep from all profiles.
+priv const LEVEL_WORK: u64 = 268435456
+priv const STORAGE_ROOM: u64 = 16777216
+
+// `gone` was deleted. `lost` cannot be used, but still hides an older value.
+priv struct LevelHeld { origin: u64, key: str, value: str = "", seq: u64, gone: bool = false, lost: bool = false }
+priv struct LevelStore {
+    origins: Vec<str>
+    keys: Vec<str>
+    // Where the wanted keys start in the files' order.
+    marks: Vec<Vec<u8>>
+    // Set for a strict read: the one raw key, checksums on, and nothing at all when a file is damaged.
+    exact: Vec<u8> = []
+    held: Vec<LevelHeld> = []
+    index: Map<str, u64> = Map.new()
+    bad: bool = false
+    refused: bool = false
+    work: u64 = LEVEL_WORK
+    room: u64
+}
+
+priv fn level_store(origins: Vec<str>, keys: Vec<str>, strict: bool, room: u64) -> LevelStore {
+    let marks: Vec<Vec<u8>> = []
+    for o in origins { for start in level_starts(o) { marks.push(std.bytes.of_str(start)) } }
+    let exact: Vec<u8> = []
+    if strict && origins.len() > 0 && keys.len() > 0 { exact = std.bytes.of_str("_${origins[0]}\0\u{1}${keys[0]}") }
+    LevelStore { origins: origins.clone(), keys: keys.clone(), marks, exact, room }
+}
+// Chromium writes "_https://site". SweetCookieKit also accepts the site without the mark or the scheme.
+priv fn level_starts(origin: str) -> Vec<str> {
+    let host = if seek(origin, "://", 0) is .Some(i) { origin[i + 3..origin.len()].clone() } else { origin.clone() }
+    ["_$origin", "_$host", origin.clone(), host]
+}
+priv fn LevelStore.spend(mut s: LevelStore, n: u64) -> bool {
+    if n > s.work { s.work = 0; s.bad = true; return false }
+    s.work -= n
+    true
+}
+/// Whether keys from `low` to `high` can include a wanted one.
+priv fn LevelStore.may_hold(s: LevelStore, low: [u8], high: [u8]) -> bool {
+    for m in s.marks { if !(std.bytes.cmp(high, m) is .Less) && (!(std.bytes.cmp(low, m) is .Greater) || std.bytes.starts_with(low, m)) { return true } }
+    false
+}
+
+priv fn level_varint(d: [u8], mut at: u64) -> Option<u64> {
+    let out: u64 = 0
+    for n in 0..10 {
+        if at >= d.len() { return .None }
+        let x = d[at].to_u64()
+        at += 1
+        if n == 9 && x > 1 { return .None }
+        out = out | ((x & 127) << (n * 7).to_u32())
+        if x < 128 { return .Some(out) }
+    }
+    .None
+}
+/// Where a text with its length in front starts and ends.
+priv fn level_span(d: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let n = level_varint(d, mut at) ?? return .None
+    if n > d.len() - at { return .None }
+    let from = at
+    at += n
+    .Some((from, at))
+}
+/// LevelDB's checksum of these bytes.
+priv fn level_sum(d: [u8]) -> u64 {
+    let c = std.hash.crc32c(d).to_u64()
+    (((c >> 15) | ((c << 17) & 4294967295)) + 2726488792) & 4294967295
+}
+priv fn level_read(fd: std.os.Fd, size: u64, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at > size || len > size - at { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len { if std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out)? == 0 { return .None } }
+    .Some(out)
+}
+
+/// Snappy, or nothing when the data is damaged or larger than `most`.
+priv fn level_snappy(d: [u8], most: u64) -> Option<std.bytes.Bytes> {
+    let i: u64 = 0
+    let size = level_varint(d, mut i) ?? return .None
+    if size > most { return .None }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    while i < d.len() {
+        let tag = d[i].to_u64()
+        i += 1
+        let kind = tag & 3
+        let n = (tag >> 2) + 1
+        if kind == 0 {
+            if n > 60 {
+                let more = n - 60
+                if more > d.len() - i { return .None }
+                n = 1
+                for k in 0..more { n += d[i + k].to_u64() << (k * 8).to_u32() }
+                i += more
+            }
+            if n > d.len() - i || n > size - out.len() { return .None }
+            for k in i..i + n { out.push(d[k]) }
+            i += n
+            continue
+        }
+        let wide: u64 = if kind == 3 { 4 } else { kind }
+        if wide > d.len() - i { return .None }
+        let back: u64 = 0
+        for k in 0..wide { back += d[i + k].to_u64() << (k * 8).to_u32() }
+        i += wide
+        if kind == 1 { back += (tag >> 5) << 8; n = ((tag >> 2) & 7) + 4 }
+        if back == 0 || back > out.len() || n > size - out.len() { return .None }
+        // A copy may reach into what it writes, which repeats it.
+        for _ in 0..n { let b = out[out.len() - back]; out.push(b) }
+    }
+    if out.len() != size { return .None }
+    .Some(std.bytes.Bytes.from_vec(move out))
+}
+
+/// Text with Chromium's mark in front: 0 is UTF-16, 1 is Latin-1. Without a mark it is plain text.
+priv fn level_text(d: [u8]) -> Option<str> {
+    if d.len() == 0 { return .None }
+    let out = ""
+    if d.len() > 1 && d[0] == 1 {
+        for i in 1..d.len() { std.text.push_scalar(mut out, d[i].to_u32()) }
+        return .Some(out)
+    }
+    if d.len() > 1 && d[0] == 0 {
+        if d.len() % 2 == 0 { return .None }
+        let i: u64 = 1
+        while i < d.len() {
+            let c = std.bytes.load_u16_le(d, i).to_u32()
+            i += 2
+            if c >= 0xD800 && c < 0xE000 {
+                let low: u32 = if c < 0xDC00 && i < d.len() { std.bytes.load_u16_le(d, i).to_u32() } else { 0 }
+                if low >= 0xDC00 && low < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00); i += 2 } else { c = 0xFFFD }
+            }
+            std.text.push_scalar(mut out, c)
+        }
+        return .Some(out)
+    }
+    let a: u64 = 0
+    let z = d.len()
+    while a < z && (d[a] < 32 || d[a] == 127) { a += 1 }
+    while z > a && (d[z - 1] < 32 || d[z - 1] == 127) { z -= 1 }
+    (try std.text.from_utf8_slice(d[a..z])).ok()
+}
+
+/// Which wanted site a raw key belongs to, and where the site's own key starts.
+priv fn LevelStore.site(s: LevelStore, key: [u8]) -> Option<(u64, u64)> {
+    for i in 0..s.marks.len() {
+        if !std.bytes.starts_with(key, s.marks[i]) { continue }
+        let at = s.marks[i].len()
+        // "^" and "/" start a note about the page that the site was embedded in.
+        if at >= key.len() || (key[at] != 0 && key[at] != '^' && key[at] != '/') { continue }
+        let end = std.bytes.find_byte(key, at, key.len(), 0)
+        if end + 1 < key.len() { return .Some((i / 4, end + 1)) }
+    }
+    .None
+}
+/// Takes one record from any file, in any order. The highest sequence number wins.
+priv fn LevelStore.visit(mut s: LevelStore, key: [u8], seq: u64, gone: bool, value: [u8]) {
+    let (site, from) = s.site(key) ?? return
+    if key.len() > LEVEL_KEY || !s.spend(key.len() + 64) { return }
+    if s.exact.len() > 0 && !std.bytes.eq(key, s.exact) { return }
+    let name = level_text(key[from..key.len()]) ?? return
+    if s.keys.len() > 0 && !s.keys.contains(name) { return }
+    let id = "$site $name"
+    let at = s.index.lookup(id) ?? s.held.len()
+    let known = at < s.held.len()
+    let same = false
+    if known {
+        if s.held[at].seq > seq { return }
+        same = s.held[at].seq == seq
+        // Of two records with one number, the value comes before the deletion. A strict read does not guess.
+        if same && s.exact.len() == 0 && !s.held[at].gone { return }
+    }
+    let one = LevelHeld { origin: site, key: name, seq, gone }
+    if !gone {
+        if !s.spend(value.len()) { return }
+        let text: Option<str> = if value.len() > LEVEL_VALUE || (s.exact.len() > 0 && (value.len() == 0 || value[0] != 1)) { .None } else { level_text(value) }
+        if text is .Some(t) { one.value = t } else { one.lost = true }
+    }
+    if same && (one.gone != s.held[at].gone || one.value != s.held[at].value || one.lost != s.held[at].lost) && s.exact.len() > 0 { s.bad = true; return }
+    if known { s.room += s.held[at].value.len() } else if s.held.len() >= LEVEL_ITEMS || s.room < one.key.len() + 64 { s.bad = true; return } else { s.room -= one.key.len() + 64 }
+    if one.value.len() > s.room { one.value = ""; one.lost = true; s.bad = true }
+    s.room -= one.value.len()
+    if known { s.held[at] = one } else { s.index.insert(id, at); s.held.push(one) }
+}
+
+/// The records of a log, cut into pages. The manifest has the same form.
+priv struct LevelLog { size: u64, next: u64 = 0, page: std.bytes.Bytes, at: u64 = 0, record: std.bytes.Bytes, open: bool = false, bad: bool = false }
+priv fn level_log(size: u64) -> LevelLog { LevelLog { size, page: std.bytes.Bytes.new(), record: std.bytes.Bytes.new() } }
+/// Puts the next record in `record`. As in SweetCookieKit, a record that is cut off by the end of the file comes too, marked `bad`.
+priv fn LevelLog.advance(mut l: LevelLog, fd: std.os.Fd, strict: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let n = l.page.len()
+        if l.at + 7 > n {
+            while l.at < n { if l.page.view_of()[l.at] != 0 { l.bad = true }; l.at += 1 }
+            if l.next >= l.size {
+                if !l.open { return false }
+                l.open = false
+                l.bad = true
+                return l.record.len() > 0
+            }
+            let size = std.num.min(LEVEL_PAGE, l.size - l.next)
+            let page = level_read(fd, l.size, l.next, size)?
+            l.next += size
+            l.at = 0
+            if page is .Some(p) { l.page.clear(); l.page.push_bytes(p.view_of()) } else { l.page.clear(); l.next = l.size; l.bad = true }
+            continue
+        }
+        let d = l.page.view_of()
+        let size = std.bytes.load_u16_le(d, l.at + 4).to_u64()
+        let kind = d[l.at + 6]
+        let from = l.at + 7
+        if size > n - from { l.bad = true; l.at = n; continue }
+        l.at = from + size
+        if strict && !(size == 0 && kind == 0) && std.bytes.load_u32_le(d, from - 7).to_u64() != level_sum(d[from - 1..from + size]) { l.bad = true; return false }
+        if kind == 0 && size == 0 { continue }
+        // An empty first part means that only its header fitted in the page.
+        if kind == 0 || kind > 4 || (size == 0 && kind != 2) || ((kind > 2) != l.open) { l.bad = true }
+        if kind == 0 || kind > 4 || (size == 0 && kind != 2) || (kind > 2 && !l.open) { continue }
+        if kind < 3 { l.record.clear() }
+        if size > LEVEL_RECORD - l.record.len() { l.bad = true; l.open = false; l.record.clear(); continue }
+        l.record.push_bytes(d[from..from + size])
+        l.open = kind == 2 || kind == 3
+        if !l.open { return true }
+    }
+}
+
+/// One group of changes. A damaged group gives nothing.
+priv fn LevelStore.batch(mut s: LevelStore, d: [u8]) {
+    if d.len() < 12 { s.bad = true; return }
+    let seq = std.bytes.load_u64_le(d, 0)
+    let count = std.bytes.load_u32_le(d, 8).to_u64()
+    if seq > LEVEL_LAST || count > (d.len() - 12) / 2 || count > LEVEL_LAST - seq { s.bad = true; return }
+    for pass in 0..2 {
+        let at: u64 = 12
+        for i in 0..count {
+            let tag: u8 = if at < d.len() { d[at] } else { 9 }
+            if tag > 1 { s.bad = true; return }
+            at += 1
+            let (a, b) = level_span(d, mut at) ?? { s.bad = true; return }
+            let (x, y) = if tag == 1 { level_span(d, mut at) ?? { s.bad = true; return } } else { (at, at) }
+            if pass == 1 { s.visit(d[a..b], seq + i, tag == 0, d[x..y]) }
+        }
+        if at != d.len() { s.bad = true; return }
+    }
+}
+priv fn LevelStore.read_log(mut s: LevelStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || !s.spend(st.len) { s.bad = true; return }
+    let l = level_log(st.len)
+    while l.advance(fd, s.exact.len() > 0)? { s.batch(l.record.view_of()) }
+    if l.bad { s.bad = true }
+}
+
+/// Goes through a block of a table, where each key leaves out what it shares with the one before.
+priv struct LevelCursor { at: u64 = 0, end: u64, key: std.bytes.Bytes, from: u64 = 0, to: u64 = 0, marks: u64, passed: u64 = 0, bad: bool = false }
+priv fn level_cursor(d: [u8]) -> Option<LevelCursor> {
+    if d.len() < 4 { return .None }
+    let marks = std.bytes.load_u32_le(d, d.len() - 4).to_u64()
+    if (marks + 1) * 4 > d.len() { return .None }
+    .Some(LevelCursor { end: d.len() - (marks + 1) * 4, key: std.bytes.Bytes.new(), marks })
+}
+priv fn LevelCursor.advance(mut c: LevelCursor, d: [u8], strict: bool) -> bool {
+    if c.at >= c.end {
+        // Restart points that name no record could hide newer ones.
+        if strict && c.end > 0 && c.passed != c.marks { c.bad = true }
+        return false
+    }
+    let start = c.at
+    let at = c.at
+    let b = d[0..c.end]
+    c.bad = true
+    c.at = c.end
+    let shared = level_varint(b, mut at) ?? return false
+    let fresh = level_varint(b, mut at) ?? return false
+    let size = level_varint(b, mut at) ?? return false
+    if shared > c.key.len() || fresh > c.end - at || size > c.end - at - fresh { return false }
+    if strict && c.passed < c.marks {
+        let mark = std.bytes.load_u32_le(d, c.end + c.passed * 4).to_u64()
+        if mark < start || (mark == start && shared != 0) { return false }
+        if mark == start { c.passed += 1 }
+    }
+    c.key.truncate(shared)
+    c.key.push_bytes(b[at..at + fresh])
+    c.from = at + fresh
+    c.to = c.from + size
+    c.at = c.to
+    c.bad = false
+    true
+}
+/// A block without its compression.
+priv fn LevelStore.block(mut s: LevelStore, fd: std.os.Fd, size: u64, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at > size || len > size - at || size - at - len < 5 || len > LEVEL_BLOCK || !s.spend(len + 64) { return .None }
+    let raw = level_read(fd, size, at, len + 5)? ?? return .None
+    let kind = raw.view_of()[len]
+    if s.exact.len() > 0 && std.bytes.load_u32_le(raw.view_of(), len + 1).to_u64() != level_sum(raw.view_of()[0..len + 1]) { return .None }
+    if kind > 1 { return .None }
+    if kind == 0 { raw.truncate(len); return .Some(raw) }
+    let out = level_snappy(raw.view_of()[0..len], std.num.min(LEVEL_BLOCK, s.work)) ?? return .None
+    if s.spend(out.len()) { .Some(out) } else { .None }
+}
+priv fn LevelStore.read_table(mut s: LevelStore, path: str, sorted: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let strict = s.exact.len() > 0
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len < 48 { s.bad = true; return }
+    let foot = level_read(fd, st.len, st.len - 48, 48)? ?? { s.bad = true; return }
+    let f = foot.view_of()
+    // The magic number at the end of every table.
+    if !std.bytes.eq(f[40..48], b"\x57\xfb\x80\x8b\x24\x75\x47\xdb") { s.bad = true; return }
+    let n: Vec<u64> = []
+    let p: u64 = 0
+    for _ in 0..4 { n.push(level_varint(f[0..40], mut p) ?? { s.bad = true; return }) }
+    if strict && s.block(fd, st.len, n[0], n[1])?.is_none() { s.bad = true; return }
+    let index = s.block(fd, st.len, n[2], n[3])? ?? { s.bad = true; return }
+    let i = level_cursor(index.view_of()) ?? { s.bad = true; return }
+    // An index key is not below the last key of its block and below the first key of the next.
+    let low: Vec<u8> = []
+    while i.advance(index.view_of(), strict) {
+        let k = i.key.view_of()
+        let far = k.len() < 8 || !sorted
+        let wanted = far || s.may_hold(low.view_of(), k[0..k.len() - 8])
+        low = []
+        if !far { for b in k[0..k.len() - 8] { low.push(b) } }
+        if !wanted { continue }
+        let at = i.from
+        let v = index.view_of()[0..i.to]
+        let from = level_varint(v, mut at) ?? { s.bad = true; continue }
+        let len = level_varint(v, mut at) ?? { s.bad = true; continue }
+        let data = s.block(fd, st.len, from, len)? ?? { s.bad = true; continue }
+        let c = level_cursor(data.view_of()) ?? { s.bad = true; continue }
+        while c.advance(data.view_of(), strict) {
+            let key = c.key.view_of()
+            // The last eight bytes are the sequence number and whether it is a value or a deletion.
+            if key.len() < 8 || key[key.len() - 8] > 1 { s.bad = true; continue }
+            let tag = std.bytes.load_u64_le(key, key.len() - 8)
+            s.visit(key[0..key.len() - 8], tag >> 8, tag & 255 == 0, data.view_of()[c.from..c.to])
+        }
+        if c.bad { s.bad = true }
+    }
+    if i.bad { s.bad = true }
+}
+
+priv struct LevelTable { low: Vec<u8>, high: Vec<u8> }
+/// The files that make up the store now, from the manifest.
+priv struct LevelVersion { log: Option<u64> = .None, before: u64 = 0, next: bool = false, last: bool = false, sorted: bool = true, tables: Map<u64, LevelTable> = Map.new() }
+priv fn level_bare(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.len() > 8 { for b in d[0..d.len() - 8] { out.push(b) } }
+    out
+}
+priv fn LevelVersion.apply(mut v: LevelVersion, d: [u8]) -> bool {
+    let at: u64 = 0
+    let out: Vec<u64> = []
+    let more: Vec<(u64, LevelTable)> = []
+    while at < d.len() {
+        let tag = level_varint(d, mut at) ?? return false
+        match tag {
+            1 => { let (a, b) = level_span(d, mut at) ?? return false; v.sorted = std.bytes.eq(d[a..b], b"leveldb.BytewiseComparator") }
+            2 => { v.log = .Some(level_varint(d, mut at) ?? return false) }
+            3 => { let _ = level_varint(d, mut at) ?? return false; v.next = true }
+            4 => { if (level_varint(d, mut at) ?? return false) > LEVEL_LAST { return false }; v.last = true }
+            5 | 6 | 7 => {
+                let level = level_varint(d, mut at) ?? return false
+                if level > 6 { return false }
+                if tag == 5 { let _ = level_span(d, mut at) ?? return false; continue }
+                let number = level_varint(d, mut at) ?? return false
+                if number > LEVEL_LAST { return false }
+                if tag == 6 { out.push(number * 8 + level); continue }
+                let _ = level_varint(d, mut at) ?? return false
+                let (a, b) = level_span(d, mut at) ?? return false
+                let (x, y) = level_span(d, mut at) ?? return false
+                more.push((number * 8 + level, LevelTable { low: level_bare(d[a..b]), high: level_bare(d[x..y]) }))
+            }
+            9 => { v.before = level_varint(d, mut at) ?? return false }
+            _ => return false
+        }
+    }
+    for id in out { let _ = v.tables.remove(id) }
+    for (id, t) in more { v.tables.insert(id, LevelTable { low: t.low.clone(), high: t.high.clone() }) }
+    v.tables.len() <= LEVEL_TABLES
+}
+priv fn level_version(path: str, strict: bool) -> Option<LevelVersion> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len > LEVEL_MANIFEST { return .None }
+    let v = LevelVersion {}
+    let l = level_log(st.len)
+    while l.advance(fd, strict)? { if l.bad || !v.apply(l.record.view_of()) { return .None } }
+    if l.bad || v.log.is_none() || !v.next || !v.last { return .None }
+    .Some(v)
+}
+
+/// The number and the kind of a file such as "000005.ldb".
+priv fn level_number(name: str) -> Option<(u64, bool)> {
+    let dot = seek(name, ".", 0) ?? return .None
+    let end = name[dot + 1..name.len()].lower()
+    if (end != "log" && end != "ldb" && end != "sst") || !all_digits(name[0..dot].clone()) { return .None }
+    .Some((std.num.parse_u64(name[0..dot]) ?? return .None, end == "log"))
+}
+priv fn LevelStore.load(mut s: LevelStore, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let strict = s.exact.len() > 0
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { if e.kind is .File && !e.name.starts_with(".") { names.push(e.name.clone()) } }
+    names.sort()
+    let v: Option<LevelVersion> = .None
+    if names.contains("CURRENT") {
+        let current = std.sys.Fs.read_regular_bounded("$dir/CURRENT", 1024)?.to_str() ?? ""
+        let name = if current.ends_with("\n") { current[0..current.len() - 1].clone() } else { "" }
+        // Without the manifest nobody knows which files are old, so none is read.
+        if !name.starts_with("MANIFEST-") || !names.contains(name) { s.bad = true; return }
+        v = level_version("$dir/$name", strict)?
+        if v.is_none() { s.bad = true; return }
+    } else if strict { s.bad = true; return }
+    let logs: Vec<u64> = []
+    let tables: Set<u64> = Set.new()
+    for name in names {
+        let (number, log) = level_number(name) ?? continue
+        let sorted = true
+        if v is .Some(now) {
+            sorted = now.sorted
+            if log {
+                // LevelDB itself also reads newer logs than the manifest names.
+                if number < (now.log ?? 0) && number != now.before { continue }
+                logs.push(number)
+            } else {
+                let live = false
+                let near = !sorted
+                for level in 0..7 {
+                    if number > LEVEL_LAST { break }
+                    if now.tables.get_view(number * 8 + level) is .Some(t) {
+                        live = true
+                        if t.low.len() == 0 || t.high.len() == 0 || s.may_hold(t.low.view_of(), t.high.view_of()) { near = true }
+                    }
+                }
+                if !live { continue }
+                let _ = tables.insert(number)
+                if !near && !strict { continue }
+            }
+        }
+        // One damaged file does not hide the others.
+        match try level_file(mut s, "$dir/$name", log, sorted) { .Ok(_) => {}, .Err(e) => { s.bad = true; if cookie_refused(e) { s.refused = true } } }
+    }
+    if v is .Some(now) {
+        for id in now.tables.keys_view() { if !tables.contains(id / 8) { s.bad = true } }
+        for n in [now.log ?? 0, now.before] { if n > 0 && !logs.contains(n) { s.bad = true } }
+    }
+}
+priv fn level_file(mut s: LevelStore, path: str, log: bool, sorted: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log { s.read_log(path)? } else { s.read_table(path, sorted)? }
+}
+
+// ---- Browsers and desktop apps.
+
+// What a strict read saw, to notice a change in the middle of it.
+priv fn level_state(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        let st = std.sys.Fs.lstat("$dir/${e.name}")?
+        out.push("${e.name} ${st.inode} ${st.len} ${st.modified.ns} ${st.changed.ns}")
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+priv fn level_once(dir: str, mut s: LevelStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.exact.len() == 0 { s.load(dir)?; return }
+    let before = level_state(dir)?
+    s.load(dir)?
+    if level_state(dir)? != before { s.bad = true }
+}
+/// The wanted values of one store, one entry per site. Adds `name` to the scan's lists when files are refused or damaged.
+priv fn storage_store(dir: str, name: str, profile: str, need: StorageNeed, strict: bool, mut room: u64, mut out: StorageScan) needs { std.sys.Fs } {
+    let s = level_store(need.origins, need.keys, strict, room)
+    // A browser that is tidying up can take a file away while it is read. The second look finds the new ones.
+    for _ in 0..2 {
+        s = level_store(need.origins, need.keys, strict, room)
+        match try level_once(dir, mut s) {
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is .NotFound | .NotDir { return }
+                s.bad = true
+                if cookie_refused(e) { s.refused = true }
+            }
+        }
+        if !s.bad || s.refused { break }
+    }
+    if s.refused { if !out.refused.contains(name) { out.refused.push(name.clone()) } } else if s.bad && !out.unreadable.contains(name) { out.unreadable.push(name.clone()) }
+    if strict && s.bad { return }
+    room = s.room
+    s.held.sort_by { a, b => if a.seq > b.seq { .Less } else if a.seq < b.seq { .Greater } else { a.key.cmp(b.key) } }
+    for i in 0..need.origins.len() {
+        let one = StorageEntry { browser: name.clone(), profile: profile.clone(), origin: need.origins[i].clone() }
+        for h in s.held { if h.origin == i && !h.gone && !h.lost { one.items.push(StorageItem { key: h.key.clone(), value: h.value.clone() }) } }
+        if one.items.len() > 0 { out.entries.push(one) }
+    }
+}
+priv fn storage_scan_into(home: str, apps: Vec<str>, need: StorageNeed, mut room: u64, mut out: StorageScan) needs { std.sys.Fs } {
+    if !home.starts_with("/") || need.origins.len() == 0 { return }
+    for b in cookie_browsers() {
+        if b.engine != .Chromium || !cookie_chosen(b.name, need.only) { continue }
+        let here = false
+        for dir in apps { for app in b.apps { if !here && cookie_file_there("$dir/$app.app") { here = true } } }
+        if !here { continue }
+        let root = "$home/Library/Application Support/${b.folder}"
+        let refused = false
+        for name in cookie_folders(root, mut refused) {
+            if name == "Default" || name.starts_with("Profile ") || name.starts_with("user-") { storage_store("$root/$name/Local Storage/leveldb", b.name, name, need, false, mut room, mut out) }
+        }
+        if refused && !out.refused.contains(b.name) { out.refused.push(b.name.clone()) }
+    }
+}
+/// One entry per browser profile and site that has a wanted value, in CodexBar's browser order. Empty `keys` means all values and
+/// empty `only` all browsers. `apps` are the folders to look for browsers in: an uninstalled browser's old profile is not a sign-in.
+pub fn storage_scan(home: str, apps: Vec<str>, origins: Vec<str>, keys: Vec<str>, only: Vec<str>) -> StorageScan needs { std.sys.Fs } {
+    let out = StorageScan {}
+    let room = STORAGE_ROOM
+    storage_scan_into(home, apps, StorageNeed { origins: origins.clone(), keys: keys.clone(), only: only.clone() }, mut room, mut out)
+    out
+}
+/// Everything a provider needs: its desktop app first, then the browsers.
+pub fn storage_for(id: str, area: str, home: str, apps: Vec<str>) -> StorageScan needs { std.sys.Fs } {
+    let out = StorageScan {}
+    let need = storage_need(id, area) ?? return out
+    let room = STORAGE_ROOM
+    if home.starts_with("/") && !need.app.is_empty() {
+        let kimi = id == "kimi"
+        let dir = "$home/Library/Application Support/${need.app}/Local Storage/leveldb"
+        // CodexBar takes Kimi's token only from an undamaged store in its real place, and only for kimi.com.
+        let own = StorageNeed { origins: [need.origins[0].clone()], keys: need.keys.clone() }
+        if !kimi || storage_direct(home, need.app) { storage_store(dir, if kimi { "Kimi" } else { "Devin" }, "app", own, kimi, mut room, mut out) }
+    }
+    storage_scan_into(home, apps, need, mut room, mut out)
+    out
+}
+priv fn storage_direct(home: str, app: str) -> bool needs { std.sys.Fs } {
+    let path = home.clone()
+    for part in ["Library", "Application Support", app.clone(), "Local Storage", "leveldb"] {
+        path.push("/$part")
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+        if !(st.kind is .Dir) { return false }
+    }
+    true
+}
+
+// ---- Sign-ins. Pure.
+
+/// A stored text without the quotes of JSON.
+priv fn storage_plain(raw: str) -> str {
+    let s = trim(raw)
+    if (try std.json.Doc.parse(s)) is .Ok(d) { if J.of(d).str() is .Some(x) { return trim(x) } }
+    while s.starts_with("\"") { s = s[1..s.len()].clone() }
+    while s.ends_with("\"") { s = s[0..s.len() - 1].clone() }
+    trim(s)
+}
+priv fn storage_has(s: str, b: u8) -> bool { for i in 0..s.len() { if s.byte(i) == b { return true } }; false }
+// Only these letters may reach a request header.
+priv fn storage_letters(s: str, more: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && !storage_has(more, s.byte(i)) { return false } }
+    !s.is_empty()
+}
+priv fn storage_session(e: StorageEntry, header: str) -> Session {
+    let host = e.origin.replace("https://", "")
+    Session {
+        id: if e.profile == "app" { "app" } else { "${e.browser}/${e.profile}/$host" }, header: header.clone(), domain: host.clone(), origin: e.origin.clone()
+        source: if e.profile == "app" { "Desktop App" } else { "Browser Profile" }
+    }
+}
+priv fn storage_json(items: Vec<StorageItem>) -> str {
+    let m: Map<str, str> = Map.new()
+    for x in items { m.insert(x.key.clone(), x.value.clone()) }
+    std.json.encode(m)
+}
+
+/// Every sign-in of a provider in CodexBar's order: those in `scan`, together with the sessions that its cookies gave. `now` is in milliseconds.
+pub fn stored_sessions(id: str, scan: StorageScan, cookies: Vec<Session>, now: f64) -> Vec<Session> {
+    match id {
+        "factory" => stored_factory(scan, cookies)
+        "devin" => stored_devin(scan)
+        "windsurf" => stored_windsurf(scan)
+        "kimi" => stored_kimi(scan, cookies, now)
+        "minimax" => stored_minimax(scan, cookies)
+        _ => cookies.clone()
+    }
+}
+
+/// The site's own bearer token, written as the cookie that Factory's port reads it from. CodexBar tries these before the cookies.
+priv fn stored_factory(scan: StorageScan, cookies: Vec<Session>) -> Vec<Session> {
+    let out: Vec<Session> = []
+    let seen: Vec<str> = []
+    for browser in STORAGE_FACTORY {
+        for e in scan.entries {
+            if e.browser != browser { continue }
+            for x in e.items {
+                let token = storage_plain(x.value)
+                if x.key != "workos:access-token" || token.len() < 20 || !storage_letters(token, "-_.") || seen.contains(token) { continue }
+                seen.push(token.clone())
+                out.push(storage_session(e, "access-token=$token"))
+            }
+        }
+    }
+    for c in cookies { out.push(c.clone()) }
+    out
+}
+
+/// The storage of app.devin.ai as one JSON object, without the values that name neither a token nor an organization.
+priv fn stored_devin(scan: StorageScan) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for e in scan.entries {
+        if e.origin != "https://app.devin.ai" { continue }
+        let signed = false
+        let items: Vec<StorageItem> = []
+        for x in e.items {
+            let token = x.key.ends_with("auth1_session") || x.value.contains("access_token") || x.value.contains("accessToken")
+            if token { signed = true }
+            if token || has(r"org[-_]|(?i:org_?name|org_?id)", x.key) || has(r"(?i:org_?name|org_?id)", x.value) { items.push(StorageItem { key: x.key.clone(), value: x.value.clone() }) }
+        }
+        // The app's storage names only the organization.
+        if items.len() > 0 && (signed || e.profile == "app") { out.push(storage_session(e, storage_json(items))) }
+    }
+    out
+}
+
+/// The four values of one site as a JSON object. A site with only some of them gives nothing.
+priv fn stored_windsurf(scan: StorageScan) -> Vec<Session> {
+    let out: Vec<Session> = []
+    let seen: Vec<str> = []
+    for e in scan.entries {
+        let items: Vec<StorageItem> = []
+        for name in STORAGE_WINDSURF { for x in e.items { if x.key == name { items.push(StorageItem { key: x.key.clone(), value: storage_plain(x.value) }) } } }
+        if items.len() != 4 || seen.contains(items[0].value) { continue }
+        seen.push(items[0].value.clone())
+        out.push(storage_session(e, storage_json(items)))
+    }
+    out
+}
+
+priv fn kimi_stored_claims(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() == 3 && storage_letters(token, "-_.") { token_claims(token) } else { "{}" }
+}
+// The desktop app's token must say what it is for, because CodexBar reads it without asking.
+priv fn kimi_app_token(token: str, now: f64) -> bool {
+    let parts = token.split(".")
+    if token.len() > 16384 || parts.len() != 3 || parts.contains("") { return false }
+    let text = kimi_stored_claims(token)
+    let head = token_claims("x.${parts[0]}.x")
+    let .Ok(d) = try std.json.Doc.parse(text) else { return false }
+    let .Ok(h) = try std.json.Doc.parse(head) else { return false }
+    let j = J.of(d)
+    let way = J.of(h).get("alg").str() ?? ""
+    if way.is_empty() || way.lower() == "none" || j.get("typ").str() != .Some("access") { return false }
+    let mine = j.get("aud").str() == .Some("kimi.com")
+    for a in j.get("aud").list() { if a.str() is .Some(s) { if s == "kimi.com" { mine = true } } else { return false } }
+    if !mine || (j.get("nbf").exists() && (j.get("nbf").num() ?? std.f64.INFINITY) * 1000.0 > now) { return false }
+    (j.get("exp").num() ?? 0.0) * 1000.0 > now
+}
+/// Tokens as the cookie "kimi-auth": the desktop app's, then the browsers' cookies, then the browsers' storage.
+priv fn stored_kimi(scan: StorageScan, cookies: Vec<Session>, now: f64) -> Vec<Session> {
+    let out: Vec<Session> = []
+    let seen: Vec<str> = []
+    for turn in 0..3 {
+        if turn == 1 { for c in cookies { let own = cookie(c.header, "kimi-auth"); if own.is_empty() || !seen.contains(own) { seen.push(own); out.push(c.clone()) } }; continue }
+        for e in scan.entries {
+            if (e.profile == "app") != (turn == 0) { continue }
+            for x in e.items {
+                let token = if turn == 0 { x.value.clone() } else { storage_plain(x.value) }
+                if x.key != "access_token" || seen.contains(token) { continue }
+                let fine = if turn == 0 { kimi_app_token(token, now) } else {
+                    let text = kimi_stored_claims(token)
+                    let until = 0.0
+                    if (try std.json.Doc.parse(text)) is .Ok(d) { until = J.of(d).get("exp").num() ?? 0.0 }
+                    until * 1000.0 > now
+                }
+                if !fine { continue }
+                seen.push(token.clone())
+                out.push(storage_session(e, "kimi-auth=$token"))
+            }
+        }
+    }
+    out
+}
+
+// ---- MiniMax. Its bearer tokens help only together with the cookies of the same profile.
+
+priv fn minimax_letter(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+' || b == '=' || b == '/' }
+priv fn minimax_keep(token: str, mut out: Vec<str>) { if !out.contains(token) { out.push(token.clone()) } }
+/// Tokens in any text: after a name such as "access_token", or with the three parts of a JWT.
+priv fn minimax_loose(s: str, mut out: Vec<str>) {
+    let last = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if !minimax_letter(s.byte(i)) { i += 1; continue }
+        let from = i
+        while i < s.len() && minimax_letter(s.byte(i)) { i += 1 }
+        let word = s[from..i].clone()
+        for name in ["access_token", "accessToken", "id_token", "idToken"] { if last.ends_with(name) && word.len() >= 20 { minimax_keep(word, mut out); break } }
+        for piece in word.replace("+", "/").replace("=", "/").split("/") {
+            let p = piece.split(".")
+            let k: u64 = 0
+            while k + 2 < p.len() {
+                if p[k].len() >= 10 && p[k + 1].len() >= 10 && p[k + 2].len() >= 10 { minimax_keep("${p[k]}.${p[k + 1]}.${p[k + 2]}", mut out); k += 3 } else { k += 1 }
+            }
+        }
+        last = word
+    }
+}
+/// Long tokens anywhere in JSON, also in JSON that is stored as text.
+priv fn minimax_deep(j: J, depth: u64, mut out: Vec<str>) {
+    if j.str() is .Some(s) {
+        let t = trim(s)
+        if t.len() >= 60 && storage_letters(t, "._-+=/") { minimax_keep(t, mut out) }
+        else if depth < 8 { if (try std.json.Doc.parse(t)) is .Ok(d) { minimax_deep(J.of(d), depth + 1, mut out) } }
+    }
+    for x in j.values() { minimax_deep(x, depth, mut out) }
+}
+/// The access tokens in one stored value. Short ones count only when there is no long one.
+pub fn minimax_stored_tokens(value: str) -> Vec<str> {
+    let all: Vec<str> = []
+    minimax_loose(value, mut all)
+    if (try std.json.Doc.parse(value)) is .Ok(d) { if J.of(d).is_obj() || J.of(d).is_list() { minimax_deep(J.of(d), 0, mut all) } }
+    let long: Vec<str> = []
+    for t in all { if t.len() >= 60 { long.push(t.clone()) } }
+    if long.len() > 0 { long } else { all }
+}
+// MiniMax's groups are numbers.
+priv fn minimax_digits(j: J) -> str {
+    let s = if j.is_num() { j.json() } else { trim(j.str() ?? "") }
+    if all_digits(s) { s } else { "" }
+}
+priv fn minimax_group_in(j: J) -> str {
+    for k in ["GroupID", "group_id", "groupId", "groupID"] { let s = minimax_digits(j.get(k)); if !s.is_empty() { return s } }
+    for x in j.values() { let s = minimax_group_in(x); if !s.is_empty() { return s } }
+    ""
+}
+/// The group number in one stored value, or "".
+pub fn minimax_stored_group(value: str) -> str {
+    if (try std.json.Doc.parse(value)) is .Ok(d) { if J.of(d).is_obj() || J.of(d).is_list() { return minimax_group_in(J.of(d)) } }
+    for mark in ["groups\":[", "groupId\":\"", "group_id\":\""] {
+        let at = seek(value, mark, 0) ?? continue
+        let best = ""
+        for g in all_groups("([0-9]{4,})", first_chars(value[at + mark.len()..value.len()].clone(), 200)) { if g[1].len() > best.len() { best = g[1].clone() } }
+        if !best.is_empty() { return best }
+    }
+    ""
+}
+priv fn minimax_token_group(token: str) -> str {
+    let text = token_claims(token)
+    let .Ok(d) = try std.json.Doc.parse(text) else { return "" }
+    for k in ["GroupID", "group_id", "groupId", "groupID", "gid", "tenant_id", "tenantId", "org_id", "orgId"] { let s = minimax_digits(J.of(d).get(k)); if !s.is_empty() { return s } }
+    ""
+}
+/// For each cookie session: one try with each stored token, one with the token in its own cookie, and one without. They are written as
+/// the request headers that MiniMax's port reads. HERTZ-SESSION comes first in the cookies, where the port does not put it before our token.
+priv fn stored_minimax(scan: StorageScan, cookies: Vec<Session>) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for c in cookies {
+        let tokens: Vec<str> = []
+        let group = ""
+        for e in scan.entries {
+            let place = "${e.browser}/${e.profile}"
+            if c.id != place && !c.id.starts_with("$place/") { continue }
+            for x in e.items {
+                for t in minimax_stored_tokens(x.value) { minimax_keep(t, mut tokens) }
+                if group.is_empty() { group = minimax_stored_group(x.value) }
+            }
+        }
+        if group.is_empty() && tokens.len() > 0 { group = minimax_token_group(tokens[0]) }
+        if tokens.len() == 0 && group.is_empty() { out.push(c.clone()); continue }
+        let own = cookie(c.header, "HERTZ-SESSION")
+        let parts: Vec<str> = []
+        if !own.is_empty() { parts.push("HERTZ-SESSION=$own") }
+        for part in c.header.split(";") { let p = trim(part); if !p.is_empty() && (own.is_empty() || !p.starts_with("HERTZ-SESSION=")) { parts.push(p) } }
+        let rest = "${if group.is_empty() { "" } else { "X-Group-Id: $group\n" }}Cookie: ${std.text.join(parts, "; ")}"
+        if !own.is_empty() { minimax_keep(own, mut tokens) }
+        for i in 0..tokens.len() { let s = c.clone(); s.id = "${c.id}#${i + 1}"; s.header = "Authorization: Bearer ${tokens[i]}\n$rest"; out.push(s) }
+        let s = c.clone()
+        s.header = rest
+        out.push(s)
+    }
+    out
+}
+
+// ---- DeepSeek.
+
+/// `id` is CodexBar's name for a profile, such as "chrome:Default" or "chrome:Profile 1".
+pub struct StoredToken { id: str, name: str, token: str }
+/// `token` is empty when there is none, when the chosen profile has none, or when the user must choose between `choices`.
+pub struct StoredChoice { token: str = "", choices: Vec<StoredToken> = [] }
+
+// CodexBar's name for a browser: "chrome", "chromeBeta", "edge", "chatgptAtlas".
+priv fn storage_browser_id(name: str) -> str {
+    let words = name.replace("Microsoft ", "").replace("Yandex Browser", "Yandex").split(" ")
+    let out = words[0].lower()
+    for i in 1..words.len() { out.push(words[i]) }
+    out
+}
+/// DeepSeek's token for one stored value, or "".
+pub fn deepseek_stored_token(value: str) -> str {
+    let s = trim(value)
+    let found: Vec<str> = []
+    let json = false
+    if (try std.json.Doc.parse(s)) is .Ok(d) {
+        let j = J.of(d)
+        json = j.is_obj() || j.is_list()
+        for k in ["value", "token", "access_token", "accessToken", "userToken"] { if j.get(k).str() is .Some(t) { found.push(trim(t)) } }
+    }
+    if !json { found.push(if s.len() > 1 && (s.starts_with("\"") && s.ends_with("\"") || s.starts_with("'") && s.ends_with("'")) { s[1..s.len() - 1].clone() } else { s.clone() }) }
+    for t in found { if units(t) >= 20 && !has(r"[\s\x00-\x1f\x7f]", t) { return t.clone() } }
+    ""
+}
+/// The token for DEEPSEEK_PLATFORM_TOKEN. `profile` is the StoredToken.id that the user chose, or "". CodexBar never switches to
+/// another profile by itself, and asks when several are signed in, because each can be another account.
+pub fn stored_deepseek(scan: StorageScan, profile: str) -> StoredChoice {
+    let out = StoredChoice {}
+    for e in scan.entries {
+        if e.origin != "https://platform.deepseek.com" { continue }
+        for x in e.items {
+            let token = if x.key == "userToken" { deepseek_stored_token(x.value) } else { "" }
+            if !token.is_empty() { out.choices.push(StoredToken { id: "${storage_browser_id(e.browser)}:${e.profile}", name: "${e.browser} ${e.profile}", token }) }
+        }
+    }
+    let same = true
+    for c in out.choices { if c.token != out.choices[0].token { same = false } }
+    for c in out.choices { if out.token.is_empty() && (c.id == profile || (profile.is_empty() && same)) { out.token = c.token.clone() } }
+    out
+}

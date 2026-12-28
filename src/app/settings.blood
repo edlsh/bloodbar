@@ -1,0 +1,226 @@
+namespace bloodbar
+
+/// One value a provider needs.
+pub struct Field {
+    name: str
+    // Empty for a value that the user cannot set.
+    label: str = ""
+    // Environment names, best first.
+    env: Vec<str> = []
+    // The environment wins over a saved value.
+    env_first: bool = false
+    secret: bool = false
+    // "$$HOME" stands for the home folder.
+    default: str = ""
+    // How BloodBar works the value out itself; empty for one the user supplies.
+    from: str = ""
+    // Which addresses may get the provider's key: "https", "loopback", "private" or "fixed" (one of the choices).
+    allow: str = ""
+    // An address without https:// in front is accepted.
+    bare_host: bool = false
+    // Values to choose from. A switch has "on" first.
+    choices: Vec<str> = []
+}
+/// A page to be signed in at. Cookies of its parent domain count when the site shares them.
+pub struct Site {
+    pages: Vec<str>
+    names: Vec<str> = []
+    required: Vec<str> = []
+    // At least one of these must be there. A name may be split into parts ending in .0, .1 and so on.
+    any_of: Vec<str> = []
+    // All domains, best first, when one header holds the cookies of several.
+    joined: Vec<str> = []
+    // Environment names of a Cookie header.
+    env: Vec<str> = []
+    // The only browsers to read, best first; empty means all.
+    browsers: Vec<str> = []
+    // Browsers are left alone until the user turns this on.
+    off: bool = false
+    // The provider's code uses one session, so another browser profile needs another run.
+    single: bool = false
+}
+/// A ported function and when to use it.
+pub struct Route {
+    id: str
+    modes: Vec<str> = ["auto"]
+    // Automatic mode skips the route while this setting is empty.
+    needs: str = ""
+    // Automatic mode goes on to the next route after a failure.
+    next: bool = false
+}
+pub struct Wiring {
+    id: str
+    name: str
+    // Titles for the three main windows.
+    labels: Vec<str>
+    dashboard: str = ""
+    sign_in: str = ""
+    fields: Vec<Field> = []
+    site: Option<Site> = .None
+    modes: Vec<str> = []
+    // Empty means the function named like the provider.
+    routes: Vec<Route> = []
+}
+/// Whether the user can set the value.
+pub fn Field.open(f: Field) -> bool { !f.label.is_empty() }
+
+@derive(std.Json)
+pub struct Settings {
+    // Enabled providers, in menu order. The first one shows in the menu bar.
+    providers: Vec<str> = ["codex"]
+    refreshSeconds: u64 = 300
+    showUsed: bool = false
+    // The percentage next to the menu bar icon.
+    barText: bool = false
+    // The Overview tab, its providers (empty means the first ones that are on), and whether it shows bars only.
+    overview: bool = true
+    overviewProviders: Vec<str> = []
+    overviewCompact: bool = false
+    optionalUsage: bool = true
+    // SHA-256 of the token that may read the quota feed; empty means that there is no feed.
+    feedKey: str = ""
+    // Source by provider, such as "cli". Missing means automatic.
+    modes: Map<str, str> = Map.new()
+    // "on" or "off" by provider: whether browser sign-ins may be read. Missing means the provider's own default.
+    cookies: Map<str, str> = Map.new()
+    // Settings that are not secret, as "provider/NAME".
+    values: Map<str, str> = Map.new()
+}
+pub fn valid_settings(s: Settings) -> bool {
+    if s.refreshSeconds < 60 || s.refreshSeconds > 3600 || s.providers.len() > 200 { return false }
+    let seen: Vec<str> = []
+    for id in s.providers {
+        if wiring(id).is_none() || seen.contains(id) { return false }
+        seen.push(id.clone())
+    }
+    true
+}
+pub fn settings_folder(home: str, custom: str) -> str { if custom.starts_with("/") { custom.clone() } else if home.starts_with("/") { "$home/.config/bloodbar" } else { "" } }
+pub fn load_settings(folder: str) -> Option<Settings> needs { std.sys.Fs } {
+    if folder.is_empty() { return .None }
+    let path = "$folder/config.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some(Settings {}) }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow(path, 262144) else { return .None }
+    let .Ok(s) = try std.json.decode_bytes<Settings>(b) else { return .None }
+    if valid_settings(s) { .Some(move s) } else { .None }
+}
+pub fn save_settings(folder: str, s: Settings) -> bool needs { std.sys.Fs } {
+    if !valid_settings(s) || folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
+    (try std.sys.Fs.write_atomic("$folder/config.json", std.json.encode_pretty(s))).is_ok()
+}
+/// Whether a change of the settings can change what the providers answer.
+pub fn asks_again(a: Settings, b: Settings) -> bool {
+    a.providers != b.providers || a.modes != b.modes || a.cookies != b.cookies || a.values != b.values || a.optionalUsage != b.optionalUsage
+}
+pub fn set_enabled(mut s: Settings, id: str, on: bool) {
+    s.providers.retain { p => p != id }
+    if on { s.providers.push(id.clone()) }
+}
+/// Automatic mode is stored as nothing.
+pub fn set_mode(mut s: Settings, w: Wiring, mode: str) -> bool {
+    if mode == "auto" { let _ = s.modes.remove(w.id); return true }
+    if !w.modes.contains(mode) { return false }
+    s.modes.insert(w.id.clone(), mode.clone())
+    true
+}
+
+pub bundle Vault = { Keys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Tool }
+/// The Keychain account that holds a provider's secret.
+pub fn secret_name(id: str, name: str) -> str { "$id/$name" }
+/// Text without outer spaces and one pair of quotes around it.
+pub fn clean(raw: str) -> str {
+    let s = trim(raw)
+    let n = s.len()
+    if n >= 2 && (s.byte(0) == '"' || s.byte(0) == '\'') && s.byte(0) == s.byte(n - 1) { return trim(s[1..n - 1]) }
+    s
+}
+
+pub struct Resolved {
+    settings: Vec<Setting> = []
+    // Some value was in the Keychain, but macOS would not hand it over without asking.
+    locked: bool = false
+    // A value that must not be used, so that no key goes to the wrong place.
+    refused: Option<Failure> = .None
+}
+pub fn Resolved.get(r: Resolved, name: str) -> str {
+    for s in r.settings { if s.name == name { return s.value.clone() } }
+    ""
+}
+pub fn Resolved.put(mut r: Resolved, name: str, value: str) {
+    r.settings.retain { s => s.name != name }
+    if !value.is_empty() { r.settings.push(Setting { name: name.clone(), value: value.clone() }) }
+}
+pub fn Resolved.refuse(mut r: Resolved, message: str) { if r.refused.is_none() { r.refused = .Some(missing(message)) } }
+
+/// The first of these environment values that is not empty.
+pub fn Place.first(p: Place, names: Vec<str>) -> str {
+    for n in names {
+        let v = clean(p.var(n))
+        if !v.is_empty() { return v }
+    }
+    ""
+}
+// What the user supplied: saved in the app, or else in the environment.
+priv fn given(id: str, f: Field, s: Settings, at: Place, prompt: bool, mut r: Resolved) -> str needs { Vault } {
+    let shell = at.first(f.env)
+    if f.env_first && !shell.is_empty() { return shell }
+    if !f.open() { return shell }
+    let saved = clean(s.values.lookup(secret_name(id, f.name)) ?? "")
+    if f.secret {
+        match Keys.password(KEYCHAIN_SERVICE, secret_name(id, f.name), prompt) {
+            .Found(found) => { saved = clean(found) }
+            .Locked => { r.locked = true }
+            _ => ()
+        }
+    }
+    if saved.is_empty() { shell } else { saved }
+}
+/// A provider's settings: saved by the user first, then the environment, then other programs' files, then the default.
+pub fn resolve(w: Wiring, s: Settings, at: Place, prompt: bool) -> Resolved needs { Vault } {
+    let out = Resolved { settings: [Setting { name: "HOME", value: at.home.clone() }] }
+    for f in w.fields {
+        let value = match f.from {
+            "mode" => s.modes.lookup(w.id) ?? "auto"
+            "constant" => ""
+            "app_version" => VERSION
+            "optional_usage" => f.choices.get_cloned(if s.optionalUsage { 0 } else { 1 }) ?? ""
+            _ => given(w.id, f, s, at, prompt, mut out)
+        }
+        if value.is_empty() { value = f.default.replace("$$HOME", at.home) }
+        out.put(f.name, value)
+    }
+    complete(w.id, mut out, at, prompt)
+    for f in w.fields {
+        if f.allow.is_empty() { continue }
+        let value = out.get(f.name)
+        if value.is_empty() { continue }
+        if f.bare_host && !value.contains("://") { value = "https://$value" }
+        if !address_fits(value, f.allow, f.choices) { out.refuse("${w.name}: ${if f.label.is_empty() { f.name.clone() } else { f.label.clone() }} is not an address BloodBar may use. ${address_rule(f)}") }
+        out.put(f.name, value)
+    }
+    out
+}
+priv fn address_rule(f: Field) -> str {
+    match f.allow {
+        "https" => "It must start with https://."
+        "loopback" => "It must start with https://, or http:// for this Mac."
+        "private" => "It must start with https://, or http:// on your own network."
+        _ => "Choose ${std.text.join(f.choices, " or ")}."
+    }
+}
+/// Whether a provider's key may be sent to this address.
+pub fn address_fits(url: str, rule: str, choices: Vec<str>) -> bool {
+    if rule == "fixed" { return choices.contains(url) }
+    if !allowed_url(url) { return false }
+    if url.starts_with("https://") { return true }
+    match rule {
+        "private" => true
+        "loopback" => has(r"^(localhost|127(\.[0-9]+){3}|\[::1\])$", host_of(url))
+        _ => false
+    }
+}
+/// The field that "Add key" fills in.
+pub fn main_secret(w: Wiring) -> Option<Field> {
+    for f in w.fields { if f.secret && f.open() { return .Some(f.clone()) } }
+    .None
+}

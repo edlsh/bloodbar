@@ -1,0 +1,472 @@
+namespace bloodbar
+
+// Providers with balances and recent activity behind an API key.
+
+priv struct V0Quota { used: Option<f64>, resets: Option<f64>, left: Option<f64>, limit: f64, extra: Option<f64> = .None }
+priv fn v0_bad(field: str) -> Failure { garbled("Could not parse v0 usage: $field") }
+priv fn v0_number(j: J, field: str) -> f64 fails { Failure } { j.num() ?? fail v0_bad(field) }
+priv fn v0_object(j: J, field: str) fails { Failure } { if !j.is_obj() { fail v0_bad(field) } }
+priv fn v0_reset(j: J, field: str) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let x = v0_number(j, field)?
+    if x <= 0.0 { return .None }
+    real_date(if x >= 1000000000000.0 { x } else { x * 1000.0 })?
+}
+priv fn v0_quota(j: J, field: str) -> V0Quota fails { Failure } {
+    v0_object(j, field)?
+    let cap = v0_number(j.get("limit"), "$field.limit")?
+    let left: Option<f64> = if j.get("remaining").absent() { .None } else { .Some(v0_number(j.get("remaining"), "$field.remaining")?) }
+    if cap < 0.0 { fail v0_bad("$field.limit must not be negative") }
+    V0Quota { used: if left is .Some(x) { .Some(pct(most(0.0, cap - x), cap)) } else { .None }, resets: v0_reset(j.get("reset"), "$field.reset")?, left, limit: cap }
+}
+priv fn v0_tokens(j: J, field: str) -> V0Quota fails { Failure } {
+    v0_object(j, field)?
+    v0_object(j.get("balance"), "$field.balance")?
+    let total = v0_number(j.get("balance").get("total"), "$field.balance.total")?
+    let left = v0_number(j.get("balance").get("remaining"), "$field.balance.remaining")?
+    v0_object(j.get("billingCycle"), "$field.billingCycle")?
+    let more = j.get("onDemand")
+    if !more.absent() { v0_object(more, "$field.onDemand")? }
+    if total < 0.0 { fail v0_bad("$field.balance.total must not be negative") }
+    V0Quota {
+        used: .Some(pct(most(0.0, total - left), total)), resets: v0_reset(j.get("billingCycle").get("end"), "$field.billingCycle.end")?, left: .Some(left), limit: total
+        extra: if more.absent() { .None } else { .Some(v0_number(more.get("balance"), "$field.onDemand.balance")?) }
+    }
+}
+priv fn v0_get(ctx: Ctx, path: str) -> Reply needs { Net } fails { Failure } {
+    let scope = ctx.setting("V0_SCOPE")
+    let r = ctx.get("https://api.v0.dev/v1$path${if scope.is_empty() { "" } else { "?scope=${encode(scope)}" }}")?
+    match r.status {
+        200 => ()
+        401 => fail expired("v0 API key was rejected.")
+        403 => fail denied("v0 denied access to this scope.")
+        429 => fail limited("v0 API rate limit reached.").after(brief_wait(r))
+        s if s >= 500 => fail down("v0 API returned HTTP $s.")
+        s => fail api("v0 API returned HTTP $s.")
+    }
+    if r.doc().is_none() { fail v0_bad("$path returned invalid JSON") }
+    r
+}
+pub fn v0(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let br = v0_get(ctx, "/user/billing")?
+    let bill_doc = br.json(v0_bad(""))?
+    let bill = J.of(bill_doc)
+    v0_object(bill, "billing response")?
+    let kind = bill.get("billingType").text() ?? ""
+    if kind != "token" && kind != "legacy" { fail v0_bad("billingType") }
+    let b = if kind == "token" { v0_tokens(bill.get("data"), "billing.data")? } else { v0_quota(bill.get("data"), "billing.data")? }
+    let rr = v0_get(ctx, "/rate-limits")?
+    let rate_doc = rr.json(v0_bad(""))?
+    let rate = v0_quota(J.of(rate_doc), "rate limit response")?
+    let rows: Vec<Row> = []
+    for (label, q) in [("Billing remaining", b.clone()), ("Rate-limit remaining", rate.clone())] {
+        if label != "Billing remaining" { if b.extra is .Some(x) { rows.push(row("On-demand balance", number_in(x, 0, 2))) } }
+        rows.push(if q.left is .Some(x) { row2(label, number_in(x, 0, 2), "of ${number_in(q.limit, 0, 2)}") } else { row2(label, "Unavailable", "limit ${number_in(q.limit, 0, 2)}") })
+    }
+    rows.push(row("Billing type", kind))
+    let scope = ctx.setting("V0_SCOPE")
+    if !scope.is_empty() { rows.push(row("Scope", first_chars(scope, 120))) }
+    Snapshot {
+        primary: if b.used is .Some(x) { .Some(Limit { usedPercent: x, resetsAt: b.resets }) } else { .None }
+        secondary: if rate.used is .Some(x) { .Some(Limit { usedPercent: x, resetsAt: rate.resets }) } else { .None }
+        details: [section("v0 API", rows)], identity: login("API key"), dataConfidence: EXACT
+    }
+}
+
+priv struct PoeEntry { at: f64, points: f64, cost: Option<f64>, model: str, kind: str }
+priv fn poe_number(j: J, field: str) -> Option<f64> fails { Failure } {
+    if j.absent() || (j.is_str() && j.text().is_none()) { return .None }
+    let .Some(x) = j.loose() else { fail broken("Poe $field must be numeric") }
+    .Some(x)
+}
+priv fn points(x: f64) -> str { number_in(x, 0, if x >= 1000.0 { 0 } else { 1 }) }
+priv fn poe_date(row: J) -> Option<f64> needs { std.sys.Clock } {
+    let v = if !row.get("creation_time").absent() { row.get("creation_time") } else if !row.get("timestamp").absent() { row.get("timestamp") } else { row.get("created_at") }
+    if !v.is_num() && v.text().is_none() { return .None }
+    let x = if v.is_num() { v.num() ?? std.f64.NAN } else { to_number(v.show()) }
+    if !std.f64.is_finite(x) { return date(v.str() ?? "") }
+    let t = if x > 100000000000000.0 { x / 1000.0 } else if x > 1000000000000.0 { x } else { x * 1000.0 }
+    if valid_date(t) { .Some(std.f64.trunc(t)) } else { .None }
+}
+// Adds what one page of history holds; the next page's cursor, or "" at the end.
+priv fn poe_page(ctx: Ctx, cursor: str, mut out: Vec<PoeEntry>) -> str needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.poe.com/usage/points_history?limit=100${if cursor.is_empty() { "" } else { "&starting_after=${encode(cursor)}" }}")?
+    let bad = broken("invalid history JSON")
+    let d = r.json(bad)?
+    let root = J.of(d)
+    if !r.ok() || !root.is_obj() { fail bad }
+    let rows = if root.get("data").is_list() { root.get("data") } else if root.get("items").is_list() { root.get("items") } else { root.get("results") }
+    let cutoff = ctx.now - 30.0 * DAY
+    for x in rows.list() {
+        if !x.is_obj() { continue }
+        let at = poe_date(x) ?? continue
+        if at < cutoff { continue }
+        let worth = if !x.get("cost_points").absent() { x.get("cost_points") } else if !x.get("points").absent() { x.get("points") } else { x.get("point_cost") }
+        let spent = most(0.0, poe_number(worth, "points")? ?? 0.0)
+        let cost = poe_number(if x.get("cost_usd").absent() { x.get("usd") } else { x.get("cost_usd") }, "cost_usd")?
+        out.push(PoeEntry { at, points: spent, cost, model: x.get("bot_name").text() ?? "unknown", kind: x.get("usage_type").text() ?? "unknown" })
+    }
+    if rows.len() == 0 { return root.get("next_cursor").text() ?? "" }
+    let last = rows.at(rows.len() - 1)
+    let next = root.get("next_cursor").text() ?? (if root.get("has_more").is_true() { last.get("query_id").text() ?? "" } else { "" })
+    if (poe_date(last) ?? std.f64.INFINITY) < cutoff { return "" }
+    next
+}
+priv fn tally(mut list: Vec<Weighed>, name: str, x: f64) {
+    for i in 0..list.len() { if list[i].name == name { list[i].size = list[i].size + x; return } }
+    list.push(Weighed { name: name.clone(), size: x })
+}
+/// Alphabetical order that ignores case first, as people expect.
+pub fn by_name(a: str, b: str) -> Ordering {
+    let x = a.lower().cmp(b.lower())
+    if x == .Equal { b.cmp(a) } else { x }
+}
+priv fn heaviest(mut list: Vec<Weighed>) {
+    list.sort_by { a, b => if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { by_name(a.name, b.name) } }
+}
+priv fn poe_sum(label: str, entries: Vec<PoeEntry>, from: f64) -> Row {
+    let total = 0.0
+    let cost = 0.0
+    let n: u64 = 0
+    let priced = false
+    for e in entries {
+        if e.at < from { continue }
+        total += e.points
+        n += 1
+        if e.cost is .Some(x) { cost += most(0.0, x); priced = true }
+    }
+    row2(label, "${points(total)} points", "$n requests${if priced { " · $$${fixed(cost, 2)}" } else { "" }}")
+}
+priv fn month_time(t: f64) -> str { iso(t)[5..16].clone().replace("T", " ") }
+pub fn poe(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.poe.com/usage/current_balance")?
+    if r.status == 401 || r.status == 403 { fail broken("Invalid or expired Poe API token") }
+    if !r.ok() { fail broken("Poe API error: HTTP ${r.status}") }
+    let bad = broken("Failed to parse Poe balance response")
+    let d = r.json(bad)?
+    if !J.of(d).is_obj() { fail bad }
+    let balance = poe_number(J.of(d).get("current_point_balance"), "current_point_balance")?
+    let entries: Vec<PoeEntry> = []
+    let cursor = ""
+    for _ in 0..5 {
+        // History is extra detail: keep what arrived before a failure.
+        let .Ok(next) = try poe_page(ctx, cursor, mut entries) else { break }
+        if next.is_empty() { break }
+        cursor = next
+    }
+    if balance.is_none() && entries.len() == 0 { return Snapshot { empty: true } }
+    let days: Vec<Weighed> = []
+    let models: Vec<Weighed> = []
+    let kinds: Vec<Weighed> = []
+    for e in entries {
+        tally(mut days, iso_day(e.at), e.points)
+        tally(mut models, e.model, e.points)
+        tally(mut kinds, e.kind, e.points)
+    }
+    days.sort_by { a, b => a.name.cmp(b.name) }
+    heaviest(mut models)
+    heaviest(mut kinds)
+    let rows: Vec<Row> = []
+    if balance is .Some(x) { rows.push(row("Current balance", "${points(x)} points")) }
+    let chart: Option<Chart> = .None
+    if entries.len() > 0 {
+        let today = std.f64.floor(ctx.now / DAY) * DAY
+        let this_day: Vec<PoeEntry> = []
+        for e in entries { if e.at >= today && e.at < today + DAY { this_day.push(e.clone()) } }
+        rows.push(poe_sum("Today", this_day, today))
+        rows.push(poe_sum("Last 7 days", entries, ctx.now - 7.0 * DAY))
+        rows.push(poe_sum("Last 30 days", entries, 0.0))
+        rows.push(row2("Top model", models[0].name, "${points(models[0].size)} points"))
+        let mix: Vec<str> = []
+        for k in kinds { if mix.len() < 2 { mix.push("${k.name}: ${points(k.size)} points") } }
+        rows.push(row("Usage mix", std.text.join(mix, " · ")))
+        let recent = entries.clone()
+        recent.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
+        for i in 0..recent.len() {
+            if i == 3 { break }
+            let e = recent[i]
+            let when_text = month_time(e.at)
+            rows.push(row2(if i == 0 { "Recent activity" } else { when_text }, if i == 0 { "$when_text · ${e.model}" } else { e.model.clone() }, "${points(e.points)} points"))
+        }
+        let bars: Vec<Point> = []
+        for x in days { bars.push(Point { label: x.name.clone(), value: x.size }) }
+        chart = .Some(Chart { title: .Some("Daily points"), unit: .Some("points"), points: bars })
+    }
+    Snapshot { details: [Section { title: .Some("Points"), rows, chart }], identity: if balance is .Some(x) { login("Balance: ${points(x)} points") } else { .None } }
+}
+
+priv fn chatbox_bad() -> Failure { unrecognized("Chatbox AI") }
+priv fn chatbox_count(j: J) -> Option<f64> fails { Failure } { counter(j, chatbox_bad())? }
+priv fn chatbox_pool(j: J, used: str, cap: str) -> Option<Pool> fails { Failure } {
+    let a = chatbox_count(j.get(used))?
+    let b = chatbox_count(j.get(cap))?
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    .Some(Pool { used: x, limit: y })
+}
+priv fn chatbox_date(j: J) -> Option<f64> needs { std.sys.Clock } {
+    let s = j.str() ?? ""
+    if !starts_as_date(s) { return .None }
+    let t = date(s) ?? return .None
+    if t >= 0.0 { .Some(t) } else { .None }
+}
+// One tidy line of at most 100 characters.
+priv fn chatbox_text(j: J) -> Option<str> {
+    let out = ""
+    for g in all_groups(r"[^\x00-\x1f\x7f]+|[\x00-\x1f\x7f]", j.str() ?? "") { out.push(if g[0].byte(0) < 32 || g[0].byte(0) == 127 { " " } else { g[0] }) }
+    some(first_chars(trim(out), 100))
+}
+pub fn chatbox(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("CHATBOX_LICENSE_KEY")
+    if units(secret) > 4096 || has(r"[\s\x00-\x1f\x7f-\x{9f}\x{feff}]", secret) { fail expired("Chatbox AI license key is invalid. Update it in Settings.") }
+    let r = ctx.send(ask("https://api.chatboxai.app/api/license/detail/realtime").with("Cache-Control", "no-store"))?
+    match r.status {
+        200 => ()
+        401 => fail expired("Chatbox AI license key is invalid. Update it in Settings. (HTTP 401)")
+        403 => fail denied("Chatbox AI denied access. Check your license. (HTTP 403)")
+        429 => fail limited("Chatbox AI is rate limiting requests. Try again later. (HTTP 429)").after(brief_wait(r))
+        s if s >= 500 => fail down("Chatbox AI request failed. Try refreshing later. (HTTP $s)")
+        s => fail api("Chatbox AI request failed. Try refreshing later. (HTTP $s)")
+    }
+    let bad = chatbox_bad()
+    let d = r.json(bad)?
+    let data = J.of(d).get("data")
+    if !data.is_obj() || J.of(d).get("error").truthy() { fail bad }
+    let plan: Option<Pool> = .None
+    let gifts: Option<Pool> = .None
+    let list = data.get("unified_token_usage_details")
+    if !list.absent() && (!list.is_list() || list.len() > 100) { fail bad }
+    for x in list.list() {
+        let .Some(kind) = x.get("type").str() else { fail bad }
+        let p = chatbox_pool(x, "token_usage", "token_limit")?
+        if kind == "plan" {
+            if plan.is_some() { fail bad }
+            plan = p
+        } else if p is .Some(v) {
+            if (chatbox_date(x.get("expires_at")) ?? std.f64.INFINITY) <= ctx.now { continue }
+            let sum = Pool { used: v.used, limit: v.limit }
+            if gifts is .Some(g) { sum = Pool { used: g.used + v.used, limit: g.limit + v.limit } }
+            if sum.used > MAX_SAFE || sum.limit > MAX_SAFE { fail bad }
+            gifts = .Some(sum)
+        }
+    }
+    let total = chatbox_pool(data, "unified_token_usage", "unified_token_limit")?
+    let rewards = data.get("aggregated_reward_details")
+    if !rewards.absent() && !rewards.is_obj() { fail bad }
+    if rewards.is_obj() { gifts = chatbox_pool(rewards, "token_usage", "token_limit")? }
+    let packs = chatbox_pool(data, "expansion_pack_usage", "expansion_pack_limit")?
+    let images = chatbox_pool(data, "image_used_count", "image_total_quota")?
+    if plan.is_none() && total.is_none() && gifts.is_none() && packs.is_none() && images.is_none() { fail bad }
+    let rows: Vec<Row> = []
+    for (label, p) in [("Plan", plan.clone()), ("Quota", if plan.is_none() { total } else { .None }), ("Credits", gifts), ("Top-up credits", packs.clone()), ("Image Generation", images)] {
+        let .Some(x) = p else { continue }
+        if x.used == 0.0 && x.limit == 0.0 { continue }
+        rows.push(text_row(label, "${number(most(x.limit - x.used, 0.0))} / ${number(x.limit)}", x.used))
+    }
+    if rows.len() == 0 { rows.push(text_row("Quota", "0 / 0", 0.0)) }
+    let status = chatbox_text(data.get("status")) ?? "active"
+    let end = or(chatbox_date(data.get("token_expire_time")), chatbox_date(data.get("expires_at")))
+    let next = chatbox_date(data.get("token_next_refresh_time"))
+    let last = end ?? std.f64.INFINITY
+    let primary: Option<Limit> = .None
+    if status == "active" && last > ctx.now { if plan is .Some(p) { if p.limit > 0.0 {
+        let soon = next ?? 0.0
+        primary = .Some(Limit { usedPercent: pct(p.used, p.limit), resetsAt: if soon > ctx.now && soon < last { next } else { .None } })
+    } } }
+    let secondary: Option<Limit> = .None
+    if packs is .Some(p) { if p.limit > 0.0 { secondary = limit(pct(p.used, p.limit)) } }
+    Snapshot { primary, secondary, identity: login(chatbox_text(data.get("name")) ?? ""), details: [section("Remaining", rows)], subscriptionExpiresAt: end, dataConfidence: EXACT }
+}
+
+priv fn ollama_bad() -> Failure { garbled("Ollama returned an unrecognized credit balance response.") }
+priv fn ollama_amount(j: J) -> f64 fails { Failure } {
+    if j.is_str() && !is_plain(trim(j.str() ?? "")) { fail ollama_bad() }
+    j.loose() ?? fail ollama_bad()
+}
+priv fn ollama_reset(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(t) = timestamp(j.str() ?? "") else { fail ollama_bad() }
+    .Some(t)
+}
+priv fn ollama_window(j: J, minutes: f64) -> Option<Limit> fails { Failure } {
+    if j.absent() { return .None }
+    if !j.is_obj() { fail ollama_bad() }
+    let left = ollama_amount(j.get("remaining_percent"))?
+    if left < 0.0 || left > 100.0 { fail ollama_bad() }
+    .Some(Limit { usedPercent: 100.0 - left, windowMinutes: .Some(minutes), resetsAt: ollama_reset(j.get("resets_at"))? })
+}
+/// "1.2K", "3M"
+pub fn compact(x: f64) -> str {
+    let v = x
+    let unit: u64 = 0
+    while v >= 999.95 && unit < 4 { v = v / 1000.0; unit += 1 }
+    "${show_num(round(v * 10.0) / 10.0)}${["", "K", "M", "B", "T"][unit]}"
+}
+priv fn ollama_model(label: str, g: J) -> Option<Row> {
+    let n = g.get("request_count").count() ?? 0.0
+    if n == 0.0 { return .None }
+    let value = if n == 1.0 { "1 request" } else { "${compact(n)} requests" }
+    if g.get("usage_usd").amount() is .Some(x) {
+        let money = "<$$0.000001"
+        if x == 0.0 || x >= 0.01 { money = "$$${fixed(x, 2)}" }
+        else if x >= 0.000001 {
+            let s = fixed(x, 6)
+            while s.ends_with("0") { s = s[0..s.len() - 1].clone() }
+            money = "$$$s"
+        }
+        value = "$value · $money"
+    }
+    let tokens: Vec<str> = []
+    for (name, unit) in [("input_tokens", "in"), ("cached_input_tokens", "cached"), ("output_tokens", "out")] {
+        if g.get(name).count() is .Some(x) { tokens.push("${compact(x)} $unit") }
+    }
+    .Some(row2(label, value, std.text.join(tokens, " · ")))
+}
+priv fn ollama_activity(mut details: Vec<Section>, activity: Option<Reply>, range: str) {
+    let .Some(r) = activity else { return }
+    if r.status != 200 { return }
+    let d = r.doc() ?? return
+    let j = J.of(d)
+    for (name, value) in [("range", range.clone()), ("scope", "self"), ("group_by", "model")] { if !j.get(name).absent() && j.get(name).str() != .Some(value.clone()) { return } }
+    let list = j.get("totals").get("groups")
+    if list.is_list() {
+        let rows: Vec<Row> = []
+        let seen: u64 = 0
+        for g in list.list() {
+            seen += 1
+            if seen > 10 { break }
+            let name = g.get("model").str() ?? ""
+            if !has("^[a-zA-Z0-9._:/-]{1,120}$", name) { continue }
+            if ollama_model(name, g) is .Some(x) { rows.push(x) }
+        }
+        if ollama_model("Other models", j.get("totals").get("remainder")) is .Some(x) { rows.push(x) }
+        if rows.len() > 0 { details.push(section(if range == "24h" { "Models (last 24 hours)" } else { "Models (last 30 days)" }, rows)) }
+    }
+    if range != "30d" || !(j.get("granularity").absent() || j.get("granularity").str() == .Some("day")) { return }
+    let bars: Vec<Point> = []
+    let seen: u64 = 0
+    for b in j.get("buckets").list() {
+        seen += 1
+        if seen > 31 { break }
+        let from = b.get("from").str() ?? ""
+        let n = b.get("request_count").count() ?? continue
+        if from.ends_with("T00:00:00Z") && from.len() == 20 && timestamp(from).is_some() { bars.push(Point { label: from[0..10].clone(), value: n }) }
+    }
+    if bars.len() > 0 { details.push(Section { title: .Some("Daily requests (UTC)"), chart: .Some(Chart { unit: .Some("requests"), points: bars }) }) }
+}
+pub fn ollama_api(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let more = ctx.setting("OPTIONAL_USAGE") == "true"
+    let r = ctx.get("https://ollama.com/api/balance")?
+    let message = "Ollama returned HTTP ${r.status}."
+    if r.status == 401 || r.status == 403 { fail expired("Ollama API key is invalid or expired.") }
+    if usual(r, message) is .Some(f) { fail f }
+    let month: Option<Reply> = if more { ctx.extra(ask("https://ollama.com/api/usage?range=30d&group_by=model").within(1)) } else { .None }
+    let day: Option<Reply> = if more { ctx.extra(ask("https://ollama.com/api/usage?range=24h&group_by=model").within(1)) } else { .None }
+    let bad = ollama_bad()
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    let rows: Vec<Row> = []
+    if !j.get("purchased").absent() { rows.push(row("Credit balance", usd(ollama_amount(j.get("purchased").get("balance_usd"))?))) }
+    let plan = j.get("included")
+    let primary: Option<Limit> = .None
+    let secondary: Option<Limit> = .None
+    if !plan.get("session").absent() || !plan.get("weekly").absent() {
+        primary = ollama_window(plan.get("session"), 300.0)?
+        secondary = ollama_window(plan.get("weekly"), 10080.0)?
+    } else if !plan.absent() {
+        let cap = ollama_amount(plan.get("allowance_usd"))?
+        let used = most(0.0, cap - ollama_amount(plan.get("balance_usd"))?)
+        let period = plan.get("period")
+        if cap < 0.0 || !(period.absent() || period.is_obj()) { fail bad }
+        rows.push(row("Monthly credits used", usd(used)))
+        let reset = ollama_reset(period.get("until"))?
+        if cap > 0.0 { primary = .Some(Limit { usedPercent: least(100.0, used / cap * 100.0), windowMinutes: .Some(43200.0), resetsAt: reset }) }
+    }
+    if rows.len() == 0 && primary.is_none() && secondary.is_none() { fail bad }
+    let details: Vec<Section> = []
+    if rows.len() > 0 { details.push(section("Credits", rows)) }
+    ollama_activity(mut details, day, "24h")
+    ollama_activity(mut details, month, "30d")
+    Snapshot { primary, secondary, details, identity: login("API key") }
+}
+
+priv fn nous_bad(field: str) -> Failure { garbled("Invalid Nous Portal account response: $field") }
+priv fn nous_number(j: J, field: str) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let x: Option<f64> = if j.is_num() || is_scientific(trim(j.str() ?? "")) { j.loose() } else { .None }
+    if x.is_none() { fail nous_bad(field) }
+    x
+}
+pub fn nous(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("${ctx.setting("PORTAL_URL")}/api/oauth/account")?
+    match r.status {
+        200 => ()
+        401 => fail expired("Nous Portal rejected the access token. Run `hermes` to refresh your Hermes Agent login.")
+        403 => fail denied("Nous Portal denied account access.")
+        429 => fail limited("Nous Portal account requests are rate limited.")
+        s if s >= 500 => fail down("Nous Portal API error: HTTP $s")
+        s => fail api("Nous Portal API error: HTTP $s")
+    }
+    let d = r.json(nous_bad("expected JSON"))?
+    let root = J.of(d)
+    if !root.absent() && !root.is_obj() { fail nous_bad("expected an object") }
+    if root.get("error").truthy() { fail api("Nous Portal account endpoint reported an error.") }
+    for name in ["subscription", "paid_service_access", "user", "organisation"] { if !root.get(name).absent() && !root.get(name).is_obj() { fail nous_bad(name) } }
+    let plan = root.get("subscription")
+    let access = root.get("paid_service_access")
+    let monthly = nous_number(plan.get("monthly_credits"), "monthly_credits")?
+    let grant = monthly ?? 0.0
+    if grant < 0.0 { fail nous_bad("monthly_credits") }
+    let left = nous_number(plan.get("credits_remaining"), "credits_remaining")?
+    if left.is_none() { left = nous_number(access.get("subscription_credits_remaining"), "subscription_credits_remaining")? }
+    let rollover = nous_number(plan.get("rollover_credits"), "rollover_credits")?
+    let bought = nous_number(root.get("purchased_credits_remaining"), "purchased_credits_remaining")?
+    if bought.is_none() { bought = nous_number(access.get("purchased_credits_remaining"), "paid_service_access.purchased_credits_remaining")? }
+    let total = nous_number(access.get("total_usable_credits"), "total_usable_credits")?
+    let out = Snapshot { dataConfidence: EXACT }
+    let metered = false
+    let seen: Vec<str> = []
+    for g in root.get("usage_window").get("gauges").list() {
+        let id = g.get("id").text() ?? ""
+        let scope = g.get("scope").str() ?? ""
+        let used = g.get("used_bp").whole() ?? -1.0
+        if id.is_empty() || seen.contains(id) || (scope != "all" && scope != "top_tier") || used < 0.0 || used > 10000.0 { continue }
+        seen.push(id.clone())
+        metered = true
+        let at = g.get("resets_at_ms").whole() ?? 0.0
+        let w = Limit { usedPercent: used / 100.0, resetsAt: if at > 0.0 && at <= ctx.now + 366.0 * DAY { .Some(at) } else { .None } }
+        w.windowMinutes = match id { "day" => .Some(1440.0), "week" => .Some(10080.0), "month" => .Some(43200.0), _ => .None }
+        if scope == "all" && w.windowMinutes.is_some() {
+            w.title = .Some(match id { "day" => "Daily", "week" => "Weekly", _ => "Monthly" })
+            if id == "day" { out.primary = .Some(w) } else if id == "week" { out.secondary = .Some(w) } else { out.tertiary = .Some(w) }
+        } else {
+            out.extraWindows.push(Extra { id: first_chars("nous-$id", 64), title: if id == "top_tier" { "Large models (monthly)" } else { g.get("label").text() ?? id }, window: w })
+        }
+    }
+    if !metered && monthly.is_none() && left.is_none() && rollover.is_none() && bought.is_none() && total.is_none() { fail nous_bad("no credit amounts") }
+    let renewal: Option<f64> = .None
+    if !plan.get("current_period_end").absent() {
+        renewal = date(plan.get("current_period_end").str() ?? "")
+        if renewal.is_none() { fail nous_bad("current_period_end") }
+    }
+    let rows: Vec<Row> = []
+    if !metered || grant > 0.0 {
+        if left is .Some(x) { rows.push(row("Subscription credits", "${usd(most(0.0, x))}${if grant > 0.0 { " of ${usd(grant)}" } else { "" }} left")) }
+        else if monthly is .Some(x) { rows.push(row("Monthly grant", usd(x))) }
+    }
+    if (rollover ?? 0.0) > 0.0 { rows.push(row("Rollover credits", usd(rollover ?? 0.0))) }
+    if renewal is .Some(t) { rows.push(row("Renews", local_month_day(t))) }
+    let credits: Vec<Row> = []
+    if bought is .Some(x) { credits.push(row("Top-up credits", usd(x))) }
+    if total is .Some(x) { credits.push(row("Total usable", usd(x))) }
+    if rows.len() > 0 { out.details.push(section("Subscription", rows)) }
+    if credits.len() > 0 { out.details.push(section("Credits", credits)) }
+    if !metered && grant > 0.0 { if left is .Some(x) { out.primary = .Some(Limit { usedPercent: pct(most(0.0, grant - most(0.0, x)), grant), resetsAt: renewal }) } }
+    out.subscriptionRenewsAt = renewal
+    out.identity = .Some(Identity {
+        email: root.get("user").get("email").text(), organization: root.get("organisation").get("name").text()
+        loginMethod: or_text(plan.get("plan").text(), if access.get("has_active_subscription").is_true() { .Some("Subscription") } else { .None })
+    })
+    out
+}

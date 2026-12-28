@@ -1,0 +1,298 @@
+namespace bloodbar
+
+// Values that BloodBar works out itself: from other settings, other programs' files, or their Keychain items.
+// Those sign-ins belong to the other programs: they are read, never renewed or changed.
+
+/// The text at a path in JSON, or "".
+priv fn json_text(text: str, path: Vec<str>) -> str {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return "" }
+    text_at(J.of(d), path, 0)
+}
+priv fn text_at(j: J, path: Vec<str>, i: u64) -> str { if i == path.len() { trim(j.text() ?? "") } else { text_at(j.get(path[i]), path, i + 1) } }
+priv fn first_line(text: str) -> str { clean(text.split("\n").get_cloned(0) ?? "") }
+/// A path with "~" for the home folder.
+priv fn Place.path(p: Place, raw: str) -> str { if raw == "~" { p.home.clone() } else if raw.starts_with("~/") { "${p.home}${raw[1..raw.len()]}" } else { raw.clone() } }
+priv fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
+priv const SMALL: u64 = 1048576
+
+priv fn claude_values(mut r: Resolved, at: Place, prompt: bool) needs { Vault } {
+    r.put("STATUSLINE_FILE", "${at.folder}/claude-statusline.json")
+    if r.get("SOURCE_MODE") == "statusline" || !Tool.read("${r.get("CLAUDE_CONFIG_DIR")}/.credentials.json", SMALL).is_empty() { return }
+    // Claude Code adds a mark for a folder of its own to the item's name.
+    let own = at.var("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if own.is_empty() { own = at.var("CLAUDE_CONFIG_DIR") }
+    let service = "Claude Code-credentials"
+    if !own.is_empty() { let sum = std.crypto.sha256(std.bytes.of_str(own)); service.push("-${std.enc.hex_str(sum[0..4])}") }
+    match Keys.password(service, "", prompt) {
+        .Found(value) => r.put("CLAUDE_CREDENTIALS", value)
+        .Locked => { r.locked = true; r.put("KEYCHAIN_LOCKED", "1") }
+        _ => ()
+    }
+}
+priv fn antigravity_values(mut r: Resolved, at: Place) needs { Vault } {
+    let file = "${at.folder}/antigravity-statusline.json"
+    let .Ok(s) = try std.sys.Fs.stat(file) else { return }
+    r.put("STATUSLINE_FILE", file)
+    r.put("STATUSLINE_AT", show_num(std.f64.floor(s.modified.ns.to_f64() / 1000000.0)))
+}
+priv fn cline_values(mut r: Resolved, at: Place) needs { Vault } {
+    if !r.get("CLINE_API_KEY").is_empty() { return }
+    let file = at.path(at.first(["CLINE_PROVIDER_SETTINGS_PATH"]))
+    if file.is_empty() {
+        let data = at.path(at.first(["CLINE_DATA_DIR"]))
+        let base = at.path(at.first(["CLINE_DIR"]))
+        file = "${if !data.is_empty() { data } else if !base.is_empty() { "$base/data" } else { "${at.home}/.cline/data" }}/settings/providers.json"
+    }
+    let text = Tool.read(file, SMALL)
+    let token = json_text(text, ["providers", "cline", "settings", "auth", "accessToken"])
+    if !token.is_empty() {
+        r.put("CLINE_API_KEY", if token.starts_with("workos:") { token } else { "workos:$token" })
+        r.put("CLINE_AUTH_SOURCE", "oauth")
+        return
+    }
+    let key = json_text(text, ["providers", "cline", "settings", "apiKey"])
+    if key.is_empty() { key = json_text(text, ["providers", "cline", "settings", "auth", "apiKey"]) }
+    if !key.is_empty() { r.put("CLINE_API_KEY", key); r.put("CLINE_AUTH_SOURCE", "api") }
+}
+
+priv struct NousLogin { token: str, expires: Option<f64>, portal: str }
+priv fn token_end(token: str) -> Option<f64> {
+    let text = token_claims(token)
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let s = J.of(d).get("exp").num() ?? return .None
+    .Some(s * 1000.0)
+}
+priv fn nous_entry(e: J) -> Option<NousLogin> {
+    let token = trim(e.get("access_token").str() ?? "")
+    if token.is_empty() { return .None }
+    let ends = timestamp(e.get("expires_at").str() ?? "")
+    if ends.is_none() { ends = token_end(token) }
+    .Some(NousLogin { token, expires: ends, portal: trim(e.get("portal_base_url").str() ?? "") })
+}
+// Later dates first, then the lower priority number.
+priv fn nous_rank(e: J) -> Vec<f64> { [timestamp(e.get("agent_key_expires_at").str() ?? "") ?? 0.0, timestamp(e.get("expires_at").str() ?? "") ?? 0.0, 0.0 - (e.get("priority").num() ?? 1000000.0)] }
+priv fn nous_login(text: str) -> Option<NousLogin> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let root = J.of(d)
+    if root.get("providers").get("nous").is_obj() { return nous_entry(root.get("providers").get("nous")) }
+    let pool = root.get("credential_pool").get("nous")
+    if !pool.is_list() && !pool.is_obj() { return nous_entry(root) }
+    let best: Option<NousLogin> = .None
+    let top: Vec<f64> = []
+    for e in if pool.is_list() { pool.list() } else { pool.values() } {
+        if !e.is_obj() { continue }
+        let rank = nous_rank(e)
+        let better = top.len() == 0
+        for i in 0..top.len() { if rank[i] != top[i] { better = rank[i] > top[i]; break } }
+        if better { top = rank; best = nous_entry(e) }
+    }
+    best
+}
+/// An https address without a path, or "".
+priv fn bare_origin(raw: str) -> str {
+    let s = raw.clone()
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    if has(r"^https://[A-Za-z0-9.-]+(:[0-9]+)?$", s) { s } else { "" }
+}
+priv fn nous_values(mut r: Resolved, at: Place) needs { Vault } {
+    let limit = now_ms() + 60000.0
+    let portal = bare_origin(at.first(["NOUS_PORTAL_BASE_URL"]))
+    if portal.is_empty() { portal = bare_origin(at.first(["HERMES_PORTAL_BASE_URL"])) }
+    r.put("PORTAL_URL", if portal.is_empty() { "https://portal.nousresearch.com" } else { portal.clone() })
+    let token = r.get("NOUS_PORTAL_ACCESS_TOKEN")
+    if !token.is_empty() {
+        if (token_end(token) ?? std.f64.INFINITY) <= limit { r.refuse("The Nous access token has expired. Export a fresh token or unset it.") }
+        return
+    }
+    let folder = at.path(at.first(["HERMES_HOME"]))
+    if folder.is_empty() { folder = "${at.home}/.hermes" }
+    let stale = false
+    let bare = false
+    for name in ["auth.json", "shared/nous_auth.json"] {
+        let text = Tool.read("$folder/$name", SMALL)
+        if text.is_empty() { continue }
+        let .Some(x) = nous_login(text) else { bare = true; continue }
+        if (x.expires ?? std.f64.INFINITY) <= limit { stale = true; continue }
+        r.put("NOUS_PORTAL_ACCESS_TOKEN", x.token)
+        let kept = bare_origin(x.portal)
+        let host = host_of(kept)
+        if portal.is_empty() && (host == "nousresearch.com" || host.ends_with(".nousresearch.com")) { r.put("PORTAL_URL", kept) }
+        return
+    }
+    if stale { r.refuse("The Nous sign-in has expired. Run `hermes` so Hermes Agent refreshes it.") } else if bare { r.refuse("Hermes Agent has no Nous sign-in. Run `hermes auth add nous`.") }
+}
+
+priv fn higgsfield_values(mut r: Resolved, at: Place) needs { Vault } {
+    let folder = "${at.home}/.config/higgsfield"
+    let space = r.get("WORKSPACE_ID")
+    if !space.is_empty() && !is_uuid(space) { r.refuse("HIGGSFIELD_WORKSPACE_ID is not a workspace ID."); return }
+    if space.is_empty() { space = json_text(Tool.read("$folder/config.json", SMALL), ["workspace_id"]) }
+    let text = Tool.read("$folder/credentials.json", SMALL)
+    let token = json_text(text, ["access_token"])
+    let ends = 0.0
+    if (try std.json.Doc.parse(text)) is .Ok(d) { ends = J.of(d).get("expires_at").num() ?? 0.0 }
+    let good = json_text(text, ["token_type"]).lower() == "bearer" && ends * 1000.0 > now_ms() && !token.is_empty() && !has(r"\s", token) && is_uuid(space)
+    r.put("ACCESS_TOKEN", if good { token } else { "" })
+    r.put("WORKSPACE_ID", if good { space.lower() } else { "" })
+}
+
+/// The user ID and token of a Lumo cookie: "AUTH-<UID>=<value>".
+priv fn lumo_cookie(raw: str) -> Option<(str, str)> {
+    let s = trim(raw)
+    if s.lower().starts_with("cookie:") { s = trim(s[7..s.len()]) }
+    let at = s.find("=") ?? return .None
+    if s.len() > 8500 || !s.starts_with("AUTH-") || at < 5 { return .None }
+    let id = s[5..at].clone()
+    let token = s[at + 1..s.len()].clone()
+    if lumo_fits(id, token) { .Some((id, token)) } else { .None }
+}
+priv fn lumo_fits(id: str, token: str) -> bool {
+    id.len() <= 256 && token.len() <= 8192 && has("^[A-Za-z0-9_-]+$", id) && has("^[A-Za-z0-9_.+/~-][A-Za-z0-9_.+/=~-]*$", token)
+}
+priv fn lumo_values(mut r: Resolved, at: Place) needs { Vault } {
+    let raw = r.get("TOKEN")
+    r.put("TOKEN", "")
+    r.put("UID", "")
+    if !raw.is_empty() {
+        if lumo_cookie(raw) is .Some((id, token)) { r.put("UID", id); r.put("TOKEN", token) } else { r.refuse("Lumo needs exactly one cookie: AUTH-…=….") }
+        return
+    }
+    let folder = at.first(["LUMO_HOME"])
+    if !folder.starts_with("/") { folder = "${at.home}/.lumo" }
+    let who = Tool.read("$folder/account.json", 65536)
+    let client = json_text(who, ["client_id"])
+    if json_text(who, ["store"]) != "file" || json_text(who, ["api_url"]) != "https://lumo.proton.me/api" || (client != "macos-lumo-cli" && client != "linux-lumo-cli") { return }
+    let keys = Tool.read("$folder/credentials.json", 65536)
+    let id = json_text(keys, ["tokens", "uid"])
+    let token = json_text(keys, ["tokens", "access_token"])
+    if lumo_fits(id, token) { r.put("UID", id); r.put("TOKEN", token); r.put("CLIENT_ID", client) }
+}
+
+priv fn muse_values(mut r: Resolved, at: Place, prompt: bool) needs { Vault } {
+    let file = at.path(at.first(["MUSE_AUTH_PATH"]))
+    if file.is_empty() {
+        file = "${at.home}/.config/muse/auth.json"
+        let other = at.first(["XDG_CONFIG_HOME"])
+        if other.starts_with("/") && !(std.sys.Fs.exists(file) ?? false) { file = "$other/muse/auth.json" }
+    }
+    let token = json_text(Tool.read(file, SMALL), ["providers", "meta", "access_token"])
+    if token.is_empty() {
+        match Keys.password("ai.meta.dev.credentials", "meta", prompt) {
+            .Found(value) => { token = json_text(value, ["access_token"]) }
+            .Locked => { r.locked = true }
+            _ => ()
+        }
+    }
+    r.put("MUSE_DEVICE_TOKEN", if token.starts_with("dca:") { token } else { "" })
+}
+
+priv fn zed_values(mut r: Resolved, at: Place, prompt: bool) needs { Vault } {
+    let text = Tool.read("${at.home}/.config/zed/settings.json", SMALL)
+    let server = json_text(text, ["server_url"])
+    let keeper = json_text(text, ["credentials_url"])
+    if server.is_empty() { server = "https://zed.dev" }
+    while server.ends_with("/") { server = server[0..server.len() - 1].clone() }
+    if server != "https://zed.dev" && server != "https://staging.zed.dev" {
+        // A changed settings file must not send the sign-in somewhere else.
+        if !server.starts_with("https://") || (!keeper.is_empty() && keeper != server) { r.refuse("Zed's settings name a server that BloodBar does not use."); return }
+        r.put("API_URL", "$server/client/users/me")
+    }
+    let name = if keeper.is_empty() { server } else { keeper }
+    match Keys.internet(name, prompt) {
+        .Found(value) => { r.put("EDITOR_AUTH", value); return }
+        .Locked => { r.locked = true; return }
+        _ => ()
+    }
+    match Keys.password(name, "", prompt) {
+        .Found(value) => r.put("EDITOR_AUTH", value)
+        .Locked => { r.locked = true }
+        _ => ()
+    }
+}
+
+priv fn hub_values(mut r: Resolved, at: Place) needs { Vault } {
+    if !r.get("HF_TOKEN").is_empty() { return }
+    let file = at.path(at.first(["HF_TOKEN_PATH"]))
+    let home = at.path(at.first(["HF_HOME"]))
+    let cache = at.path(at.first(["XDG_CACHE_HOME"]))
+    if file.is_empty() { file = if !home.is_empty() { "$home/token" } else if !cache.is_empty() { "$cache/huggingface/token" } else { "${at.home}/.cache/huggingface/token" } }
+    r.put("HF_TOKEN", first_line(Tool.read(file, 65536)))
+}
+priv fn zai_values(mut r: Resolved, at: Place) needs { Vault } {
+    // Keys of the Chinese platform never go to the global one.
+    if r.get("Z_AI_REGION") == "bigmodel-cn" && r.get("Z_AI_API_KEY").is_empty() {
+        let key = at.first(["BIGMODEL_API_KEY", "ZHIPU_API_KEY", "ZHIPUAI_API_KEY", "GLM_API_KEY"])
+        for f in [".coding-relay/glm-api-key", ".config/bigmodel/api_key", ".config/zhipu/api_key"] { if key.is_empty() { key = first_line(Tool.read("${at.home}/$f", 65536)) } }
+        r.put("Z_AI_API_KEY", key)
+    }
+    let url = r.get("Z_AI_MODEL_USAGE_ENDPOINT")
+    if has(r"^(https://)?[^/]+/?$", url) { r.put("Z_AI_MODEL_USAGE_ENDPOINT", "${if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }}/api/monitor/usage/model-usage") }
+}
+priv fn eleven_values(mut r: Resolved) {
+    let url = r.get("BASE_URL")
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.is_empty() || url.ends_with("/user/subscription") { return }
+    r.put("BASE_URL", if url.ends_with("/v1") { "$url/user/subscription" } else { "$url/v1/user/subscription" })
+}
+priv fn llmman_values(mut r: Resolved) {
+    let url = r.get("LLMMAN_HOST")
+    if !url.contains("://") {
+        url = "http://$url"
+        if !has(r":[0-9]+/*$", url) { while url.ends_with("/") { url = url[0..url.len() - 1].clone() }; url.push(":17434") }
+    }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if host_of(url) == "0.0.0.0" { url = url.replace("0.0.0.0", "127.0.0.1") }
+    if url.contains("?") || url.contains("#") { r.refuse("The llmman address may not have a query.") }
+    r.put("LLMMAN_HOST", url)
+}
+
+/// The password that an editor's own storage is encrypted with. The editor made it; it is asked for only when it is needed.
+priv fn storage_password(mut r: Resolved, name: str, app: str, accounts: Vec<str>, at: Place, prompt: bool) needs { Vault } {
+    if !(std.sys.Fs.exists("${at.home}/Library/Application Support/$app/User/globalStorage/state.vscdb") ?? false) { return }
+    for account in accounts {
+        match Keys.password("$app Safe Storage", account, prompt) {
+            .Found(value) => { r.put(name, value); return }
+            .Locked => { r.locked = true; return }
+            _ => ()
+        }
+    }
+}
+
+/// Fills in what the user does not type.
+pub fn complete(id: str, mut r: Resolved, at: Place, prompt: bool) needs { Vault } {
+    match id {
+        "claude" => claude_values(mut r, at, prompt)
+        "antigravity" => antigravity_values(mut r, at)
+        "clinepass" => cline_values(mut r, at)
+        "cursor" => if r.get("SOURCE_MODE") != "web" { storage_password(mut r, "CURSOR_SAFE_STORAGE", "Cursor", ["Cursor Key", "Cursor"], at, prompt) }
+        "devin" => if r.get("DEVIN_BEARER_TOKEN").is_empty() { storage_password(mut r, "DEVIN_SAFE_STORAGE", "Devin", ["Devin Key"], at, prompt) }
+        "nous" => nous_values(mut r, at)
+        "higgsfield" => higgsfield_values(mut r, at)
+        "lumo" => lumo_values(mut r, at)
+        "muse" => muse_values(mut r, at, prompt)
+        "zed" => zed_values(mut r, at, prompt)
+        "huggingface" => hub_values(mut r, at)
+        "zai" => zai_values(mut r, at)
+        "elevenlabs" => eleven_values(mut r)
+        "llmman" => llmman_values(mut r)
+        "moonshot" => {
+            let word = r.get("BASE_URL")
+            if !word.starts_with("https://") { r.put("BASE_URL", if word.lower() == "china" { "https://api.moonshot.cn" } else { "https://api.moonshot.ai" }) }
+        }
+        "openai" => {
+            // An Admin key that is limited to a project must not fall back to the account's balance.
+            let key = r.get("OPENAI_API_KEY")
+            let admin = key == at.first(["OPENAI_ADMIN_KEY"]) || key != at.first(["OPENAI_API_KEY"])
+            r.put("OPENAI_ALLOW_BALANCE_FALLBACK", if admin && !r.get("OPENAI_PROJECT_ID").is_empty() { "0" } else { "1" })
+        }
+        "workbuddy" => {
+            for folder in ["/Applications", "${at.home}/Applications"] {
+                if !r.get("chromeMajorVersion").is_empty() { break }
+                let v = Tool.run("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$folder/Google Chrome.app/Contents/Info.plist"], 5, 4096)
+                let major = pick(r"^([0-9]+)\.", trim(v.out)) ?? ""
+                if v.code == 0 && to_number(major) > 1.0 { r.put("chromeMajorVersion", major) }
+            }
+        }
+        _ => ()
+    }
+}

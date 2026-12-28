@@ -1,0 +1,171 @@
+namespace bloodbar
+
+// Providers read through a signed-in browser session.
+
+pub const CHROME_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+
+/// The value of one cookie, or "".
+pub fn cookie(header: str, name: str) -> str {
+    for part in header.split(";") {
+        let p = trim(part)
+        if p.starts_with("$name=") { return p[name.len() + 1..p.len()].clone() }
+    }
+    ""
+}
+pub fn keep_cookies(header: str, names: [str]) -> str {
+    let out: Vec<str> = []
+    for part in header.split(";") {
+        let p = trim(part)
+        for name in names { if p.starts_with("$name=") { out.push(p.clone()) } }
+    }
+    std.text.join(out, "; ")
+}
+/// "12", "12.5" or "12.35": at most two decimals.
+pub fn brief(x: f64) -> str {
+    if std.f64.trunc(x) == x { return show_num(x) }
+    let s = fixed(x, 2)
+    let end = s.len()
+    while s.byte(end - 1) == '0' { end -= 1 }
+    if s.byte(end - 1) == '.' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn raycast_bad(field: str) -> Failure { garbled("Invalid Raycast credits response: $field") }
+priv fn raycast_number(j: J, field: str) -> Option<f64> fails { Failure } {
+    let x = j.get(field)
+    if x.absent() { return .None }
+    let n: Option<f64> = if x.is_num() || is_scientific(trim(x.str() ?? "")) { x.loose() } else { .None }
+    let .Some(v) = n else { fail raycast_bad(field) }
+    .Some(v)
+}
+pub fn raycast(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let limit_text = ctx.setting("webTimeoutSeconds")
+    let wait = to_number(if limit_text.is_empty() { "15" } else { limit_text })
+    let seconds = if std.f64.is_finite(wait) { clamp(round(wait), 1.0, 30.0).to_u64() } else { 15 }
+    let refused = false
+    let found: Option<Reply> = .None
+    for s in ctx.sessions {
+        let kept = keep_cookies(s.header, ["__raycast_session", "csrf_token"])
+        if trim(cookie(kept, "__raycast_session")).is_empty() { continue }
+        let r = ctx.send(ask("https://www.raycast.com/frontend_api/current_user/ai_credits").within(seconds).with("Cookie", kept)
+            .with("Origin", "https://www.raycast.com").with("Referer", "https://www.raycast.com/settings").with("User-Agent", CHROME_AGENT))?
+        if r.status == 401 { refused = true; continue }
+        found = .Some(r)
+        break
+    }
+    let .Some(r) = found else {
+        if refused { fail expired("Raycast website session expired. Sign in at www.raycast.com/settings or paste a fresh Cookie header.") }
+        fail missing("No Raycast session cookies found. Sign in at www.raycast.com/settings or paste a Cookie header.")
+    }
+    if r.status == 403 { fail denied("Raycast denied access to AI credits for this account.") }
+    if r.status == 429 { fail limited("Raycast credits requests are rate limited.") }
+    if usual(r, "Raycast credits API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(raycast_bad("expected JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() && !j.absent() { fail raycast_bad("expected an object") }
+    let left = raycast_number(j, "remaining_balance_credits")?
+    let total = raycast_number(j, "total_balance_credits")?
+    if left.is_none() && total.is_none() { fail raycast_bad("no credit amounts") }
+    if (left ?? 0.0) < 0.0 { fail raycast_bad("remaining_balance_credits") }
+    if (total ?? 0.0) < 0.0 { fail raycast_bad("total_balance_credits") }
+    let renewal: Option<f64> = .None
+    let next = j.get("next_credits_at")
+    if !next.absent() {
+        renewal = date(next.str() ?? "")
+        if renewal.is_none() { fail raycast_bad("next_credits_at") }
+    }
+    let funding = j.get("funding_subscription")
+    if !funding.absent() && !funding.is_obj() { fail raycast_bad("funding_subscription") }
+    let plan = match funding.get("tier").text() ?? "" { "pro" => "Pro", "pro_plus" => "Pro+", "max" => "Max", other => other.clone() }
+    let out = Snapshot { identity: login(plan), dataConfidence: EXACT }
+    let top = total ?? 0.0
+    if left.is_some() && top > 0.0 {
+        let x = left ?? 0.0
+        out.primary = .Some(Limit { usedPercent: pct(most(0.0, top - x), top), resetsAt: renewal, resetDescription: .Some("${brief(x)} / ${brief(top)} credits left") })
+        return out
+    }
+    let rows: Vec<Row> = []
+    if left is .Some(x) { rows.push(row("Left", brief(x))) }
+    if total is .Some(x) { rows.push(row("Total", brief(x))) }
+    out.details = [section("Credits", rows)]
+    out.subscriptionRenewsAt = renewal
+    out
+}
+
+pub fn parallel(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused = false
+    let found: Option<Reply> = .None
+    for s in ctx.sessions {
+        let r = ctx.send(post_json("https://platform.parallel.ai/api/rpc/billing/payments/refresh-balance", "{}").with("Cookie", s.header).with("Origin", "https://platform.parallel.ai"))?
+        let page = r.status == 200 && (r.header("content-type") ?? "").lower().contains("text/html")
+        if r.status == 401 || r.status == 403 || (r.status >= 300 && r.status < 400) || page { refused = true; continue }
+        found = .Some(r)
+        break
+    }
+    let .Some(r) = found else {
+        if refused { fail expired("Parallel session expired. Sign in to platform.parallel.ai again or paste a fresh Cookie header.") }
+        fail missing("No Parallel session found. Sign in to platform.parallel.ai. Supported browsers: $BROWSERS. Or paste a Cookie header.")
+    }
+    let message = "Parallel returned HTTP ${r.status}."
+    if r.status == 408 { fail down(message) }
+    if usual_brief(r, message) is .Some(f) { fail f }
+    let bad = garbled("Parallel billing response format changed.")
+    let d = r.json(bad)?
+    let data = J.of(d).get("data")
+    if J.of(d).get("kind").str() != .Some("ok") { fail bad }
+    let .Some(balance) = data.get("balance").num() else { fail bad }
+    let rows: Vec<Row> = [row("Balance", currency(balance / 100.0, "USD"))]
+    let pending = data.get("pendingDebitBalanceCents").num() ?? 0.0
+    if pending != 0.0 { rows.push(row("Pending debit", currency(pending / 100.0, "USD"))) }
+    Snapshot { details: [section("Account balance", rows)], identity: login("Browser session"), dataConfidence: EXACT }
+}
+
+priv fn xapi_get(ctx: Ctx, s: Session, path: str) -> Reply needs { Net } fails { Failure } {
+    let signed_out = expired("X API session expired. Sign in to console.x.com again.")
+    let r = ctx.send(ask("https://console.x.com$path").as_session(s.id).with("X-CSRF-Token", cookie(s.header, "ct0")))?
+    match r.status {
+        401 => fail signed_out
+        403 => fail denied("X developer console access was denied.")
+        429 => fail limited("X API console is rate limited. Wait before refreshing.")
+        n if n >= 500 => fail down("X developer console is unavailable.")
+        _ => ()
+    }
+    if r.status != 200 {
+        if r.status == 400 { if r.doc() is .Some(d) { for e in J.of(d).get("errors").list() { if e.get("code").num() == .Some(215.0) { fail signed_out } } } }
+        fail api("X developer console returned HTTP ${r.status}.")
+    }
+    r
+}
+priv fn xapi_bad() -> Failure { garbled("X API returned an unrecognized account or dollar balance.") }
+priv fn xapi_one(ctx: Ctx, s: Session) -> Snapshot needs { Net } fails { Failure } {
+    let me = xapi_get(ctx, s, "/api/me")?
+    let account_doc = me.json(xapi_bad())?
+    let id = J.of(account_doc).get("account").get("id")
+    let account = if id.count() is .Some(n) { show_num(n) } else { id.str() ?? "" }
+    if !is_name(account, 128) { fail xapi_bad() }
+    let r = xapi_get(ctx, s, "/api/accounts/$account/credits")?
+    let d = r.json(xapi_bad())?
+    let j = J.of(d)
+    let .Some(paid) = j.get("credits").get("balance").num() else { fail xapi_bad() }
+    let free: Option<f64> = if j.get("freeCredits").exists() { j.get("freeCredits").get("balance").num() } else { .Some(0.0) }
+    let .Some(gift) = free else { fail xapi_bad() }
+    let balance = paid + gift
+    Snapshot {
+        cost: .Some(Cost { used: 0.0, balance: .Some(balance), period: .Some("Prepaid credits") }), identity: login("Browser session"), dataConfidence: EXACT
+        details: [section("Credits", [
+            text_row("Balance", currency(balance, "USD"), balance), row("Purchased credits", currency(paid, "USD")), row("Free credits", currency(gift, "USD"))
+        ])]
+    }
+}
+pub fn xapi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused: Option<Failure> = .None
+    for s in ctx.sessions {
+        if cookie(s.header, "auth_token").is_empty() || cookie(s.header, "ct0").is_empty() { continue }
+        match try xapi_one(ctx, s) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = .Some(f) }
+        }
+    }
+    if refused is .Some(f) { fail f }
+    fail missing("Sign in to console.x.com. Supported browsers: $BROWSERS. Or paste its Cookie header.")
+}

@@ -1,0 +1,235 @@
+namespace bloodbar
+
+// Google sign-ins that belong to the Gemini CLI, gcloud and Hermes. BloodBar only reads them: those programs
+// renew their tokens themselves.
+
+// --- Gemini CLI ---
+
+priv const GEMINI_SIGN_IN: str = "Not signed in to Gemini. Run `gemini` in a terminal and sign in with Google."
+priv const GEMINI_ENDED: str = "Google no longer supports Gemini CLI sign-in for individual, AI Pro, or Ultra accounts. Turn on Antigravity in BloodBar, run agy v1.5.22 or later and sign in, then refresh."
+
+// Google's words for the end of the Gemini CLI for personal accounts.
+priv fn gemini_ended(text: str) -> bool {
+    let low = text.lower()
+    low.contains("unsupported_client") || low.contains("ineligibletiererror") || (low.contains("migrate") && low.contains("antigravity") && low.contains("gemini"))
+        || (low.contains("no longer supported") && low.contains("gemini code assist"))
+}
+priv fn gemini_ask(url: str, token: str, body: str) -> Ask {
+    let a = if body.is_empty() { ask(url) } else { post_json(url, body) }
+    a.within(10).with("Authorization", "Bearer $token")
+}
+priv struct GeminiAccount { tier: str = "", project: str = "", paid: str = "", unsupported: bool = false }
+priv fn gemini_account(ctx: Ctx, token: str, hosted: bool) -> GeminiAccount needs { Net } fails { Failure } {
+    let none = GeminiAccount {}
+    let r = ctx.send(gemini_ask("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", token, "{\"metadata\":{\"ideType\":\"GEMINI_CLI\",\"pluginType\":\"GEMINI\"}}")) catch { _ => return none }
+    if r.status != 200 {
+        if gemini_ended(r.body) { fail denied(GEMINI_ENDED) }
+        return none
+    }
+    let d = r.doc() ?? return none
+    let j = J.of(d)
+    let project = j.get("cloudaicompanionProject")
+    let paid = j.get("paidTier").get("name").text() ?? ""
+    let tier = j.get("currentTier").get("id").str()
+    let ended = false
+    for t in j.get("ineligibleTiers").list() { for name in ["reasonCode", "reasonMessage"] { if gemini_ended(t.get(name).str() ?? "") { ended = true } } }
+    // Paid and Workspace accounts keep working when only the personal tier has ended.
+    let unsupported = ended && paid.is_empty() && !hosted
+    if tier.is_none() && unsupported { fail denied(GEMINI_ENDED) }
+    GeminiAccount { tier: tier ?? "", project: trim(project.str() ?? project.get("id").str() ?? project.get("projectId").str() ?? ""), paid, unsupported }
+}
+priv fn gemini_project(ctx: Ctx, token: str) -> Option<str> needs { Net } {
+    let r = ctx.send(gemini_ask("https://cloudresourcemanager.googleapis.com/v1/projects", token, "")) catch { _ => return .None }
+    if r.status != 200 { return .None }
+    let d = r.doc() ?? return .None
+    let projects = J.of(d).get("projects").list()
+    for p in projects { if !p.is_obj() { return .None } }
+    for p in projects {
+        let id = p.get("projectId").str() ?? continue
+        if id.starts_with("gen-lang-client") || p.get("labels").get("generative-language").is_str() { return .Some(id) }
+    }
+    .None
+}
+priv struct GeminiQuota { model: str, left: f64, reset: Option<f64> }
+// The fullest limit of a model family; the first by name when several are equally full.
+priv fn gemini_family(list: Vec<GeminiQuota>, name: str, not: str) -> Option<Limit> {
+    let best: Option<GeminiQuota> = .None
+    for q in list {
+        let low = q.model.lower()
+        if !low.contains(name) || (!not.is_empty() && low.contains(not)) { continue }
+        if best is .Some(b) { if q.left >= b.left { continue } }
+        best = .Some(q.clone())
+    }
+    let q = best ?? return .None
+    .Some(Limit { usedPercent: 100.0 - q.left * 100.0, windowMinutes: .Some(1440.0), resetsAt: q.reset })
+}
+pub fn gemini(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let home = "${ctx.setting("HOME")}/.gemini"
+    let chosen = Tool.read("$home/settings.json", 1048576)
+    if (try std.json.Doc.parse(chosen)) is .Ok(d) {
+        let kind = match J.of(d).get("security").get("auth").get("selectedType").str() ?? "" { "api-key" | "gemini-api-key" => "API key", "vertex-ai" => "Vertex AI", _ => "" }
+        if !kind.is_empty() { fail missing("Gemini CLI uses $kind sign-in, which reports no quota. Run `gemini` and choose Sign in with Google.") }
+    }
+    let text = Tool.read("$home/oauth_creds.json", 1048576)
+    if text.is_empty() { fail missing(GEMINI_SIGN_IN) }
+    let cd = read(text, garbled("The Gemini CLI sign-in file could not be read. Run `gemini` to sign in again."))?
+    let saved = J.of(cd)
+    let token = saved.get("access_token").str() ?? ""
+    let renews = !(saved.get("refresh_token").str() ?? "").is_empty()
+    if token.is_empty() && !renews { fail missing(GEMINI_SIGN_IN) }
+    if token.is_empty() || (saved.get("expiry_date").num() ?? std.f64.INFINITY) < ctx.now {
+        fail expired(if renews { "Gemini CLI's sign-in has expired. Run `gemini` once to renew it, then refresh." } else { "Gemini CLI's sign-in has expired. Run `gemini` and sign in with Google again." })
+    }
+    let id_text = token_claims(saved.get("id_token").str() ?? "")
+    let id_doc = read(id_text, garbled(""))?
+    let claims = J.of(id_doc)
+    let hosted = claims.get("hd").is_str()
+    let account = gemini_account(ctx, token, hosted)?
+    let project: Option<str> = if account.project.is_empty() { gemini_project(ctx, token) } else { .Some(account.project.clone()) }
+    let r = ctx.reach(gemini_ask("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota", token, if project is .Some(p) { "{\"project\": ${std.json.encode(p)}}" } else { "{}" }), "Gemini")?
+    if r.status != 200 {
+        if gemini_ended(r.body) || (r.status == 403 && account.unsupported && account.tier != "standard-tier") { fail denied(GEMINI_ENDED) }
+        if r.status == 401 { fail expired("Google refused Gemini CLI's sign-in. Run `gemini` once to renew it, then refresh.") }
+        let message = "Gemini API error: HTTP ${r.status}."
+        fail usual(r, message) ?? api(message)
+    }
+    let bad = garbled("Could not parse Gemini usage: No quota buckets in response.")
+    let d = r.json(bad)?
+    let list: Vec<GeminiQuota> = []
+    let buckets = J.of(d).get("buckets").list()
+    if buckets.len() == 0 { fail bad }
+    for b in buckets {
+        let model = b.get("modelId").str() ?? continue
+        let left = b.get("remainingFraction").num() ?? continue
+        let q = GeminiQuota { model: model.clone(), left, reset: timestamp(b.get("resetTime").str() ?? "") }
+        let at = list.len()
+        for i in 0..list.len() { if list[i].model == model { at = i } }
+        if at == list.len() { list.push(q) } else if left < list[at].left { list[at] = q }
+    }
+    list.sort_by { a, b => a.model.cmp(b.model) }
+    let plan = if !account.paid.is_empty() { account.paid.clone() } else { match account.tier { "standard-tier" => "Paid", "free-tier" => if hosted { "Workspace" } else { "Free" }, "legacy-tier" => "Legacy", _ => "" } }
+    Snapshot {
+        primary: gemini_family(list, "pro", ""), secondary: gemini_family(list, "flash", "flash-lite"), tertiary: gemini_family(list, "flash-lite", "")
+        identity: .Some(Identity { email: claims.get("email").str(), loginMethod: some(plan) }), empty: true, dataConfidence: EXACT
+    }
+}
+
+// --- Vertex AI ---
+
+priv const VERTEXAI_SIGN_IN: str = "Not signed in to Google Cloud. Run `gcloud auth application-default login`, then refresh."
+
+priv fn vertexai_project(ctx: Ctx, config: str) -> str needs { Net } {
+    for line in Tool.read("$config/configurations/config_default", 1048576).split("\n") {
+        if !trim(line).starts_with("project") { continue }
+        let parts = line.split("=")
+        if parts.len() > 1 { return trim(parts[1]) }
+    }
+    ctx.setting("GOOGLE_CLOUD_PROJECT")
+}
+// These sign-ins belong to gcloud, so gcloud renews them and prints the short-lived token.
+priv fn vertexai_token(ctx: Ctx) -> str needs { Net } fails { Failure } {
+    let env: Vec<str> = []
+    for name in ["GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG"] { if !ctx.setting(name).is_empty() { env.push("$name=${ctx.setting(name)}") } }
+    let args: Vec<str> = ["auth", "application-default", "print-access-token"]
+    let run = if env.is_empty() { Tool.run("gcloud", args, 20, 65536) } else {
+        env.push("gcloud")
+        for a in args { env.push(a.clone()) }
+        Tool.run("/usr/bin/env", env, 20, 65536)
+    }
+    if !run.found { fail missing("BloodBar needs the gcloud command to use this Google Cloud sign-in. Install the Google Cloud CLI, then refresh.") }
+    let token = trim(run.out)
+    if run.code != 0 || token.is_empty() { fail expired("gcloud could not renew its sign-in. Run `gcloud auth application-default login`, then refresh.") }
+    token
+}
+// CodexBar shows no figures from Cloud Monitoring, but it reports a sign-in or a project that may not read it.
+priv fn vertexai_series(ctx: Ctx, token: str, project: str, metric: str) needs { Net } fails { Failure } {
+    let filter = "metric.type=\"serviceruntime.googleapis.com/quota/$metric\" AND resource.type=\"consumer_quota\" AND resource.label.service=\"aiplatform.googleapis.com\""
+    let times = "interval.startTime=${iso(ctx.now - DAY)}&interval.endTime=${iso(ctx.now)}"
+    let base = "https://monitoring.googleapis.com/v3/projects/${encode(project)}/timeSeries?filter=${encode(filter)}&$times&aggregation.alignmentPeriod=3600s&aggregation.perSeriesAligner=ALIGN_MAX&view=FULL"
+    let page = ""
+    let seen: Vec<str> = []
+    loop {
+        let r = ctx.reach(ask(if page.is_empty() { base.clone() } else { "$base&pageToken=${encode(page)}" }).with("Authorization", "Bearer $token").within(30), "Google Cloud")?
+        if r.status == 401 { fail expired("Google Cloud refused the sign-in. Run `gcloud auth application-default login`, then refresh.") }
+        if r.status == 403 { fail denied("This Google account may not read Cloud Monitoring in project $project. Ask for the Monitoring Viewer role.") }
+        let message = "Google Cloud Monitoring error: HTTP ${r.status}."
+        if r.status != 200 { fail usual(r, message) ?? api(message) }
+        let d = r.json(unrecognized("Google Cloud Monitoring"))?
+        if !J.of(d).is_obj() { fail unrecognized("Google Cloud Monitoring") }
+        page = J.of(d).get("nextPageToken").str() ?? ""
+        if page.is_empty() || seen.contains(page) { return }
+        seen.push(page.clone())
+    }
+}
+pub fn vertexai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let set = ctx.setting("CLOUDSDK_CONFIG")
+    let config = if set.is_empty() { "${ctx.setting("HOME")}/.config/gcloud" } else { set }
+    let key = ctx.setting("GOOGLE_APPLICATION_CREDENTIALS")
+    let text = Tool.read(if key.is_empty() { "$config/application_default_credentials.json" } else { key }, 1048576)
+    if text.is_empty() { fail missing(VERTEXAI_SIGN_IN) }
+    let d = read(text, garbled("The Google Cloud sign-in file could not be read. Run `gcloud auth application-default login` again."))?
+    let j = J.of(d)
+    let service = j.get("client_email").text().is_some() && j.get("private_key").text().is_some()
+    if !service && (!j.get("client_id").is_str() || !j.get("client_secret").is_str() || (j.get("refresh_token").str() ?? "").is_empty()) { fail missing(VERTEXAI_SIGN_IN) }
+    let own: Option<str> = if service { j.get("project_id").text() } else { .None }
+    let project = own ?? vertexai_project(ctx, config)
+    if project.is_empty() { fail missing("No Google Cloud project is set. Run `gcloud config set project PROJECT_ID`, then refresh.") }
+    let saved = j.get("access_token").str() ?? ""
+    let fresh = !service && !saved.is_empty() && (date(j.get("token_expiry").str() ?? "") ?? 0.0) >= ctx.now + 300000.0
+    let token = if fresh { saved } else { vertexai_token(ctx)? }
+    vertexai_series(ctx, token, project, "allocation/usage")?
+    vertexai_series(ctx, token, project, "limit")?
+    let claims = token_claims(j.get("id_token").str() ?? "")
+    let email: Option<str> = if service { j.get("client_email").text() } else { match try std.json.Doc.parse(claims) { .Ok(c) => J.of(c).get("email").str(), .Err(_) => .None } }
+    Snapshot { identity: .Some(Identity { email, organization: .Some(project), loginMethod: .Some("gcloud") }), empty: true }
+}
+
+// --- Google AI Ultra, through Hermes Agent ---
+
+priv fn googleaiultra_signed_out(text: str) -> bool {
+    has(r"(?i)not logged in|not signed in|unauthenticated|authentication required|login required|please log in|please sign in|no credential is configured", text)
+}
+// What Swift's decoder accepts: the right type, or nothing at all.
+priv fn googleaiultra_text(j: J) -> bool { j.absent() || j.is_str() }
+pub fn googleaiultra(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let signed_out = expired("Sign in to Google AI Ultra in Hermes Agent, then refresh.")
+    let unavailable = down("Hermes usage unavailable. Check your Google AI Ultra sign-in and update the Hermes Google plugin.")
+    let bad = garbled("Invalid Hermes usage report.")
+    let run = Tool.run("hermes", ["usage", "--provider", "google-ai-ultra", "--json"], 90, 1048576)
+    if !run.found { fail down("Hermes CLI not found. Install Hermes Agent and sign in.") }
+    if run.code != 0 { fail if googleaiultra_signed_out(run.err) { signed_out } else { unavailable } }
+    let d = read(run.out, bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    for name in ["provider", "source", "fetched_at", "unavailable_reason", "error"] { if !googleaiultra_text(j.get(name)) { fail bad } }
+    let windows = j.get("windows")
+    if !windows.absent() && !windows.is_list() { fail bad }
+    for w in windows.list() { if !w.get("label").is_str() || !googleaiultra_text(w.get("resets_at")) || !(w.get("used_percent").absent() || w.get("used_percent").num().is_some()) { fail bad } }
+    if or_text(j.get("error").str(), j.get("unavailable_reason").str()) is .Some(reason) { fail if googleaiultra_signed_out(reason) { signed_out } else { unavailable } }
+    let seen = date(j.get("fetched_at").str() ?? "") ?? fail bad
+    if (j.get("provider").str() ?? "") != "google-ai-ultra" || (j.get("source").str() ?? "") != "google" || seen > ctx.now { fail bad }
+    let used: Option<f64> = .None
+    let count: u64 = 0
+    let reset: Option<f64> = .None
+    let minutes: Option<f64> = .None
+    for w in windows.list() {
+        if (w.get("label").str() ?? "") != "Monthly allowance" { continue }
+        count += 1
+        used = w.get("used_percent").num()
+        if w.get("resets_at").str() is .Some(s) { reset = .Some(date(s) ?? fail bad) }
+    }
+    let share = used ?? fail bad
+    if count != 1 || share < 0.0 || share > 100.0 { fail bad }
+    if reset is .Some(t) {
+        if t <= ctx.now { fail unavailable }
+        minutes = .Some(std.f64.floor((t - googleaiultra_month_before(t)) / 60000.0))
+    }
+    Snapshot { primary: .Some(Limit { usedPercent: share, windowMinutes: minutes, resetsAt: reset }), dataConfidence: EXACT }
+}
+// The same day and time one month earlier, or that month's last day.
+priv fn googleaiultra_month_before(t: f64) -> f64 {
+    let c = civil(t)
+    let first = utc(c.year, c.month, 1)
+    let last = civil(first - DAY)
+    utc(last.year, last.month, if c.day < last.day { c.day } else { last.day }) + (t - utc(c.year, c.month, c.day))
+}

@@ -1,0 +1,126 @@
+namespace bloodbar
+
+// Ollama's signed-in settings page. The variant that uses an API key is `ollama_api`.
+
+priv const OLLAMA_SIGN_IN: str = "Sign in at ollama.com/signin."
+
+/// The page without scripts and styles.
+priv fn ollama_visible(html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < html.len() {
+        let rest = html[at..html.len()].clone()
+        let (lo, hi) = place_of(r"(?i)<(?:script|style)\b[^>]*>", rest) ?? break
+        let close = if rest[lo..hi].lower().starts_with("<script") { r"(?i)</script\s*>" } else { r"(?i)</style\s*>" }
+        if place_of(close, rest[hi..rest.len()]) is .Some((_, end)) { out.push(rest[0..lo]); at += hi + end } else { out.push(rest[0..hi]); at += hi }
+    }
+    out.push(html[at..html.len()])
+    out.replace("&nbsp;", " ")
+}
+// Only complete elements count, so that a missing number is not taken from the text next to it.
+priv fn ollama_wallet(html: str) -> Vec<Section> {
+    let page = ollama_visible(html)
+    let (_, from) = place_of(r"(?i)<h[1-6][^>]*>\s*Usage credits(?:\s*<span[^>]*>[^<]*</span\s*>)?\s*</h[1-6]\s*>", page) ?? return []
+    let tail = page[from..page.len()].clone()
+    let (end, _) = place_of(r"(?i)</section\s*>|<h[1-6]\b", tail) ?? (tail.len(), 0)
+    let wallet = tail[0..end].clone()
+    let amount = r"\$(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+    let fields: Vec<(str, str)> = [
+        ("Credit balance", r"(?i)^\s*(?:<div[^>]*>\s*)*<span[^>]*>\s*(AMOUNT)\s*</span\s*>")
+        ("Monthly credits used", r"(?i)<span[^>]*>\s*Monthly credits used\s*</span\s*>\s*<span[^>]*>\s*(AMOUNT)\s*</span\s*>")
+        ("Next refill", r"(?i)<p[^>]*>\s*Refills\s+(to\s+AMOUNT\s+in\s+[^<]{1,160}?)\s*</p\s*>")
+    ]
+    let rows: Vec<Row> = []
+    let useful = false
+    for (label, pattern) in fields {
+        let value = pick(pattern.replace("AMOUNT", amount), wallet) ?? continue
+        if label != "Next refill" { useful = true }
+        rows.push(row(label, first_chars(value, 120)))
+    }
+    if useful { [section("Credits", rows)] } else { [] }
+}
+
+priv fn ollama_percent(text: str) -> Option<f64> {
+    if pick(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*%\s*used", text) is .Some(s) { return .Some(to_number(s)) }
+    let money = groups(r"(?i)\$((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s+of\s+\$((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s+used", text)
+    if money.len() == 3 {
+        let used = to_number(money[1].replace(",", ""))
+        let cap = to_number(money[2].replace(",", ""))
+        if std.f64.is_finite(used) && std.f64.is_finite(cap) && cap > 0.0 && std.f64.is_finite(used / cap * 100.0) { return .Some(used / cap * 100.0) }
+    }
+    .Some(to_number(pick(r"(?i)width:\s*([0-9]+(?:\.[0-9]+)?)%", text) ?? return .None))
+}
+priv fn ollama_label(name: str) -> str { r">\s*NAME\s*<".replace("NAME", name) }
+/// The meter under one of the labels. It ends where the next one starts.
+priv fn ollama_meter(html: str, names: [str], minutes: Option<f64>) -> Option<Limit> {
+    for name in names {
+        let (_, from) = place_of(ollama_label(name), html) ?? continue
+        let tail = html[from..html.len()].clone()
+        let end = tail.len()
+        for other in ["Monthly usage", "Free usage", "Session usage", "Hourly usage", "Weekly usage"] {
+            if other == name { continue }
+            if place_of(ollama_label(other), tail) is .Some((lo, _)) { if lo < end { end = lo } }
+        }
+        let text = first_chars(tail[0..end], 4000)
+        let used = ollama_percent(text) ?? continue
+        return .Some(Limit { usedPercent: clamp(used, 0.0, 100.0), windowMinutes: if name == "Hourly usage" { .None } else { minutes }, resetsAt: timestamp(pick(r#"data-time="([^"]+)""#, text) ?? "") })
+    }
+    .None
+}
+priv fn ollama_signed_out(html: str) -> bool {
+    let s = html.lower().replace("'", "\"")
+    if !s.contains("<form") { return false }
+    if s.contains("/auth/signin") || has(r#"(?:action|href)="/(?:login|signin)""#, s) { return true }
+    let email = has(r#"(?:type|name)="email""#, s)
+    let password = has(r#"(?:type|name)="password""#, s)
+    (email && password) || ((s.contains("sign in to ollama") || s.contains("log in to ollama")) && (email || password))
+}
+priv fn ollama_page(html: str) -> Snapshot fails { Failure } {
+    let details = ollama_wallet(html)
+    let month = ollama_meter(html, ["Monthly usage", "Free usage"], .Some(43200.0))
+    let session = ollama_meter(html, ["Session usage", "Hourly usage"], .Some(300.0))
+    let week = ollama_meter(html, ["Weekly usage"], .Some(10080.0))
+    if month.is_none() && session.is_none() && week.is_none() && details.len() == 0 {
+        if ollama_signed_out(html) { fail expired("Not signed in to Ollama. $OLLAMA_SIGN_IN") }
+        fail garbled("Could not parse Ollama usage: Missing Ollama usage data.")
+    }
+    let plan: Option<str> = .None
+    for p in [r"Included usage\s*</span>\s*<span[^>]*>([^<]+)</span", r"Cloud Usage\s*</span>\s*<span[^>]*>([^<]+)</span>", r"<h[1-6][^>]*>\s*Usage credits\s*<span[^>]*>\s*([^<]+)</span"] {
+        if plan.is_none() { plan = pick(p, html) }
+    }
+    let email = pick(r#"id="header-email"[^>]*>([^<]+)<"#, html) ?? ""
+    let identity = Identity { email: if email.contains("@") { .Some(email) } else { .None }, loginMethod: plan }
+    Snapshot { primary: if month.is_some() { month } else { session }, secondary: week, details, identity: .Some(identity) }
+}
+priv fn ollama_known(header: str) -> bool {
+    has(r"(?:^|;)\s*(?:session|__Secure-session|ollama_session|__Host-ollama_session|wos-session|(?:__Secure-)?next-auth\.session-token(?:\.[^=;]*)?)\s*=", header)
+}
+priv fn ollama_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last = missing("Sign in at ollama.com/signin in $BROWSERS, or paste a Cookie header.")
+    for s in ctx.sessions {
+        if !ollama_known(s.header) { continue }
+        let url = "https://ollama.com/settings"
+        let r = ctx.reach(ask(url).with("Cookie", s.header).with("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").with("User-Agent", CHROME_AGENT)
+            .with("Accept-Language", "en-US,en;q=0.9").with("Origin", "https://ollama.com").with("Referer", url), "Ollama")?
+        // A signed-out browser is sent to the sign-in page, on Ollama's or its sign-in service's site.
+        let gone = r.status >= 300 && r.status < 400 && has(r"(?i)^(?:https://(?:www\.)?ollama\.com)?/signin(?:[?#]|$)|^https://signin\.ollama\.com(?:[/?#]|$)|^https://[^/?#]+\.workos\.com/user_management/authorize", r.header("location") ?? "")
+        if r.status == 401 || r.status == 403 || gone { last = expired("Ollama session cookie expired. $OLLAMA_SIGN_IN"); continue }
+        if r.status != 200 { fail usual(r, "Ollama request failed: HTTP ${r.status}") ?? api("Ollama request failed: HTTP ${r.status}") }
+        match try ollama_page(r.body) { .Ok(out) => return out, .Err(f) => { last = f } }
+    }
+    fail last
+}
+pub fn ollama(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let key = ctx.setting("OLLAMA_API_KEY")
+    let mode = ctx.setting("SOURCE_MODE")
+    if mode != "api" {
+        match try ollama_web(ctx) {
+            .Ok(out) => return out
+            .Err(f) => { if mode == "web" || key.is_empty() { fail f } }
+        }
+    }
+    if key.is_empty() { fail missing("Set OLLAMA_API_KEY.") }
+    let signed = ctx.clone()
+    signed.auth.push(header("Authorization", "Bearer $key"))
+    ollama_api(signed)?
+}

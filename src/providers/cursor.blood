@@ -1,0 +1,236 @@
+namespace bloodbar
+
+priv const CURSOR: str = "https://cursor.com"
+priv const CURSOR_NAMES: [str; 7] = ["WorkosCursorSessionToken", "__Secure-next-auth.session-token", "next-auth.session-token", "wos-session"
+    "__Secure-wos-session", "authjs.session-token", "__Secure-authjs.session-token"]
+
+/// The token of the desktop app, or "" when it is stored but cannot be read.
+priv fn cursor_token(ctx: Ctx) -> Option<str> needs { Net } {
+    let s = editor_item("${ctx.setting("HOME")}/Library/Application Support/Cursor/User/globalStorage/state.vscdb", "cursorAuth/accessToken") ?? return .None
+    if !s.starts_with("cursor-safe-storage:") { return .Some(s) }
+    if !s.starts_with("cursor-safe-storage:v1:") { return .Some("") }
+    let sealed = std.enc.base64_decode_vec(s[23..s.len()], .Standard) catch { _ => return .Some("") }
+    let plain = safe_storage_open(ctx.setting("CURSOR_SAFE_STORAGE"), sealed) ?? return .Some("")
+    .Some(std.text.from_utf8(plain) catch { _ => return .Some("") })
+}
+priv fn cursor_tail(subject: str) -> str {
+    let last = ""
+    for p in subject.split("|") { if !p.is_empty() { last = p.clone() } }
+    last
+}
+priv fn cursor_ask(path: str, cookie: str, seconds: u64) -> Ask { ask("$CURSOR$path").with("Cookie", cookie).within(seconds) }
+priv fn cursor_post(name: str, body: str, cookie: str, seconds: u64) -> Ask {
+    post_json("$CURSOR/api/dashboard/$name", body).with("Cookie", cookie).with("Origin", CURSOR).within(seconds)
+}
+
+priv struct CursorBudget { used: f64, limit: f64 }
+/// The person's own share of a team plan. Every page must be in order, since a later one can hold a second match.
+priv fn cursor_team(ctx: Ctx, cookies: str, email: str) -> Option<CursorBudget> needs { Net } {
+    let referer = "$CURSOR/dashboard"
+    let start = std.sys.Clock.now()
+    let r = ctx.maybe(cursor_post("teams", "{}", cookies, 10).with("Referer", referer)) ?? return .None
+    let d = r.doc() ?? return .None
+    if !J.of(d).get("teams").is_list() { return .None }
+    let ids: Vec<f64> = []
+    for t in J.of(d).get("teams").list() {
+        let id = t.get("id").int64() ?? return .None
+        if id <= 0.0 || ids.contains(id) { return .None }
+        ids.push(id)
+    }
+    let chosen: Option<f64> = .None
+    let named = false
+    for name in ["portal-selected-team-id", "team_id"] {
+        if named { break }
+        for part in cookies.split(";") {
+            let p = trim(part)
+            if p != name && !p.starts_with("$name=") { continue }
+            if named || p.len() <= name.len() + 1 { return .None }
+            named = true
+            let x = to_number(p[name.len() + 1..p.len()])
+            if !ids.contains(x) { return .None }
+            chosen = .Some(x)
+        }
+    }
+    if !named && ids.len() == 1 { chosen = .Some(ids[0]) }
+    let team = chosen ?? return .None
+    let pages: Option<f64> = .None
+    let found: Option<CursorBudget> = .None
+    for n in 1..21 {
+        if std.sys.Clock.now() - start > 10000000000 { return .None }
+        let body = "{\"page\":$n,\"pageSize\":50,\"sortBy\":\"name\",\"sortDirection\":\"asc\",\"teamId\":${show_num(team)}}"
+        let r = ctx.maybe(cursor_post("get-team-spend", body, cookies, 10).with("Referer", referer)) ?? return .None
+        let d = r.doc() ?? return .None
+        let total = J.of(d).get("totalPages").int64() ?? return .None
+        let members = J.of(d).get("teamMemberSpend")
+        if total < 1.0 || total > 20.0 || (pages ?? total) != total || members.len() == 0 || members.len() > 50 { return .None }
+        let last = n.to_f64() == total
+        if !last && members.len() != 50 { return .None }
+        pages = .Some(total)
+        for m in members.list() {
+            if !m.is_obj() || !m.fits(["email"], "s") || !m.fits(["overallSpendCents", "effectivePerUserLimitDollars", "monthlyLimitDollars"], "n") { return .None }
+            if trim(m.get("email").str() ?? "").lower() != email.lower() { continue }
+            let cap = m.either("effectivePerUserLimitDollars", "monthlyLimitDollars").num() ?? 0.0
+            let spent = m.get("overallSpendCents").amount() ?? return .None
+            if found.is_some() || cap <= 0.0 { return .None }
+            found = .Some(CursorBudget { used: spent / 100.0, limit: cap })
+        }
+        if last { return found }
+    }
+    .None
+}
+
+/// Text of an optional answer, or an empty object when it is missing or a field has the wrong type.
+priv fn cursor_part(r: Option<Reply>, texts: [str], numbers: [str], flags: [str]) -> str {
+    if r is .Some(x) {
+        if x.doc() is .Some(d) {
+            let j = J.of(d)
+            if j.is_obj() && j.fits(texts, "s") && j.fits(numbers, "n") && j.fits(flags, "b") { return x.body.clone() }
+        }
+    }
+    "{}"
+}
+priv fn cursor_usage(ctx: Ctx, cookies: str, subject: str, mail: str) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.reach(cursor_ask("/api/usage-summary", cookies, 15), "Grok Build")?
+    if r.status == 401 || r.status == 403 { fail expired("Not logged in to Grok Build. Sign in to cursor.com in ${BROWSERS}, or open the Grok Build app.") }
+    if r.status != 200 { fail usual(r, "Grok Build API error: HTTP ${r.status}") ?? api("Grok Build API error: HTTP ${r.status}") }
+    let bad = garbled("Could not parse Grok Build usage.")
+    let d = r.json(bad)?
+    let s = J.of(d)
+    if !s.is_obj() { fail bad }
+    let me_text = cursor_part(ctx.maybe(cursor_ask("/api/auth/me", cookies, 15)), ["email", "name", "sub", "created_at", "updated_at", "picture"], [], ["email_verified"])
+    let me_doc = read(me_text, bad)?
+    let me = J.of(me_doc)
+    let sand_text = cursor_part(ctx.maybe(cursor_post("get-sand-usage-status", "{}", cookies, 5)), ["currentPeriodStart", "nextResetTimestampUtc", "sandTrialExpiresAt"]
+        ["usagePercent"], ["hasAvailableUsage", "hasNonZeroIncludedLimit", "includedLimitZero", "isUnified"])
+    let sand_doc = read(sand_text, bad)?
+    let sand = J.of(sand_doc)
+
+    let member = s.get("membershipType").str() ?? ""
+    let kind = (s.get("limitType").str() ?? "").lower()
+    let budget: Option<CursorBudget> = .None
+    let grouped = kind == "team" || (match member.lower() { "enterprise" | "business" | "team" | "teams" => true, _ => false })
+    if grouped { if me.get("email").text() is .Some(mine) { budget = cursor_team(ctx, cookies, mine) } }
+    let unified = kind == "user" && member.lower().starts_with("unified_")
+    let bill_text = "{}"
+    if unified { bill_text = cursor_part(ctx.maybe(cursor_ask("/api/dashboard/v2/usage-status?scope=user", cookies, 5)), ["availability"], [], []) }
+    let bill_doc = read(bill_text, bad)?
+    let bill = J.of(bill_doc).get("monthlyUsage")
+    let quota_text = "{}"
+    let who = me.get("sub").str() ?? cursor_tail(trim(subject).lower())
+    if !unified && budget.is_none() && (me.get("sub").is_str() || !who.is_empty()) {
+        quota_text = cursor_part(ctx.maybe(cursor_ask("/api/usage?user=${encode(who)}", cookies, 15)), ["startOfMonth"], [], [])
+    }
+    let quota_doc = read(quota_text, bad)?
+    let quota = J.of(quota_doc).get("gpt-4")
+    let requests: Option<CursorBudget> = .None
+    if quota.fits(["numRequests", "numRequestsTotal", "numTokens", "maxRequestUsage", "maxTokenUsage"], "i") {
+        let cap = quota.get("maxRequestUsage").int64() ?? 0.0
+        if cap > 0.0 { if quota.either("numRequestsTotal", "numRequests").int64() is .Some(used) { requests = .Some(CursorBudget { used, limit: cap }) } }
+    }
+
+    let end = timestamp(s.get("billingCycleEnd").str() ?? "")
+    let minutes: Option<f64> = .None
+    if timestamp(s.get("billingCycleStart").str() ?? "") is .Some(from) { if end is .Some(to) { if round((to - from) / 60000.0) > 0.0 { minutes = .Some(round((to - from) / 60000.0)) } } }
+
+    // The weekly Grok Bot allowance, or a trial that ends without a reset.
+    let bot: Option<Limit> = .None
+    let paid = if sand.get("includedLimitZero").is_bool() { sand.get("includedLimitZero").is_false() } else { sand.get("hasNonZeroIncludedLimit").is_true() }
+    let trial = !paid && (timestamp(sand.get("sandTrialExpiresAt").str() ?? "") ?? 0.0) > ctx.now
+    if paid || trial {
+        if sand.get("usagePercent").num() is .Some(used) {
+            let reset: Option<f64> = if trial { .None } else { timestamp(sand.get("nextResetTimestampUtc").str() ?? "") }
+            bot = .Some(Limit { usedPercent: clamp(used, 0.0, 100.0), resetsAt: reset, windowMinutes: if reset.is_some() { .Some(10080.0) } else { .None } })
+        }
+    }
+    let plan = s.get("individualUsage").get("plan")
+    let out = Snapshot { dataConfidence: EXACT }
+    let shared = false
+    if bot is .Some(b) { shared = requests.is_none() && sand.get("isUnified").is_true() && (b.resetsAt ?? 0.0) > ctx.now }
+    if shared { out.primary = bot.clone() } else if requests is .Some(q) {
+        let count = "${show_num(q.used)} / ${show_num(q.limit)}"
+        out.primary = .Some(Limit { usedPercent: q.used / q.limit * 100.0, windowMinutes: minutes, resetsAt: end, resetDescription: .Some("$count requests") })
+        out.details.push(section("Usage", [row("Request quota", count)]))
+    } else {
+        let auto: Option<f64> = .None
+        let other: Option<f64> = .None
+        if budget.is_none() {
+            if plan.get("autoPercentUsed").num() is .Some(x) { auto = .Some(clamp(x, 0.0, 100.0)) }
+            if plan.get("apiPercentUsed").num() is .Some(x) { other = .Some(clamp(x, 0.0, 100.0)) }
+        }
+        let used: Option<f64> = .None
+        if budget is .Some(b) { used = .Some(share_of(b.used, b.limit)) } else if plan.get("totalPercentUsed").num() is .Some(x) { used = .Some(clamp(x, 0.0, 100.0)) }
+        if used.is_none() { if auto is .Some(a) { if other is .Some(b) { used = .Some((a + b) / 2.0) } } }
+        used = or(used, or(auto, other))
+        for cap in [plan, s.get("individualUsage").get("overall"), s.get("teamUsage").get("pooled")] {
+            let limit = cap.get("limit").int64() ?? 0.0
+            let spent = or(cap.get("used").int64(), if cap.get("limit").exists() && plan.get("limit").json() == cap.get("limit").json() && plan.get("used").absent() { .Some(0.0) } else { .None })
+            if used.is_none() && limit > 0.0 { if spent is .Some(x) { used = .Some(share_of(x, limit)) } }
+        }
+        out.primary = .Some(Limit { usedPercent: used ?? 0.0, windowMinutes: minutes, resetsAt: end })
+        if auto is .Some(x) { out.secondary = .Some(Limit { usedPercent: x, windowMinutes: minutes, resetsAt: end }) }
+        if other is .Some(x) { out.tertiary = .Some(Limit { usedPercent: x, windowMinutes: minutes, resetsAt: end }) }
+        if bot is .Some(b) { out.extraWindows.push(Extra { id: "cursor-grok-bot", title: "Grok Bot", window: b.clone() }) }
+    }
+
+    let own = s.get("individualUsage").get("onDemand")
+    let team = s.get("teamUsage").get("onDemand")
+    let cost = Cost { used: (own.get("used").int64() ?? 0.0) / 100.0, limit: (own.get("limit").int64() ?? 0.0) / 100.0, period: .Some("Monthly"), resetsAt: end }
+    let from = timestamp(bill.get("periodStart").str() ?? "")
+    let to = timestamp(bill.get("resetsAt").str() ?? "")
+    let billed = false
+    if J.of(bill_doc).get("availability").str() == .Some("available") && from.is_some() && to.is_some() && (from ?? 0.0) <= ctx.now && ctx.now < (to ?? 0.0) {
+        if bill.get("usedCents").amount() is .Some(x) { if bill.get("limitCents").amount() is .Some(y) { billed = true; cost.used = x / 100.0; cost.limit = y / 100.0; cost.resetsAt = to } }
+    }
+    let pool = (team.get("limit").int64() ?? 0.0) / 100.0
+    if !billed && cost.limit <= 0.0 && pool > 0.0 {
+        if cost.used > 0.0 { out.details.push(section("On-demand", [row("Your spend", usd(cost.used))])) }
+        cost.used = (team.get("used").int64() ?? 0.0) / 100.0
+        cost.limit = pool
+    }
+    if billed || cost.used > 0.0 || cost.limit > 0.0 { out.cost = .Some(cost) }
+    let name = match member.lower() {
+        "enterprise" => "Enterprise", "express" => "Start", "free" => "Free", "free_trial" => "Pro Trial", "hobby" => "Hobby", "pro" | "pro_student" => "Pro"
+        "pro_plus" => "Pro+", "team" => "Team", "ultra" => "Ultra", _ => member
+    }
+    out.identity = .Some(Identity {
+        email: or_text(me.get("email").str(), some(mail)), accountID: or_text(me.get("sub").str(), some(subject))
+        loginMethod: if s.get("membershipType").is_str() { .Some("Cursor $name") } else { .None }
+    })
+    out
+}
+
+pub fn cursor(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let manual = ctx.setting("COOKIE_MODE") == "manual"
+    let refused = false
+    let stale = false
+    if !manual && ctx.setting("SOURCE_MODE") != "web" {
+        if cursor_token(ctx) is .Some(token) {
+            let text = token_claims(token)
+            let d = read(text, garbled(""))?
+            let subject = J.of(d).get("sub").str() ?? ""
+            let user = cursor_tail(subject)
+            let fine = !user.is_empty() && !has("[^A-Za-z0-9._-]", user)
+            let end = (J.of(d).get("exp").num() ?? 0.0) * 1000.0
+            if fine && end > ctx.now + 60000.0 {
+                match try cursor_usage(ctx, "WorkosCursorSessionToken=$user%3A%3A$token", subject, J.of(d).get("email").str() ?? "") {
+                    .Ok(s) => return s
+                    .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = true }
+                }
+            } else { stale = fine && end > 0.0 }
+        }
+    }
+    // Sessions with a known cookie come before those with only the site's other cookies.
+    for known in [true, false] {
+        for s in ctx.sessions {
+            let named = !keep_cookies(s.header, CURSOR_NAMES).is_empty()
+            if named != known { continue }
+            match try cursor_usage(ctx, s.header, "", "") {
+                .Ok(out) => return out
+                .Err(f) => { if manual || f.kind != "authentication-expired" { fail f }; refused = true }
+            }
+        }
+    }
+    if refused { fail expired("Not logged in to Grok Build. Sign in to cursor.com in ${BROWSERS}, or open the Grok Build app.") }
+    if stale { fail expired("Grok Build app session expired. Open Grok Build to sign in again, or sign in to cursor.com in your browser.") }
+    fail missing("No Grok Build session found. Sign in to cursor.com in ${BROWSERS}, or open the Grok Build app.")
+}

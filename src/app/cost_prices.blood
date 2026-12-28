@@ -1,0 +1,404 @@
+namespace bloodbar
+
+// API list prices for the models in Codex and Claude Code logs, with CodexBar's rules: built-in tables, dated prices,
+// long prompts, Fast and Ultrafast requests, and an optional price list from models.dev. Pure: no files, no network.
+
+/// One request. `input` is what is billed at the full input rate; cached and written tokens come on top of it.
+@derive(Copy)
+pub struct CostTokens { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, written_hour: f64 = 0.0, output: f64 = 0.0 }
+
+/// Dollars per million tokens. Below zero = not published. `over`: prompts longer than this use the second set; 0 = no such limit.
+@derive(Copy)
+pub struct CostRate {
+    input: f64, output: f64, read: f64 = -1.0, write: f64 = -1.0
+    over: f64 = 0.0, input2: f64 = -1.0, output2: f64 = -1.0, read2: f64 = -1.0, write2: f64 = -1.0
+}
+pub struct CostPrice { provider: str, key: str, id: str, rate: CostRate }
+pub struct CostPrices { rows: Vec<CostPrice> = [] }
+
+/// Everything needed to price one model, looked up once.
+@derive(Copy)
+pub struct CostModel {
+    claude: bool = false
+    rate: Option<CostRate> = .None
+    // Prices that applied before `until`.
+    old: Option<CostRate> = .None
+    until: f64 = 0.0
+    // Fast and Ultrafast multiply the standard price; 0 = no published price.
+    fast: f64 = 0.0
+    fast_long: bool = false
+    ultra: f64 = 0.0
+    ultra_promo: f64 = 0.0
+}
+
+priv const COST_LONG: f64 = 272000.0
+// Midnight UTC on 2026-07-30, 2026-08-21 and 2026-03-13; midnight Pacific on 2027-03-01.
+priv const COST_TERRA_LUNA_CUT: f64 = 1785369600000.0
+priv const COST_SOL_CUT: f64 = 1787270400000.0
+priv const COST_CLAUDE_CUT: f64 = 1773360000000.0
+priv const COST_ULTRA_CUT: f64 = 1803888000000.0
+
+/// The API list price of one request in dollars, or nothing when no price is known.
+/// `at` is the request's time in milliseconds; `tier` is "" (standard), "priority" (Fast) or "ultrafast".
+pub fn price(provider: str, model: str, at: f64, tier: str, tokens: CostTokens, list: CostPrices) -> Option<f64> {
+    cost_model(provider, model, list).cost(at, if tier == "priority" { 1 } else if tier == "ultrafast" { 2 } else { 0 }, tokens.input + tokens.cached + tokens.written, tokens)
+}
+
+pub fn cost_model(provider: str, model: str, list: CostPrices) -> CostModel {
+    if provider == "claude" { return cost_claude_model(model, list) }
+    let name = cost_codex_name(model)
+    let m = CostModel {}
+    if name == "unknown" { return m }
+    m.rate = cost_codex_rate(model, name, list)
+    match name {
+        "gpt-5.6-sol" => { m.old = .Some(cost_long(5.0, 0.5, 6.25, 30.0, 45.0)); m.until = COST_SOL_CUT }
+        "gpt-5.6-terra" => { m.old = .Some(cost_long(2.5, 0.25, 3.125, 15.0, 22.5)); m.until = COST_TERRA_LUNA_CUT }
+        "gpt-5.6-luna" => { m.old = .Some(cost_long(1.0, 0.1, 1.25, 6.0, 9.0)); m.until = COST_TERRA_LUNA_CUT }
+        _ => {}
+    }
+    match name {
+        "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => m.fast = 2.0
+        "gpt-5.5" => m.fast = 2.5
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-luna" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra" => { m.fast = 2.0; m.fast_long = true }
+        _ => {}
+    }
+    match name {
+        "gpt-6-astra" | "gpt-6.1-sol" => { m.ultra = 6.0; m.ultra_promo = 6.0 }
+        "gpt-6.2-astra" | "gpt-6.2-sol" => { m.ultra = 6.0; m.ultra_promo = 3.0 }
+        _ => {}
+    }
+    m
+}
+
+/// The price of requests that were made at the same time, in the same tier (0 standard, 1 Fast, 2 Ultrafast, 3 free) and with
+/// prompts of about the same length.
+pub fn CostModel.cost(m: CostModel, at: f64, tier: u8, prompt: f64, t: CostTokens) -> Option<f64> {
+    if tier == 3 { return .Some(0.0) }
+    let rate = (if at < m.until && m.old.is_some() { m.old } else { m.rate }) ?? return .None
+    let plain = cost_of(rate, t, prompt, m.claude)
+    if tier == 2 {
+        let times = if at < COST_ULTRA_CUT { m.ultra_promo } else { m.ultra }
+        return if times > 0.0 { .Some(plain * times) } else { .None }
+    }
+    // Without a published Fast price for this request, the standard price is the estimate.
+    if tier != 1 || m.fast <= 0.0 || (!m.fast_long && prompt > COST_LONG) { return .Some(plain) }
+    .Some(plain * m.fast)
+}
+
+priv fn cost_first(a: f64, b: f64) -> f64 { if a >= 0.0 { a } else { b } }
+priv fn cost_of(r: CostRate, t: CostTokens, prompt: f64, claude: bool) -> f64 {
+    let long = r.over > 0.0 && prompt > r.over
+    let input = if long { cost_first(r.input2, r.input) } else { r.input }
+    let output = if long { cost_first(r.output2, r.output) } else { r.output }
+    // Claude keeps the short-prompt cache prices when a list gives no long ones; so does Codex, then the input price.
+    let read = cost_first(if long { cost_first(r.read2, r.read) } else { r.read }, input)
+    let write = cost_first(if long { cost_first(r.write2, r.write) } else { r.write }, input)
+    // Anthropic bills an hour-long cache write at twice the input price.
+    let hour = if claude { least(t.written_hour, t.written) } else { 0.0 }
+    (t.input * input + t.cached * read + (t.written - hour) * write + hour * input * 2.0 + t.output * output) / 1000000.0
+}
+
+// ---- Built-in tables: CodexBar 0.88.2, from the OpenAI and Anthropic price pages.
+
+priv fn cost_flat(input: f64, read: f64, output: f64) -> CostRate { CostRate { input, output, read } }
+priv fn cost_long(input: f64, read: f64, write: f64, output: f64, output2: f64) -> CostRate {
+    // An unpublished price stays below zero.
+    CostRate { input, output, read, write, over: COST_LONG, input2: input * 2.0, output2, read2: read * 2.0, write2: write * 2.0 }
+}
+priv fn cost_codex_table(name: str) -> Option<CostRate> {
+    .Some(match name {
+        "gpt-5" | "gpt-5-codex" | "gpt-5.1" | "gpt-5.1-codex" | "gpt-5.1-codex-max" => cost_flat(1.25, 0.125, 10.0)
+        "gpt-5-mini" | "gpt-5.1-codex-mini" => cost_flat(0.25, 0.025, 2.0)
+        "gpt-5-nano" => cost_flat(0.05, 0.005, 0.4)
+        "gpt-5-pro" => cost_flat(15.0, -1.0, 120.0)
+        "gpt-5.2" | "gpt-5.2-codex" | "gpt-5.3-codex" => cost_flat(1.75, 0.175, 14.0)
+        "gpt-5.2-pro" => cost_flat(21.0, -1.0, 168.0)
+        "gpt-5.3-codex-spark" => cost_flat(0.0, 0.0, 0.0)
+        "gpt-5.4" => cost_long(2.5, 0.25, -1.0, 15.0, 22.5)
+        "gpt-5.4-mini" => cost_flat(0.75, 0.075, 4.5)
+        "gpt-5.4-nano" => cost_flat(0.2, 0.02, 1.25)
+        "gpt-5.4-pro" | "gpt-5.5-pro" => cost_long(30.0, -1.0, -1.0, 180.0, 270.0)
+        "gpt-5.5" => cost_long(5.0, 0.5, -1.0, 30.0, 45.0)
+        "gpt-6-astra" => cost_long(10.0, 1.0, 12.5, 50.0, 75.0)
+        "gpt-6.1-sol" | "gpt-6.2-sol" => cost_long(2.0, 0.1, 2.5, 10.0, 15.0)
+        "gpt-6.1-terra" => cost_long(1.0, 0.05, 1.25, 5.0, 7.5)
+        "gpt-6-sol" => cost_long(2.0, 0.2, 2.5, 10.0, 15.0)
+        "gpt-6-luna" => cost_long(0.1, 0.01, 0.125, 0.5, 0.75)
+        "gpt-6.2-astra" | "gpt-6.3-astra" => cost_long(8.0, 0.4, 10.0, 40.0, 60.0)
+        "gpt-5.6-sol" => cost_long(4.0, 0.4, 5.0, 20.0, 30.0)
+        "gpt-5.6-terra" => cost_long(2.0, 0.2, 2.5, 12.0, 18.0)
+        "gpt-5.6-luna" => cost_long(0.2, 0.02, 0.25, 1.2, 1.8)
+        "gpt-5.6-cyber" => CostRate { input: 12.5, output: 75.0, read: 1.25, write: 15.625 }
+        "gpt-5.5-cyber" => cost_flat(12.5, 1.25, 75.0)
+        _ => return .None
+    })
+}
+priv fn cost_claude_flat(input: f64, output: f64, write: f64, read: f64) -> CostRate { CostRate { input, output, read, write } }
+priv fn cost_claude_long(input: f64, output: f64, write: f64, read: f64) -> CostRate {
+    CostRate { input, output, read, write, over: 200000.0, input2: input * 2.0, output2: output * 1.5, read2: read * 2.0, write2: write * 2.0 }
+}
+priv fn cost_claude_table(name: str) -> Option<CostRate> {
+    .Some(match name {
+        "claude-fable-5" | "claude-mythos-5" => cost_claude_flat(10.0, 50.0, 12.5, 1.0)
+        "claude-mythos-5-1" => cost_claude_flat(10.0, 50.0, 12.5, 0.25)
+        "claude-mythos-5-2" => cost_claude_flat(8.0, 40.0, 10.0, 0.2)
+        "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => cost_claude_flat(1.0, 5.0, 1.25, 0.1)
+        "claude-opus-4-5" | "claude-opus-4-5-20251101" | "claude-opus-4-6" | "claude-opus-4-6-20260205" | "claude-opus-4-7" | "claude-opus-4-8" => cost_claude_flat(5.0, 25.0, 6.25, 0.5)
+        "claude-opus-4-1" | "claude-opus-4-20250514" => cost_claude_flat(15.0, 75.0, 18.75, 1.5)
+        "claude-sonnet-4-6" => cost_claude_flat(3.0, 15.0, 3.75, 0.3)
+        "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929" | "claude-sonnet-4-20250514" => cost_claude_long(3.0, 15.0, 3.75, 0.3)
+        _ => return .None
+    })
+}
+
+// ---- Names.
+
+priv fn cost_after(s: str, mark: str) -> str { if s.starts_with(mark) { s[mark.len()..s.len()].clone() } else { s.clone() } }
+/// The name without an ending such as "-2026-02-05" ("-dddd-dd-dd") or "-20260205" ("-dddddddd"); empty when it has none.
+priv fn cost_undated(s: str, shape: str) -> str {
+    if s.len() <= shape.len() { return "" }
+    let from = s.len() - shape.len()
+    for i in 0..shape.len() {
+        let c = s.byte(from + i)
+        if shape.byte(i) == 'd' { if !is_digit(c) { return "" } } else if c != shape.byte(i) { return "" }
+    }
+    s[0..from].clone()
+}
+/// The name without a Bedrock version such as "-v1:0"; empty when it has none.
+priv fn cost_unversioned(s: str) -> str {
+    let i = s.len()
+    while i > 0 && is_digit(s.byte(i - 1)) { i -= 1 }
+    if i == s.len() || i == 0 || s.byte(i - 1) != ':' { return "" }
+    let j = i - 1
+    while j > 0 && is_digit(s.byte(j - 1)) { j -= 1 }
+    if j == i - 1 || j < 2 || s.byte(j - 1) != 'v' || s.byte(j - 2) != '-' { return "" }
+    s[0..j - 2].clone()
+}
+priv fn cost_claude_tail(s: str) -> str {
+    if !s.contains("claude-") { return "" }
+    let at: Option<u64> = std.bytes.rfind_byte(s, '.')
+    let i = at ?? return ""
+    if s[i + 1..s.len()].starts_with("claude-") { s[i + 1..s.len()].clone() } else { "" }
+}
+
+pub fn cost_codex_name(raw: str) -> str {
+    let s = cost_after(trim(raw), "openai/")
+    match s {
+        "gpt-5.6" | "gpt-daybreak-blue-latest" => return "gpt-5.6-sol"
+        "gpt-reserve" => return "gpt-5.6-luna"
+        "gpt-daybreak-red-latest" => return "gpt-5.6-cyber"
+        _ => {}
+    }
+    if cost_codex_table(s).is_some() { return s }
+    let base = cost_undated(s, "-dddd-dd-dd")
+    if cost_codex_table(base).is_some() { base } else { s }
+}
+pub fn cost_claude_name(raw: str) -> str {
+    let s = cost_after(trim(raw), "anthropic.")
+    let tail = cost_claude_tail(s)
+    if !tail.is_empty() { s = tail }
+    let plain = cost_unversioned(s)
+    if !plain.is_empty() { s = plain }
+    let base = cost_undated(s, "-dddddddd")
+    if cost_claude_table(base).is_some() { base } else { s }
+}
+
+// ---- The models.dev list.
+
+priv fn cost_add_name(mut out: Vec<str>, s: str) {
+    let t = trim(s)
+    if !t.is_empty() && !out.contains(t) { out.push(t) }
+}
+// The spellings under which a list may keep a model, most exact first.
+priv fn cost_spellings(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = trim(raw)
+    cost_add_name(mut out, s)
+    cost_add_name(mut out, cost_after(s, "openai/"))
+    cost_add_name(mut out, cost_after(s, "anthropic."))
+    cost_add_name(mut out, cost_claude_tail(s))
+    let i: u64 = 0
+    while i < out.len() {
+        let c = out[i].clone()
+        i += 1
+        if seek(c, "@", 0) is .Some(at) {
+            let day = c[at + 1..c.len()].clone()
+            if day.len() == 8 && all_digits(day) { cost_add_name(mut out, "${c[0..at]}-$day") }
+            cost_add_name(mut out, c[0..at])
+        } else if c.starts_with("claude-") { cost_add_name(mut out, "$c@default") }
+        cost_add_name(mut out, cost_undated(c, "-dddd-dd-dd"))
+        cost_add_name(mut out, cost_undated(c, "-dddddddd"))
+        cost_add_name(mut out, cost_unversioned(c))
+    }
+    out
+}
+priv fn CostPrices.find(list: CostPrices, provider: str, model: str) -> Option<u64> {
+    if list.rows.is_empty() { return .None }
+    for name in cost_spellings(model) {
+        for i in 0..list.rows.len() { if list.rows[i].provider == provider && list.rows[i].key == name { return .Some(i) } }
+        for i in 0..list.rows.len() { if list.rows[i].provider == provider && trim(list.rows[i].id) == name { return .Some(i) } }
+    }
+    .None
+}
+
+priv const COST_ROUTES: [str; 7] = ["deepseek", "kimi-coding", "kimi-for-coding", "openai", "opencode", "opencode-free", "opencode-go"]
+// "provider|model" pairs that may price a model from a Codex log. A name such as "deepseek/x" stays with that provider.
+priv fn cost_codex_targets(raw: str) -> Vec<str> {
+    let s = trim(raw)
+    if s.is_empty() { return [] }
+    if seek(s, "/", 0) is .Some(i) {
+        let route = s[0..i].lower()
+        let model = s[i + 1..s.len()].clone()
+        if model.is_empty() || model.ends_with("/") || model.starts_with("/") || !COST_ROUTES.any({ x => x == route }) { return [] }
+        let out: Vec<str> = ["$route|$model"]
+        if route == "kimi-coding" { out.push("kimi-for-coding|$model") }
+        if route == "opencode-free" { out.push("opencode|$model") }
+        if route == "openai" && cost_codex_name(model) != model { out.push("openai|${cost_codex_name(model)}") }
+        return out
+    }
+    let name = cost_codex_name(s)
+    if name == s { ["openai|$s"] } else { ["openai|$s", "openai|$name"] }
+}
+priv const COST_VENDORS: [str; 7] = ["anthropic", "openai", "google", "moonshot", "kimi-for-coding", "minimax", "deepseek"]
+priv fn cost_starts(m: str, marks: Vec<str>) -> bool { marks.any({ x => m.starts_with(x) }) }
+priv fn cost_vendors(model: str) -> Vec<str> {
+    let m = cost_claude_name(model).lower()
+    if m.starts_with("claude-") { return ["anthropic"] }
+    if m == "o1" || m == "o3" || m == "o4" || cost_starts(m, ["o1-", "o3-", "o4-", "gpt-", "chatgpt-", "text-embedding-"]) { return ["openai"] }
+    if cost_starts(m, ["gemini-", "gemma-", "deep-research-", "veo-", "lyria-"]) { return ["google"] }
+    if m == "kimi-for-coding" || m == "k3" || m == "k3[1m]" || m.starts_with("k3-") { return ["kimi-for-coding"] }
+    if cost_starts(m, ["kimi-", "moonshot-"]) { return ["moonshot", "kimi-for-coding"] }
+    if m.starts_with("minimax-") { return ["minimax"] }
+    if m.starts_with("deepseek-") { return ["deepseek"] }
+    []
+}
+priv fn cost_claude_listed(raw: str, list: CostPrices) -> Option<u64> {
+    let s = trim(raw)
+    if s.is_empty() || list.rows.is_empty() { return .None }
+    let targets: Vec<str> = []
+    let sure = true
+    if seek(s, "/", 0) is .Some(i) {
+        targets = cost_codex_targets(s)
+        let route = s[0..i].lower()
+        let model = s[i + 1..s.len()].clone()
+        if targets.is_empty() && !model.is_empty() && COST_VENDORS.any({ x => x == route }) { targets = ["$route|$model", "$route|${cost_claude_name(model)}"] }
+    } else {
+        let vendors = cost_vendors(s)
+        sure = !vendors.is_empty()
+        if !sure { for v in COST_VENDORS { vendors.push(v.clone()) } }
+        for v in vendors { targets.push("$v|$s"); targets.push("$v|${cost_claude_name(s)}") }
+    }
+    if targets.contains("kimi-for-coding|k3[1m]") { targets.push("kimi-for-coding|k3") }
+    let found: Option<u64> = .None
+    for t in targets {
+        let bar = seek(t, "|", 0) ?? continue
+        let hit = list.find(t[0..bar].clone(), t[bar + 1..t.len()].clone()) ?? continue
+        if sure { return .Some(hit) }
+        // A name that no vendor owns must match exactly one of them.
+        if found is .Some(f) { if list.rows[f].provider != list.rows[hit].provider { return .None } } else { found = .Some(hit) }
+    }
+    found
+}
+
+priv fn cost_codex_rate(raw: str, name: str, list: CostPrices) -> Option<CostRate> {
+    let own = cost_codex_table(name)
+    for t in cost_codex_targets(raw) {
+        let bar = seek(t, "|", 0) ?? continue
+        let hit = list.find(t[0..bar].clone(), t[bar + 1..t.len()].clone()) ?? continue
+        let r = list.rows[hit].rate
+        if r.over > 0.0 {
+            // The list has its own long prices: its gaps fall back within the list.
+            r.read2 = cost_first(r.read2, cost_first(r.read, cost_first(r.input2, r.input)))
+            r.write2 = cost_first(r.write2, cost_first(r.write, cost_first(r.input2, r.input)))
+        }
+        if list.rows[hit].provider != "openai" { return .Some(r) }
+        let .Some(o) = own else { return .Some(r) }
+        r.read = cost_first(r.read, o.read)
+        r.write = cost_first(r.write, o.write)
+        if r.over <= 0.0 { r.over = o.over; r.input2 = o.input2; r.output2 = o.output2; r.read2 = o.read2; r.write2 = o.write2 }
+        return .Some(r)
+    }
+    own
+}
+priv fn cost_claude_model(raw: str, list: CostPrices) -> CostModel {
+    let name = cost_claude_name(raw)
+    let m = CostModel { claude: true, rate: cost_claude_table(name) }
+    // Until 2026-03-13 prompts over 200,000 tokens cost more on these two.
+    if name == "claude-opus-4-6" { m.old = .Some(cost_claude_long(5.0, 25.0, 6.25, 0.5)); m.until = COST_CLAUDE_CUT; return m }
+    if name == "claude-sonnet-4-6" { m.old = .Some(cost_claude_long(3.0, 15.0, 3.75, 0.3)); m.until = COST_CLAUDE_CUT; return m }
+    if cost_claude_listed(raw, list) is .Some(hit) {
+        let r = list.rows[hit].rate
+        if list.rows[hit].provider == "openai" { if cost_codex_table(cost_codex_name(list.rows[hit].id)) is .Some(o) { if o.over > 0.0 { r.over = o.over } } }
+        m.rate = .Some(r)
+    }
+    m
+}
+
+// ---- Reading the list. The app keeps only the lines that matter here, about 1% of the download.
+
+priv const COST_LIST_HEAD: str = "bloodbar-prices 1"
+priv const COST_LISTED: [str; 10] = ["anthropic", "openai", "google", "moonshot", "kimi-coding", "kimi-for-coding", "minimax", "deepseek", "opencode", "opencode-go"]
+
+priv fn cost_list_rate(b: [u8], cost: CostSpan, openai: bool, id: str) -> Option<CostRate> {
+    let r = CostRate { input: cost.get(b, "input").real(b), output: cost.get(b, "output").real(b), read: cost.get(b, "cache_read").real(b), write: cost.get(b, "cache_write").real(b) }
+    if r.input < 0.0 || r.output < 0.0 { return .None }
+    let long = cost.get(b, "context_over_200k")
+    if !long.is_object(b) { return .Some(r) }
+    r.input2 = long.get(b, "input").real(b)
+    r.output2 = long.get(b, "output").real(b)
+    r.read2 = long.get(b, "cache_read").real(b)
+    r.write2 = long.get(b, "cache_write").real(b)
+    // The field's name is not the limit: a tier with the same prices states it.
+    r.over = 200000.0
+    if openai { if cost_codex_table(cost_codex_name(id)) is .Some(o) { if o.over > 0.0 { r.over = o.over } } }
+    for t in cost.get(b, "tiers").items(b) {
+        let size = t.get(b, "tier").get(b, "size").real(b)
+        let same = t.get(b, "input").real(b) == r.input2 && t.get(b, "output").real(b) == r.output2 && t.get(b, "cache_read").real(b) == r.read2 && t.get(b, "cache_write").real(b) == r.write2
+        if same && size > 0.0 && t.get(b, "tier").get(b, "type").text(b) == "context" { r.over = size; break }
+    }
+    .Some(r)
+}
+
+/// Turns the answer of https://models.dev/api.json into the text of `<folder>/prices.txt`, or nothing when the answer is not
+/// a usable list. `old` is the previous prices.txt: models that left the list keep their last price.
+pub fn cost_prices_from(answer: str, old: str) -> Option<str> {
+    let b: [u8] = answer
+    let list = CostPrices {}
+    let top = cost_whole(b)
+    for id in COST_LISTED {
+        for m in top.get(b, id).get(b, "models").members(b) {
+            let name = m.value.get(b, "id").text(b)
+            if name.is_empty() { continue }
+            let rate = cost_list_rate(b, m.value.get(b, "cost"), id == "openai", name) ?? continue
+            list.rows.push(CostPrice { provider: id.clone(), key: m.key.text(b), id: name, rate })
+        }
+    }
+    for must in ["anthropic", "openai"] { if !list.rows.any({ r => r.provider == must }) { return .None } }
+    for r in cost_prices(old).rows {
+        if !list.rows.any({ x => x.provider == r.provider && (x.key == r.key || x.id == r.id) }) { list.rows.push(CostPrice { provider: r.provider.clone(), key: r.key.clone(), id: r.id.clone(), rate: r.rate }) }
+    }
+    let out = COST_LIST_HEAD.clone()
+    for r in list.rows {
+        let x = r.rate
+        if "${r.key}${r.id}".contains("\t") || "${r.key}${r.id}".contains("\n") { continue }
+        out.push("\n${r.provider}\t${r.key}\t${r.id}")
+        for v in [x.input, x.output, x.read, x.write, x.over, x.input2, x.output2, x.read2, x.write2] { out.push("\t${show_num(v)}") }
+    }
+    .Some(out)
+}
+/// Reads prices.txt. An unknown or damaged file gives an empty list, so the built-in prices apply.
+pub fn cost_prices(text: str) -> CostPrices {
+    let list = CostPrices {}
+    let lines = text.split("\n")
+    if lines.is_empty() || lines[0] != COST_LIST_HEAD { return list }
+    for line in lines[1..lines.len()] {
+        let f = line.split("\t")
+        if f.len() != 12 { continue }
+        let n: Vec<f64> = []
+        for i in 3..12 { n.push(to_number(f[i])) }
+        if n.any({ x => std.f64.is_nan(x) }) || n[0] < 0.0 || n[1] < 0.0 { continue }
+        list.rows.push(CostPrice { provider: f[0].clone(), key: f[1].clone(), id: f[2].clone(),
+            rate: CostRate { input: n[0], output: n[1], read: n[2], write: n[3], over: n[4], input2: n[5], output2: n[6], read2: n[7], write2: n[8] } })
+    }
+    list
+}

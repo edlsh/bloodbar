@@ -1,0 +1,242 @@
+namespace bloodbar
+
+/// What a refresh learned about one provider. Dates are milliseconds since 1970.
+@derive(std.Json)
+pub struct Report {
+    provider: str
+    at: f64
+    source: str = ""
+    usage: Option<Snapshot> = .None
+    kind: str = ""
+    error: str = ""
+    // What the local session logs add up to, at list prices.
+    costs: Option<History> = .None
+    // Their cost per day for the last weeks, up to today.
+    activity: Vec<f64> = []
+    // When the service allows the next question.
+    retry: Option<f64> = .None
+}
+/// A trouble that passes by itself, so older figures stay useful.
+pub fn brief_trouble(kind: str) -> bool { kind == "transport" || kind == "network-failure" || kind == "provider-unavailable" || kind == "rate-limited" }
+
+// The last part of a zone file's path, such as America/New_York.
+priv fn zone_name() -> str needs { std.sys.Fs } {
+    let path = std.sys.Fs.read_link("/etc/localtime") ?? ""
+    let at = path.find("/zoneinfo/") ?? return "UTC"
+    path[at + 10..path.len()].clone()
+}
+// Another browser profile may still be signed in after one of these.
+priv fn refused_session(f: Failure) -> bool { f.kind == "authentication-expired" || f.kind == "permission-denied" || f.kind == "missing-credential" }
+priv fn run_route(route: str, single: bool, now: f64, r: Resolved, sessions: Vec<Session>) -> Snapshot needs { Net, std.sys.Fs } fails { Failure } {
+    let zone = zone_name()
+    if !single || sessions.len() < 2 { return run_provider(route, now, zone, r.settings, sessions)? }
+    let last: Option<Failure> = .None
+    for one in sessions {
+        match try run_provider(route, now, zone, r.settings, [one.clone()]) {
+            .Ok(x) => return x
+            .Err(f) => { if !refused_session(f) { fail f }; if last.is_none() { last = .Some(f) } }
+        }
+    }
+    fail last ?? missing("No signed-in browser session was found.")
+}
+/// The functions to try, in order.
+pub fn chosen_routes(w: Wiring, mode: str, r: Resolved) -> Vec<Route> {
+    if w.routes.len() == 0 { return [Route { id: w.id.clone() }] }
+    let out: Vec<Route> = []
+    for x in w.routes {
+        if !x.modes.contains(mode) || (mode == "auto" && !x.needs.is_empty() && r.get(x.needs).is_empty()) { continue }
+        out.push(x.clone())
+        if mode != "auto" || !x.next { break }
+    }
+    out
+}
+priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str) -> str {
+    match f.kind {
+        "transport" => "Could not reach ${w.name}: ${f.message}."
+        "invalid-snapshot" => "${w.name} returned an answer BloodBar does not understand."
+        "missing-credential" if locked => "Choose Allow Keychain Access in the BloodBar menu."
+        "missing-credential" if !hint.is_empty() => hint.clone()
+        "missing-credential" if !w.sign_in.is_empty() => w.sign_in.clone()
+        "rate-limited" if w.id == "claude" => "Anthropic limits how often a sign-in may ask for its usage, and other apps with the same sign-in count too. BloodBar asks again by itself."
+        _ => f.message.clone()
+    }
+}
+/// Fetches one provider. `prompt` lets macOS ask for Keychain access, so only a person's own click or command sets it.
+pub const ACTIVITY_DAYS: u64 = 91
+/// The cost of each day up to today, oldest first. Empty when nothing was spent.
+pub fn cost_activity(c: CostReport, today: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let any = false
+    for day in day_run("2000-01-01", today, ACTIVITY_DAYS) {
+        let sum = 0.0
+        for d in c.days { if d.day == day { sum += d.cost ?? 0.0 } }
+        if sum > 0.0 { any = true }
+        out.push(sum)
+    }
+    if any { out } else { [] }
+}
+/// The last 30 days of a scan as the cards show them. Input counts cached and written tokens too, as CodexBar does.
+pub fn cost_history(c: CostReport, today: str) -> Option<History> {
+    let shown = day_run("2000-01-01", today, 30)
+    let out = History { historyDays: 30.0, historyLabel: if c.partial { "Last 30 days so far" } else { "Last 30 days" }, windowEnd: today.clone() }
+    for d in c.days { if shown.contains(d.day) { out.entries.push(Entry { date: d.day.clone(), model: .Some(d.model.clone()), inputTokens: d.input + d.cached + d.written, outputTokens: d.output, requests: d.requests, cost: d.cost ?? 0.0 }) } }
+    if out.entries.len() == 0 { .None } else { .Some(out) }
+}
+/// Brings the public price list up to date, at most once a day. Without it the built-in prices apply, which miss new models.
+priv fn refresh_prices(folder: str) needs { Http, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for (name, minutes) in [("prices.txt", 1440i64), ("prices.tried", 15i64)] {
+        if (try std.sys.Fs.stat("$folder/$name")) is .Ok(f) { if now - f.modified.ns < minutes * 60000000000 { return } }
+    }
+    let _ = try std.sys.Fs.write_atomic("$folder/prices.tried", "")
+    let a = ask("https://models.dev/api.json").within(20)
+    a.limit = 33554432
+    let .Ok(r) = try Http.send(a) else { return }
+    if !r.ok() { return }
+    let old = match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
+    if cost_prices_from(r.body, old) is .Some(text) { let _ = try std.sys.Fs.write_atomic("$folder/prices.txt", text) }
+}
+priv const COST_BUDGET: f64 = 8000.0
+/// Adds up the logs that Codex and Claude Code keep on this Mac. Only what is new since the last time is read.
+pub fn scan_costs(mut r: Report, at: Place) needs { Http, std.sys.Fs, std.sys.Clock } {
+    let id = r.provider.clone()
+    if (id != "codex" && id != "claude") || at.folder.is_empty() { return }
+    refresh_prices(at.folder)
+    let zone = zone_name()
+    let env: Vec<Header> = []
+    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { env.push(Header { name: name.clone(), value }) } }
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+    let c = cost_scan(id, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, COST_BUDGET)
+    let today = cost_day_name(now, zone)
+    r.costs = cost_history(c, today)
+    r.activity = cost_activity(c, today)
+}
+pub fn fetch_report(id: str, s: Settings, at: Place, prompt: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt } {
+    let out = Report { provider: id.clone(), at: now_ms() }
+    let .Some(w) = wiring(id) else { out.kind = "missing-credential"; out.error = "Unknown provider"; return out }
+    let r = resolve(w, s, at, prompt)
+    let found = if r.refused.is_none() { find_sessions(w, s, mut r, at, prompt, mut keys) } else { Found {} }
+    // A value that must not be used stops everything: no key or cookie leaves this Mac.
+    if r.refused is .Some(f) { out.kind = f.kind.clone(); out.error = f.message.clone(); return out }
+    let single = if w.site is .Some(site) { site.single } else { false }
+    let worst: Option<Failure> = .None
+    for route in chosen_routes(w, s.modes.lookup(id) ?? "auto", r) {
+        match try run_route(route.id, single, out.at, r, found.sessions) {
+            .Ok(x) => { out.usage = .Some(x); out.source = route.id.clone(); return out }
+            .Err(f) => {
+                // A route without a sign-in says less than one that was refused.
+                let better = true
+                if worst is .Some(old) { better = old.kind == "missing-credential" && f.kind != "missing-credential" }
+                if better { worst = .Some(f) }
+            }
+        }
+    }
+    let f = worst ?? missing("")
+    out.kind = f.kind.clone()
+    if f.retry is .Some(seconds) { out.retry = .Some(out.at + seconds * 1000.0) }
+    out.error = explain(f, w, r.locked, found.hint)
+    out
+}
+
+pub fn percent_text(used: f64, show_used: bool) -> str {
+    let x = if show_used { used } else { most(0.0, 100.0 - used) }
+    // Never round a nearly empty quota to 0 or a nearly full one to 100.
+    let n = round(x)
+    if n == 0.0 && x > 0.0 { "<1%" } else if n == 100.0 && x < 100.0 { "99%" } else { "${fixed(n, 0)}%" }
+}
+pub fn window_title(w: Limit, label: str) -> str {
+    if w.title is .Some(t) { return t.clone() }
+    if !label.is_empty() { return label.clone() }
+    let m = w.windowMinutes ?? 0.0
+    if m == 300.0 { "Session" } else if m == 1440.0 { "Daily" } else if m == 10080.0 { "Weekly" } else if m == 43200.0 { "Monthly" } else { "Usage" }
+}
+pub fn window_line(w: Limit, label: str, now: f64, show_used: bool) -> str {
+    let parts: Vec<str> = ["${window_title(w, label)}  ${percent_text(w.usedPercent, show_used)} ${if show_used { "used" } else { "left" }}"]
+    if w.resetDescription is .Some(s) { parts.push(s.clone()) }
+    if w.resetsAt is .Some(t) { parts.push(if t > now { "resets ${countdown(t - now)}" } else { "reset due" }) }
+    std.text.join(parts, "  ·  ")
+}
+pub fn money_in(x: f64, code: str) -> str { if code == "Credits" { "${number_in(x, 0, 2)} credits" } else { currency(x, code) } }
+priv fn cost_line(c: Cost) -> str {
+    let parts: Vec<str> = []
+    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(money_in(c.used, c.currency)) }
+    if c.balance is .Some(b) { parts.push("${money_in(b, c.currency)} left") }
+    "${c.period ?? "Spend"}  ${std.text.join(parts, "  ·  ")}"
+}
+/// "just now", "5m ago"
+pub fn age(ms: f64) -> str { if ms < 60000.0 { "just now" } else { "${countdown(ms).replace("in ", "")} ago" } }
+
+pub struct Lines { main: Vec<str>, more: Vec<Section> = [] }
+/// The lines under a provider's name, and the sections for its details.
+pub fn lines_for(r: Report, w: Wiring, now: f64, show_used: bool) -> Lines {
+    let .Some(u) = r.usage else { return Lines { main: [if r.error.is_empty() { "No data yet" } else { r.error.clone() }] } }
+    let out = Lines { main: [] }
+    let names = window_labels(w, u, now)
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    for i in 0..3 { if slots[i] is .Some(x) { out.main.push(window_line(x, names[i], now, show_used)) } }
+    for e in u.extraWindows { out.main.push(if e.usageKnown { window_line(e.window, e.title, now, show_used) } else { "${e.title}  ${e.window.resetDescription ?? "Unavailable"}" }) }
+    if u.cost is .Some(c) { out.main.push(cost_line(c)) }
+    for d in u.details {
+        // A provider without any window shows its first figures right away.
+        if out.main.len() == 0 { for x in d.rows { if out.main.len() < 3 { out.main.push("${x.label}  ${x.value}") } } }
+        out.more.push(d.clone())
+    }
+    if u.costUsage is .Some(h) {
+        let sum = 0.0
+        for e in h.entries { sum += e.cost }
+        out.more.push(section(h.historyLabel, [row("Cost", currency(sum, h.currency))]))
+    }
+    let who: Vec<str> = []
+    if u.identity is .Some(i) { for x in [i.loginMethod.clone(), i.organization.clone(), i.email.clone()] { if x is .Some(s) { who.push(s.clone()) } } }
+    if who.len() > 0 { out.main.push(std.text.join(who, "  ·  ")) }
+    if u.subscriptionRenewsAt is .Some(t) { if t > now { out.main.push("Renews ${countdown(t - now)}") } }
+    if out.main.len() == 0 { out.main.push("No usage reported") }
+    if now - r.at > 900000.0 { out.main.push("Last updated ${age(now - r.at)}") }
+    out
+}
+
+/// The menu bar text: the tightest of the main windows, or the first amount of money.
+pub fn headline(r: Report, now: f64, show_used: bool) -> str {
+    let .Some(u) = r.usage else { return "!" }
+    if now - r.at > 1800000.0 { return "–" }
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    for s in slots {
+        let .Some(w) = s else { continue }
+        if (w.resetsAt ?? std.f64.INFINITY) <= now { continue }
+        return percent_text(w.usedPercent, show_used)
+    }
+    if u.cost is .Some(c) { return money_in(c.balance ?? c.used, c.currency) }
+    for d in u.details { for x in d.rows { return first_chars(x.value, 16) } }
+    "–"
+}
+
+@derive(std.Json)
+pub struct Decision {
+    provider: str
+    window: str
+    minimumRemainingPercent: f64
+    remainingPercent: Option<f64> = .None
+    decision: str = "unknown"
+    exitCode: u8 = 69
+    unavailableReason: Option<str> = .None
+}
+/// Whether enough quota is left to start work. Anything uncertain is "unknown", never "ok".
+pub fn guard_quota(r: Report, window: str, minimum: f64, fail_open: bool, now: f64) -> Decision {
+    let d = Decision { provider: r.provider.clone(), window: window.clone(), minimumRemainingPercent: minimum, exitCode: if fail_open { 0 } else { 69 }, unavailableReason: .Some("fetch-failed") }
+    let .Some(u) = r.usage else { return d }
+    d.unavailableReason = .Some("window-unavailable")
+    if now - r.at > 900000.0 || r.at - now > 60000.0 { return d }
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    for s in slots {
+        let .Some(w) = s else { continue }
+        if (w.windowMinutes == .Some(10080.0)) != (window == "weekly") { continue }
+        if (w.resetsAt ?? std.f64.INFINITY) <= now { return d }
+        let left = clamp(100.0 - w.usedPercent, 0.0, 100.0)
+        d.remainingPercent = .Some(left)
+        d.decision = if left >= minimum { "ok" } else { "blocked" }
+        d.exitCode = if left >= minimum { 0 } else { 1 }
+        d.unavailableReason = .None
+        break
+    }
+    d
+}

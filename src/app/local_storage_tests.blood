@@ -1,0 +1,590 @@
+namespace bloodbar
+
+// LevelDB files built byte by byte in a temporary folder, with invented values. No real profile, no Keychain.
+
+// A whole store made by a separate Python program: a Snappy table with a copy that overlaps itself, a log, a manifest, real checksums.
+priv const LS_PY_LOG: str = "9e64e781b7000114000000000000000200000001235f68747470733a2f2f7777772e6b696d692e636f6d00016163636573735f746f6b656e690165794a68624763694f694a49557a49314e694a392e65794a30655841694f694a6859324e6c63334d694c434a68645751694f6c736961326c746153356a62323069585377695a586877496a6f304d5441794e4451304f44417766512e63326c6e626d463064584a6c001a5f68747470733a2f2f7777772e6b696d692e636f6d00016f6c64"
+priv const LS_PY_TABLE: str = "d401a0002b0c5f68747470733a2f2f7777772e6b696d692e636f6d00016163636573735f746f6b656e010500050118017374616c652d05141c170b0a6f6c640106111a2869676e65642d696e0022515a52001070616401070d2f046162ee020046020001551c5200000002000000017fb9321a000000000100000000c0f2a1b00022025f68747470733a2f2f7777772e6b696d692e636f6d00017061640107000000000000006e00000000010000000092237f13730880012f000000000000000000000000000000000000000000000000000000000000000000000057fb808b247547db"
+priv const LS_PY_MANIFEST: str = "ecdb64ad780001011a6c6576656c64622e4279746577697365436f6d70617261746f720207090003080415070005e4012b5f68747470733a2f2f7777772e6b696d692e636f6d00016163636573735f746f6b656e0105000000000000225f68747470733a2f2f7777772e6b696d692e636f6d00017061640107000000000000"
+
+// Unsigned tokens made with Python. APP: typ access, aud kimi.com, exp 2100. OLD: exp 2023. NONE: alg none. OTHER: aud evil.com.
+priv const LS_KIMI_APP: str = "eyJhbGciOiJIUzI1NiJ9.eyJ0eXAiOiJhY2Nlc3MiLCJhdWQiOlsia2ltaS5jb20iXSwiZXhwIjo0MTAyNDQ0ODAwfQ.c2lnbmF0dXJl"
+priv const LS_KIMI_WEB: str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ3ZWIiLCJleHAiOjQxMDI0NDQ4MDB9.c2lnbmF0dXJl"
+priv const LS_KIMI_OLD: str = "eyJhbGciOiJIUzI1NiJ9.eyJ0eXAiOiJhY2Nlc3MiLCJhdWQiOiJraW1pLmNvbSIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl"
+priv const LS_KIMI_NONE: str = "eyJhbGciOiJub25lIn0.eyJ0eXAiOiJhY2Nlc3MiLCJhdWQiOiJraW1pLmNvbSIsImV4cCI6NDEwMjQ0NDgwMH0.c2lnbmF0dXJl"
+priv const LS_KIMI_OTHER: str = "eyJhbGciOiJIUzI1NiJ9.eyJ0eXAiOiJhY2Nlc3MiLCJhdWQiOiJldmlsLmNvbSIsImV4cCI6NDEwMjQ0NDgwMH0.c2lnbmF0dXJl"
+priv const LS_MINIMAX: str = "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJtaW5pbWF4IiwiR3JvdXBJRCI6IjEyMzQ1NjciLCJTdWJqZWN0SUQiOiJpbnZlbnRlZCJ9.c2lnbmF0dXJl"
+priv const LS_NOW: f64 = 1798473600000.0
+priv const LS_SITE: str = "https://example.com"
+
+priv struct LsRow { key: Vec<u8>, seq: u64, gone: bool = false, value: Vec<u8> = [] }
+priv fn ls_text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    for b in std.bytes.of_str(s) { out.push(b) }
+    out
+}
+priv fn ls_wide(units16: Vec<u16>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    for x in units16 { b.push_u16_le(x) }
+    std.bytes.Bytes.into_vec(b)
+}
+priv fn ls_key(site: str, key: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.of_str("_$site")
+    out.push(0)
+    for b in key { out.push(b) }
+    out
+}
+priv fn ls_set(seq: u64, key: str, value: str) -> LsRow { LsRow { key: ls_key(LS_SITE, ls_text(key)), seq, value: ls_text(value) } }
+priv fn ls_drop(seq: u64, key: str) -> LsRow { LsRow { key: ls_key(LS_SITE, ls_text(key)), seq, gone: true } }
+priv fn ls_varint(mut b: std.bytes.Bytes, n: u64) {
+    let x = n
+    while x > 127 { b.push_byte(((x & 127) | 128).to_u8()); x = x >> 7 }
+    b.push_byte(x.to_u8())
+}
+priv fn ls_slice(mut b: std.bytes.Bytes, d: Vec<u8>) { ls_varint(mut b, d.len()); b.push_bytes(d.view_of()) }
+
+/// One write batch per row.
+priv fn ls_batch(r: LsRow) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(r.seq)
+    b.push_u32_le(1)
+    b.push_byte(if r.gone { 0 } else { 1 })
+    ls_slice(mut b, r.key)
+    if !r.gone { ls_slice(mut b, r.value) }
+    std.bytes.Bytes.into_vec(b)
+}
+/// Records in pages of 32 KiB, with checksums.
+priv fn ls_log(records: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for r in records {
+        let at: u64 = 0
+        let first = true
+        loop {
+            let left = 32768 - out.len() % 32768
+            if left < 7 {
+                for _ in 0..left { out.push_byte(0) }
+                continue
+            }
+            let n = std.num.min(left - 7, r.len() - at)
+            let last = at + n == r.len()
+            let part: Vec<u8> = [if first && last { 1 } else if first { 2 } else if last { 4 } else { 3 }]
+            for i in at..at + n { part.push(r[i]) }
+            out.push_u32_le(level_sum(part.view_of()).to_u32())
+            out.push_u16_le(n.to_u16())
+            out.push_bytes(part.view_of())
+            at += n
+            first = false
+            if last { break }
+        }
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+priv fn ls_logged(rows: Vec<LsRow>) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for r in rows { all.push(ls_batch(r)) }
+    ls_log(all)
+}
+priv fn ls_inner(r: LsRow) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(r.key.view_of())
+    b.push_u64_le((r.seq << 8) | (if r.gone { 0 } else { 1 }))
+    std.bytes.Bytes.into_vec(b)
+}
+/// A block with prefix compression and one restart point.
+priv fn ls_block(keys: Vec<Vec<u8>>, values: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        let same: u64 = 0
+        if i > 0 { while same < keys[i].len() && same < keys[i - 1].len() && keys[i][same] == keys[i - 1][same] { same += 1 } }
+        ls_varint(mut b, same)
+        ls_varint(mut b, keys[i].len() - same)
+        ls_varint(mut b, values[i].len())
+        b.push_bytes(keys[i].view_of()[same..keys[i].len()])
+        b.push_bytes(values[i].view_of())
+    }
+    b.push_u32_le(0)
+    b.push_u32_le(1)
+    std.bytes.Bytes.into_vec(b)
+}
+/// Adds a block to a file and returns its place.
+priv fn ls_put(mut out: std.bytes.Bytes, block: Vec<u8>, kind: u8) -> Vec<u8> {
+    let place = std.bytes.Bytes.new()
+    ls_varint(mut place, out.len())
+    ls_varint(mut place, block.len())
+    let all = block.clone()
+    all.push(kind)
+    out.push_bytes(all.view_of())
+    out.push_u32_le(level_sum(all.view_of()).to_u32())
+    std.bytes.Bytes.into_vec(place)
+}
+/// A table from finished blocks: their bytes, their compression, and the last key of each.
+priv fn ls_table_of(blocks: Vec<Vec<u8>>, kind: u8, lasts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let places: Vec<Vec<u8>> = []
+    for b in blocks { places.push(ls_put(mut out, b, kind)) }
+    let foot = ls_put(mut out, ls_block([], []), 0)
+    for b in ls_put(mut out, ls_block(lasts, places), 0) { foot.push(b) }
+    while foot.len() < 40 { foot.push(0) }
+    out.push_bytes(foot.view_of())
+    out.push_bytes(b"\x57\xfb\x80\x8b\x24\x75\x47\xdb")
+    std.bytes.Bytes.into_vec(out)
+}
+/// Rows must be in LevelDB's order. Each block holds `per` rows.
+priv fn ls_table(rows: Vec<LsRow>, per: u64) -> Vec<u8> {
+    let blocks: Vec<Vec<u8>> = []
+    let lasts: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let keys: Vec<Vec<u8>> = []
+        let values: Vec<Vec<u8>> = []
+        for k in i..std.num.min(i + per, rows.len()) { keys.push(ls_inner(rows[k])); values.push(rows[k].value.clone()) }
+        lasts.push(keys[keys.len() - 1].clone())
+        blocks.push(ls_block(keys, values))
+        i += per
+    }
+    ls_table_of(blocks, 0, lasts)
+}
+priv struct LsLive { number: u64, rows: Vec<LsRow> }
+priv fn ls_manifest(log: u64, live: Vec<LsLive>, gone: Vec<u64>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    ls_slice(mut b, std.bytes.of_str("leveldb.BytewiseComparator"))
+    for (tag, n) in [(2u64, log), (3, 99), (4, 1000)] { ls_varint(mut b, tag); ls_varint(mut b, n) }
+    let records: Vec<Vec<u8>> = []
+    for f in live {
+        b.push_byte(7)
+        b.push_byte(0)
+        ls_varint(mut b, f.number)
+        ls_varint(mut b, 1)
+        ls_slice(mut b, ls_inner(f.rows[0]))
+        ls_slice(mut b, ls_inner(f.rows[f.rows.len() - 1]))
+    }
+    records.push(std.bytes.Bytes.into_vec(b))
+    if gone.len() > 0 {
+        let c = std.bytes.Bytes.new()
+        for n in gone { c.push_byte(6); c.push_byte(0); ls_varint(mut c, n) }
+        records.push(std.bytes.Bytes.into_vec(c))
+    }
+    ls_log(records)
+}
+
+priv fn ls_file(path: str, d: Vec<u8>) needs { std.sys.Fs } { std.sys.Fs.write(path, d.clone()) catch { _ => { assert false } } }
+priv fn ls_dir(home: str, place: str) -> str needs { std.sys.Fs } {
+    let dir = "$home/Library/Application Support/$place/Local Storage/leveldb"
+    std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+    dir
+}
+/// Installs a pretend browser with one profile and returns the folder of its store.
+priv fn ls_browser(home: str, app: str, place: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$home/Applications/$app.app") catch { _ => { assert false } }
+    ls_dir(home, place)
+}
+priv fn ls_mode(mode: str, path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    assert (try std.sys.run_bytes(cmd, 1024)).is_ok()
+}
+priv fn ls_scan(home: str) -> StorageScan needs { std.sys.Fs } { storage_scan(home, ["$home/Applications"], [LS_SITE], [], []) }
+priv fn ls_lines(s: StorageScan) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.entries { for x in e.items { out.push("${e.browser}/${e.profile} ${x.key}=${x.value}") } }
+    out
+}
+priv struct LsFile { name: str, data: Vec<u8> }
+priv fn ls_f(name: str, data: Vec<u8>) -> LsFile { LsFile { name: name.clone(), data: data.clone() } }
+priv fn ls_current() -> LsFile { ls_f("CURRENT", std.bytes.of_str("MANIFEST-000001\n")) }
+/// What one store in Chrome's first profile gives.
+priv fn ls_store(files: Vec<LsFile>) -> StorageScan needs { std.sys.Fs, std.sys.Env } {
+    let .Ok(t) = try std.r#test.TempDir.with_prefix("bloodbar storage") else { assert false; return StorageScan {} }
+    let home = t.path().clone()
+    let dir = ls_browser(home, "Google Chrome", "Google/Chrome/Default")
+    for f in files { ls_file("$dir/${f.name}", f.data) }
+    let out = ls_scan(home)
+    t.close_quiet()
+    out
+}
+priv fn ls_entry(browser: str, profile: str, origin: str, items: Vec<(str, str)>) -> StorageEntry {
+    let out = StorageEntry { browser: browser.clone(), profile: profile.clone(), origin: origin.clone() }
+    for (k, v) in items { out.items.push(StorageItem { key: k.clone(), value: v.clone() }) }
+    out
+}
+priv fn ls_sessions(list: Vec<Session>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in list { out.push("${s.id}: ${s.header}") }
+    out
+}
+
+test "the checksum is LevelDB's" {
+    // Python: the masked CRC-32C of "123456789".
+    assert level_sum(b"123456789") == 3347755237
+}
+
+@target(os: "macos")
+test "a log alone gives the newest values and no deleted ones" {
+    provide { std.sys.Host } {
+        let log = ls_logged([ls_set(5, "token", "old"), ls_set(6, "token", "new"), ls_set(7, "out", "signed-in"), ls_drop(8, "out"), ls_set(9, "name", "x")])
+        let s = ls_store([ls_f("000003.log", log)])
+        assert ls_lines(s) == ["Chrome/Default name=x", "Chrome/Default token=new"]
+        assert s.unreadable.len() == 0 && s.refused.len() == 0
+    }
+}
+
+@target(os: "macos")
+test "a table alone, with shared key starts, many blocks and other sites" {
+    provide { std.sys.Host } {
+        let rows: Vec<LsRow> = [LsRow { key: ls_key("https://aaa.com", ls_text("token")), seq: 1, value: ls_text("other") }]
+        for (n, k) in [(2u64, "tokenA"), (3, "tokenB"), (4, "tokenC")] { rows.push(ls_set(n, k, "value $k")) }
+        rows.push(LsRow { key: ls_key("https://zzz.com", ls_text("token")), seq: 9, value: ls_text("other") })
+        for per in [1u64, 2, 5] {
+            let s = ls_store([ls_f("000005.ldb", ls_table(rows, per))])
+            assert ls_lines(s) == ["Chrome/Default tokenC=value tokenC", "Chrome/Default tokenB=value tokenB", "Chrome/Default tokenA=value tokenA"]
+            assert s.unreadable.len() == 0
+        }
+    }
+}
+
+@target(os: "macos")
+test "a log beats a table, and the manifest leaves out old files" {
+    provide { std.sys.Host } {
+        let rows: Vec<LsRow> = [ls_set(3, "gone", "signed-in"), ls_set(4, "kept", "table"), ls_set(2, "token", "old")]
+        let log = ls_logged([ls_set(10, "token", "new"), ls_drop(11, "gone")])
+        // The old files have higher numbers than anything, so only the manifest can tell that they are old.
+        let stale: Vec<LsRow> = [ls_set(500, "token", "stale")]
+        let manifest = ls_manifest(6, [LsLive { number: 5, rows: rows.clone() }, LsLive { number: 4, rows: stale.clone() }], [4])
+        let s = ls_store([ls_f("000005.ldb", ls_table(rows, 2)), ls_f("000004.ldb", ls_table(stale, 1)), ls_f("000006.log", log), ls_f("000003.log", ls_logged([ls_set(600, "token", "stale")])), ls_current(), ls_f("MANIFEST-000001", manifest)])
+        assert ls_lines(s) == ["Chrome/Default token=new", "Chrome/Default kept=table"]
+        assert s.unreadable.len() == 0
+        // A newer deletion in a table also hides an older value in a log.
+        let t = ls_store([ls_f("000007.ldb", ls_table([ls_drop(20, "token")], 1)), ls_f("000006.log", log)])
+        assert ls_lines(t).len() == 0
+        // CURRENT names a manifest that is not there: old files cannot be told from new ones.
+        let u = ls_store([ls_f("000005.ldb", ls_table(rows, 2)), ls_f("CURRENT", std.bytes.of_str("MANIFEST-000009\n"))])
+        assert ls_lines(u).len() == 0
+        assert u.unreadable == ["Chrome"]
+    }
+}
+
+@target(os: "macos")
+test "a table that cannot hold the site is not opened" {
+    provide { std.sys.Host } {
+        let far: Vec<LsRow> = [LsRow { key: ls_key("https://zzz.com", ls_text("a")), seq: 1 }]
+        let near: Vec<LsRow> = [ls_set(2, "token", "x")]
+        let manifest = ls_manifest(6, [LsLive { number: 5, rows: near.clone() }, LsLive { number: 7, rows: far }], [])
+        // Table 7 is garbage. Opening it would report the browser as unreadable.
+        let s = ls_store([ls_f("000005.ldb", ls_table(near, 1)), ls_f("000007.ldb", std.bytes.of_str("garbage")), ls_f("000006.log", []), ls_current(), ls_f("MANIFEST-000001", manifest)])
+        assert ls_lines(s) == ["Chrome/Default token=x"]
+        assert s.unreadable.len() == 0
+    }
+}
+
+@target(os: "macos")
+test "Latin-1 and UTF-16 keys and values" {
+    provide { std.sys.Host } {
+        // E9 and FC are one byte in Latin-1. U+1F600 is the pair D83D DE00. D800 alone is not a letter.
+        let log = ls_logged([
+            LsRow { key: ls_key(LS_SITE, [1, 107, 0xE9]), seq: 1, value: [1, 118, 0xFC] }
+            LsRow { key: ls_key(LS_SITE, ls_wide([119, 0x20AC])), seq: 2, value: ls_wide([0xD83D, 0xDE00, 33, 0xD800]) }
+            LsRow { key: ls_key(LS_SITE, ls_text("odd")), seq: 3, value: [0, 97] }
+        ])
+        assert ls_lines(ls_store([ls_f("000003.log", log)])) == ["Chrome/Default w\u{20AC}=\u{1F600}!\u{FFFD}", "Chrome/Default k\u{E9}=v\u{FC}"]
+    }
+}
+
+test "snappy: literals, copies of all kinds and damage" {
+    // "ab" and a copy of 6 from 2 back, which reads what it writes.
+    let .Some(a) = level_snappy([8, 4, 97, 98, 9, 2], 100) else { assert false; return }
+    assert std.bytes.eq(a.view_of(), b"abababab")
+    // The same with distances of two and four bytes: tag 22 copies 6, tag 23 too.
+    let .Some(b) = level_snappy([14, 4, 97, 98, 22, 2, 0, 23, 2, 0, 0, 0], 100) else { assert false; return }
+    assert std.bytes.eq(b.view_of(), b"ababababababab")
+    // A literal of 70 whose length is in the next byte.
+    let long: Vec<u8> = [70, 240, 69]
+    for _ in 0..70 { long.push(122) }
+    let .Some(c) = level_snappy(long, 100) else { assert false; return }
+    assert c.len() == 70
+    // Distance 0, distance too far, too long, too short, larger than allowed, cut off, a literal of 4 GiB.
+    let bad: Vec<Vec<u8>> = [[8, 4, 97, 98, 9, 0], [8, 4, 97, 98, 9, 3], [7, 4, 97, 98, 9, 2], [9, 4, 97, 98, 9, 2], [101, 4, 97, 98], [8, 4, 97], [8, 252, 255, 255, 255, 255], [8, 4, 97, 98, 10], [], [255, 255, 255, 255, 255, 255, 255, 255, 255, 255]]
+    for x in bad { assert level_snappy(x, 100) is .None }
+}
+
+@target(os: "macos")
+test "a Snappy block with a copy that overlaps itself" {
+    provide { std.sys.Host } {
+        let row = ls_set(1, "token", "abababababab")
+        let plain = ls_block([ls_inner(row)], [row.value.clone()])
+        // The value's last 10 letters become a copy from 2 back. After it come the 8 bytes of the restart point.
+        let head = plain.len() - 8 - 10
+        assert head < 60
+        let b = std.bytes.Bytes.new()
+        ls_varint(mut b, plain.len())
+        b.push_byte(((head - 1) << 2).to_u8())
+        b.push_bytes(plain.view_of()[0..head])
+        // 25 copies 10 from the distance in the next byte, and 28 starts a literal of 8.
+        for x in [25u8, 2, 28] { b.push_byte(x) }
+        b.push_bytes(plain.view_of()[plain.len() - 8..plain.len()])
+        let s = ls_store([ls_f("000005.ldb", ls_table_of([std.bytes.Bytes.into_vec(b)], 1, [ls_inner(row)]))])
+        assert ls_lines(s) == ["Chrome/Default token=abababababab"]
+    }
+}
+
+@target(os: "macos")
+test "records that go over the end of a page" {
+    provide { std.sys.Host } {
+        let big = ""
+        for i in 0..9000 { big.push("${i % 10}abcdefg") }
+        let log = ls_logged([ls_set(1, "before", "1"), ls_set(2, "big", big), ls_set(3, "after", "2")])
+        assert log.len() > 65536
+        let s = ls_store([ls_f("000003.log", log)])
+        assert ls_lines(s) == ["Chrome/Default after=2", "Chrome/Default big=$big", "Chrome/Default before=1"]
+        assert s.unreadable.len() == 0
+        // Only a header fits at the end of the first page, so the first part is empty. The longer value's length takes two more bytes.
+        let one = ls_logged([ls_set(1, "fill", "")]).len()
+        let fill = ""
+        for _ in 0..32768 - 7 - one - 2 { fill.push("f") }
+        let edge = ls_logged([ls_set(1, "fill", fill), ls_set(2, "token", "x")])
+        assert edge.len() > 32768 && edge[32767] == 2 && edge[32766] == 0 && edge[32765] == 0
+        assert ls_lines(ls_store([ls_f("000003.log", edge)]))[0] == "Chrome/Default token=x"
+    }
+}
+
+@target(os: "macos")
+test "a cut file keeps what is whole and says that it is damaged" {
+    provide { std.sys.Host } {
+        let log = ls_logged([ls_set(1, "a", "one"), ls_set(2, "b", "two")])
+        let s = ls_store([ls_f("000003.log", log.slice(0, log.len() - 3))])
+        assert ls_lines(s) == ["Chrome/Default a=one"]
+        assert s.unreadable == ["Chrome"]
+        let table = ls_table([ls_set(1, "a", "one")], 1)
+        let t = ls_store([ls_f("000005.ldb", table.slice(0, table.len() - 9)), ls_f("000006.log", ls_logged([ls_set(3, "c", "three")]))])
+        assert ls_lines(t) == ["Chrome/Default c=three"]
+        assert t.unreadable == ["Chrome"]
+    }
+}
+
+@target(os: "macos")
+test "a wrong length gives nothing and never reads past the end" {
+    provide { std.sys.Host } {
+        // The value says 100 bytes, and there are 3.
+        let d = ls_batch(ls_set(1, "a", "xy"))
+        assert d[d.len() - 4] == 3
+        d[d.len() - 4] = 100
+        assert ls_lines(ls_store([ls_f("000003.log", ls_log([d]))])).len() == 0
+        // A count of 4 billion changes, then a key of almost 2^64 bytes.
+        let e = ls_batch(ls_set(1, "a", "xy"))
+        for i in 8..12 { e[i] = 255 }
+        assert ls_lines(ls_store([ls_f("000003.log", ls_log([e]))])).len() == 0
+        let f: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+        assert ls_lines(ls_store([ls_f("000003.log", ls_log([f]))])).len() == 0
+        // The first place in the table's footer is behind the end of the file; the second, the index, too.
+        let table = ls_table([ls_set(1, "a", "one")], 1)
+        let at = table.len() - 48
+        for i in 0..40 { table[at + i] = if i % 10 == 9 { 1 } else { 255 } }
+        let s = ls_store([ls_f("000005.ldb", table)])
+        assert ls_lines(s).len() == 0
+        assert s.unreadable == ["Chrome"]
+    }
+}
+
+@target(os: "macos")
+test "no damaged byte traps or loops" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        defer t.close_quiet()
+        let dir = ls_browser(t.path(), "Google Chrome", "Google/Chrome/Default")
+        let rows: Vec<LsRow> = [ls_set(1, "a", "one"), ls_set(2, "b", "two")]
+        let files = [ls_f("000005.ldb", ls_table(rows, 1)), ls_f("000006.log", ls_logged([ls_set(3, "c", "three")])), ls_f("MANIFEST-000001", ls_manifest(6, [LsLive { number: 5, rows: rows.clone() }], []))]
+        ls_file("$dir/CURRENT", std.bytes.of_str("MANIFEST-000001\n"))
+        for f in files { ls_file("$dir/${f.name}", f.data) }
+        assert ls_lines(ls_scan(t.path())).len() == 3
+        for f in files {
+            for i in 0..f.data.len() {
+                for x in [0u8, 255] {
+                    let bad = f.data.clone()
+                    bad[i] = x
+                    ls_file("$dir/${f.name}", bad)
+                    assert ls_lines(ls_scan(t.path())).len() <= 3
+                }
+            }
+            ls_file("$dir/${f.name}", f.data)
+        }
+    }
+}
+
+@target(os: "macos")
+test "a store made by another program, read strictly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let table = cookie_hex(LS_PY_TABLE)
+        let files = [ls_f("000005.ldb", table), ls_f("000007.log", cookie_hex(LS_PY_LOG)), ls_current(), ls_f("MANIFEST-000001", cookie_hex(LS_PY_MANIFEST))]
+        let dir = ls_dir(home, "kimi-desktop")
+        let place = ls_browser(home, "Google Chrome", "Google/Chrome/Default")
+        for f in files { ls_file("$dir/${f.name}", f.data); ls_file("$place/${f.name}", f.data) }
+        let s = storage_for("kimi", "", home, [])
+        assert s.unreadable.len() == 0
+        assert ls_lines(s) == ["Kimi/app access_token=$LS_KIMI_APP"]
+        // The same store as a browser's: the table's repeated text, and the log's deletion of "old".
+        let pad = ""
+        for _ in 0..40 { pad.push("ab") }
+        assert ls_lines(storage_scan(home, ["$home/Applications"], ["https://www.kimi.com"], [], [])) == ["Chrome/Default access_token=$LS_KIMI_APP", "Chrome/Default pad=$pad"]
+        // The international site has no token here, and its app is unknown.
+        assert storage_for("kimi", "international", home, ["$home/Applications"]).entries.len() == 0
+        // One changed byte in a block: the checksum refuses the app's whole store.
+        table[20] = table[20] ^ 1
+        ls_file("$dir/000005.ldb", table)
+        let bad = storage_for("kimi", "", home, [])
+        assert bad.entries.len() == 0
+        assert bad.unreadable == ["Kimi"]
+    }
+}
+
+@target(os: "macos")
+test "browsers in order, installed ones only, chosen sites, keys and browsers, and nothing written" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let log = ls_logged([ls_set(1, "token", "x"), ls_set(2, "other", "y"), LsRow { key: ls_key("https://example.com.evil.com", ls_text("token")), seq: 3, value: ls_text("evil") }])
+        for (app, place) in [("Arc", "Arc/User Data/Default"), ("Google Chrome", "Google/Chrome/Profile 1"), ("Google Chrome", "Google/Chrome/Default"), ("Google Chrome", "Google/Chrome/System Profile")] { ls_file("${ls_browser(home, app, place)}/000003.log", log) }
+        ls_file("${ls_dir(home, "Vivaldi/Default")}/000003.log", log)
+        let chrome = "$home/Library/Application Support/Google/Chrome/Default/Local Storage/leveldb"
+        let before = level_state(chrome)?
+        assert ls_lines(storage_scan(home, ["$home/Applications"], [LS_SITE], ["token"], [])) == ["Chrome/Default token=x", "Chrome/Profile 1 token=x", "Arc/Default token=x"]
+        assert ls_lines(storage_scan(home, ["$home/Applications"], [LS_SITE], ["token"], ["Arc"])) == ["Arc/Default token=x"]
+        assert ls_scan(home).entries[0].items.len() == 2
+        assert storage_scan(home, ["$home/Applications"], ["https://absent.com"], [], []).entries.len() == 0
+        assert level_state(chrome)? == before
+    }
+}
+
+@target(os: "macos")
+test "a folder that macOS refuses is reported" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar")?
+        defer t.close_quiet()
+        let dir = ls_browser(t.path(), "Google Chrome", "Google/Chrome/Default")
+        ls_mode("000", dir)
+        let s = ls_scan(t.path())
+        ls_mode("700", dir)
+        assert s.refused == ["Chrome"]
+        assert s.entries.len() == 0
+    }
+}
+
+test "factory: storage tokens in CodexBar's browser order, then the cookies" {
+    let site = "https://app.factory.ai"
+    let scan = StorageScan { entries: [
+        ls_entry("Dia", "Default", site, [("workos:access-token", "\"dia-token-0123456789.abc\"")])
+        ls_entry("Chrome", "Default", site, [("workos:access-token", "chrome-token-0123456789"), ("workos:refresh-token", "refresh-token-0123456789")])
+        ls_entry("Helium", "Default", site, [("workos:access-token", "chrome-token-0123456789")])
+        ls_entry("Arc", "Default", site, [("workos:access-token", "short")])
+        ls_entry("Chromium", "Default", site, [("workos:access-token", "bad-token-0123456789; a=b")])
+    ] }
+    let c = Session { id: "Safari", header: "session=1" }
+    assert ls_sessions(stored_sessions("factory", scan, [c], LS_NOW)) == ["Chrome/Default/app.factory.ai: access-token=chrome-token-0123456789", "Dia/Default/app.factory.ai: access-token=dia-token-0123456789.abc", "Safari: session=1"]
+}
+
+test "deepseek: one account is used, several must be chosen" {
+    let site = "https://platform.deepseek.com"
+    let one = ls_entry("Chrome", "Default", site, [("userToken", r#"{"value":"invented-token-0123456789","__version":"0"}"#)])
+    let two = ls_entry("Microsoft Edge", "Profile 1", site, [("userToken", "\"another-token-0123456789\"")])
+    assert stored_deepseek(StorageScan { entries: [one.clone()] }, "").token == "invented-token-0123456789"
+    let both = StorageScan { entries: [one, two] }
+    let s = stored_deepseek(both, "")
+    assert s.token == "" && s.choices.len() == 2
+    assert s.choices[1].id == "edge:Profile 1" && s.choices[1].name == "Microsoft Edge Profile 1"
+    assert stored_deepseek(both, "edge:Profile 1").token == "another-token-0123456789"
+    // The chosen profile is signed out: no other account takes its place.
+    assert stored_deepseek(both, "arc:Default").token == ""
+    for bad in ["", "short", "has a space in it 0123456789", r#"{"value":null}"#, "[1]"] { assert deepseek_stored_token(bad) == "" }
+    assert storage_browser_id("ChatGPT Atlas") == "chatgptAtlas" && storage_browser_id("Chrome Beta") == "chromeBeta"
+}
+
+test "devin: the token and the organization, without the rest of the storage" {
+    let site = "https://app.devin.ai"
+    let scan = StorageScan { entries: [
+        ls_entry("Devin", "app", site, [("last-internal-org-for-external-org-v1-org-invented", "org-0123"), ("theme", "dark")])
+        ls_entry("Chrome", "Default", site, [("auth1_session", r#"{"token":"invented-token"}"#), ("theme", "dark")])
+        ls_entry("Arc", "Default", site, [("theme", "dark"), ("org_name", "invented")])
+        ls_entry("Dia", "Default", "https://windsurf.com", [("auth1_session", "x")])
+    ] }
+    assert ls_sessions(stored_sessions("devin", scan, [], LS_NOW)) == [r#"app: {"last-internal-org-for-external-org-v1-org-invented":"org-0123"}"#, r#"Chrome/Default/app.devin.ai: {"auth1_session":"{\"token\":\"invented-token\"}"}"#]
+}
+
+test "windsurf: only a site with all four values, once per sign-in" {
+    let all: Vec<(str, str)> = [("devin_primary_org_id", "org"), ("devin_session_token", "\"session\""), ("devin_auth1_token", "auth"), ("devin_account_id", "account")]
+    let scan = StorageScan { entries: [
+        ls_entry("Chrome", "Default", "https://app.devin.ai", [("devin_session_token", "half"), ("devin_auth1_token", "auth")])
+        ls_entry("Chrome", "Default", "https://windsurf.com", all)
+        ls_entry("Arc", "Default", "https://app.devin.ai", all)
+    ] }
+    assert ls_sessions(stored_sessions("windsurf", scan, [], LS_NOW)) == [r#"Chrome/Default/windsurf.com: {"devin_session_token":"session","devin_auth1_token":"auth","devin_account_id":"account","devin_primary_org_id":"org"}"#]
+}
+
+test "kimi: the app, then cookies, then storage, and only tokens that still work" {
+    let site = "https://www.kimi.com"
+    for bad in [LS_KIMI_OLD, LS_KIMI_NONE, LS_KIMI_OTHER, LS_KIMI_WEB, "\"$LS_KIMI_APP\""] {
+        assert stored_sessions("kimi", StorageScan { entries: [ls_entry("Kimi", "app", site, [("access_token", bad.clone())])] }, [], LS_NOW).len() == 0
+    }
+    let scan = StorageScan { entries: [
+        ls_entry("Kimi", "app", site, [("access_token", LS_KIMI_APP)])
+        ls_entry("Chrome", "Default", site, [("access_token", LS_KIMI_WEB)])
+        ls_entry("Arc", "Default", site, [("access_token", LS_KIMI_OLD)])
+        ls_entry("Dia", "Default", site, [("access_token", LS_KIMI_APP)])
+    ] }
+    let c = Session { id: "Safari", header: "kimi-auth=cookie" }
+    let same = Session { id: "Edge", header: "a=b; kimi-auth=$LS_KIMI_APP" }
+    let out = stored_sessions("kimi", scan, [c, same], LS_NOW)
+    assert ls_sessions(out) == ["app: kimi-auth=$LS_KIMI_APP", "Safari: kimi-auth=cookie", "Chrome/Default/www.kimi.com: kimi-auth=$LS_KIMI_WEB"]
+    assert out[0].source == "Desktop App"
+}
+
+test "minimax: the profile's own tokens and group join its cookies" {
+    let site = "https://platform.minimax.io"
+    let scan = StorageScan { entries: [
+        ls_entry("Chrome", "Default", site, [("user", r#"{"user":{"groupId":"98765"}}"#), ("access_token", LS_MINIMAX)])
+        ls_entry("Arc", "Default", site, [("access_token", LS_MINIMAX)])
+        ls_entry("Chrome", "Profile 1", site, [("theme", "dark")])
+    ] }
+    let list: Vec<Session> = [Session { id: "Chrome/Default/minimax.io", header: "a=1; HERTZ-SESSION=own" }, Session { id: "Chrome/Profile 1/minimax.io", header: "a=2" }, Session { id: "Arc/Default/minimax.io", header: "a=3" }]
+    assert ls_sessions(stored_sessions("minimax", scan, list, LS_NOW)) == [
+        "Chrome/Default/minimax.io#1: Authorization: Bearer $LS_MINIMAX\nX-Group-Id: 98765\nCookie: HERTZ-SESSION=own; a=1"
+        "Chrome/Default/minimax.io#2: Authorization: Bearer own\nX-Group-Id: 98765\nCookie: HERTZ-SESSION=own; a=1"
+        "Chrome/Default/minimax.io: X-Group-Id: 98765\nCookie: HERTZ-SESSION=own; a=1"
+        "Chrome/Profile 1/minimax.io: a=2"
+        "Arc/Default/minimax.io#1: Authorization: Bearer $LS_MINIMAX\nX-Group-Id: 1234567\nCookie: a=3"
+        "Arc/Default/minimax.io: X-Group-Id: 1234567\nCookie: a=3"
+    ]
+    // JSON inside JSON, plain text, and nothing.
+    assert minimax_stored_tokens("{\"a\":\"{\\\"access_token\\\":\\\"$LS_MINIMAX\\\"}\"}") == [LS_MINIMAX]
+    assert minimax_stored_tokens("access_token: invented-0123456789abcdef") == ["invented-0123456789abcdef"]
+    assert minimax_stored_tokens("nothing here").len() == 0
+}
+
+test "values with any letters, quotes or broken JSON never trap" {
+    let odd: Vec<str> = ["", "\"", "\"\"", "'", "\u{E9}", "token-0123456789\u{E9}-0123456789", "\u{1F600}.\u{1F600}.\u{1F600}", "a.b.c", "..", "{", "[", "{\"a\":", "groupId\\\":\\\"\u{E9}12345", "access_token=\u{E9}\u{E9}", "\"\u{E9}\"", "null", "1e999", "\u{0}"]
+    for id in ["factory", "devin", "windsurf", "kimi", "minimax"] {
+        let .Some(n) = storage_need(id, "") else { assert false; return }
+        let keys: Vec<str> = if n.keys.len() > 0 { n.keys.clone() } else { ["auth1_session", "user"] }
+        for v in odd {
+            for profile in ["app", "Default"] {
+                let e = StorageEntry { browser: "Chrome", profile: profile.clone(), origin: n.origins[0].clone() }
+                for k in keys { e.items.push(StorageItem { key: k.clone(), value: v.clone() }) }
+                let out = stored_sessions(id, StorageScan { entries: [e] }, [Session { id: "Chrome/Default/x", header: "a=1" }], LS_NOW)
+                // Nothing odd becomes a bearer token or a cookie.
+                for s in out { assert id == "devin" || id == "windsurf" || !s.header.contains("\u{E9}") }
+            }
+        }
+    }
+    for v in odd { assert deepseek_stored_token(v) == "" || v.contains("0123456789") }
+}
+
+test "every provider says what it needs, and others need nothing" {
+    for id in ["factory", "deepseek", "devin", "minimax", "windsurf", "kimi"] {
+        let .Some(n) = storage_need(id, "") else { assert false; return }
+        for o in n.origins { assert o.starts_with("https://") }
+    }
+    assert storage_need("claude", "") is .None
+}

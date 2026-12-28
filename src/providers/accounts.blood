@@ -1,0 +1,224 @@
+namespace bloodbar
+
+// Providers that report an account's money or allowance behind an API key.
+
+/// Digits with an optional sign, point and exponent, and nothing else.
+pub fn is_scientific(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !is_digit(b) && b != '+' && b != '-' && b != '.' && b != 'e' && b != 'E' { return false } }
+    !std.f64.is_nan(to_number(s))
+}
+/// Digits, an optional minus sign and an optional fraction.
+pub fn is_plain(s: str) -> bool { plain_decimal(s) }
+pub fn is_name(s: str, longest: u64) -> bool {
+    if s.is_empty() || s.len() > longest { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !std.text.is_ascii_alpha(b) && !is_digit(b) && b != '_' && b != '-' { return false } }
+    true
+}
+pub fn code_or_usd(j: J) -> str {
+    let s = j.str() ?? ""
+    if s.len() != 3 { return "USD" }
+    for i in 0..3 { if !std.text.is_ascii_upper(s.byte(i)) { return "USD" } }
+    s
+}
+
+pub fn aiand(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let bad = garbled("Could not parse ai& usage: invalid logs payload.")
+    let code: Option<str> = .None
+    let total = 0.0
+    let slip = 0.0
+    let complete = false
+    let after = ""
+    for _ in 0..10 {
+        let r = ctx.send(ask("https://api.aiand.com/logs?range=30days&limit=100$after").within(15))?
+        if r.status == 401 { fail expired("ai& rejected the API key. Create a new key at console.aiand.com and update Settings.") }
+        if r.status == 402 { fail api("ai& reports the organization is out of credits. Top up at console.aiand.com.") }
+        if r.status == 429 { fail limited("ai& rate limit exceeded. Usage will refresh on the next cycle.") }
+        if !r.ok() { fail api("ai& logs API returned HTTP ${r.status}.") }
+        let d = r.json(bad)?
+        let j = J.of(d)
+        for name in ["next_after", "next_after_id"] { if !j.get(name).absent() && !j.get(name).is_str() { fail bad } }
+        if !j.get("data").is_list() || !(j.get("has_more").absent() || j.get("has_more").is_bool()) { fail bad }
+        for x in j.get("data").list() {
+            if !x.is_obj() { fail bad }
+            for name in ["cost", "currency"] { if !x.get(name).absent() && !x.get(name).is_str() { fail bad } }
+            let .Some(cost) = aiand_cost(x.get("cost").str() ?? "") else { continue }
+            let unit = trim(x.get("currency").str() ?? "").upper()
+            if unit.is_empty() || unit != (code ?? unit) { continue }
+            code = .Some(unit)
+            // Keeps the digits a plain sum would lose.
+            let next = total + cost
+            slip += if std.f64.abs(total) >= std.f64.abs(cost) { total - next + cost } else { cost - next + total }
+            total = next
+        }
+        if !j.get("has_more").is_true() { complete = true; break }
+        if !j.get("next_after").is_str() || !j.get("next_after_id").is_str() { break }
+        after = "&after=${encode(j.get("next_after").show())}&after_id=${encode(j.get("next_after_id").show())}"
+    }
+    let cost: Option<Cost> = .None
+    if code is .Some(c) { cost = .Some(Cost { used: total + slip, currency: c.clone(), period: .Some(if complete { "Last 30 days" } else { "Last 30 days (partial)" }) }) }
+    Snapshot { empty: true, cost, dataConfidence: .Some(if complete { "exact" } else { "estimated" }) }
+}
+priv fn aiand_cost(raw: str) -> Option<f64> {
+    let s = trim(raw).lower()
+    if !is_scientific(s) { return .None }
+    let e = s.find("e") ?? s.len()
+    let power = if e < s.len() { to_number(s[e + 1..s.len()]) } else { 0.0 }
+    let dot = s.find(".") ?? e
+    let places: u64 = if e > dot { e - dot - 1 } else { 0 }
+    while places > 0 && s.byte(dot + places) == '0' { places -= 1 }
+    if power < -128.0 || power > 127.0 || places.to_f64() - power > 128.0 { return .None }
+    .Some(to_number(s))
+}
+
+pub fn siliconflow(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let origin = ctx.setting("SILICONFLOW_BASE_URL")
+    let code = match origin {
+        "https://api.siliconflow.cn" => "CNY"
+        "https://api.siliconflow.com" => "USD"
+        _ => fail api("SiliconFlow API origin must be https://api.siliconflow.cn or https://api.siliconflow.com.")
+    }
+    let r = ctx.get("$origin/v1/user/info")?
+    let retired = down(if code == "CNY" { "The SiliconFlow China balance API was retired. Switch SiliconFlow to Web and sign in to cloud.siliconflow.cn." } else { "SiliconFlow refused the balance query. Check the balance in the SiliconFlow console." })
+    let sign_in = expired("Check your API key in Settings.")
+    if r.status == 410 { fail retired }
+    if r.status == 403 { fail sign_in }
+    if worded(r, "Check your API key in Settings.", "SiliconFlow") is .Some(f) { fail f }
+    let bad = unrecognized("SiliconFlow")
+    let d = r.json(bad)?
+    let root = J.of(d)
+    let code_number = root.get("code").whole() ?? fail bad
+    if code_number == 20092.0 { fail retired }
+    if code_number == 30014.0 { fail sign_in }
+    let data = root.get("data")
+    if code_number != 20000.0 || !root.get("status").is_true() || !data.is_obj() { fail bad }
+    let rows: Vec<Row> = []
+    for (name, label) in [("totalBalance", "Balance"), ("chargeBalance", "Purchased"), ("balance", "Bonus")] {
+        let x = data.get(name)
+        if x.absent() && name != "totalBalance" { continue }
+        let amount = if x.is_str() && is_plain(x.str() ?? "") { x.loose() } else { x.num() }
+        rows.push(row(label, currency(amount ?? fail bad, code)))
+    }
+    let status = data.get("status")
+    if !status.absent() {
+        let s = status.str() ?? ""
+        if !is_name(s, 32) { fail bad }
+        if s != "normal" { rows.push(row("Status", s)) }
+    }
+    Snapshot { details: [section("Balance", rows)], dataConfidence: EXACT }
+}
+
+priv struct CosmicPart { window: Option<Limit>, section: Option<Section> }
+priv fn cosmic_limit(j: J) -> Option<f64> fails { Failure } {
+    if !j.is_str() { return cosmic_count(j)? }
+    let s = trim(j.str() ?? "").lower()
+    let scale = if s.ends_with("m") { 1000000.0 } else if s.ends_with("k") { 1000.0 } else { 1.0 }
+    let digits = if scale > 1.0 { trim(s[0..s.len() - 1]) } else { s }
+    if !is_plain(digits) || digits.starts_with("-") { return .None }
+    let x = to_number(digits) * scale
+    if std.f64.trunc(x) != x || x > MAX_SAFE { fail garbled("Cosmic AI returned an unrecognized project AI-token usage response.") }
+    .Some(x)
+}
+priv fn cosmic_count(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.count() else { fail garbled("Cosmic AI returned an unrecognized project AI-token usage response.") }
+    .Some(x)
+}
+priv fn cosmic_part(name: str, raw: J, cap: J) -> CosmicPart fails { Failure } {
+    let used = cosmic_count(raw)?
+    let total = cosmic_limit(cap)?
+    let rows: Vec<Row> = []
+    if used is .Some(x) { rows.push(row("Used", number(x))) }
+    if total is .Some(x) { rows.push(row("Allowance", number(x))) }
+    else if cap.text() is .Some(s) { rows.push(row("Allowance", if s.lower() == "unlimited" { "Unlimited" } else { "Not reported" })) }
+    let window: Option<Limit> = .None
+    if used is .Some(x) { if total is .Some(top) {
+        rows.push(row("Remaining", number(most(0.0, top - x))))
+        if x > top { rows.push(row("Above allowance", number(x - top))) }
+        if top > 0.0 { window = limit(pct(x, top)) }
+    } }
+    CosmicPart { window, section: if rows.len() > 0 { .Some(section(name, rows)) } else { .None } }
+}
+pub fn cosmic(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let project = ctx.setting("COSMIC_PROJECT_ID")
+    if project.is_empty() { fail missing("Set a Cosmic Project ID in Settings or COSMIC_PROJECT_ID.") }
+    let r = ctx.send(ask("https://dapi.cosmicjs.com/v3/projects/usage?project_id=${encode(project)}").with("Origin", "https://app.cosmicjs.com"))?
+    if usual(r, "Cosmic AI returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Cosmic AI returned an unrecognized project AI-token usage response.")
+    let d = r.json(bad)?
+    let usage = J.of(d).get("usage").get("ai")
+    let cap = J.of(d).get("plan_info").get("ai_tokens")
+    let a = cosmic_part("Input tokens", usage.get("input_tokens"), cap.get("max_input"))?
+    let b = cosmic_part("Output tokens", usage.get("output_tokens"), cap.get("max_output"))?
+    let details: Vec<Section> = []
+    if a.section is .Some(s) { details.push(s.clone()) }
+    if b.section is .Some(s) { details.push(s.clone()) }
+    if details.len() == 0 { fail bad }
+    Snapshot { primary: a.window, secondary: b.window, details, dataConfidence: EXACT }
+}
+
+pub fn J.kind_name(j: J) -> str {
+    if !j.exists() { "undefined" } else if j.is_null() { "null" } else if j.is_list() { "array" } else if j.is_obj() { "object" } else if j.is_str() { "string" } else if j.is_num() { "number" } else { "boolean" }
+}
+pub fn fal(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.send(ask("https://api.fal.ai/v1/account/billing?expand=credits").retried())?
+    if r.status == 403 { fail denied("fal rejected the key: billing needs the billing:usage:read permission (BILLING, READONLY or FULL preset).") }
+    if usual_brief(r, "fal returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(garbled("fal returned a non-JSON billing response."))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled("fal returned an unrecognized billing response.") }
+    let credits = j.get("credits")
+    if !credits.is_obj() { fail down("fal did not return the credit balance this time. Try Refresh in a moment.") }
+    let raw = credits.get("current_balance")
+    let balance: Option<f64> = if raw.is_num() || is_plain(trim(raw.str() ?? "")) { raw.loose() } else { .None }
+    let .Some(x) = balance else { fail garbled("fal returned an unrecognized credit balance (${raw.kind_name()}).") }
+    Snapshot {
+        details: [section("Account balance", [row("Credit balance", currency(x, code_or_usd(credits.get("currency"))))])], dataConfidence: EXACT
+        identity: .Some(Identity { loginMethod: .Some("API key"), organization: j.get("username").text() })
+    }
+}
+
+pub fn flora(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let workspace = ctx.setting("FLORA_WORKSPACE_ID")
+    if workspace.is_empty() { fail missing("Set the FLORA workspace ID (ws_…) in Settings or FLORA_WORKSPACE_ID.") }
+    if !workspace.starts_with("ws_") || !is_name(workspace[3..workspace.len()], 100000) || workspace[3..workspace.len()].contains("_") || workspace.contains("-") {
+        fail missing("FLORA workspace ID must look like ws_….")
+    }
+    let today = iso_day(ctx.now)
+    let r = ctx.get("https://app.flora.ai/api/v1/workspaces/$workspace/usage?start_date=${today[0..7]}-01&end_date=$today")?
+    if r.status == 403 { fail denied("FLORA rejected the key: it needs billing permission on this workspace.") }
+    if r.status == 404 { fail api("FLORA did not find this workspace ID.") }
+    if usual_brief(r, "FLORA returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("FLORA returned an unrecognized workspace usage response.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let .Some(available) = j.get("available_cost").num() else { fail bad }
+    let code = code_or_usd(j.get("currency"))
+    let scope = j.get("balance_scope").str() ?? ""
+    let first = row("Available", currency(available, code))
+    first.secondaryValue = match scope { "workspace" => .Some("Workspace pool"), "caller" => .Some("Your allowance"), _ => .None }
+    let rows: Vec<Row> = [first]
+    let cap = j.get("member_limit")
+    if scope == "caller" { if cap.get("limit_cost").num() is .Some(x) {
+        let line = row("Member limit", currency(x, code))
+        line.secondaryValue = match cap.get("period").str() ?? "" { "month" => .Some("Monthly"), "all_time" => .Some("All time"), _ => .None }
+        rows.push(line)
+    } }
+    let spend = j.get("spend")
+    if spend.get("status").str() == .Some("available") {
+        let .Some(x) = spend.get("total_cost").num() else { fail bad }
+        rows.push(row("Spent this month", currency(x, code)))
+        let runs = spend.get("classified_runs").whole() ?? -1.0
+        if runs >= 0.0 { rows.push(row("Runs this month", number(runs))) }
+    } else if spend.get("status").str() == .Some("unavailable") {
+        let line = row("Spent this month", "Unavailable")
+        line.secondaryValue = .Some(match spend.get("reason").str() ?? "" {
+            "entitlement_missing" => "Plan has no usage reporting"
+            "permission_missing" => "Needs billing permission"
+            "summary_unavailable" => "Totals not computed; try again"
+            _ => "Not reported"
+        })
+        rows.push(line)
+    }
+    Snapshot { details: [section("Workspace balance", rows)], identity: login("API key"), dataConfidence: EXACT }
+}

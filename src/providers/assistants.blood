@@ -1,0 +1,819 @@
+namespace bloodbar
+
+// Assistants whose usage needs several requests with a browser session.
+
+/// Sets a header, replacing one with the same name.
+pub fn Ask.put(mut a: Ask, name: str, value: str) {
+    for i in 0..a.headers.len() { if a.headers[i].name.lower() == name.lower() { a.headers[i] = header(name, value); return } }
+    a.headers.push(header(name, value))
+}
+/// Adds the headers a user pasted from a browser, kept as a JSON object.
+pub fn Ask.captured(mut a: Ask, text: str) fails { Failure } {
+    if text.is_empty() { return }
+    let d = read(text, broken("The captured headers could not be read. Paste them again."))?
+    for k in J.of(d).keys() { a.put(k, J.of(d).get(k).show()) }
+}
+/// The same clock time some days later on this Mac's calendar.
+pub fn local_days(t: f64, days: f64) -> f64 needs { std.sys.Clock } {
+    let moved = t + offset(t) + days * DAY
+    moved - offset(moved - offset(t))
+}
+/// Whether a session belongs to a site.
+pub fn Session.fits(s: Session, domain: str) -> bool { s.domain.is_empty() || s.domain == domain }
+
+priv struct Spend { at: f64, cost: f64 }
+priv fn zoom_bad(message: str) -> Failure { garbled("Could not parse ZoomMate usage: $message") }
+priv fn zoom_number(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.num() else { fail zoom_bad("invalid numeric field") }
+    .Some(x)
+}
+priv fn zoom_hosts(ctx: Ctx) -> Vec<str> { if ctx.setting("HOST") == "zoommate.zoom.us" { ["zoommate.zoom.us", "ai.zoom.us"] } else { ["ai.zoom.us", "zoommate.zoom.us"] } }
+// The JSON text of the answer's data.
+priv fn zoom_get(ctx: Ctx, session: str, host: str, path: str, token: str) -> str needs { Net } fails { Failure } {
+    let a = ask("https://$host/ai-computer/api/v1/$path").as_session(session).with("Accept", "application/json, text/plain, */*").with("Accept-Language", "en-US,en;q=0.9")
+        .with("User-Agent", CHROME_AGENT).with("Sec-Fetch-Dest", "empty").with("Sec-Fetch-Mode", "cors").with("Sec-Fetch-Site", "same-site")
+    a.captured(ctx.setting("HEADERS"))?
+    a.put("Origin", "https://zoommate.zoom.us")
+    a.put("Referer", "https://zoommate.zoom.us")
+    let t = trim(token)
+    if !t.is_empty() { a.put("Authorization", if t.lower().starts_with("bearer ") { t } else { "Bearer $t" }) }
+    let r = ctx.send(a)?
+    if r.status == 401 || r.status == 403 { fail expired("ZoomMate rejected the current credentials. Sign in again or paste a fresh cURL capture.") }
+    if r.status != 200 { fail api("ZoomMate HTTP ${r.status}") }
+    let d = r.json(zoom_bad("invalid JSON"))?
+    if !J.of(d).get("data").is_obj() { fail zoom_bad("missing data object") }
+    J.of(d).get("data").json()
+}
+// Both hosts serve the same data; the second is tried when the first is down.
+priv fn zoom_ask(ctx: Ctx, session: str, path: str, token: str) -> str needs { Net } fails { Failure } {
+    let last = offline("")
+    for host in zoom_hosts(ctx) {
+        match try zoom_get(ctx, session, host, path, token) {
+            .Ok(s) => return s
+            .Err(f) => { if f.kind == "authentication-expired" || f.kind == "parse-failure" { fail f }; last = f }
+        }
+    }
+    fail last
+}
+priv fn zoom_history(ctx: Ctx, session: str, host: str, token: str) -> Vec<Spend> needs { Net } fails { Failure } {
+    let start = local_days(ctx.now, -30.0)
+    let out: Vec<Spend> = []
+    let seen: u64 = 0
+    for page in 0..20 {
+        let text = zoom_get(ctx, session, host, "credits/history?app_id=demo_app&limit=50&page=$page&sort_by=time&sort_order=desc&start_time=${encode(iso(start))}&end_time=${encode(iso(ctx.now))}", token)?
+        let d = read(text, zoom_bad("invalid JSON"))?
+        let list = J.of(d).get("records")
+        if !list.absent() && !list.is_list() { fail zoom_bad("invalid history records") }
+        let old = true
+        for x in list.list() {
+            if !x.is_obj() { fail zoom_bad("invalid history record") }
+            let cost = zoom_number(x.get("cost"))? ?? -1.0
+            for f in ["session_id", "title", "time"] { if !x.get(f).absent() && !x.get(f).is_str() { fail zoom_bad("invalid history $f") } }
+            for f in ["is_running", "is_deleted"] { if !x.get(f).absent() && !x.get(f).is_bool() { fail zoom_bad("invalid history $f") } }
+            let at = date(x.get("time").str() ?? "")
+            if (at ?? std.f64.INFINITY) >= start { old = false }
+            if at is .Some(t) { if cost >= 0.0 && !x.get("is_deleted").is_true() { out.push(Spend { at: t, cost }) } }
+        }
+        seen += list.len()
+        let total = zoom_number(J.of(d).get("total"))? ?? seen.to_f64()
+        if list.len() == 0 || ((page + 1) * 50).to_f64() >= total || old { break }
+    }
+    out
+}
+priv fn zoom_details(ctx: Ctx, history: Vec<Spend>, used: f64, start: f64, end: f64) -> Section needs { std.sys.Clock } {
+    let since = date("${local_day(local_days(ctx.now, -29.0))}T00:00:00") ?? 0.0
+    let days: Vec<Weighed> = []
+    for x in history { if x.at >= since { tally(mut days, local_day(x.at), x.cost) } }
+    days.sort_by { a, b => a.name.cmp(b.name) }
+    let today = 0.0
+    let sum = 0.0
+    let points: Vec<Point> = []
+    for x in days {
+        if x.name == local_day(ctx.now) { today = x.size }
+        sum += x.size
+        points.push(Point { label: x.name.clone(), value: x.size })
+    }
+    let rows: Vec<Row> = [row("Today", number_in(today, 0, 2)), row("30d credits", number_in(sum, 0, 2))]
+    let span = std.f64.trunc((end - start) / 60000.0) * 60000.0
+    let left = end - ctx.now
+    if start != 0.0 && end != 0.0 && span > 0.0 && left > 0.0 && left <= span && !(left == span && used > 0.0) {
+        let ahead = used - (1.0 - left / span) * 100.0
+        let size = show_num(round(std.f64.abs(ahead)))
+        rows.push(row("Pace", if std.f64.abs(ahead) <= 2.0 { "On track" } else if ahead > 0.0 { "$size% ahead of budget" } else { "$size% behind budget" }))
+    }
+    Section { title: .Some("Credit history"), rows, chart: if points.len() > 0 { .Some(Chart { title: .Some("Daily credits"), unit: .Some("credits"), points }) } else { .None } }
+}
+priv fn zoom_one(ctx: Ctx, session: str) -> Snapshot needs { Net } fails { Failure } {
+    let no_json = zoom_bad("invalid JSON")
+    let token = ctx.setting("AUTHORIZATION")
+    let email: Option<str> = .None
+    if ctx.setting("COOKIE_MODE") == "manual" {
+        if token.is_empty() { fail missing("Paste a cURL capture of the HTTPS ZoomMate credits/status request.") }
+    } else {
+        let text = zoom_ask(ctx, session, "login/?continue=https%3A%2F%2Fzoommate.zoom.us%2F", "")?
+        let d = read(text, no_json)?
+        token = J.of(d).get("nak").str() ?? ""
+        if token.is_empty() { fail zoom_bad("missing nak in login bootstrap response") }
+        email = J.of(d).get("user_profile").get("email").text()
+    }
+    let text = zoom_ask(ctx, session, "credits/status", token)?
+    let d = read(text, no_json)?
+    let s = J.of(d).get("credit_status")
+    if !s.is_obj() { fail zoom_bad("missing credit_status object") }
+    for f in ["budget_cap", "used_credit", "remaining_credit", "overage_credit"] { let _ = zoom_number(s.get(f))? }
+    for f in ["allow_overage", "is_quota_available", "is_unlimited"] { if !s.get(f).absent() && !s.get(f).is_bool() { fail zoom_bad("invalid $f") } }
+    for f in ["cycle_start_date", "cycle_end_date"] { if zoom_number(s.get(f))?.is_some() && s.get(f).safe().is_none() { fail zoom_bad("invalid $f") } }
+    let cap = s.get("budget_cap").num() ?? 0.0
+    let open = s.get("is_unlimited").is_true() || cap <= 0.0
+    let used = if open { 0.0 } else { pct(s.get("used_credit").num() ?? 0.0, cap) }
+    let end = s.get("cycle_end_date").num() ?? 0.0
+    let start = s.get("cycle_start_date").num() ?? 0.0
+    let details: Vec<Section> = []
+    for host in zoom_hosts(ctx) {
+        match try zoom_history(ctx, session, host, token) {
+            .Ok(h) => { details.push(zoom_details(ctx, h, used, if open { 0.0 } else { start }, if open { 0.0 } else { end })); break }
+            .Err(f) => if f.kind == "authentication-expired" || f.kind == "parse-failure" { break }
+        }
+    }
+    Snapshot {
+        primary: .Some(Limit { usedPercent: used, resetsAt: if !open && end > 0.0 { .Some(end) } else { .None }, resetDescription: .Some("Credits") }), details
+        identity: .Some(Identity { loginMethod: if email.is_some() { .Some("Cookie") } else { .None }, email })
+    }
+}
+pub fn zoommate(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last: Option<Failure> = .None
+    for s in ctx.sessions {
+        match try zoom_one(ctx, s.id) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" || ctx.setting("COOKIE_MODE") == "manual" { fail f }; last = .Some(f) }
+        }
+    }
+    if last is .Some(f) { fail f }
+    fail missing("No ZoomMate session is cached and no session cookies were imported from supported browsers.")
+}
+
+priv struct MuseQuota { team: str, primary: Limit, secondary: Limit }
+priv struct MuseWeb { teams: Vec<Row>, note: str = "", quota: Option<MuseQuota> = .None }
+priv enum MuseAnswer { Skip, Nothing, Found { web: MuseWeb } }
+priv fn muse_bad(field: str) -> Failure { garbled("Could not parse Muse Code subscription usage: $field") }
+priv fn muse_number(j: J, field: str) -> f64 fails { Failure } { j.num() ?? fail muse_bad(field) }
+priv fn muse_text(j: J, field: str) -> Option<str> fails { Failure } {
+    if !j.absent() && !j.is_str() { fail muse_bad(field) }
+    j.text()
+}
+priv fn muse_reset(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let x = muse_number(j, "resets_at")?
+    if x <= 0.0 || x > 64092211200.0 { return .None }
+    .Some(std.f64.trunc(x * 1000.0))
+}
+priv fn muse_id(j: J) -> str {
+    let s = if j.is_str() { trim(j.show()) } else if j.safe().is_some() { j.show() } else { "" }
+    if all_digits(s) { s } else { "" }
+}
+// The answer's text, "{}" when it is of no use, or nothing when the site refuses the session.
+priv fn muse_get(ctx: Ctx, s: Session, path: str, strict_403: bool, mut left: u64) -> Option<str> needs { Net } fails { Failure } {
+    if left == 0 { fail api("Muse browser request budget exhausted") }
+    left -= 1
+    let r = ctx.send(ask("https://dev.meta.ai$path").with("Cookie", s.header).with("User-Agent", "BloodBar").within(8))?
+    if r.status == 401 || (r.status == 403 && strict_403) { return .None }
+    if r.status != 200 { return .Some("{}") }
+    let d = r.json(muse_bad("expected JSON"))?
+    .Some(if J.of(d).is_obj() { r.body.clone() } else { "{}" })
+}
+priv fn muse_amount(j: J) -> Option<f64> { if j.is_str() && !all_digits(j.show()) { .None } else if j.is_str() { j.loose() } else { j.amount() } }
+priv fn muse_share(used: J, cap: J) -> Option<f64> {
+    let u = muse_amount(used) ?? return .None
+    let l = muse_amount(cap) ?? return .None
+    if l > 0.0 { .Some(least(100.0, u / l * 100.0)) } else { .None }
+}
+priv fn muse_at(j: J) -> Option<f64> {
+    let x = muse_amount(j) ?? 0.0
+    if x > 0.0 && x <= 64092211200.0 { .Some(std.f64.trunc(x * 1000.0)) } else { .None }
+}
+priv fn muse_quota(ctx: Ctx, q: J, team: str) -> Option<MuseQuota> {
+    let weekly = muse_share(q.get("weekly_weighted_used"), q.get("weekly_weighted_limit")) ?? return .None
+    let weekly_reset = muse_at(q.get("weekly_resets_at")) ?? return .None
+    let seconds = muse_amount(q.get("window_duration_secs")) ?? return .None
+    if weekly_reset <= ctx.now || std.f64.trunc(seconds) != seconds || seconds > MAX_SAFE || seconds < 60.0 { return .None }
+    let used = muse_share(q.get("window_weighted_used"), q.get("window_weighted_limit")) ?? return .None
+    let reset = muse_at(q.get("window_resets_at"))
+    if reset.is_none() && (!q.get("window_resets_at").absent() || used != 0.0) { return .None }
+    let live = (reset ?? 0.0) > ctx.now
+    .Some(MuseQuota {
+        team: team.clone(), primary: Limit { usedPercent: if live { used } else { 0.0 }, windowMinutes: .Some(round(seconds / 60.0)), resetsAt: if live { reset } else { .None } }
+        secondary: Limit { usedPercent: weekly, windowMinutes: .Some(10080.0), resetsAt: .Some(weekly_reset) }
+    })
+}
+priv fn muse_team(ctx: Ctx, s: Session, user: str, email: str, plan: str, mut left: u64) -> MuseAnswer needs { Net } fails { Failure } {
+    let bad = muse_bad("expected JSON")
+    let .Some(text) = muse_get(ctx, s, "/api/portal/teams", true, mut left)? else { return .Skip }
+    let d = read(text, bad)?
+    if !J.of(d).get("teams").is_list() { return if user.is_empty() { .Nothing } else { .Skip } }
+    let web = MuseWeb { teams: [] }
+    let selected = ctx.setting("MUSE_WEB_TEAM_ID")
+    let name = ""
+    for t in J.of(d).get("teams").list() {
+        let id = muse_id(t.get("team_id"))
+        if id.is_empty() { continue }
+        let label = t.get("team_name").text() ?? id
+        if id == selected && name.is_empty() { name = label.clone() }
+        web.teams.push(row(label, id))
+    }
+    if !user.is_empty() {
+        // The session does not name its account, so the team's member list has to.
+        if web.teams.len() == 0 { return .Skip }
+        let id = if name.is_empty() { web.teams[0].value.clone() } else { selected.clone() }
+        let .Some(list) = muse_get(ctx, s, "/api/portal/teams/$id/members", false, mut left)? else { return .Skip }
+        let list_doc = read(list, bad)?
+        let own = ""
+        for m in J.of(list_doc).get("members").list() { if muse_id(m.get("user_id")) == user { own = (m.get("email").text() ?? "").lower(); break } }
+        if own != email { return .Skip }
+    }
+    if selected.is_empty() { web.note = "Choose a browser team in Muse Code settings"; return .Found { web } }
+    if name.is_empty() { web.note = "The selected browser team is not visible to this session"; return .Found { web } }
+    let .Some(quota_text) = muse_get(ctx, s, "/api/portal/teams/$selected/subscription-quota", true, mut left)? else { return .Skip }
+    let quota_doc = read(quota_text, bad)?
+    let q = J.of(quota_doc).get("subscription_quota")
+    if !q.is_obj() && !q.is_list() { web.note = "No subscription quota for the selected team"; return .Found { web } }
+    if plan.is_empty() || trim(q.get("tier").str() ?? "") != plan { web.note = "The selected team's plan differs from the Muse login"; return .Found { web } }
+    web.quota = muse_quota(ctx, q, name)
+    .Found { web }
+}
+priv fn muse_web(ctx: Ctx, email: str, plan: str) -> Option<MuseWeb> needs { Net } fails { Failure } {
+    let want = email.lower()
+    if want.is_empty() { return .None }
+    let left: u64 = 5
+    let unnamed: Vec<(Session, str)> = []
+    for s in ctx.sessions {
+        if left == 0 { break }
+        let .Some(text) = muse_get(ctx, s, "/api/auth/me", true, mut left)? else { continue }
+        let d = read(text, muse_bad("expected JSON"))?
+        let own = (J.of(d).get("email").text() ?? "").lower()
+        if own.is_empty() {
+            let id = muse_id(J.of(d).get("userId"))
+            if !id.is_empty() { unnamed.push((s.clone(), id)) }
+            continue
+        }
+        if own != want { continue }
+        match muse_team(ctx, s, "", want, plan, mut left)? { .Skip => (), .Nothing => return .None, .Found(web) => return .Some(web.clone()) }
+    }
+    for (s, id) in unnamed {
+        if left == 0 { break }
+        match muse_team(ctx, s, id, want, plan, mut left)? { .Skip => (), .Nothing => return .None, .Found(web) => return .Some(web.clone()) }
+    }
+    .None
+}
+priv fn whole_percent(x: f64) -> str { "${number_in(x, 0, 0)}%" }
+pub fn muse(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let token = ctx.setting("MUSE_DEVICE_TOKEN")
+    if !token.starts_with("dca:") { fail expired("Muse Code requires a device-code login. Run `muse login` again.") }
+    let r = ctx.send(post_json("https://api.meta.ai/muse-code/key", "{}").with("Authorization", "Bearer $token").with("x-api-version", "1.0.0").with("User-Agent", "BloodBar"))?
+    if r.status == 401 || r.status == 403 { fail expired("Muse Code login was rejected. Run `muse login` again.") }
+    if r.status == 429 { fail limited("Muse Code usage requests are rate limited.") }
+    if usual(r, "Muse Code API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(muse_bad("expected JSON"))?
+    let root = J.of(d)
+    if !root.is_obj() { fail muse_bad("expected a response object") }
+    for f in ["require_payment", "is_subs_active"] { if !root.get(f).absent() && !root.get(f).is_bool() { fail muse_bad(f) } }
+    if root.get("require_payment").is_true() { fail denied("Muse Code requires a payment method. Finish billing at https://dev.meta.ai") }
+    if !root.get("is_subs_active").is_true() { fail denied("No Muse Code subscription is active on this login.") }
+    let plan = muse_text(root.get("subs_tier_name"), "subs_tier_name")? ?? ""
+    let email = muse_text(root.get("user_email"), "user_email")? ?? ""
+    let rows: Vec<Row> = []
+    if !plan.is_empty() { rows.push(row("Plan", plan)) }
+    let out = Snapshot { dataConfidence: .Some("unknown"), identity: .Some(Identity { email: some(email), loginMethod: .Some(if plan.is_empty() { "Muse login" } else { plan.clone() }) }) }
+    let usage = root.get("subs_usage")
+    if usage.absent() {
+        let web: Option<MuseWeb> = .None
+        if (try muse_web(ctx, email, plan)) is .Ok(w) { web = w }
+        let known = false
+        if web is .Some(w) { known = w.quota.is_some() }
+        if !known { rows.push(row("Quota", "Not included in this login response")) }
+        out.details.push(section("Muse Code subscription", rows))
+        let .Some(w) = web else { return out }
+        let teams: Vec<Row> = []
+        if !w.note.is_empty() { teams.push(row("Status", w.note)) }
+        for t in w.teams { teams.push(t.clone()) }
+        out.details.push(section("Browser teams", teams))
+        let .Some(q) = w.quota else { return out }
+        out.details.push(section("Browser team quota (dev.meta.ai)", [row("Team", q.team), row("5 hours", whole_percent(q.primary.usedPercent)), row("Weekly", whole_percent(q.secondary.usedPercent))]))
+        out.primary = .Some(q.primary.clone())
+        out.secondary = .Some(q.secondary.clone())
+        out.dataConfidence = .Some("estimated")
+        return out
+    }
+    let w = usage.get("window")
+    let weekly = usage.get("weekly")
+    if !usage.is_obj() { fail muse_bad("subs_usage") }
+    if !w.is_obj() { fail muse_bad("missing subscription window") }
+    if !weekly.is_obj() { fail muse_bad("missing weekly window") }
+    let minutes = round(muse_number(w.get("window_duration_mins"), "window_duration_mins")?)
+    if minutes <= 0.0 || minutes > MAX_SAFE { fail muse_bad("window_duration_mins") }
+    let a = clamp(muse_number(w.get("used_percent"), "window.used_percent")?, 0.0, 100.0)
+    let b = clamp(muse_number(weekly.get("used_percent"), "weekly.used_percent")?, 0.0, 100.0)
+    rows.push(row("5 hours", whole_percent(a)))
+    rows.push(row("Weekly", whole_percent(b)))
+    out.details.push(section("Muse Code subscription", rows))
+    out.primary = .Some(Limit { usedPercent: a, windowMinutes: .Some(minutes), resetsAt: muse_reset(w.get("resets_at"))? })
+    out.secondary = .Some(Limit { usedPercent: b, windowMinutes: .Some(10080.0), resetsAt: muse_reset(weekly.get("resets_at"))? })
+    out.dataConfidence = EXACT
+    out
+}
+
+priv const WORKBUDDY_BENEFIT: str = "TCACA_code_007_nzdH5h4Nl0"
+priv const WORKBUDDY_PAID: str = "[\"TCACA_code_002_AkiJS3ZHF5\",\"TCACA_code_005_maRGyrHhw1\",\"TCACA_code_003_FAnt7lcmRT\",\"TCACA_code_023_4xbGhMrE6q\",\"TCACA_code_026_BaESVICNoi\",\"TCACA_code_027_0FCGVA6vSa\",\"TCACA_code_009_0XmEQc2xOf\",\"TCACA_code_038_OhvqZtiPKr\",\"TCACA_code_036_lupO5WgNdG\"]"
+priv const WORKBUDDY_FREE: str = "[\"TCACA_code_001_PqouKr6QWV\",\"TCACA_code_008_cfWoLwvjU4\",\"TCACA_code_035_ArVxJcGDsm\",\"TCACA_code_006_DbXS0lrypC\",\"TCACA_code_039_KRcQj7wUat\",\"TCACA_code_040_mi9rCYg46x\",\"TCACA_code_007_nzdH5h4Nl0\",\"TCACA_code_028_NtpWi0jzXs\",\"TCACA_code_037_WxOD3MpI2o\",\"TCACA_code_029_6wCGEWquYy\",\"TCACA_code_030_BjSt89qTvr\"]"
+priv struct WorkCycle { paid: Option<f64> = .None, free: Option<f64> = .None, reward: Option<f64> = .None }
+priv fn workbuddy_bad(field: str) -> Failure { garbled("Invalid WorkBuddy billing response: $field") }
+priv fn workbuddy_amount(j: J, field: str) -> f64 fails { Failure } {
+    let s = trim(j.str() ?? "0")
+    if !is_plain(s) || s.starts_with("-") { fail workbuddy_bad(field) }
+    (if j.is_str() { j.loose() } else { j.amount() }) ?? fail workbuddy_bad(field)
+}
+priv fn earlier(a: Option<f64>, b: f64) -> Option<f64> { .Some(least(a ?? b, b)) }
+// The JSON text of the answer's data.
+priv fn workbuddy_post(ctx: Ctx, session: str, agent: str, path: str, body: str, seconds: u64) -> str needs { Net } fails { Failure } {
+    let a = post_json("https://www.workbuddy.cn/billing/meter/$path", body).as_session(session).within(seconds).with("Accept", "application/json")
+        .with("Origin", "https://www.workbuddy.cn").with("Referer", "https://www.workbuddy.cn/profile/plans-usage")
+    if !agent.is_empty() { a.headers.push(header("User-Agent", agent)) }
+    let r = ctx.send(a)?
+    if r.status == 401 { fail expired("WorkBuddy session expired. Sign in at www.workbuddy.cn or paste a fresh Cookie header.") }
+    if r.status == 403 { fail denied("WorkBuddy denied access to billing data.") }
+    if r.status == 429 { fail limited("WorkBuddy billing requests are rate limited.") }
+    if usual(r, "WorkBuddy billing API returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(workbuddy_bad("expected a JSON object"))?
+    let root = J.of(d)
+    if !root.is_obj() { fail workbuddy_bad("expected a JSON object") }
+    if root.get("code").num() != .Some(0.0) { fail api("WorkBuddy billing API returned code ${root.get("code").show()}.") }
+    if !root.get("data").is_obj() { fail workbuddy_bad("data") }
+    root.get("data").json()
+}
+// When the current packages renew. This is extra detail, so failures only leave it out.
+priv fn workbuddy_page(ctx: Ctx, session: str, agent: str, free: bool, seconds: u64, mut c: WorkCycle) needs { Net } fails { Failure } {
+    let body = "{\"PageNumber\":1,\"PageSize\":100,\"PackageCodes\":${if free { WORKBUDDY_FREE } else { WORKBUDDY_PAID }},\"Status\":[0,3]}"
+    let text = workbuddy_post(ctx, session, agent, if free { "get-user-resource-free-packages" } else { "get-user-resource-paid-packages" }, body, seconds)?
+    let d = read(text, workbuddy_bad("data"))?
+    for x in J.of(d).get("Accounts").list() {
+        if x.get("CapacityUnit").str() != .Some("credits") { continue }
+        let raw = x.get("CycleEndTime").text() ?? ""
+        if raw.len() != 19 || raw.byte(10) != ' ' { continue }
+        let end = timestamp("${raw.replace(" ", "T")}+08:00") ?? continue
+        if end + 1000.0 <= ctx.now { continue }
+        if !free { c.paid = earlier(c.paid, end + 1000.0) }
+        else if x.get("PackageCode").str() != .Some(WORKBUDDY_BENEFIT.clone()) { c.free = earlier(c.free, end + 1000.0) }
+        else if (try workbuddy_amount(x.get("CycleCapacityRemain"), "")) is .Ok(left) { if left > 0.0 { c.reward = earlier(c.reward, end) } }
+    }
+}
+pub fn workbuddy(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let manual = ctx.setting("COOKIE_MODE") == "manual"
+    let own = if manual { ctx.setting("manualUserAgent") } else { "" }
+    if has(r"[^\x20-\x7e]", own) {
+        let message = ctx.setting("manualUserAgentError")
+        fail missing(if message.is_empty() { "Paste the WorkBuddy User-Agent as a single request header value." } else { message })
+    }
+    let wait = ctx.setting("webTimeoutSeconds")
+    let x = to_number(if wait.is_empty() { "15" } else { wait })
+    let seconds: u64 = if std.f64.is_finite(x) { clamp(round(x), 1.0, 30.0).to_u64() } else { 15 }
+    let major = to_number(ctx.setting("chromeMajorVersion"))
+    let agents: Vec<str> = [own.clone()]
+    if own.is_empty() && major > 1.0 && major <= MAX_SAFE && std.f64.trunc(major) == major {
+        agents = []
+        for v in [major, major - 1.0] { agents.push("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${show_num(v)}.0.0.0 Safari/537.36") }
+    }
+    let refused: Option<Failure> = .None
+    for s in ctx.sessions {
+        let found = ""
+        let agent = ""
+        for a in agents {
+            match try workbuddy_post(ctx, s.id, a, "get-user-resource-summary", "{}", seconds) {
+                .Ok(text) => { found = text; agent = a.clone(); break }
+                .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = .Some(f) }
+            }
+        }
+        if found.is_empty() { if manual { break }; continue }
+        let d = read(found, workbuddy_bad("data"))?
+        let j = J.of(d)
+        if !j.get("Packages").is_list() { fail workbuddy_bad("Packages") }
+        let total = 0.0
+        let left = 0.0
+        let frozen = 0.0
+        for p in j.get("Packages").list() {
+            if !p.is_obj() { fail workbuddy_bad("package") }
+            if p.get("CapacityUnit").str() != .Some("credits") { continue }
+            total += workbuddy_amount(p.get("CycleTotalCapacity"), "CycleTotalCapacity")?
+            left += workbuddy_amount(p.get("CycleRemainCapacity"), "CycleRemainCapacity")?
+            if !p.get("CycleFrozenCapacity").absent() { frozen += workbuddy_amount(p.get("CycleFrozenCapacity"), "CycleFrozenCapacity")? }
+        }
+        let gifts = 0.0
+        let gifts_left = 0.0
+        for g in j.get("CreditGroups").list() {
+            if g.get("Kind").str() != .Some("benefit") || g.get("CapacityUnit").str() != .Some("credits") { continue }
+            let .Ok(a) = try workbuddy_amount(g.get("CycleTotalCapacity"), "") else { continue }
+            let .Ok(b) = try workbuddy_amount(g.get("CycleRemainCapacity"), "") else { continue }
+            gifts += a
+            gifts_left += b
+        }
+        let rows: Vec<Row> = []
+        if total <= 0.0 { rows.push(row("Left", number_in(left, 0, 2))); rows.push(row("Total", number_in(total, 0, 2))) }
+        if frozen > 0.0 { rows.push(row("Reserved", number_in(frozen, 0, 2))) }
+        let c = WorkCycle {}
+        let short_wait: u64 = if seconds < 5 { seconds } else { 5 }
+        let _ = try workbuddy_page(ctx, s.id, agent, false, short_wait, mut c)
+        if c.paid.is_none() || gifts > 0.0 { let _ = try workbuddy_page(ctx, s.id, agent, true, short_wait, mut c) }
+        let extras: Vec<Extra> = []
+        if gifts > 0.0 {
+            if c.reward is .Some(t) { rows.push(row("Reward expiry", local_month_day(t))) }
+            extras.push(Extra { id: "rewards", title: "Rewards", window: Limit { usedPercent: pct(most(0.0, gifts - gifts_left), gifts), resetDescription: .Some("${number_in(gifts_left, 0, 2)} / ${number_in(gifts, 0, 2)} credits left") } })
+        }
+        return Snapshot {
+            primary: if total > 0.0 { .Some(Limit { usedPercent: pct(most(0.0, total - left), total), resetsAt: or(c.paid, c.free), resetDescription: .Some("${number_in(left, 0, 2)} / ${number_in(total, 0, 2)} credits left") }) } else { .None }
+            extraWindows: extras, details: if rows.len() > 0 { [section("Credits", rows)] } else { [] }, identity: login(j.get("SubscriptionPackageName").text() ?? ""), dataConfidence: EXACT
+        }
+    }
+    if refused is .Some(f) { fail f }
+    fail missing("No WorkBuddy session cookies found. Sign in at www.workbuddy.cn ($BROWSERS) or paste a Cookie header.")
+}
+
+// Each name=value pair to try for a Perplexity session, joining a token that was split over several cookies.
+priv fn perplexity_cookies(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = trim(raw)
+    let names = ["__Secure-authjs.session-token", "authjs.session-token", "__Secure-next-auth.session-token", "next-auth.session-token"]
+    if text.is_empty() { return out }
+    if !text.contains("=") && !text.contains(";") {
+        for n in names { out.push("$n=$text") }
+        return out
+    }
+    if text.lower().starts_with("cookie:") { text = trim(text[7..text.len()]) }
+    let pairs: Vec<Header> = []
+    for part in text.split(";") {
+        let at = part.find("=") ?? 0
+        if at == 0 { continue }
+        let name = trim(part[0..at])
+        let value = trim(part[at + 1..part.len()])
+        if value.is_empty() { continue }
+        let known = false
+        for i in 0..pairs.len() { if pairs[i].name.lower() == name.lower() { pairs[i] = header(name, value); known = true } }
+        if !known { pairs.push(header(name, value)) }
+    }
+    for n in names {
+        for p in pairs { if p.name.lower() == n.lower() { return ["${p.name}=${p.value}"] } }
+        let label = ""
+        let value = ""
+        let count: u64 = 0
+        let total: u64 = 0
+        for p in pairs { if p.name.lower().starts_with("${n.lower()}.") && has("^[0-9]+$", p.name[n.len() + 1..p.name.len()].clone()) { total += 1 } }
+        while count < total {
+            let hit = false
+            for p in pairs {
+                if p.name.lower() != "${n.lower()}.$count" { continue }
+                if count == 0 { label = p.name[0..n.len()].clone() }
+                value.push(p.value)
+                hit = true
+            }
+            if !hit { break }
+            count += 1
+        }
+        if total > 0 && count == total { return ["$label=$value"] }
+    }
+    out
+}
+priv fn perplexity_status(status: u64) -> Option<Failure> {
+    match status {
+        200 => .None
+        429 => .Some(limited("Perplexity API Console rate limit reached. Try again later."))
+        403 => .Some(denied("Perplexity API Console organization access was denied."))
+        s if s >= 500 => .Some(down("Perplexity API Console is unavailable. Try again later."))
+        s => .Some(api("Perplexity API Console error: HTTP $s"))
+    }
+}
+priv fn perplexity_console_get(ctx: Ctx, cookies: str, suffix: str) -> Reply needs { Net } fails { Failure } {
+    ctx.send(ask("https://console.perplexity.ai/rest/pplx-api/v2/groups$suffix?version=2.18&source=default").within(10).with("Cookie", cookies).with("Accept", "application/json")
+        .with("Origin", "https://console.perplexity.ai").with("Referer", "https://console.perplexity.ai/").with("User-Agent", CHROME_AGENT))?
+}
+// API balances of an account without consumer credits. Nothing when the session was refused.
+priv fn perplexity_console_one(ctx: Ctx, cookies: str) -> Option<Snapshot> needs { Net } fails { Failure } {
+    let unread = garbled("Failed to parse Perplexity API Console response.")
+    let r = perplexity_console_get(ctx, cookies, "")?
+    if r.status == 401 || r.status == 403 { return .None }
+    if perplexity_status(r.status) is .Some(f) { fail f }
+    let d = r.json(unread)?
+    if !J.of(d).get("orgs").is_list() { fail garbled("Perplexity API Console response is missing its organizations.") }
+    let ids: Vec<str> = []
+    let labels: Vec<Option<str>> = []
+    let main: Vec<bool> = []
+    for o in J.of(d).get("orgs").list() {
+        let id = o.get("api_org_id").str() ?? ""
+        if !is_name(id, 128) { fail garbled("Perplexity API Console returned an invalid organization ID.") }
+        let first = o.get("is_default_org").is_true()
+        let at = ids.len()
+        for i in 0..ids.len() { if ids[i] == id { at = i } }
+        if at == ids.len() { ids.push(id); labels.push(o.get("display_name").text()); main.push(first) }
+        else if first { labels[at] = o.get("display_name").text(); main[at] = true }
+    }
+    if ids.len() == 0 { fail api("Perplexity API Console returned no API organizations.") }
+    if ids.len() > 24 { fail api("Perplexity API Console returned too many organizations to refresh together.") }
+    let order: Vec<u64> = []
+    for wanted in [true, false] { for i in 0..ids.len() { if main[i] == wanted { order.push(i) } } }
+    let rows: Vec<Row> = []
+    let organization: Option<str> = .None
+    let refused = false
+    let n: u64 = 0
+    for i in order {
+        if refused && n % 4 == 0 { break }
+        n += 1
+        let one = perplexity_console_get(ctx, cookies, "/${encode(ids[i])}")?
+        if one.status == 401 { refused = true; continue }
+        if perplexity_status(one.status) is .Some(f) { fail f }
+        let od = one.json(unread)?
+        let balance = J.of(od).get("customerInfo").get("balance").num() ?? fail garbled("Perplexity API Console returned an invalid organization balance.")
+        let label = or_text(labels[i], J.of(od).get("apiOrganization").get("display_name").text())
+        if order.len() == 1 { organization = label.clone() }
+        rows.push(row(label ?? (if order.len() == 1 { "Balance" } else { "Organization $n" }), usd(balance)))
+    }
+    if refused { return .None }
+    .Some(Snapshot { details: [section("API balance", rows)], identity: .Some(Identity { organization, loginMethod: .Some("API Console") }), dataConfidence: EXACT })
+}
+priv fn perplexity_console(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let tried: Vec<str> = []
+    let refused = false
+    for s in ctx.sessions {
+        if !s.fits("console.perplexity.ai") { continue }
+        for c in perplexity_cookies(s.header) {
+            if tried.contains(c) { continue }
+            tried.push(c.clone())
+            if perplexity_console_one(ctx, c)? is .Some(out) { return out }
+            refused = true
+        }
+    }
+    if refused { fail expired("Perplexity API Console session expired. Sign in at console.perplexity.ai and refresh.") }
+    if ctx.setting("COOKIE_MODE") == "manual" {
+        fail missing("Manual cookie headers only apply to www.perplexity.ai; switch Cookie source to Automatic (supported browsers: $BROWSERS) or check API balances at console.perplexity.ai.")
+    }
+    fail missing("Perplexity account has no consumer credits. Sign in at console.perplexity.ai to read API organization balances.")
+}
+priv fn perplexity_bad() -> Failure { garbled("Failed to parse Perplexity usage data: invalid credit fields") }
+priv fn perplexity_number(j: J) -> f64 fails { Failure } { j.num() ?? fail perplexity_bad() }
+priv fn perplexity_optional(j: J) -> Option<f64> fails { Failure } { if j.absent() { .None } else { .Some(perplexity_number(j)?) } }
+priv fn perplexity_share(used: f64, total: f64) -> f64 { if total > 0.0 { clamp(used / total * 100.0, 0.0, 100.0) } else { 100.0 } }
+priv fn perplexity_text(used: f64, total: f64, unit: str) -> Option<str> {
+    let shown = if used < 0.0 { 0.0 - round(-used) } else { round(used) }
+    if std.f64.is_finite(used) && std.f64.is_finite(total) { .Some("${longcat_whole(shown)}/${longcat_whole(total)} $unit") } else { .None }
+}
+priv fn perplexity_snapshot(ctx: Ctx, j: J) -> Snapshot needs { std.sys.Clock } fails { Failure } {
+    if !j.is_obj() { fail perplexity_bad() }
+    let balance = perplexity_number(j.either("balance_cents", "balanceCents"))?
+    let renewal = perplexity_number(j.either("renewal_date_ts", "renewalDateTs"))?
+    let bought = perplexity_number(j.either("current_period_purchased_cents", "currentPeriodPurchasedCents"))?
+    let left = perplexity_number(j.either("total_usage_cents", "totalUsageCents"))?
+    let grants = j.either("credit_grants", "creditGrants")
+    if !grants.is_list() { fail perplexity_bad() }
+    let monthly = 0.0
+    let promo = 0.0
+    let purchased = 0.0
+    let promo_end: Option<f64> = .None
+    for g in grants.list() {
+        let .Some(kind) = g.get("type").str() else { fail perplexity_bad() }
+        let amount = perplexity_number(g.either("amount_cents", "amountCents"))?
+        let end = perplexity_optional(g.either("expires_at_ts", "expiresAtTs"))?
+        match kind {
+            "recurring" => monthly += amount
+            "purchased" => purchased += amount
+            "promotional" => if (end ?? std.f64.INFINITY) > ctx.now / 1000.0 {
+                promo += amount
+                if end is .Some(t) { promo_end = earlier(promo_end, t) }
+            }
+            _ => ()
+        }
+    }
+    monthly = most(0.0, monthly)
+    promo = most(0.0, promo)
+    purchased = most(most(purchased, bought), 0.0)
+    let monthly_used = least(left, monthly)
+    left -= monthly_used
+    let purchased_used = least(left, purchased)
+    left -= purchased_used
+    let promo_used = least(left, promo)
+    let draws = perplexity_optional(j.either("org_pool_draws_cents", "orgPoolDrawsCents"))?
+    let cap = perplexity_optional(j.either("org_user_cap_cents", "orgUserCapCents"))?
+    let dry = j.either("is_org_pool_depleted", "isOrgPoolDepleted")
+    if !dry.absent() && !dry.is_bool() { fail perplexity_bad() }
+    let extras: Vec<Extra> = []
+    if draws.is_some() || cap.is_some() {
+        let used = most(0.0, draws ?? 0.0)
+        let own = monthly - monthly_used + (purchased - purchased_used) + (promo - promo_used)
+        let total = used + (if dry.is_true() { 0.0 } else { most(0.0, balance - own) })
+        extras.push(Extra { id: "org-credits", title: "Organization", window: Limit { usedPercent: perplexity_share(used, total), resetDescription: perplexity_text(used, total, "credits") } })
+    }
+    let primary: Option<Limit> = .None
+    if monthly > 0.0 || (promo <= 0.0 && purchased <= 0.0) {
+        primary = .Some(Limit { usedPercent: perplexity_share(monthly_used, monthly), resetsAt: real_date(renewal * 1000.0)?, resetDescription: if monthly > 0.0 { perplexity_text(monthly_used, monthly, "credits") } else { .Some("0/0 credits") } })
+    }
+    let bonus = perplexity_text(promo_used, promo, "bonus")
+    if promo_end is .Some(t) { if bonus is .Some(s) { bonus = .Some("$s · exp. ${local_month_day(real_date(t * 1000.0)? ?? 0.0)}") } }
+    Snapshot {
+        primary, secondary: .Some(Limit { usedPercent: perplexity_share(promo_used, promo), resetDescription: bonus })
+        tertiary: .Some(Limit { usedPercent: perplexity_share(purchased_used, purchased), resetDescription: perplexity_text(purchased_used, purchased, "credits") })
+        extraWindows: extras, identity: login(if monthly <= 0.0 { "" } else if monthly < 5000.0 { "Pro" } else { "Max" })
+    }
+}
+pub fn perplexity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let headers: Vec<str> = []
+    for s in ctx.sessions { if s.fits("www.perplexity.ai") { headers.push(s.header.clone()) } }
+    if ctx.setting("COOKIE_MODE") != "manual" { headers.push(ctx.setting("SESSION_COOKIE")) }
+    let tried: Vec<str> = []
+    let refused = false
+    for h in headers {
+        for c in perplexity_cookies(h) {
+            if tried.contains(c) { continue }
+            tried.push(c.clone())
+            let r = ctx.send(ask("https://www.perplexity.ai/rest/billing/credits?version=2.18&source=default").with("Cookie", c)
+                .with("Origin", "https://www.perplexity.ai").with("Referer", "https://www.perplexity.ai/account/usage").with("User-Agent", CHROME_AGENT))?
+            if r.status == 401 || r.status == 403 { refused = true; continue }
+            if r.status == 404 { if r.doc() is .Some(e) { if J.of(e).get("detail").get("error_code").str() == .Some("no_ubb_customer") { return perplexity_console(ctx)? } } }
+            if r.status != 200 { fail api("Perplexity API error: HTTP ${r.status}") }
+            let d = r.json(garbled("Failed to parse Perplexity usage data: invalid JSON"))?
+            return perplexity_snapshot(ctx, J.of(d))?
+        }
+    }
+    if refused { fail expired("Perplexity session token is invalid or expired. Please log in again.") }
+    fail missing("Perplexity session token is missing or invalid. Please log into Perplexity in your browser.")
+}
+
+priv struct Allowance { window: Limit, remaining: Option<Row> }
+priv fn notion_bad(message: str) -> Failure { garbled("Could not parse Notion usage: $message") }
+priv fn notion_plain(id: str) -> str { trim(id).replace("-", "").lower() }
+// A text field of a record, which Notion wraps in up to two "value" objects.
+priv fn J.record(j: J, field: str) -> Option<str> {
+    let one = j.get("value")
+    if one.get("value").is_obj() { return one.get("value").get(field).str() }
+    if one.is_obj() { one.get(field).str() } else { j.get(field).str() }
+}
+priv fn notion_ask(ctx: Ctx, session: str, endpoint: str, space: str) -> Ask fails { Failure } {
+    let a = post_json("https://app.notion.com/api/v3/$endpoint", if endpoint == "getSpaces" { "{}" } else { "{\"spaceId\":${std.json.encode(space)}}" }).as_session(session)
+        .with("Accept", "*/*").with("Accept-Language", "en-US,en;q=0.9").with("Referer", "https://app.notion.com/").with("Sec-Fetch-Dest", "empty")
+        .with("Sec-Fetch-Mode", "cors").with("Sec-Fetch-Site", "same-origin").with("User-Agent", CHROME_AGENT)
+    a.captured(ctx.setting("HEADERS"))?
+    a.put("Origin", "https://app.notion.com")
+    a
+}
+priv fn notion_post(ctx: Ctx, session: str, endpoint: str, space: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.send(notion_ask(ctx, session, endpoint, space)?)?
+    if r.status == 401 { fail expired("Notion session cookie is invalid or expired.") }
+    if r.status != 200 { fail api("Notion HTTP ${r.status} from $endpoint") }
+    let d = r.json(notion_bad("$endpoint returned invalid JSON"))?
+    if !J.of(d).is_obj() { fail notion_bad("$endpoint response is not an object") }
+    r
+}
+priv fn notion_number(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let .Some(x) = j.num() else { fail notion_bad("invalid numeric field") }
+    .Some(x)
+}
+priv fn notion_window(ctx: Ctx, j: J, rolling: bool, resets: Option<f64>) -> Option<Limit> fails { Failure } {
+    if j.absent() { return .None }
+    if !j.is_obj() { fail notion_bad("window is not an object") }
+    for f in ["creditType", "scope", "window", "cadence"] { if !j.get(f).absent() && !j.get(f).is_str() { fail notion_bad("invalid $f") } }
+    let used = notion_number(j.get("used"))?
+    let cap = notion_number(j.get("limit"))? ?? 0.0
+    let end = notion_number(j.get("periodEndMs"))? ?? 0.0
+    let spent = used ?? return .None
+    if cap <= 0.0 { return .None }
+    let w = Limit { usedPercent: most(0.0, spent / cap * 100.0), quotaLimit: .Some(cap), quotaUnit: .Some("credits") }
+    if !rolling {
+        w.windowMinutes = .Some(43200.0)
+        if end > 0.0 { w.resetsAt = .Some(std.f64.trunc(end)) }
+        return .Some(w)
+    }
+    let g = groups("^([1-9][0-9]*)([mhdw])$", trim(j.get("window").str() ?? "").lower())
+    if g.len() > 2 {
+        let minutes = to_number(g[1]) * (match g[2] { "m" => 1.0, "h" => 60.0, "d" => 1440.0, _ => 10080.0 })
+        if minutes <= MAX_SAFE && minutes != 43200.0 { w.windowMinutes = .Some(minutes) }
+    }
+    if resets is .Some(x) { if x >= 0.0 { w.resetsAt = .Some(std.f64.trunc(ctx.now + x * 1000.0)) } }
+    .Some(w)
+}
+priv fn notion_allowance(list: J, bucket: str, title: str) -> Option<Allowance> {
+    let at: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    for x in list.list() {
+        if x.get("bucketId").str() == .Some(bucket.clone()) && x.get("cadence").str() == .Some("billing_period") { n += 1; at = i }
+        i += 1
+    }
+    let e = list.at(at)
+    if n != 1 || e.get("state").str() != .Some("resolved") { return .None }
+    let used = e.get("used").amount() ?? return .None
+    let cap = e.get("limit").num() ?? return .None
+    if cap <= 0.0 || !std.f64.is_finite(used / cap * 100.0) { return .None }
+    let end = e.get("periodEndMs").num() ?? 0.0
+    let start = e.get("periodStartMs").num() ?? 0.0
+    let minutes = (end - start) / 60000.0
+    let w = Limit { title: .Some(title.clone()), usedPercent: used / cap * 100.0 }
+    if end > 0.0 && valid_date(end) { w.resetsAt = .Some(std.f64.trunc(end)) }
+    if start > 0.0 && minutes > 0.0 && minutes <= MAX_SAFE && std.f64.trunc(minutes) == minutes { w.windowMinutes = .Some(minutes) }
+    let spent = e.get("credits").get("used").amount() ?? return .Some(Allowance { window: w, remaining: .None })
+    let top = e.get("credits").get("limit").num() ?? 0.0
+    if top <= 0.0 || !std.f64.is_finite(spent / top * 100.0) { return .Some(Allowance { window: w, remaining: .None }) }
+    w.usedPercent = spent / top * 100.0
+    w.quotaLimit = .Some(top)
+    w.quotaUnit = .Some("credits")
+    let line = row2("$title remaining", "${number(most(0.0, top - spent))} credits", "${number(spent)} / ${number(top)} used")
+    line.usageValue = .Some(spent)
+    .Some(Allowance { window: w, remaining: .Some(line) })
+}
+priv struct NotionPlace { space: str, name: Option<str> = .None, tier: str = "", user: str = "", email: Option<str> = .None }
+// The user, and the workspace the user chose or the first one with a paid plan.
+priv fn notion_place(ctx: Ctx, spaces: J, preferred: str) -> NotionPlace fails { Failure } {
+    let users = spaces.keys()
+    let named: Vec<str> = []
+    for id in users { if spaces.get(id).get("notion_user").get(id).record("id") == .Some(id.clone()) { named.push(id.clone()) } }
+    let id = if named.len() == 1 { named[0].clone() } else if named.len() == 0 && users.len() == 1 { users[0].clone() } else { fail notion_bad("getSpaces response did not identify a single user") }
+    let own = spaces.get(id)
+    if !own.is_obj() { fail notion_bad("getSpaces user is not an object") }
+    let out = NotionPlace { space: "", user: id.clone() }
+    let people = own.get("notion_user")
+    if people.get(id).is_obj() { out.email = people.get(id).record("email") }
+    else { for k in people.keys() { if people.get(k).is_obj() { out.email = people.get(k).record("email"); break } } }
+    let best: u64 = 0
+    let keys = own.get("space").keys()
+    keys.sort()
+    for k in keys {
+        if !own.get("space").get(k).is_obj() { continue }
+        let s = own.get("space").get(k)
+        let space = s.record("id") ?? k.clone()
+        let tier = s.record("subscription_tier") ?? ""
+        let paid = tier.lower() == "business" || tier.lower() == "enterprise"
+        let rank: u64 = if !preferred.is_empty() && notion_plain(space) == preferred { 3 } else if paid { 2 } else { 1 }
+        if rank > best {
+            best = rank
+            out.space = space
+            out.name = s.record("name")
+            out.tier = trim(tier)
+        }
+    }
+    if best == 0 { fail api("No Notion workspace found for this account.") }
+    out
+}
+priv fn notion_one(ctx: Ctx, session: str) -> Snapshot needs { Net } fails { Failure } {
+    let preferred = notion_plain(ctx.setting("WORKSPACE_ID"))
+    let place = NotionPlace { space: "" }
+    match try notion_post(ctx, session, "getSpaces", "") {
+        .Ok(r) => {
+            let d = r.json(notion_bad("getSpaces returned invalid JSON"))?
+            place = notion_place(ctx, J.of(d), preferred)?
+        }
+        .Err(f) => {
+            if !f.message.contains(TOO_LARGE) { fail f }
+            if !has("^[a-f0-9]{32}$", preferred) { fail api("Notion workspace discovery is too large. Set Workspace ID to a valid workspace UUID in Notion AI settings.") }
+            place.space = "${preferred[0..8]}-${preferred[8..12]}-${preferred[12..16]}-${preferred[16..20]}-${preferred[20..32]}"
+        }
+    }
+    let r = notion_post(ctx, session, "getCreditRateLimitStatus", place.space)?
+    let d = r.json(notion_bad("getCreditRateLimitStatus returned invalid JSON"))?
+    let usage = J.of(d)
+    let out = Snapshot {}
+    let rows: Vec<Row> = []
+    let standard = notion_allowance(usage.get("allowances"), "auto", "Standard")
+    let select = notion_allowance(usage.get("allowances"), "flex", "Select")
+    if standard is .Some(a) { out.primary = .Some(a.window.clone()); if a.remaining is .Some(x) { rows.push(x.clone()) } }
+    if select is .Some(a) { out.secondary = .Some(a.window.clone()); if a.remaining is .Some(x) { rows.push(x.clone()) } }
+    if standard.is_none() && select.is_none() {
+        for f in ["status", "enforcement"] { if !usage.get(f).absent() && !usage.get(f).is_str() { fail notion_bad("invalid $f") } }
+        let resets = notion_number(usage.get("resetsInSeconds"))?
+        out.primary = notion_window(ctx, usage.get("window"), true, resets)?
+        out.secondary = notion_window(ctx, usage.get("billingPeriodWindow"), false, .None)?
+        if (usage.get("status").str() ?? "").lower() == "not_applicable" {
+            let personal = false
+            for x in usage.get("allowances").list() { let b = x.get("bucketId").str() ?? ""; if b == "auto" || b == "flex" { personal = true } }
+            if !personal { fail api("Notion AI usage allowance is not tracked for this workspace. Allowances apply to Business and Enterprise workspaces.") }
+            if out.primary.is_none() && out.secondary.is_none() {
+                let message = ctx.setting("UNAVAILABLE_MESSAGE")
+                fail api(if message.is_empty() { "Notion did not provide usable personal AI allowances for this workspace. Check AI usage for the selected workspace in Notion, then refresh BloodBar again." } else { message })
+            }
+        }
+        if usage.get("window").absent() && usage.get("billingPeriodWindow").absent() { fail notion_bad("getCreditRateLimitStatus returned no usage windows") }
+    }
+    if rows.len() > 0 { out.details.push(section("Personal credits", rows)) }
+    if ctx.setting("OPTIONAL_USAGE") != "false" {
+        if (try ctx.send(notion_ask(ctx, session, "getAIUsageEligibilityV2", place.space)?.within(3))) is .Ok(b) { if b.status == 200 { if b.doc() is .Some(bd) {
+            if J.of(bd).get("premiumCredits").get("totalCreditBalance").num() is .Some(x) { out.details.push(section("Notion Credits", [row("Remaining credits", number(x))])) }
+        } } }
+    }
+    out.empty = out.primary.is_none() && out.secondary.is_none()
+    out.identity = .Some(Identity { email: place.email.clone(), accountID: some(place.user), organization: place.name.clone(), loginMethod: some(capital(place.tier)) })
+    out
+}
+pub fn notion(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    for s in ctx.sessions {
+        if cookie(s.header, "token_v2").is_empty() { continue }
+        match try notion_one(ctx, s.id) {
+            .Ok(out) => return out
+            // Only a remembered session may be stale while another works.
+            .Err(f) => if f.kind != "authentication-expired" || s.cached.is_none() { fail f }
+        }
+    }
+    fail missing("No Notion cookies found. Sign in to Notion and refresh once to import them.")
+}

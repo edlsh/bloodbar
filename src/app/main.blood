@@ -1,0 +1,201 @@
+namespace bloodbar
+
+priv const HELP: str = """
+BloodBar: AI quotas in the menu bar
+
+bloodbar menu                                      open the menu bar app
+bloodbar usage [--provider ID|all] [--json] [--pretty]
+bloodbar guard --provider ID [--min-remaining 10] [--window session|weekly] [--fail-open] [--json]
+bloodbar providers [--json]                        every provider, and what it needs
+bloodbar enable|disable --provider ID
+bloodbar source --provider ID --set auto|api|cli|oauth|web|...
+bloodbar browser --provider ID --set on|off        whether its browser sign-in may be read
+bloodbar key set|delete --provider ID [--name NAME]     reads the key from standard input
+bloodbar set --provider ID --name NAME --value TEXT     for settings that are not secret
+bloodbar allow [--provider ID]                     let macOS ask for Keychain access, once per item
+bloodbar feed set|off                              quotas for T3 Code at http://127.0.0.1:59744/limits, while the menu
+                                                   bar app runs; set reads the token from standard input
+bloodbar claude-statusline | antigravity-statusline     feed for the agents' status lines
+
+Keys live in the login Keychain. Settings: ~/.config/bloodbar/config.json, or the folder in $$BLOODBAR_HOME.
+"""
+
+priv struct Options { command: str = "", verb: str = "", flags: Map<str, str> = Map.new() }
+priv fn Options.flag(o: Options, name: str) -> str { o.flags.lookup(name) ?? "" }
+priv fn Options.on(o: Options, name: str) -> bool { o.flags.contains(name) }
+/// Nothing when an argument is not known.
+priv fn options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            if o.command.is_empty() { o.command = a } else if o.verb.is_empty() && (o.command == "key" || o.command == "feed") { o.verb = a } else { return .None }
+            continue
+        }
+        let name = a[2..a.len()].clone()
+        match name {
+            "json" | "pretty" | "fail-open" => o.flags.insert(name, "1")
+            "provider" | "min-remaining" | "window" | "set" | "name" | "value" => {
+                if i >= args.len() { return .None }
+                o.flags.insert(name, args[i].clone())
+                i += 1
+            }
+            _ => return .None
+        }
+    }
+    .Some(o)
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+priv fn show_json<T: std.Json>(value: T, o: Options) needs { std.sys.Stdio } { say(if o.on("pretty") { std.json.encode_pretty(value) } else { std.json.encode(value) }) }
+priv fn refuse(o: Options, reason: str) -> u8 needs { std.sys.Stdio } {
+    if o.on("json") { say("{\"error\":${std.json.encode(reason)}}") } else { std.sys.Stdio.eprintln(reason) }
+    if o.command == "guard" { 64 } else { 1 }
+}
+
+@derive(std.Json)
+priv struct ProviderInfo { provider: str, name: str, enabled: bool, sources: Vec<str>, needs: Vec<str>, signIn: str, dashboard: str }
+priv fn list_providers(s: Settings, o: Options) needs { std.sys.Stdio } {
+    let out: Vec<ProviderInfo> = []
+    for id in provider_ids() {
+        let w = wiring(id) ?? continue
+        let wants: Vec<str> = []
+        for f in w.fields { if f.open() { wants.push(f.name.clone()) } }
+        if cookies_on(w, s) { wants.push("browser sign-in") }
+        out.push(ProviderInfo { provider: id.clone(), name: w.name, enabled: s.providers.contains(id), sources: w.modes, needs: wants, signIn: w.sign_in, dashboard: w.dashboard })
+    }
+    if o.on("json") { show_json(out, o); return }
+    for p in out { say("${if p.enabled { "●" } else { "○" }} ${p.provider}  ${p.name}${if p.needs.len() > 0 { "  ·  ${std.text.join(p.needs, ", ")}" } else { "" }}") }
+}
+
+priv fn change_settings(folder: str, move s: Settings, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, Security } {
+    let id = o.flag("provider")
+    let .Some(w) = wiring(id) else { return refuse(o, "Unknown provider. Run bloodbar providers.") }
+    match o.command {
+        "enable" => set_enabled(mut s, id, true)
+        "disable" => set_enabled(mut s, id, false)
+        "source" => if !set_mode(mut s, w, o.flag("set")) { return refuse(o, "${w.name} supports: auto${if w.modes.len() > 0 { ", ${std.text.join(w.modes, ", ")}" } else { "" }}.") }
+        "browser" => {
+            if w.site.is_none() { return refuse(o, "${w.name} does not use a browser sign-in.") }
+            if o.flag("set") != "on" && o.flag("set") != "off" { return refuse(o, "Use --set on or --set off.") }
+            s.cookies.insert(id.clone(), o.flag("set"))
+        }
+        "set" => {
+            let known = false
+            for f in w.fields {
+                if f.name != o.flag("name") || !f.open() { continue }
+                if f.secret { return refuse(o, "${f.name} is secret. Use bloodbar key set.") }
+                if !o.flag("value").is_empty() && f.choices.len() > 0 && !f.choices.contains(o.flag("value")) { return refuse(o, "${f.name} can be: ${std.text.join(f.choices, ", ")}.") }
+                known = true
+            }
+            if !known { return refuse(o, "${w.name} has no setting with that name.") }
+            if o.flag("value").is_empty() { let _ = s.values.remove(secret_name(id, o.flag("name"))) } else { s.values.insert(secret_name(id, o.flag("name")), o.flag("value")) }
+        }
+        _ => {
+            let name = o.flag("name")
+            if name.is_empty() { if main_secret(w) is .Some(f) { name = f.name.clone() } }
+            let known = false
+            for f in w.fields { if f.name == name && f.secret && f.open() { known = true } }
+            if !known { return refuse(o, "${w.name} has no key with that name.") }
+            if o.verb == "delete" { return if keychain_delete(KEYCHAIN_SERVICE, secret_name(id, name)) { 0 } else { refuse(o, "macOS did not delete the key.") } }
+            if o.verb != "set" { return refuse(o, "Use bloodbar key set or bloodbar key delete.") }
+            let value = ""
+            if (try std.sys.Stdio.read_all_bytes(65536)) is .Ok(b) { value = trim(b.to_str() ?? "") }
+            if value.is_empty() || (value.contains("\n") && name != "COOKIE_HEADER") { return refuse(o, "Send one key on standard input.") }
+            if !keychain_set(KEYCHAIN_SERVICE, secret_name(id, name), value) { return refuse(o, "macOS did not save the key.") }
+            set_enabled(mut s, id, true)
+        }
+    }
+    if save_settings(folder, s) { 0 } else { refuse(o, "Could not save the settings.") }
+}
+
+priv fn feed_command(folder: str, move s: Settings, o: Options) -> u8 needs { std.sys.Stdio, Serving } {
+    match o.verb {
+        "serve" => return serve_feed(folder, FEED_PORT)
+        "off" => s.feedKey = ""
+        "set" => {
+            let token = ""
+            if (try std.sys.Stdio.read_all_bytes(4096)) is .Ok(b) { token = trim(b.to_str() ?? "") }
+            if token.len() < 32 || has("[^\x21-\x7e]", token) { return refuse(o, "Send a random token of at least 32 characters on standard input.") }
+            s.feedKey = feed_digest(token)
+        }
+        _ => return refuse(o, "Use bloodbar feed set or bloodbar feed off.")
+    }
+    if save_settings(folder, s) { 0 } else { refuse(o, "Could not save the settings.") }
+}
+
+/// Saves what an agent sends its status line. Prints nothing, so the agent shows its own line.
+priv fn keep_line(folder: str, name: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let .Ok(b) = try std.sys.Stdio.read_all_bytes(262144) else { return 3 }
+    let text = b.to_str() ?? ""
+    if (try std.json.Doc.parse(text)).is_err() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return 3 }
+    if (try std.sys.Fs.write_atomic("$folder/$name-statusline.json", text)).is_ok() { 0 } else { 3 }
+}
+
+priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Vault, Net, Crypt, std.sys.Process, std.sys.Stdio } {
+    let id = o.flag("provider")
+    let guard_mode = o.command == "guard"
+    let ids: Vec<str> = if id.is_empty() || id == "all" { s.providers.clone() } else { [id.clone()] }
+    if (guard_mode && (id.is_empty() || id == "all")) || (ids.len() == 1 && wiring(ids[0]).is_none()) { return refuse(o, "Choose one provider. Run bloodbar providers.") }
+    let reports: Vec<Report> = []
+    // A refresh from the menu must never raise a prompt; a command typed by a person may, with `allow`.
+    let keys = BrowserKeys {}
+    for x in ids {
+        let r = fetch_report(x, s, at, o.command == "allow", mut keys)
+        if !guard_mode { scan_costs(mut r, at) }
+        reports.push(r)
+    }
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+    if guard_mode {
+        let least_left = if o.on("min-remaining") { to_number(o.flag("min-remaining")) } else { 10.0 }
+        let window = if o.on("window") { o.flag("window") } else { "session" }
+        if !(least_left >= 0.0 && least_left <= 100.0) || (window != "session" && window != "weekly") { return refuse(o, "Use --min-remaining 0 to 100 and --window session or weekly.") }
+        let d = guard_quota(reports[0], window, least_left, o.on("fail-open"), now)
+        if o.on("json") { show_json(d, o) } else { say("${d.provider} ${d.window}: ${d.decision}") }
+        return d.exitCode
+    }
+    if o.on("json") { show_json(reports, o) }
+    let code: u8 = 0
+    for r in reports {
+        if r.usage.is_none() { code = 3 }
+        if o.on("json") { continue }
+        let w = wiring(r.provider) ?? continue
+        say(w.name)
+        let lines = lines_for(r, w, now, s.showUsed)
+        for line in lines.main { say("  $line") }
+        for d in lines.more {
+            if d.title is .Some(t) { say("  $t") }
+            for x in d.rows { say("    ${x.label}: ${x.value}${if x.secondaryValue is .Some(v) { "  ·  $v" } else { "" }}") }
+        }
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Security, Crypt, Cocoa, Canvas } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") || args.contains("help") { say(HELP); return 0 }
+        if args.contains("--version") { say("BloodBar $VERSION"); return 0 }
+        let .Some(o) = options(args) else { std.sys.Stdio.eprintln("Unknown argument. Run bloodbar --help."); return 64 }
+        let at = Place { home: std.sys.Env.var("HOME") ?? "", folder: "" }
+        for (name, value) in std.sys.Env.vars() { at.env.push("$name=$value") }
+        at.folder = settings_folder(at.home, at.var("BLOODBAR_HOME"))
+        if o.command == "claude-statusline" { return keep_line(at.folder, "claude") }
+        if o.command == "antigravity-statusline" { return keep_line(at.folder, "antigravity") }
+        let .Some(s) = load_settings(at.folder) else { return refuse(o, "Could not read ${at.folder}/config.json.") }
+        let program = std.sys.Process.self_path() ?? ""
+        if o.command == "menu" || (args.is_empty() && program.ends_with(".app/Contents/MacOS/BloodBar")) { return menu_app(at, program, s) }
+        match o.command {
+            "" | "usage" | "guard" | "allow" => {
+                let _ = try std.sys.Fs.make_dir_all(at.folder)
+                provide { Keys.Login, Http.Curl(at.folder), Tool.Mac(at), Memory.File(at.folder) } { query(s, at, o) }
+            }
+            "providers" => { list_providers(s, o); 0 }
+            "feed" => feed_command(at.folder, s, o)
+            "enable" | "disable" | "source" | "browser" | "set" | "key" => change_settings(at.folder, s, o)
+            _ => refuse(o, "Unknown command. Run bloodbar --help.")
+        }
+    }
+}

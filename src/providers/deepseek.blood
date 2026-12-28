@@ -1,0 +1,392 @@
+namespace bloodbar
+
+// DeepSeek: the balance behind an API key or a signed-in Platform page, and that page's usage of the last 30 days.
+
+priv const DEEPSEEK_BAD: str = "Failed to parse DeepSeek response"
+priv fn deepseek_bad(what: str) -> Failure { garbled("$DEEPSEEK_BAD: $what") }
+// Text for one menu line.
+priv fn deepseek_line(s: str) -> str { let t = trim(s); if t.is_empty() { "—" } else { first_chars(t, 120) } }
+priv fn deepseek_whole(s: str) -> f64 {
+    let t = trim(s)
+    let digits = if t.starts_with("-") || t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    if all_digits(digits) && digits.len() <= 19 { to_number(t) } else { 0.0 }
+}
+priv fn deepseek_decimal(s: str) -> Option<f64> { let x = if trim(s).is_empty() { std.f64.NAN } else { to_number(s) }; if std.f64.is_finite(x) { .Some(x) } else { .None } }
+// "TOKEN", "REQUEST", or "" for a kind that is not counted.
+priv fn deepseek_kind(s: str) -> str {
+    match s.upper() { "PROMPT_CACHE_HIT_TOKEN" | "PROMPT_CACHE_MISS_TOKEN" | "RESPONSE_TOKEN" => "TOKEN", "REQUEST" => "REQUEST", _ => "" }
+}
+
+// Fields that must be missing, null or of one type. One bad field makes the whole answer unusable, so that no total is too low.
+priv fn deepseek_str(j: J) -> Option<str> fails { Failure } { if j.absent() { .None } else { .Some(j.str() ?? fail deepseek_bad("unexpected text field")) } }
+priv fn deepseek_list(j: J) -> Vec<J> from { j } fails { Failure } { if !j.absent() && !j.is_list() { fail deepseek_bad("unexpected list") }; j.list() }
+priv fn deepseek_obj(j: J) fails { Failure } { if !j.is_obj() { fail deepseek_bad("unexpected record") } }
+priv fn deepseek_code(j: J) -> f64 fails { Failure } { if j.absent() { 0.0 } else { j.int64() ?? fail deepseek_bad("unexpected code") } }
+priv fn deepseek_scalar(j: J) -> str fails { Failure } {
+    if j.is_null() { "0" } else if j.is_str() { j.str() ?? "" } else if j.is_num() { show_num(j.num() ?? fail deepseek_bad("unexpected number")) } else { fail deepseek_bad("unexpected amount") }
+}
+priv fn deepseek_time(j: J) -> f64 fails { Failure } { (j.int64() ?? fail deepseek_bad("unexpected time")) * 1000.0 }
+
+/// Checks what the Platform wraps every answer in; the answer itself is in `data.biz_data`.
+priv fn deepseek_biz(j: J, name: str) fails { Failure } {
+    deepseek_obj(j)?
+    let code = deepseek_code(j.get("code"))?
+    let label = "$name code"
+    if code == 0.0 && !j.get("data").absent() {
+        deepseek_obj(j.get("data"))?
+        code = deepseek_code(j.get("data").get("biz_code"))?
+        label = "$name biz_code"
+    }
+    if code == 40002.0 || code == 40003.0 { fail expired("DeepSeek Platform session is missing or expired. Sign in at platform.deepseek.com.") }
+    if code != 0.0 { fail api("DeepSeek API error: $label ${show_num(code)}") }
+    if j.get("data").get("biz_data").absent() { fail deepseek_bad("Missing $name biz_data") }
+}
+priv fn deepseek_platform(ctx: Ctx, path: str, token: str) -> Reply needs { Net } fails { Failure } {
+    let r = ctx.reach(ask("https://platform.deepseek.com/api/v0/$path").with("Authorization", "Bearer $token").with("x-client-platform", "web"), "DeepSeek")?
+    let message = "DeepSeek API error: HTTP ${r.status}"
+    if refused(r, "DeepSeek Platform session is missing or expired. Sign in at platform.deepseek.com.", message) is .Some(f) { fail f }
+    if r.status != 200 { fail api(message) }
+    r
+}
+
+// --- balance ---
+
+priv struct DeepseekBalance { currency: str, paid: f64 = 0.0, granted: f64 = 0.0, total: f64 = 0.0 }
+priv fn deepseek_window(list: Vec<DeepseekBalance>, available: Option<bool>) -> Option<Limit> {
+    // A funded balance wins over an empty one, and dollars win over other money.
+    let best = DeepseekBalance { currency: "USD" }
+    let rank: i64 = -1
+    for b in list {
+        let r: i64 = (if b.total > 0.0 { 2 } else { 0 }) + (if b.currency == "USD" { 1 } else { 0 })
+        if r > rank { rank = r; best = b.clone() }
+    }
+    let mark = if best.currency == "CNY" { "¥" } else { "$$" }
+    if best.total <= 0.0 { return .Some(Limit { usedPercent: 100.0, resetDescription: .Some("${mark}0.00 — add credits at platform.deepseek.com") }) }
+    if !(available ?? true) { return .Some(Limit { usedPercent: 100.0, resetDescription: .Some("Balance unavailable for API calls") }) }
+    .Some(Limit { usedPercent: 0.0, resetDescription: .Some("$mark${printf(best.total, 2)} (Paid: $mark${printf(best.paid, 2)} / Granted: $mark${printf(best.granted, 2)})") })
+}
+priv fn deepseek_key_balance(ctx: Ctx, secret: str) -> Option<Limit> needs { Net } fails { Failure } {
+    let r = ctx.reach(ask("https://api.deepseek.com/user/balance").with("Authorization", "Bearer $secret"), "DeepSeek")?
+    let message = "DeepSeek API error: HTTP ${r.status}"
+    if refused(r, "DeepSeek rejected the API key. Check it at platform.deepseek.com.", message) is .Some(f) { fail f }
+    if r.status != 200 { fail api(message) }
+    let d = r.json(deepseek_bad("invalid JSON"))?
+    let j = J.of(d)
+    if !j.get("is_available").is_bool() || !j.get("balance_infos").is_list() { fail deepseek_bad("no balance") }
+    let list: Vec<DeepseekBalance> = []
+    for b in j.get("balance_infos").list() {
+        let n: Vec<f64> = []
+        for name in ["topped_up_balance", "granted_balance", "total_balance"] { n.push(deepseek_decimal(b.get(name).str() ?? "") ?? fail deepseek_bad("Non-numeric balance value in response.")) }
+        list.push(DeepseekBalance { currency: b.get("currency").str() ?? fail deepseek_bad("no currency"), paid: n[0], granted: n[1], total: n[2] })
+    }
+    deepseek_window(list, .Some(j.get("is_available").is_true()))
+}
+priv fn deepseek_platform_balance(ctx: Ctx, token: str) -> Option<Limit> needs { Net } fails { Failure } {
+    let r = deepseek_platform(ctx, "users/get_user_summary", token)?
+    let d = r.json(deepseek_bad("invalid JSON"))?
+    deepseek_biz(J.of(d), "user summary")?
+    let j = J.of(d).get("data").get("biz_data")
+    let list: Vec<DeepseekBalance> = []
+    for (name, bonus) in [("normal_wallets", false), ("bonus_wallets", true)] {
+        if !j.get(name).is_list() { fail deepseek_bad("no $name") }
+        for w in j.get(name).list() {
+            let money = w.get("currency").str() ?? fail deepseek_bad("no currency")
+            let x = (if w.get("balance").is_str() { deepseek_decimal(w.get("balance").str() ?? "") } else { w.get("balance").num() }) ?? fail deepseek_bad("Expected a numeric wallet balance")
+            let at = list.len()
+            for i in 0..list.len() { if list[i].currency == money { at = i } }
+            if at == list.len() { list.push(DeepseekBalance { currency: money }) }
+            if bonus { list[at].granted += x } else { list[at].paid += x }
+        }
+    }
+    for i in 0..list.len() { list[i].total = list[i].paid + list[i].granted }
+    list.sort_by { a, b => a.currency.cmp(b.currency) }
+    deepseek_window(list, .None)
+}
+
+// --- usage ---
+
+priv struct DeepseekDay { tokens: f64 = 0.0, requests: f64 = 0.0, cost: Option<f64> = .None }
+priv struct DeepseekModel { name: str, size: f64 = 0.0, whole: bool = true }
+// How much each model used or cost. A cost with an unreadable part is not shown, because its total would be too low.
+priv fn deepseek_add(mut list: Vec<DeepseekModel>, name: str, size: Option<f64>) {
+    let at = list.len()
+    for i in 0..list.len() { if list[i].name == name { at = i } }
+    if at == list.len() { list.push(DeepseekModel { name: name.clone() }) }
+    if size is .Some(x) { list[at].size += x } else { list[at].whole = false }
+}
+priv fn deepseek_price(mut list: Vec<DeepseekModel>, name: str, x: Option<f64>) {
+    if !trim(name).is_empty() { deepseek_add(mut list, trim(name), if (x ?? -1.0) < 0.0 { .None } else { x }) }
+}
+priv fn deepseek_sort(mut list: Vec<DeepseekModel>) { list.sort_by { a, b => if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { a.name.cmp(b.name) } } }
+
+priv struct DeepseekUse { days: Map<str, DeepseekDay> = Map.new(), keys: Vec<str> = [], models: Vec<DeepseekModel> = [], prices: Vec<DeepseekModel> = [], money: str = "CNY", month: bool = false, today: str = "", cost: Option<f64> = .None }
+priv fn deepseek_cost(mark: str, x: Option<f64>) -> str { if x is .Some(n) { "$mark${printf(most(0.0, n), 4)}" } else { "—" } }
+priv fn deepseek_sections(u: DeepseekUse) -> Vec<Section> {
+    let mark = if u.money == "CNY" { "¥" } else { "$$" }
+    let names = u.days.keys()
+    names.sort()
+    let all = DeepseekDay {}
+    let tokens: Vec<Point> = []
+    let costs: Vec<Point> = []
+    let paid = false
+    for n in names {
+        let d = u.days.lookup(n) ?? DeepseekDay {}
+        all.tokens += d.tokens
+        all.requests += d.requests
+        tokens.push(Point { label: n.clone(), value: d.tokens })
+        costs.push(Point { label: n.clone(), value: most(0.0, d.cost ?? 0.0) })
+        if (d.cost ?? 0.0) > 0.0 { paid = true }
+    }
+    let now = u.days.lookup(u.today) ?? DeepseekDay {}
+    let rows: Vec<Row> = [
+        row("Today", "${deepseek_cost(mark, now.cost)} · ${number_in(now.tokens, 0, 0)} tokens")
+        row(if u.month { "This month" } else { "Last 30 days" }, "${deepseek_cost(mark, u.cost)} · ${number_in(all.tokens, 0, 0)} tokens")
+        row("Requests", show_num(all.requests))
+    ]
+    if u.keys.len() > 0 { rows.push(row("API keys", "${u.keys.len()}")) }
+    let models = u.models.clone()
+    deepseek_sort(mut models)
+    if models.len() > 0 { rows.push(row("Top model", deepseek_line(models[0].name))) }
+    let out: Vec<Section> = [Section { title: .Some("Usage"), rows, chart: if tokens.len() > 0 { .Some(Chart { title: .Some("Daily tokens"), unit: .Some("tokens"), points: tokens }) } else { .None } }]
+    let prices = u.prices.clone()
+    deepseek_sort(mut prices)
+    let lines: Vec<Row> = []
+    for m in prices { if m.whole && lines.len() < 24 { lines.push(row(deepseek_line(m.name), deepseek_cost(mark, .Some(m.size)))) } }
+    if paid || lines.len() > 0 { out.push(Section { title: .Some("Spend"), rows: lines, chart: if paid { .Some(Chart { title: .Some("Daily cost"), unit: some(first_chars(trim(u.money), 120)), points: costs }) } else { .None } }) }
+    out
+}
+priv fn DeepseekUse.on(mut u: DeepseekUse, day: str, tokens: f64, requests: f64, cost: Option<f64>) {
+    let d = u.days.lookup(day) ?? DeepseekDay {}
+    d.tokens += tokens
+    d.requests += requests
+    if cost is .Some(x) { d.cost = .Some((d.cost ?? 0.0) + x) }
+    u.days.insert(day.clone(), d)
+}
+
+priv fn deepseek_owner(mut u: DeepseekUse, j: J) fails { Failure } {
+    if j.absent() { return }
+    let id = j.str() ?? ""
+    if !j.is_str() {
+        deepseek_obj(j)?
+        let name = trim(deepseek_str(j.get("name"))? ?? "")
+        id = trim(deepseek_str(j.get("tracking_id"))? ?? "")
+        if id.is_empty() { id = name }
+    }
+    id = trim(id)
+    if id.is_empty() { id = "unknown" }
+    if !u.keys.contains(id) { u.keys.push(id) }
+}
+// Timestamped buckets for each key and model, on this Mac's calendar.
+priv fn deepseek_by_key(ctx: Ctx, token: str) -> Vec<Section> needs { Net } fails { Failure } {
+    let shift = offset(ctx.now)
+    let from = std.f64.floor((ctx.now + shift) / DAY) * DAY - shift - 29.0 * DAY
+    let to = from + 30.0 * DAY
+    let query = "start=${show_num(from / 1000.0)}&end=${show_num(to / 1000.0)}&tz=${show_num(shift / 1000.0)}"
+    let ar = try deepseek_platform(ctx, "usage/by_api_key/amount?$query", token)
+    let cr = try deepseek_platform(ctx, "usage/by_api_key/cost?$query", token)
+    let a = ar?
+    let c = cr?
+    let ad = a.json(deepseek_bad("invalid JSON"))?
+    let cd = c.json(deepseek_bad("invalid JSON"))?
+    deepseek_biz(J.of(ad), "amount")?
+    let amount = J.of(ad).get("data").get("biz_data")
+    deepseek_biz(J.of(cd), "cost")?
+    let prices = J.of(cd).get("data").get("biz_data")
+    deepseek_obj(amount)?
+    deepseek_obj(prices)?
+    let u = DeepseekUse { today: iso_day(ctx.now + shift), cost: .Some(0.0) }
+    for (name, calls) in [("series", false), ("function_series", true)] {
+        for s in deepseek_list(amount.get(name))? {
+            deepseek_obj(s)?
+            // Tool calls count as requests, but do not say anything about keys.
+            let owner = DeepseekUse {}
+            deepseek_owner(mut owner, s.get("api_key"))?
+            if !calls { for k in owner.keys { if !u.keys.contains(k) { u.keys.push(k.clone()) } } }
+            let model = deepseek_str(s.get("model"))? ?? "unknown"
+            for b in deepseek_list(s.get("buckets"))? {
+                deepseek_obj(b)?
+                let t = deepseek_time(b.get("time"))?
+                let use = b.get("usage")
+                if !use.absent() { deepseek_obj(use)? }
+                let tokens = 0.0
+                let requests = 0.0
+                for k in use.keys() {
+                    let x = deepseek_whole(deepseek_scalar(use.get(k))?)
+                    if calls { if k == "FUNCTION_CALL" { requests = most(0.0, x) }; continue }
+                    match deepseek_kind(k) {
+                        "REQUEST" => { requests += x }
+                        "TOKEN" => { tokens += x; if t >= from && t < to { deepseek_add(mut u.models, model, .Some(x)) } }
+                        _ => ()
+                    }
+                }
+                if t >= from && t < to && (!calls || requests > 0.0) { u.on(iso_day(t + shift), tokens, requests, .None) }
+            }
+        }
+    }
+    // One block for each currency: dollars first, but only when something was spent in them.
+    let best = prices.get("nothing")
+    let rank: i64 = -1
+    for block in deepseek_list(prices.get("data"))? {
+        deepseek_obj(block)?
+        let spent = false
+        for s in deepseek_list(block.get("series"))? {
+            deepseek_obj(s)?
+            deepseek_owner(mut DeepseekUse {}, s.get("api_key"))?
+            let _ = deepseek_str(s.get("model"))?
+            for b in deepseek_list(s.get("buckets"))? {
+                deepseek_obj(b)?
+                let t = deepseek_time(b.get("time"))?
+                let x = if b.get("cost").absent() { 0.0 } else { deepseek_decimal(deepseek_scalar(b.get("cost"))?) ?? 0.0 }
+                if t >= from && t < to && x != 0.0 { spent = true }
+            }
+        }
+        let r: i64 = (if spent { 2 } else { 0 }) + (if deepseek_str(block.get("currency"))? == .Some("USD") { 1 } else { 0 })
+        if r > rank { rank = r; best = block }
+    }
+    let money = best.get("currency").text() ?? "CNY"
+    u.money = money
+    for s in best.get("series").list() {
+        deepseek_owner(mut u, s.get("api_key"))?
+        let model = s.get("model").str() ?? ""
+        if !s.get("buckets").is_list() { deepseek_price(mut u.prices, model, .None) }
+        for b in s.get("buckets").list() {
+            let t = deepseek_time(b.get("time"))?
+            if t < from || t >= to { continue }
+            let x: Option<f64> = if b.get("cost").absent() { .None } else { deepseek_decimal(deepseek_scalar(b.get("cost"))?) }
+            u.on(iso_day(t + shift), 0.0, 0.0, .Some(x ?? 0.0))
+            u.cost = .Some((u.cost ?? 0.0) + (x ?? 0.0))
+            deepseek_price(mut u.prices, model, x)
+        }
+    }
+    deepseek_sections(u)
+}
+
+// The items of one model as (kind, amount text).
+priv struct DeepseekItem { kind: str, amount: Option<str> }
+priv struct DeepseekItems { model: Option<str>, listed: bool, items: Vec<DeepseekItem> }
+priv fn deepseek_models(j: J) -> Vec<DeepseekItems> fails { Failure } {
+    let out: Vec<DeepseekItems> = []
+    for m in deepseek_list(j)? {
+        deepseek_obj(m)?
+        let one = DeepseekItems { model: deepseek_str(m.get("model"))?, listed: m.get("usage").is_list(), items: [] }
+        for i in deepseek_list(m.get("usage"))? {
+            deepseek_obj(i)?
+            one.items.push(DeepseekItem { kind: deepseek_kind(deepseek_str(i.get("type"))? ?? ""), amount: deepseek_str(i.get("amount"))? })
+        }
+        out.push(one)
+    }
+    out
+}
+priv fn deepseek_costs(list: Vec<DeepseekItems>) -> bool {
+    for m in list { for i in m.items { if i.kind == "TOKEN" && (deepseek_decimal(i.amount ?? "") ?? 0.0) != 0.0 { return true } } }
+    false
+}
+priv struct DeepseekMonth { total: Vec<DeepseekItems>, days: Map<str, DeepseekDay>, spent: bool, money: Option<str> }
+// Later entries for the same day or model replace earlier ones, as on the page.
+priv fn deepseek_month(j: J) -> DeepseekMonth fails { Failure } {
+    deepseek_obj(j)?
+    let out = DeepseekMonth { total: deepseek_models(j.get("total"))?, days: Map.new(), spent: false, money: deepseek_str(j.get("currency"))? }
+    out.spent = deepseek_costs(out.total)
+    for d in deepseek_list(j.get("days"))? {
+        deepseek_obj(d)?
+        let date = deepseek_str(d.get("date"))?
+        let list = deepseek_models(d.get("data"))?
+        if deepseek_costs(list) { out.spent = true }
+        let day = date ?? continue
+        let sum = DeepseekDay {}
+        let any = false
+        for n in 0..list.len() {
+            if list[n].model.is_none() || list[n].items.len() == 0 { continue }
+            any = true
+            let last = true
+            for k in n + 1..list.len() { if list[k].model == list[n].model && list[k].items.len() > 0 { last = false } }
+            if !last { continue }
+            for i in list[n].items {
+                if i.kind == "REQUEST" { sum.requests += deepseek_whole(i.amount ?? "") }
+                if i.kind == "TOKEN" { sum.tokens += deepseek_whole(i.amount ?? ""); sum.cost = .Some((sum.cost ?? 0.0) + (deepseek_decimal(i.amount ?? "") ?? 0.0)) }
+            }
+        }
+        if any { out.days.insert(day, sum) }
+    }
+    out
+}
+priv fn deepseek_fits(day: str, from: f64, to: f64) -> bool {
+    if !has(r"^\s*\d{4}-\d\d-\d\d\s*$", day) { return false }
+    let t = parse_date(day, 0.0) ?? return false
+    t >= from && t <= to
+}
+// Older accounts only have totals for the calendar month, in UTC.
+priv fn deepseek_monthly(ctx: Ctx, token: str) -> Vec<Section> needs { Net } fails { Failure } {
+    let c = civil(ctx.now)
+    let query = "month=${c.month}&year=${c.year}"
+    let ar = try deepseek_platform(ctx, "usage/amount?$query", token)
+    let cr = try deepseek_platform(ctx, "usage/cost?$query", token)
+    let a = ar?
+    let p = cr?
+    let ad = a.json(deepseek_bad("invalid JSON"))?
+    let pd = p.json(deepseek_bad("invalid JSON"))?
+    deepseek_biz(J.of(ad), "amount")?
+    let amounts = deepseek_month(J.of(ad).get("data").get("biz_data"))?
+    let best = DeepseekMonth { total: [], days: Map.new(), spent: false, money: .None }
+    // A month without a price list is fine.
+    match try deepseek_biz(J.of(pd), "cost") {
+        .Ok(_) => {
+            let blocks = J.of(pd).get("data").get("biz_data")
+            if !blocks.is_list() { fail deepseek_bad("unexpected list") }
+            let rank: i64 = -1
+            for b in blocks.list() {
+                let m = deepseek_month(b)?
+                let r: i64 = (if m.spent { 2 } else { 0 }) + (if m.money == .Some("USD") { 1 } else { 0 })
+                if r > rank { rank = r; best = m }
+            }
+        }
+        .Err(f) => { if !f.message.ends_with("biz_data") { fail f } }
+    }
+    let u = DeepseekUse { month: true, today: iso_day(ctx.now), money: best.money ?? "CNY" }
+    let from = utc(c.year, c.month, 1)
+    for day in amounts.days.keys() { let d = amounts.days.lookup(day) ?? continue; if deepseek_fits(day, from, ctx.now) { u.on(day, d.tokens, d.requests, .None) } }
+    for day in best.days.keys() { let d = best.days.lookup(day) ?? continue; if deepseek_fits(day, from, ctx.now) { u.on(day, 0.0, 0.0, d.cost); if d.cost is .Some(x) { u.cost = .Some((u.cost ?? 0.0) + x) } } }
+    for m in amounts.total {
+        let name = m.model ?? continue
+        let sum = 0.0
+        for i in m.items { if i.kind == "TOKEN" { sum += deepseek_whole(i.amount ?? "") } }
+        u.models.retain { x => x.name != name }
+        u.models.push(DeepseekModel { name: name.clone(), size: sum })
+    }
+    for m in best.total {
+        let name = m.model ?? continue
+        if !m.listed { deepseek_price(mut u.prices, name, .None) }
+        for i in m.items { if i.kind != "REQUEST" { deepseek_price(mut u.prices, name, if i.kind.is_empty() { .None } else { deepseek_decimal(i.amount ?? "") }) } }
+    }
+    deepseek_sections(u)
+}
+priv fn deepseek_usage(ctx: Ctx, token: str) -> Vec<Section> needs { Net } {
+    match try deepseek_by_key(ctx, token) {
+        .Ok(s) => s
+        .Err(f) => {
+            if f.kind == "authentication-expired" { return [] }
+            match try deepseek_monthly(ctx, token) { .Ok(s) => s, .Err(_) => [] }
+        }
+    }
+}
+// The browser keeps the token as {"value":"..."}.
+priv fn deepseek_token(raw: str) -> str {
+    let .Ok(d) = try std.json.Doc.parse(raw) else { return raw.clone() }
+    let j = J.of(d)
+    let out = j.str() ?? ""
+    for name in ["value", "token", "access_token", "accessToken", "userToken"] { if out.is_empty() { out = trim(j.get(name).str() ?? "") } }
+    if out.is_empty() && !j.is_obj() { raw.clone() } else { out }
+}
+pub fn deepseek(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("DEEPSEEK_API_KEY")
+    let token = deepseek_token(ctx.setting("DEEPSEEK_PLATFORM_TOKEN"))
+    let mode = ctx.setting("SOURCE_MODE")
+    if mode == "web" || (mode != "api" && secret.is_empty()) {
+        if token.is_empty() { fail missing("Set DEEPSEEK_API_KEY, or sign in at platform.deepseek.com.") }
+        let primary = deepseek_platform_balance(ctx, token)?
+        return Snapshot { primary, details: deepseek_usage(ctx, token), dataConfidence: EXACT }
+    }
+    if secret.is_empty() { fail missing("Set DEEPSEEK_API_KEY.") }
+    let primary = deepseek_key_balance(ctx, secret)?
+    Snapshot { primary, details: if token.is_empty() { [] } else { deepseek_usage(ctx, token) }, dataConfidence: EXACT }
+}

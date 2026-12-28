@@ -1,0 +1,290 @@
+namespace bloodbar
+
+// Providers with metered plans behind an API key.
+
+priv fn futureagi_date(j: J) -> f64 fails { Failure } {
+    let s = j.str() ?? ""
+    let plain = s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-'
+    let t = if plain { parse_date(s, 0.0) } else { timestamp(s) }
+    t ?? fail futureagi_bad()
+}
+priv fn futureagi_bad() -> Failure { garbled("Future AGI returned an unrecognized usage overview.") }
+priv fn futureagi_amount(j: J) -> f64 fails { Failure } {
+    let x = j.amount() ?? fail futureagi_bad()
+    if x > MAX_SAFE { fail futureagi_bad() }
+    x
+}
+pub fn futureagi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("FI_SECRET_KEY")
+    if secret.is_empty() { fail missing("Future AGI requires both an API key and a secret key.") }
+    let r = ctx.send(ask("https://api.futureagi.com/usage/v2/usage-overview/").with("X-Secret-Key", secret))?
+    if usual_brief(r, "Future AGI returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = futureagi_bad()
+    let d = r.json(bad)?
+    let j = J.of(d).get("result")
+    let meters = j.get("dimensions")
+    if !J.of(d).get("status").is_true() || !meters.is_list() { fail bad }
+    let start = futureagi_date(j.get("billing_period_start"))?
+    let end = futureagi_date(j.get("billing_period_end"))?
+    if end <= start || meters.len() == 0 || meters.len() > 16 { fail bad }
+    let out = Snapshot { dataConfidence: EXACT }
+    let rows: Vec<Row> = []
+    let seen: Vec<str> = []
+    for m in meters.list() {
+        let name = m.get("display_name").str() ?? ""
+        let unit = m.get("display_unit").str() ?? ""
+        let .Some(id) = m.get("key").str() else { fail bad }
+        if seen.contains(id) || !is_label(name) || !is_label(unit) { fail bad }
+        let used = futureagi_amount(m.get("current_usage"))?
+        let cap = futureagi_amount(m.get("free_allowance"))?
+        if cap > 0.0 {
+            let w = Limit { usedPercent: pct(used, cap), windowMinutes: .Some(round((end - start) / 60000.0)), resetsAt: .Some(end), quotaLimit: .Some(cap), quotaUnit: .Some(unit.clone()) }
+            if id == "ai_credits" { out.primary = .Some(w) } else if id == "gateway_requests" { out.secondary = .Some(w) }
+        }
+        rows.push(row(name, "${number(used)} / ${number(cap)} $unit"))
+        seen.push(id)
+    }
+    let cost = futureagi_amount(j.get("total_estimated_cost"))?
+    out.details = [section("Used / free allowance", rows), section("Billing period", [row("Estimated usage cost", usd(cost))])]
+    out.identity = login(j.get("plan_display_name").str() ?? "")
+    out
+}
+
+priv fn morse_dollars(j: J) -> f64 fails { Failure } { (j.count() ?? fail unrecognized("Morse")) / 1000000.0 }
+pub fn morse(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://inference.trymorse.ai/v1/key")?
+    if worded(r, "Check your API key in Settings.", "Morse") is .Some(f) { fail f }
+    let bad = unrecognized("Morse")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let rows: Vec<Row> = []
+    let micros = j.get("account").get("balance_micros")
+    if !micros.absent() { rows.push(row("Balance", usd((micros.safe() ?? fail bad) / 1000000.0))) }
+    let cap = j.get("spend_limit")
+    let primary: Option<Limit> = .None
+    if !cap.absent() {
+        if !cap.is_obj() { fail bad }
+        let top = morse_dollars(cap.get("limit_micros"))?
+        let spent = morse_dollars(cap.get("spent_micros"))?
+        rows.push(row("Remaining", usd(morse_dollars(j.get("spend_remaining").get("micros"))?)))
+        rows.push(row("Limit", usd(top)))
+        let reset: Option<f64> = if cap.get("reset").str() == .Some("never") { .None } else { date(cap.get("resets_at").str() ?? "") }
+        if top > 0.0 { primary = .Some(Limit { usedPercent: pct(spent, top), resetsAt: reset, resetDescription: .Some("${usd(spent)} / ${usd(top)}") }) }
+    }
+    if rows.len() == 0 { fail bad }
+    Snapshot { primary, details: [section("Credits", rows)], dataConfidence: EXACT }
+}
+
+priv fn clinepass_bad(message: str) -> Failure { garbled("Failed to parse ClinePass response: $message") }
+pub fn clinepass(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.send(ask("https://api.cline.bot/api/v1/users/me/plan/usage-limits").within(15)) catch { f => fail offline("ClinePass network error: ${f.message}") }
+    match r.status {
+        200 => ()
+        401 | 403 => fail expired("ClinePass credentials were rejected. Check your API key or run `cline auth` to refresh your browser session.")
+        429 => fail limited("ClinePass API error: HTTP 429")
+        s if s >= 500 => fail down("ClinePass API error: HTTP $s")
+        s => fail api("ClinePass API error: HTTP $s")
+    }
+    let d = r.json(clinepass_bad("response was not valid JSON"))?
+    let j = J.of(d)
+    if !j.is_obj() { fail clinepass_bad("expected an object") }
+    if j.get("success").is_false() { fail clinepass_bad("Response success was false.") }
+    if !j.get("success").is_bool() { fail clinepass_bad("success must be a boolean") }
+    if !j.get("data").is_obj() { fail clinepass_bad("data must be an object") }
+    if !j.get("data").get("limits").is_list() { fail clinepass_bad("data.limits must be an array") }
+    let out = Snapshot { identity: login(if ctx.setting("CLINE_AUTH_SOURCE") == "oauth" { "Browser" } else { "API key" }) }
+    for x in j.get("data").get("limits").list() {
+        if !x.is_obj() { fail clinepass_bad("limit must be an object") }
+        let .Some(kind) = x.get("type").str() else { fail clinepass_bad("limit type must be a string") }
+        let minutes = match kind { "five_hour" => 300.0, "weekly" => 10080.0, "monthly" => 43200.0, _ => continue }
+        let .Some(used) = x.get("percentUsed").num() else { fail clinepass_bad("percentUsed must be a number for $kind.") }
+        let reset: Option<f64> = .None
+        if !x.get("resetsAt").absent() {
+            reset = date(x.get("resetsAt").str() ?? "")
+            if reset.is_none() { fail clinepass_bad("Invalid resetsAt timestamp for $kind.") }
+        }
+        let w: Option<Limit> = .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: reset })
+        match kind { "five_hour" => { out.primary = w }, "weekly" => { out.secondary = w }, _ => { out.tertiary = w } }
+    }
+    out
+}
+
+priv fn venice_bad(message: str) -> Failure { broken("Failed to parse Venice response: $message") }
+priv fn venice_number(j: J, field: str) -> Option<f64> fails { Failure } {
+    if j.absent() || (j.is_str() && j.text().is_none()) { return .None }
+    let .Some(x) = j.loose() else { fail venice_bad("$field must be numeric") }
+    .Some(x)
+}
+pub fn venice(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.venice.ai/api/v1/billing/balance")?
+    let first = r.status
+    let d = r.json(venice_bad("invalid JSON"))?
+    let by_key = first == 401 || first == 403
+    if first != 200 && !by_key { fail broken("Venice API error: HTTP $first") }
+    // Inference keys cannot read billing, but their rate limits include the balance.
+    let r2 = if by_key { ctx.get("https://api.venice.ai/api/v1/api_keys/rate_limits")? } else { Reply { status: 200, body: "{}" } }
+    let d2 = r2.json(venice_bad("invalid JSON"))?
+    let j = J.of(d)
+    let allowed = j.get("canConsume")
+    let data = J.of(d2).get("data")
+    let money = if by_key { data.get("balances") } else { j.get("balances") }
+    let raw_diem = money.get("diem")
+    let raw_usd = money.get("usd")
+    let unit = j.get("consumptionCurrency").str() ?? ""
+    if by_key {
+        if r2.status == 401 || r2.status == 403 { fail broken("Venice API error: HTTP $first") }
+        if r2.status != 200 { fail broken("Venice API error: HTTP ${r2.status}") }
+        if !data.is_obj() { fail venice_bad("data must be an object") }
+        allowed = data.get("accessPermitted")
+        raw_diem = money.get("DIEM")
+        raw_usd = money.get("USD")
+        unit = if (raw_diem.loose() ?? 0.0) > 0.0 { "DIEM" } else if raw_usd.loose().is_some() { "USD" } else { "" }
+    } else {
+        if !j.is_obj() { fail venice_bad("expected an object") }
+        if !j.get("consumptionCurrency").absent() && !j.get("consumptionCurrency").is_str() { fail venice_bad("consumptionCurrency must be a string") }
+    }
+    if by_key && !money.is_obj() { fail venice_bad("balances must be an object") }
+    if !allowed.is_bool() { fail venice_bad("canConsume must be a boolean") }
+    if !money.is_obj() { fail venice_bad("balances must be an object") }
+    let diem = venice_number(raw_diem, "balances.diem")?
+    let dollars = venice_number(raw_usd, "balances.usd")?
+    let epoch: Option<f64> = if by_key { .None } else { venice_number(j.get("diemEpochAllocation"), "diemEpochAllocation")? }
+    let in_usd = unit.upper() == "USD"
+    let d0 = diem ?? 0.0
+    let u0 = dollars ?? 0.0
+    let e0 = epoch ?? 0.0
+    let used: f64 = 0.0
+    let note = ""
+    if allowed.is_false() {
+        used = 100.0
+        note = if dollars.is_some() && (in_usd || diem.is_none()) { usd(u0) } else if diem.is_some() { "DIEM ${fixed(d0, 2)}" } else { "Balance unavailable for API calls" }
+    } else if in_usd && u0 > 0.0 { note = "$$${fixed(u0, 2)} USD remaining" }
+    else if !in_usd && diem.is_some() && e0 > 0.0 {
+        used = pct(e0 - d0, e0)
+        note = "DIEM ${fixed(d0, 2)} / ${fixed(e0, 2)} epoch allocation"
+    } else if d0 > 0.0 { note = "DIEM ${fixed(d0, 2)} remaining" }
+    else if u0 > 0.0 { note = "$$${fixed(u0, 2)} USD remaining" }
+    else {
+        used = 100.0
+        note = "No Venice API balance available"
+    }
+    Snapshot { primary: .Some(Limit { usedPercent: used, resetDescription: .Some(note) }) }
+}
+
+/// A whole number that fits 64 bits.
+pub fn J.int64(j: J) -> Option<f64> {
+    let x = j.whole() ?? 1e300
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { .Some(x) } else { .None }
+}
+pub fn elevenlabs(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = ctx.setting("BASE_URL")
+    let r = ctx.get(if base.is_empty() { "https://api.elevenlabs.io/v1/user/subscription" } else { base })?
+    if r.status == 401 || r.status == 403 {
+        if r.doc() is .Some(d) {
+            let detail = J.of(d).get("detail")
+            let codes = [detail.get("code"), detail.get("status")]
+            if (codes[0].absent() || codes[0].is_str()) && (codes[1].absent() || codes[1].is_str()) {
+                for c in codes {
+                    let code = trim(c.str() ?? "").lower()
+                    if code == "invalid_api_key" { fail expired("ElevenLabs rejected the selected API key. Check that it is valid and has not been revoked.") }
+                    if code == "missing_permissions" || code == "insufficient_permissions" { fail denied("ElevenLabs API key is missing the user_read permission required to fetch subscription usage.") }
+                }
+            }
+        }
+        if r.status == 401 { fail expired("ElevenLabs could not authenticate the selected API key. Check the key and its permissions.") }
+        fail denied("ElevenLabs denied access for the selected API key. Check its endpoint permissions and IP allowlist.")
+    }
+    if usual(r, "ElevenLabs API error: HTTP ${r.status}") is .Some(f) { fail f }
+    let bad = garbled("Failed to parse ElevenLabs response: invalid subscription response")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let used = j.get("character_count").int64() ?? fail bad
+    let cap = j.get("character_limit").int64() ?? fail bad
+    for name in ["voice_slots_used", "voice_limit", "professional_voice_slots_used", "professional_voice_limit", "next_character_count_reset_unix"] {
+        if !j.get(name).absent() && j.get(name).int64().is_none() { fail bad }
+    }
+    for name in ["tier", "status"] { if !j.get(name).absent() && !j.get(name).is_str() { fail bad } }
+    let over = j.get("current_overage")
+    if !over.absent() {
+        if !over.is_obj() { fail bad }
+        for name in ["amount", "currency"] { if !over.get(name).absent() && !over.get(name).is_str() { fail bad } }
+    }
+    let extras: Vec<Extra> = []
+    for (id, title, a, b) in [("voice-slots", "Voice slots", "voice_slots_used", "voice_limit"), ("professional-voices", "Professional voices", "professional_voice_slots_used", "professional_voice_limit")] {
+        let n = j.get(a).num() ?? continue
+        let top = j.get(b).num() ?? 0.0
+        if top > 0.0 { extras.push(Extra { id: id.clone(), title: title.clone(), window: Limit { usedPercent: pct(n, top), resetDescription: .Some("${show_num(n)} / ${show_num(top)}") } }) }
+    }
+    let status = j.get("status").str() ?? ""
+    let tier = trim(j.get("tier").str() ?? "")
+    let suffix = if status.is_empty() || status.lower() == "active" { "" } else { " · $status" }
+    let next = j.get("next_character_count_reset_unix")
+    Snapshot {
+        primary: .Some(Limit {
+            usedPercent: if cap > 0.0 { pct(used, cap) } else { 0.0 }, resetsAt: if next.absent() { .None } else { real_date((next.num() ?? 0.0) * 1000.0)? }
+            resetDescription: .Some("${number_in(used, 0, 0)} / ${number_in(cap, 0, 0)} credits")
+        })
+        extraWindows: extras, identity: login(if tier.is_empty() { status } else { "${title_words(tier.replace("_", " "))}$suffix" })
+    }
+}
+
+priv struct Weighed { name: str, size: f64 }
+priv fn llmman_models(j: J) -> Vec<Weighed> fails { Failure } {
+    let out: Vec<Weighed> = []
+    if !j.is_obj() { fail llmman_bad() }
+    for k in j.keys() { out.push(Weighed { name: k.clone(), size: j.get(k).count() ?? fail llmman_bad() }) }
+    out.sort_by { a, b => if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { a.name.cmp(b.name) } }
+    out
+}
+priv fn llmman_bad() -> Failure { garbled("llmman returned an unrecognized /llmman/node response.") }
+priv fn llmman_total(list: Vec<Weighed>) -> f64 { let sum = 0.0; for m in list { sum += m.size }; sum }
+priv fn byte_size(x: f64) -> str {
+    if x < 1000.0 { return "${show_num(x)} B" }
+    if x >= 1000000000.0 { return "${number_in(x / 1000000000.0, 1, 1)} GB" }
+    if x >= 1000000.0 { return "${number_in(x / 1000000.0, 1, 1)} MB" }
+    "${number_in(x / 1000.0, 1, 1)} kB"
+}
+pub fn llmman(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let host = ctx.setting("LLMMAN_HOST")
+    while host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    if host.ends_with("/v1") { host = host[0..host.len() - 3].clone() }
+    let secret = ctx.setting("LLMMAN_API_KEY")
+    let node = ask("$host/llmman/node").within(5)
+    let about = ask("$host/api/version").within(5)
+    if !secret.is_empty() {
+        node.headers.push(header("Authorization", "Bearer $secret"))
+        about.headers.push(header("Authorization", "Bearer $secret"))
+    }
+    let r = ctx.send(node) catch { _ => fail offline("llmman is not reachable at $host. Start it with llmman serve.") }
+    match r.status {
+        200 => ()
+        401 | 403 => fail if secret.is_empty() { missing("llmman requires an API key. Set one in Settings or LLMMAN_API_KEY.") } else { expired("llmman rejected the API key (HTTP ${r.status}).") }
+        429 => fail limited("llmman is busy.")
+        s if s >= 500 => fail down("llmman error: HTTP $s")
+        s => fail api("$host is not an llmman daemon (HTTP $s).")
+    }
+    let d = r.json(llmman_bad())?
+    let j = J.of(d)
+    let memory = j.get("memory").count() ?? fail llmman_bad()
+    let loaded = llmman_models(j.get("loaded"))?
+    let stored = llmman_models(j.get("stored"))?
+    let in_use = llmman_total(loaded)
+    let summary: Vec<Row> = [row("Loaded", "${loaded.len()} · ${byte_size(in_use)}"), row("Stored", "${stored.len()} · ${byte_size(llmman_total(stored))}")]
+    if (try ctx.send(about)) is .Ok(v) { if v.status == 200 { if v.doc() is .Some(vd) {
+        let version = J.of(vd).get("version").str() ?? ""
+        if is_label(version) { summary.push(row("Version", version)) }
+    } } }
+    let rows: Vec<Row> = []
+    for m in loaded {
+        if !is_label(m.name) || rows.len() == 24 { continue }
+        let line = row(m.name, byte_size(m.size))
+        if memory > 0.0 { line.progress = .Some(least(1.0, m.size / memory)) }
+        rows.push(line)
+    }
+    let details: Vec<Section> = [section("Daemon", summary)]
+    if rows.len() > 0 { details.push(section("Loaded models", rows)) }
+    Snapshot {
+        primary: if memory > 0.0 { .Some(Limit { usedPercent: pct(in_use, memory), resetDescription: .Some("${byte_size(in_use)} of ${byte_size(memory)}") }) } else { .None }
+        details, identity: login(if secret.is_empty() { "Local daemon" } else { "API key" }), dataConfidence: EXACT
+    }
+}

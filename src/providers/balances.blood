@@ -1,0 +1,95 @@
+namespace bloodbar
+
+// Providers that report one account balance or spend figure behind an API key.
+
+/// The usual failure for an error status, or nothing for 200.
+pub fn usual(r: Reply, message: str) -> Option<Failure> {
+    match r.status {
+        200 => .None
+        401 => .Some(expired(message))
+        403 => .Some(denied(message))
+        429 => .Some(limited(message))
+        s if s >= 500 => .Some(down(message))
+        _ => .Some(api(message))
+    }
+}
+/// Retry-After in seconds, at most ten; one second when it is not usable.
+pub fn brief_wait(r: Reply) -> f64 {
+    let n = to_number(r.header("retry-after") ?? "1")
+    if std.f64.is_finite(n) && n >= 0.0 { clamp(n, 0.0, 10.0) } else { 1.0 }
+}
+priv fn usual_brief(r: Reply, message: str) -> Option<Failure> {
+    if r.status == 429 { return .Some(limited(message).after(brief_wait(r))) }
+    usual(r, message)
+}
+
+pub fn linkup(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.linkup.so/v1/credits/balance")?
+    if usual_brief(r, "Linkup returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Linkup returned an unrecognized credit balance.")
+    let d = r.json(bad)?
+    let .Some(balance) = J.of(d).get("balance").num() else { fail bad }
+    Snapshot { details: [section("Account balance", [row("Credit balance", usd(balance))])], identity: login("API"), dataConfidence: .Some("exact") }
+}
+
+priv fn plain_decimal(s: str) -> bool {
+    let i: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let digits = s[i..s.len()].clone()
+    let parts = digits.split(".")
+    if parts.len() > 2 { return false }
+    for p in parts { if !all_digits(p) { return false } }
+    true
+}
+pub fn atlascloud(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.atlascloud.ai/public/v1/balance")?
+    if usual_brief(r, "Atlas Cloud returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Atlas Cloud returned an unrecognized USD account balance.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let value = j.get("available").get("value").str() ?? ""
+    if j.get("object").str() != .Some("balance") || j.get("scope").str() != .Some("account") || j.get("available").get("currency").str() != .Some("usd") || !plain_decimal(value) { fail bad }
+    let balance = to_number(value)
+    if !std.f64.is_finite(balance) { fail bad }
+    Snapshot { details: [section("Account balance", [row("Available balance", usd(balance))])], identity: login("API"), dataConfidence: .Some("exact") }
+}
+
+pub fn exa(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let id = ctx.setting("EXA_API_KEY_ID")
+    if id.is_empty() || id == "." || id == ".." { fail missing("Set the Exa API key ID in Scope or EXA_API_KEY_ID; this is not the service key.") }
+    let end = std.f64.floor(ctx.now / 1000.0) * 1000.0
+    let c = civil(end)
+    let start = utc(c.year, c.month, 1)
+    let r = ctx.get("https://admin-api.exa.ai/team-management/api-keys/${encode(id)}/usage?start_date=${encode(iso(start))}&end_date=${encode(iso(end))}")?
+    if r.status == 401 { fail expired("Exa rejected the service key. Ordinary search API keys are not supported.") }
+    if r.status == 403 { fail denied("Exa Team Management must be enabled and both keys must belong to the same team.") }
+    if usual(r, "Exa returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Exa returned an unrecognized API key usage response.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let .Some(spend) = j.get("total_cost_usd").amount() else { fail bad }
+    if date(j.get("period").get("start").str() ?? "") != .Some(start) || date(j.get("period").get("end").str() ?? "") != .Some(end) { fail bad }
+    Snapshot { details: [section("API key this month (UTC)", [row("Spend", currency(spend, "USD"))])], identity: login("Service key"), dataConfidence: .Some("exact") }
+}
+
+pub fn abliteration(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.get("https://api.abliteration.ai/v1/credits")?
+    match r.status {
+        200 => ()
+        401 | 403 => fail expired("Check your API key in Settings.")
+        429 => fail limited("abliteration.ai is rate limiting requests. Try again later.")
+        s if s >= 500 => fail down("abliteration.ai request failed. Try refreshing later.")
+        _ => fail api("abliteration.ai request failed. Try refreshing later.")
+    }
+    let bad = garbled("abliteration.ai returned an unrecognized response. Update BloodBar and try again.")
+    let d = r.json(bad)?
+    let data = J.of(d).get("data")
+    let .Some(total) = data.get("total_credits").amount() else { fail bad }
+    let .Some(used) = data.get("total_usage").amount() else { fail bad }
+    let primary: Option<Limit> = .None
+    if total > 0.0 { primary = .Some(Limit { usedPercent: pct(used, total), resetDescription: .Some("${usd(used)} / ${usd(total)}") }) }
+    let left = if total > used { total - used } else { 0.0 }
+    Snapshot {
+        primary, dataConfidence: .Some("exact")
+        details: [section("Credits", [row("Balance", usd(left)), row("Credits used", usd(used)), row("Credits", usd(total))])]
+    }
+}

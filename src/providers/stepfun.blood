@@ -1,0 +1,196 @@
+namespace bloodbar
+
+// StepFun: a step plan's two windows or its credits, with a pasted Oasis-Token or a user name and password.
+
+priv const STEPFUN_DASHBOARD: str = "api/step.openapi.devcenter.Dashboard"
+priv const STEPFUN_PASSPORT: str = "passport/proto.api.passport.v1.PassportService"
+priv const STEPFUN_DEVICE: str = "c8a1002d2c457e758785a9979832217c7c0b884c"
+priv const STEPFUN_ODD: str = "StepFun returned an answer that BloodBar cannot read."
+
+// One field of the wrong type spoils the answer; rates and times may also be text, and count as 0 when they are neither.
+priv fn stepfun_whole(j: J) -> Option<f64> fails { Failure } {
+    if j.absent() { return .None }
+    let x = j.num() ?? fail garbled(STEPFUN_ODD)
+    if std.f64.trunc(x) != x { fail garbled(STEPFUN_ODD) }
+    .Some(x)
+}
+priv fn stepfun_word(j: J) -> Option<str> fails { Failure } { if j.absent() { .None } else { .Some(j.str() ?? fail garbled(STEPFUN_ODD)) } }
+priv fn stepfun_rate(j: J) -> Option<f64> {
+    if j.absent() { return .None }
+    if j.num() is .Some(x) { return .Some(x) }
+    let s = j.str() ?? ""
+    .Some(if has(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$", s) { to_number(s) } else { 0.0 })
+}
+priv fn stepfun_time(j: J) -> Option<f64> {
+    if j.absent() { return .None }
+    if j.num() is .Some(x) { return .Some(if std.f64.trunc(x) == x { x } else { 0.0 }) }
+    let s = j.str() ?? ""
+    .Some(if has(r"^[+-]?\d+$", s) { to_number(s) } else { 0.0 })
+}
+priv fn stepfun_object(j: J) fails { Failure } { if !j.absent() && !j.is_obj() { fail garbled(STEPFUN_ODD) } }
+
+/// The Oasis-Token in a cookie header, or the text itself.
+priv fn stepfun_token(raw: str) -> str {
+    let s = trim(raw)
+    let i = seek(s, "Oasis-Token=", 0) ?? return s
+    trim(s[i + 12..s.len()].clone().split("Oasis-Token=")[0].clone().split(";")[0])
+}
+priv fn stepfun_claims(half: str) -> str {
+    let parts = half.split(".")
+    if parts.len() < 2 { "{}" } else { token_claims("x.${parts[1]}.x") }
+}
+/// The device that a token belongs to. A token of the other region is refused before it is sent.
+priv fn stepfun_device(token: str, app: str) -> str fails { Failure } {
+    let halves = token.split("...")
+    let device = ""
+    for i in 0..halves.len() {
+        let text = stepfun_claims(halves[halves.len() - 1 - i])
+        let .Ok(d) = try std.json.Doc.parse(text) else { continue }
+        let id = J.of(d).get("app_id")
+        if id.exists() && (if id.is_str() { id.str() ?? "" } else { id.json() }) != app { fail api("This Oasis-Token belongs to the other StepFun region. Change the region in BloodBar, or paste a token from the right site.") }
+        if device.is_empty() { device = trim(J.of(d).get("device_id").str() ?? "") }
+    }
+    if device.is_empty() { STEPFUN_DEVICE.clone() } else { device }
+}
+priv fn stepfun_ask(intl: bool, path: str, token: str, ingress: str) -> Ask fails { Failure } {
+    let app = if intl { "20700" } else { "10300" }
+    let url = "https://platform.stepfun.${if intl { "ai" } else { "com" }}/$path"
+    let device = STEPFUN_DEVICE.clone()
+    let cookies: Vec<str> = []
+    if !token.is_empty() {
+        device = stepfun_device(token, app)?
+        cookies.push("Oasis-Token=$token; Oasis-Webid=$device")
+    }
+    if !ingress.is_empty() { cookies.push("INGRESSCOOKIE=$ingress") }
+    let a = (if path.is_empty() { ask(url) } else { post_json(url, "{}").with("Cookie", std.text.join(cookies, "; ")) }).within(15)
+    a.with("Content-Type", "application/json").with("oasis-platform", "web").with("oasis-webid", device).with("oasis-appid", app).with("User-Agent", CHROME_AGENT)
+}
+
+// --- Sign-in with a password ---
+
+priv fn stepfun_pair(j: J) -> str fails { Failure } { if j.absent() { "" } else { j.get("raw").str() ?? fail garbled(STEPFUN_ODD) } }
+priv fn stepfun_issued(ctx: Ctx, move a: Ask, intl: bool, step: str) -> str needs { Net } fails { Failure } {
+    let r = ctx.reach(a, "StepFun")?
+    if r.status != 200 { fail refused(r, "StepFun refused the user name or password. Check them in BloodBar.", "StepFun $step returned HTTP ${r.status}.") ?? api("StepFun $step returned HTTP ${r.status}.") }
+    let d = r.json(garbled(STEPFUN_ODD))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled(STEPFUN_ODD) }
+    let access = stepfun_pair(j.get("accessToken"))?
+    let renew = stepfun_pair(j.get("refreshToken"))?
+    if access.is_empty() { fail expired("StepFun gave no token at $step. Check the user name and password in BloodBar.") }
+    let token = if renew.is_empty() { access } else { "$access...$renew" }
+    let _ = stepfun_device(token, if intl { "20700" } else { "10300" })?
+    token
+}
+priv fn stepfun_sign_in(ctx: Ctx, intl: bool, name: str, password: str) -> str needs { Net } fails { Failure } {
+    let home = ctx.reach(stepfun_ask(intl, "", "", "")?, "StepFun")?
+    let ingress = pick(r"(?:^|[,;]\s*)INGRESSCOOKIE=([^;,]+)", home.header("set-cookie") ?? "") ?? fail api("StepFun did not start a sign-in. Try again later.")
+    let guest = stepfun_issued(ctx, stepfun_ask(intl, "$STEPFUN_PASSPORT/RegisterDevice", "", ingress)?, intl, "device registration")?
+    let a = stepfun_ask(intl, "$STEPFUN_PASSPORT/SignInByPassword", guest, ingress)?
+    a.body = "{\"username\":${std.json.encode(name)},\"password\":${std.json.encode(password)}}"
+    stepfun_token(stepfun_issued(ctx, move a, intl, "sign-in")?)
+}
+
+// --- Usage ---
+
+/// What is left of all credits together. Rates of single buckets cannot be added, so every bucket needs its size.
+priv fn stepfun_left(plan: J) -> Option<f64> {
+    let fallback = or(stepfun_rate(plan.get("subscription_credit_left_rate")), stepfun_rate(plan.get("topup_credit_left_rate")))
+    let buckets = plan.get("credit_buckets").list()
+    if buckets.is_empty() { return fallback }
+    let total = 0.0
+    let left = 0.0
+    for b in buckets {
+        let size = stepfun_rate(b.get("credit_total")) ?? 0.0
+        let rest = stepfun_rate(b.get("credit_residual")) ?? -1.0
+        if size <= 0.0 || rest < 0.0 || rest > size { return fallback }
+        total += size
+        left += rest
+    }
+    .Some(left / total)
+}
+priv fn stepfun_window(left: f64, minutes: Option<f64>, reset: Option<f64>) -> Option<Limit> {
+    .Some(Limit { usedPercent: clamp((1.0 - left) * 100.0, 0.0, 100.0), windowMinutes: minutes, resetsAt: reset })
+}
+priv fn stepfun_refusal(message: str) -> bool {
+    let low = message.lower()
+    for s in ["401", "403", "unauthorized", "unauthenticated", "invalid credentials", "invalid token", "token expired", "expired token"] { if low.contains(s) { return true } }
+    false
+}
+priv fn stepfun_read(r: Reply) -> Snapshot fails { Failure } {
+    let d = r.json(garbled(STEPFUN_ODD))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled(STEPFUN_ODD) }
+    let status = stepfun_whole(j.get("status"))?
+    let code = stepfun_whole(j.get("code"))?
+    let message = trim(stepfun_word(j.get("message"))? ?? "")
+    let detail = trim(stepfun_word(j.get("desc"))? ?? "")
+    let plan = j.get("plan_credit_rate_limit")
+    stepfun_object(plan)?
+    let buckets = plan.get("credit_buckets")
+    if !buckets.absent() && !buckets.is_list() { fail garbled(STEPFUN_ODD) }
+    for b in buckets.list() { if !b.is_obj() { fail garbled(STEPFUN_ODD) } }
+    if status != .Some(1.0) {
+        let why = if !message.is_empty() { message } else if !detail.is_empty() { detail } else if code is .Some(c) { show_num(c) } else { "unknown" }
+        if stepfun_refusal(why) { fail expired("StepFun refused the sign-in: $why") }
+        fail api("StepFun API error: $why")
+    }
+    let five = stepfun_rate(j.get("five_hour_usage_left_rate"))
+    let week = stepfun_rate(j.get("weekly_usage_left_rate"))
+    let five_end = stepfun_time(j.get("five_hour_usage_reset_time"))
+    let week_end = stepfun_time(j.get("weekly_usage_reset_time"))
+    // A window that is running wins over credits.
+    let rolling = (five_end ?? 0.0) > 0.0 || (week_end ?? 0.0) > 0.0
+    let own = stepfun_rate(j.get("subscription_credit_left_rate"))
+    let credits = !rolling && (own.is_some() || !plan.get("subscription_credit_left_rate").absent() || !plan.get("topup_credit_left_rate").absent() || buckets.len() > 0 || stepfun_rate(j.get("plan_family")) == .Some(2.0))
+    let out = Snapshot { dataConfidence: EXACT, empty: true }
+    if credits {
+        let end = or(stepfun_time(plan.get("subscription_credit_reset_time")), stepfun_time(j.get("subscription_credit_reset_time"))) ?? 0.0
+        let reset: Option<f64> = if end > 0.0 { .Some(end * 1000.0) } else { .None }
+        if or(stepfun_left(plan), own) is .Some(left) { out.primary = stepfun_window(left, if reset.is_some() { .Some(43200.0) } else { .None }, reset) }
+        return out
+    }
+    if five.is_none() || week.is_none() || five_end.is_none() || week_end.is_none() { fail garbled("StepFun reported no usage windows.") }
+    out.primary = stepfun_window(five ?? 0.0, .Some(300.0), .Some((five_end ?? 0.0) * 1000.0))
+    out.secondary = stepfun_window(week ?? 0.0, .Some(10080.0), .Some((week_end ?? 0.0) * 1000.0))
+    out
+}
+/// The plan's name is extra detail.
+priv fn stepfun_plan(ctx: Ctx, intl: bool, token: str) -> str needs { Net } fails { Failure } {
+    let r = ctx.send(stepfun_ask(intl, "$STEPFUN_DASHBOARD/GetStepPlanStatus", token, "")?)?
+    if r.status != 200 { return "" }
+    let d = r.json(garbled(STEPFUN_ODD))?
+    let j = J.of(d)
+    let plan = j.get("subscription")
+    stepfun_object(plan)?
+    for x in [j.get("status"), plan.get("plan_type"), plan.get("status")] { let _ = stepfun_whole(x)? }
+    trim(stepfun_word(plan.get("name"))? ?? "")
+}
+priv fn stepfun_usage(ctx: Ctx, intl: bool, token: str) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.reach(stepfun_ask(intl, "$STEPFUN_DASHBOARD/QueryStepPlanRateLimit", token, "")?, "StepFun")?
+    if refused(r, "StepFun refused the sign-in.", "StepFun returned HTTP ${r.status}.") is .Some(f) { fail f }
+    if r.status != 200 { fail api("StepFun returned HTTP ${r.status}.") }
+    let out = stepfun_read(r)?
+    let name = stepfun_plan(ctx, intl, token) ?? ""
+    out.identity = login(if name.is_empty() { "password" } else { name })
+    out
+}
+pub fn stepfun(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let intl = ctx.setting("STEPFUN_REGION") == "intl"
+    let token = stepfun_token(ctx.setting("STEPFUN_TOKEN"))
+    let name = ctx.setting("STEPFUN_USERNAME")
+    let password = ctx.setting("STEPFUN_PASSWORD")
+    let known = !name.is_empty() && !password.is_empty()
+    if token.is_empty() && !known { fail missing("Add your StepFun user name and password in BloodBar, or paste an Oasis-Token from platform.stepfun.com or platform.stepfun.ai.") }
+    // Memory may hold no secrets, so without a pasted token every refresh signs in.
+    if token.is_empty() { return stepfun_usage(ctx, intl, stepfun_sign_in(ctx, intl, name, password)?)? }
+    match try stepfun_usage(ctx, intl, token) {
+        .Ok(s) => s
+        .Err(f) => {
+            if f.kind != "authentication-expired" { fail f }
+            // A pasted token belongs to the browser: renewing it here would sign the browser out.
+            if !known { fail expired("StepFun refused the Oasis-Token. Sign in to StepFun in your browser and paste the new token, or add your user name and password.") }
+            stepfun_usage(ctx, intl, stepfun_sign_in(ctx, intl, name, password)?)?
+        }
+    }
+}

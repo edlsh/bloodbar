@@ -1,0 +1,392 @@
+namespace bloodbar
+
+// More providers read through a signed-in browser session.
+
+/// True for a short, visible, one-line label.
+pub fn is_label(s: str) -> bool {
+    let t = trim(s)
+    let n: u64 = 0
+    for _ in t.chars() { n += 1 }
+    n > 0 && n <= 120
+}
+/// A date in full ISO form; anything else becomes NaN, which finish() refuses.
+pub fn strict(s: str) -> Option<f64> { .Some(timestamp(s) ?? std.f64.NAN) }
+/// "2026-12-28T" at the start.
+pub fn starts_as_date(s: str) -> bool {
+    s.len() > 10 && all_digits(s[0..4]) && s.byte(4) == '-' && all_digits(s[5..7]) && s.byte(7) == '-' && all_digits(s[8..10]) && s.byte(10) == 'T'
+}
+/// A Date built from seconds or milliseconds; dates JavaScript cannot hold stop the script.
+pub fn real_date(t: f64) -> Option<f64> fails { Failure } {
+    if !valid_date(t) { fail broken("The provider sent a date out of range.") }
+    .Some(std.f64.trunc(t))
+}
+
+priv fn traecn_bad() -> Failure { garbled("Trae CN usage response format changed.") }
+// The answer's text, or nothing when the site no longer knows the session.
+priv fn traecn_post(ctx: Ctx, path: str, cookies: str, token: str, body: str) -> Option<str> needs { Net } fails { Failure } {
+    let a = post_json("https://api.trae.cn/$path", body).with("Cookie", cookies).with("Origin", "https://www.trae.cn").with("Referer", "https://www.trae.cn/")
+    let r = ctx.send(if token.is_empty() { a } else { a.with("Authorization", "Cloud-IDE-JWT $token") })?
+    if r.status == 401 || r.status == 403 || (r.status >= 300 && r.status < 400) { return .None }
+    let message = "Trae CN request failed. Try refreshing later."
+    if r.status == 429 { fail limited(message) }
+    if r.status == 408 || r.status >= 500 { fail down(message) }
+    if r.status != 200 { fail api(message) }
+    let d = r.json(traecn_bad())?
+    let j = J.of(d)
+    if j.get("code").num() == .Some(1001.0) || j.get("ResponseMetadata").get("Error").get("Code").str() == .Some("Unauthorized") { return .None }
+    if j.absent() { fail traecn_bad() }
+    .Some(r.body.clone())
+}
+pub fn traecn(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let sign_in = "Sign in to Trae CN at trae.cn, then refresh BloodBar."
+    let bad = traecn_bad()
+    let refused = false
+    for s in ctx.sessions {
+        let .Some(first) = traecn_post(ctx, "cloudide/api/v3/common/GetUserToken", s.header, "", "{}")? else { refused = true; continue }
+        let token_doc = read(first, bad)?
+        let token = J.of(token_doc).get("Result").get("Token").str() ?? ""
+        if trim(token).is_empty() { fail bad }
+        let .Some(second) = traecn_post(ctx, "trae/api/v2/pay/user_current_entitlement_list", s.header, token, "{\"require_usage\":true,\"full_data\":true}")? else { refused = true; continue }
+        let d = read(second, bad)?
+        let j = J.of(d)
+        let total = j.get("usage_summary").get("total_amount").amount() ?? fail bad
+        let used = j.get("usage_summary").get("consumed_amount").amount() ?? fail bad
+        if !j.get("is_credits_billing").is_true() { fail bad }
+        let plan = ""
+        for p in j.get("user_entitlement_pack_list").list() {
+            if p.get("group_type").num() != .Some(0.0) { continue }
+            if p.get("status").exists() && p.get("status").num() != .Some(1.0) { continue }
+            plan = trim(p.get("display_desc").str() ?? "")
+            break
+        }
+        let left = most(0.0, total - used)
+        let places: u64 = if std.f64.trunc(used) == used && std.f64.trunc(total) == total && std.f64.trunc(left) == left { 0 } else { 2 }
+        return Snapshot {
+            primary: if total > 0.0 { limit(used / total * 100.0) } else { .None }, identity: login(plan), dataConfidence: EXACT
+            details: [section("Credits", [row("Used", number_in(used, places, 2)), row("Total", number_in(total, places, 2)), row("Remaining", number_in(left, places, 2))])]
+        }
+    }
+    fail if refused { expired(sign_in) } else { missing(sign_in) }
+}
+
+priv fn siliconflow_check(r: Reply) fails { Failure } {
+    let place = (r.header("location") ?? "").lower()
+    let sign_in = "https://account.siliconflow.cn/login"
+    let to_login = place == sign_in || place.starts_with("$sign_in/") || place.starts_with("$sign_in?") || place.starts_with("$sign_in#")
+    let later = "SiliconFlow request failed. Try refreshing later."
+    if r.status == 200 { return }
+    if r.status == 401 || (r.status >= 300 && r.status < 400 && to_login) { fail expired("Sign in to cloud.siliconflow.cn in your browser, then refresh BloodBar.") }
+    if r.status == 403 { fail denied("SiliconFlow denied access to the console balance (HTTP 403). Open cloud.siliconflow.cn, check that this account can view billing, then refresh.") }
+    if r.status == 429 { fail limited("SiliconFlow is rate limiting requests. Try again later.") }
+    if r.status == 408 || r.status >= 500 { fail down(later) }
+    fail api(later)
+}
+// The amount in yuan, from a whole number of millionths of a millionth.
+priv fn siliconflow_yuan(j: J) -> f64 fails { Failure } {
+    let s = j.str() ?? ""
+    let minus = s.starts_with("-")
+    let digits = if minus { s[1..s.len()].clone() } else { s }
+    if !all_digits(digits) || digits.len() > 30 { fail unrecognized("SiliconFlow") }
+    if digits.len() < 13 { digits = "${std.text.repeat("0", 13 - digits.len())}$digits" }
+    let cut = digits.len() - 12
+    let x = to_number("${digits[0..cut]}.${digits[cut..digits.len()]}")
+    if minus { 0.0 - x } else { x }
+}
+priv fn siliconflow_wallet(ctx: Ctx, id: str) -> Snapshot needs { Net } fails { Failure } {
+    let page_url = "https://cloud.siliconflow.cn/me/expensebill"
+    let page = ctx.send(ask(page_url).as_session(id).with("Accept", "text/html"))?
+    siliconflow_check(page)?
+    let subject = page.header("x-subject-id") ?? ""
+    if !is_name(subject, 128) { fail unrecognized("SiliconFlow") }
+    let r = ctx.send(ask("https://cloud.siliconflow.cn/walletd-server/api/v1/subject/profile/peek").as_session(id).with("Referer", page_url).with("x-subject-id", subject))?
+    siliconflow_check(r)?
+    let d = r.json(unrecognized("SiliconFlow"))?
+    let j = J.of(d)
+    if j.get("code").num() != .Some(20000.0) { fail unrecognized("SiliconFlow") }
+    let balance = siliconflow_yuan(j.get("data").get("financialInfo").get("balance"))?
+    Snapshot { details: [section("Balance", [row("Balance", currency(balance, "CNY"))])], dataConfidence: EXACT }
+}
+pub fn siliconflow_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused: Option<Failure> = .None
+    for s in ctx.sessions {
+        match try siliconflow_wallet(ctx, s.id) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = .Some(f) }
+        }
+    }
+    if refused is .Some(f) { fail f }
+    fail missing("Sign in to cloud.siliconflow.cn in your browser, then refresh BloodBar.")
+}
+
+priv fn opendesign_bad() -> Failure { garbled("OpenDesign usage response format changed.") }
+priv fn opendesign_get(ctx: Ctx, id: str, path: str, workspace: str) -> Reply needs { Net } fails { Failure } {
+    let a = ask("https://amr-api.open-design.ai/api/v1/workspaces/$path").as_session(id)
+    let r = ctx.send(if workspace.is_empty() { a } else { a.with("X-Vela-Workspace-Id", workspace) })?
+    let failed = "OpenDesign request failed. Try again later."
+    match r.status {
+        200 => ()
+        401 => fail expired("Sign in to OpenDesign, then refresh BloodBar.")
+        403 => fail denied("OpenDesign billing access was denied.")
+        429 => fail limited(failed)
+        s if s >= 500 || s == 408 => fail down(failed)
+        _ => fail api(failed)
+    }
+    r
+}
+priv fn opendesign_credits(j: J) -> f64 fails { Failure } {
+    let s = j.str() ?? "0"
+    let x = if j.is_str() { j.loose() ?? -1.0 } else { j.amount() ?? -1.0 }
+    if !is_plain(s) || x < 0.0 || x > MAX_SAFE { fail opendesign_bad() }
+    x
+}
+priv fn opendesign_window(windows: J, seconds: f64) -> Option<Limit> needs { std.sys.Clock } fails { Failure } {
+    let out: Option<Limit> = .None
+    for w in windows.list() {
+        if w.get("durationSeconds").num() != .Some(seconds) { continue }
+        if out.is_some() { fail opendesign_bad() }
+        let used = opendesign_credits(w.get("usedCredits"))?
+        let cap = opendesign_credits(w.get("limitCredits"))?
+        if cap <= 0.0 { fail opendesign_bad() }
+        let reset = w.get("resetsAt").text() ?? ""
+        out = .Some(Limit {
+            usedPercent: pct(used, cap), windowMinutes: .Some(seconds / 60.0), quotaLimit: .Some(cap), quotaUnit: .Some("credits")
+            resetsAt: if starts_as_date(reset) && date(reset).is_some() { strict(reset) } else { .None }
+        })
+    }
+    out
+}
+priv fn opendesign_one(ctx: Ctx, session: str) -> Snapshot needs { Net } fails { Failure } {
+    let a = opendesign_get(ctx, session, "current", "")?
+    let space_doc = a.json(opendesign_bad())?
+    let space = J.of(space_doc)
+    let id = space.get("workspaceId").text() ?? ""
+    if !is_name(id, 128) { fail opendesign_bad() }
+    let b = opendesign_get(ctx, session, "$id/billing/coding-plan-usage", id)?
+    let d = b.json(opendesign_bad())?
+    let usage = J.of(d)
+    if usage.get("workspaceId").str() != .Some(id.clone()) || !usage.get("eligible").is_bool() || !usage.get("windows").is_list() { fail opendesign_bad() }
+    let none = down("OpenDesign subscription usage is unavailable for this workspace.")
+    if usage.get("eligible").is_false() { fail none }
+    let primary = opendesign_window(usage.get("windows"), 18000.0)?
+    let secondary = opendesign_window(usage.get("windows"), 604800.0)?
+    if primary.is_none() && secondary.is_none() { fail none }
+    Snapshot {
+        primary, secondary
+        identity: .Some(Identity { accountID: .Some(id), organization: space.get("workspaceName").text(), loginMethod: or_text(usage.get("tier").text(), space.get("personalMembershipTier").text()) })
+    }
+}
+pub fn opendesign(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let refused: Option<Failure> = .None
+    for s in ctx.sessions {
+        match try opendesign_one(ctx, s.id) {
+            .Ok(out) => return out
+            .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = .Some(f) }
+        }
+    }
+    if refused is .Some(f) { fail f }
+    fail missing("Sign in to OpenDesign, then refresh BloodBar.")
+}
+
+// The session_id cookie, or the whole text when it is a bare token.
+priv fn manus_token(raw: str) -> str {
+    let h = trim(raw)
+    for part in h.split(";") {
+        let at = part.find("=") ?? continue
+        if trim(part[0..at]).lower() == "session_id" { return trim(part[at + 1..part.len()]) }
+    }
+    if h.contains("=") || h.contains(";") { "" } else { h }
+}
+priv fn manus_round(x: f64) -> str { number_in(if x < 0.0 { 0.0 - round(-x) } else { round(x) }, 0, 0) }
+pub fn manus(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let tokens: Vec<str> = []
+    for s in ctx.sessions { tokens.push(manus_token(s.header)) }
+    tokens.push(manus_token(ctx.setting("SESSION_TOKEN")))
+    let tried: Vec<str> = []
+    let refused = false
+    let body = ""
+    for token in tokens {
+        if token.is_empty() || tried.contains(token) { continue }
+        tried.push(token.clone())
+        let r = ctx.send(post_json("https://api.manus.im/user.v1.UserService/GetAvailableCredits", "{}").with("Authorization", "Bearer $token")
+            .with("Origin", "https://manus.im").with("Referer", "https://manus.im/").with("Connect-Protocol-Version", "1")
+            .with("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"))?
+        if r.status == 401 || r.status == 403 { refused = true; continue }
+        if r.status != 200 { fail api("Manus API error: HTTP ${r.status}") }
+        if r.doc().is_none() { fail garbled("Failed to parse Manus response: invalid JSON") }
+        body = r.body.clone()
+        break
+    }
+    if body.is_empty() { fail if refused { expired("Invalid Manus session token.") } else { missing("No Manus session token provided.") } }
+    let d = read(body, garbled("Failed to parse Manus response: invalid JSON"))?
+    let j = J.of(d)
+    for name in ["data", "result", "response", "availableCredits"] { if !J.of(d).get(name).absent() { j = J.of(d).get(name); break } }
+    let known = false
+    for name in ["totalCredits", "freeCredits", "periodicCredits", "addonCredits", "refreshCredits", "maxRefreshCredits", "proMonthlyCredits", "eventCredits"] {
+        if j.get(name).exists() { known = true }
+    }
+    if !known { fail garbled("Manus response missing expected credits fields") }
+    let next = j.get("nextRefreshTime")
+    // Seconds since 2001.
+    let reset: Option<f64> = if next.is_num() { real_date(((next.num() ?? std.f64.NAN) + 978307200.0) * 1000.0)? } else if starts_as_date(next.str() ?? "") { date(next.str() ?? "") } else { .None }
+    let total = j.get("totalCredits").loose() ?? 0.0
+    let monthly = j.get("proMonthlyCredits").loose() ?? 0.0
+    let refresh = j.get("refreshCredits").loose() ?? 0.0
+    let top = j.get("maxRefreshCredits").loose() ?? 0.0
+    let every = j.get("refreshInterval").str() ?? ""
+    let amounts = "${manus_round(refresh)} / ${manus_round(top)}"
+    let primary: Option<Limit> = .None
+    if monthly > 0.0 {
+        primary = .Some(Limit {
+            usedPercent: pct(monthly - (j.get("periodicCredits").loose() ?? 0.0), monthly)
+            resetDescription: .Some("Total ${manus_round(total)} • Free ${manus_round(j.get("freeCredits").loose() ?? 0.0)}")
+        })
+    }
+    let secondary: Option<Limit> = .None
+    if top > 0.0 {
+        secondary = .Some(Limit { usedPercent: pct(top - refresh, top), resetsAt: reset, resetDescription: .Some(if every.is_empty() { amounts } else { "${title_words(every)}: $amounts" }) })
+    }
+    Snapshot { primary, secondary, identity: login("Balance: ${manus_round(total)} credits") }
+}
+
+// A workspace address such as /teams/0a1b2c3d-....
+priv fn names_team(s: str) -> bool {
+    let at: u64 = 0
+    while seek(s, "/teams/", at) is .Some(i) {
+        if i + 43 <= s.len() && s.is_char_boundary(i + 43) && is_uuid(s[i + 7..i + 43]) && s[i + 7..i + 43] == s[i + 7..i + 43].lower() { return true }
+        at = i + 7
+    }
+    false
+}
+priv fn page_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+priv fn hyper_page_balance(s: str) -> Option<f64> {
+    let mark = "text-5xl font-bold\">"
+    let at: u64 = 0
+    while seek(s, "Hypercredits Available", at) is .Some(i) {
+        at = i + 22
+        let k = at
+        while seek(s, mark, k) is .Some(m) {
+            if m > at + 400 { break }
+            k = m + mark.len()
+            let a = page_space(s, k)
+            let z = a
+            while z < s.len() && (is_digit(s.byte(z)) || (z > a && s.byte(z) == ',')) { z += 1 }
+            if z == a { continue }
+            if z + 1 < s.len() && s.byte(z) == '.' && is_digit(s.byte(z + 1)) { z += 1; while z < s.len() && is_digit(s.byte(z)) { z += 1 } }
+            let end = page_space(s, z)
+            if end < s.len() && s.byte(end) == '<' { return .Some(to_number(s[a..z].clone().replace(",", ""))) }
+        }
+    }
+    .None
+}
+pub fn hyper(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let secret = ctx.setting("HYPER_API_KEY")
+    let keyed = !secret.is_empty() && ctx.setting("SOURCE_MODE") != "web"
+    let none = missing("Sign in to hyper.charm.land or configure a Charm Hyper API key.")
+    let found: Option<Reply> = .None
+    let by_session = false
+    if ctx.sessions.len() > 0 {
+        match try ctx.send(ask("https://hyper.charm.land/").with("Cookie", ctx.sessions[0].header).with("Accept", "text/html").within(8)) {
+            .Ok(r) => {
+                if r.status == 401 || r.status == 403 || (r.status >= 300 && r.status < 400) || (r.status == 200 && !names_team(r.url) && !names_team(r.body)) {
+                    if !keyed { fail expired("Charm Hyper session expired. Sign in again at hyper.charm.land.") }
+                } else {
+                    found = .Some(r)
+                    by_session = true
+                }
+            }
+            .Err(_) => if !keyed { fail offline("Charm Hyper session request failed.") }
+        }
+    }
+    if found.is_none() {
+        if !keyed { fail none }
+        found = .Some(ctx.send(ask("https://hyper.charm.land/v1/credits").with("Authorization", "Bearer $secret").within(10))?)
+    }
+    let .Some(r) = found else { fail none }
+    match r.status {
+        200 => ()
+        401 => fail expired("Charm Hyper API key rejected (HTTP 401).")
+        403 => fail denied("Charm Hyper API key cannot access credits (HTTP 403).")
+        429 => fail limited("Charm Hyper credits requests are rate limited.")
+        s if s >= 500 => fail down("Charm Hyper API error: HTTP $s")
+        s => fail api("Charm Hyper API error: HTTP $s")
+    }
+    let balance: Option<f64> = if by_session { hyper_page_balance(r.body) } else {
+        let d = r.json(garbled("Charm Hyper credits response is not valid JSON."))?
+        J.of(d).get("balance").amount()
+    }
+    let .Some(x) = balance else { fail garbled("Charm Hyper balance must be a non-negative number.") }
+    Snapshot {
+        details: [section("Hypercredits", [text_row("Balance", "${number_in(x, 0, 2)} HC", x)])]
+        identity: login(if by_session { "Browser session" } else { "API key" }), dataConfidence: EXACT
+    }
+}
+
+// The JSON of the first part, at any depth, that looks like T3 Chat's customer record.
+priv fn t3chat_find(j: J) -> str {
+    if j.get("usageFourHourPercentage").exists() || j.get("usageMonthPercentage").exists() || (j.get("subscription").exists() && j.get("usageBand").exists()) { return j.json() }
+    for k in j.keys() { let x = t3chat_find(j.get(k)); if !x.is_empty() { return x } }
+    for v in j.list() { let x = t3chat_find(v); if !x.is_empty() { return x } }
+    ""
+}
+/// Seconds or milliseconds, told apart by size. Zero and less mean no date.
+pub fn either_unix(j: J) -> Option<f64> fails { Failure } {
+    let x = j.num() ?? 0.0
+    if x <= 0.0 { return .None }
+    real_date(if x > 10000000000.0 { x } else { x * 1000.0 })?
+}
+pub fn t3chat(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    if ctx.sessions.len() == 0 { fail missing("Sign in to t3.chat. Supported browsers: $BROWSERS. Or paste a Cookie header.") }
+    let input = encode("{\"0\":{\"json\":{\"sessionId\":null},\"meta\":{\"values\":{\"sessionId\":[\"undefined\"]}}}}")
+    let a = ask("https://t3.chat/api/trpc/getCustomerData?batch=1&input=$input").within(60)
+    for (name, value) in [
+        ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9"), ("User-Agent", CHROME_AGENT), ("Sec-Fetch-Dest", "empty"), ("Sec-Fetch-Mode", "cors")
+        ("Sec-Fetch-Site", "same-origin"), ("Priority", "u=4"), ("Pragma", "no-cache"), ("Cache-Control", "no-cache"), ("Referer", "https://t3.chat/settings/customization")
+        ("trpc-accept", "application/jsonl"), ("x-trpc-source", "web-client"), ("x-trpc-batch", "true"), ("Origin", "https://t3.chat")
+    ] { a.headers.push(header(name, value)) }
+    let r = ctx.send(a.with("Cookie", ctx.sessions[0].header))?
+    if r.status == 401 || r.status == 403 { fail expired("T3 Chat session cookie is invalid or expired.") }
+    if r.status == 429 && r.header("x-vercel-mitigated") == .Some("challenge") { fail api("T3 Chat returned a Vercel security challenge. Open t3.chat in your browser, then refresh.") }
+    if r.status != 200 { fail api("T3 Chat API error: HTTP ${r.status}") }
+    let bad = garbled("Could not parse T3 Chat usage: invalid customer data.")
+    let found = ""
+    for line in r.body.split("\n") {
+        let .Ok(d) = try std.json.Doc.parse(line) else { continue }
+        found = t3chat_find(J.of(d))
+        if !found.is_empty() { break }
+    }
+    let d = read(found, bad)?
+    let j = J.of(d)
+    for name in ["usageFourHourPercentage", "usageMonthPercentage", "usagePeriodPercentage", "usageFourHourNextResetAt", "usageWindowNextResetAt", "billingNextResetAt", "lifetimeBalance"] {
+        if !j.get(name).absent() && j.get(name).num().is_none() { fail bad }
+    }
+    for name in ["subTier", "usageBand"] { if !j.get(name).absent() && !j.get(name).is_str() { fail bad } }
+    let plan = j.get("subscription")
+    if !plan.absent() {
+        if !plan.is_obj() { fail bad }
+        for name in ["productId", "productName", "status"] { if !plan.get(name).absent() && !plan.get(name).is_str() { fail bad } }
+        for name in ["currentPeriodStart", "currentPeriodEnd", "canceledAt", "trialEndsAt"] { if !plan.get(name).absent() && !plan.get(name).is_num() { fail bad } }
+    }
+    let raw = trim(if plan.get("productName").absent() { j.get("subTier").str() ?? "" } else { plan.get("productName").str() ?? "" })
+    let words: Vec<str> = []
+    for w in raw.split("-") { if !w.is_empty() { words.push(capital(w)) } }
+    let band = trim(j.get("usageBand").str() ?? "")
+    let reset = either_unix(j.get("usageFourHourNextResetAt"))?
+    if reset.is_none() { reset = either_unix(j.get("usageWindowNextResetAt"))? }
+    let month = if j.get("usageMonthPercentage").absent() { j.get("usagePeriodPercentage") } else { j.get("usageMonthPercentage") }
+    Snapshot {
+        primary: .Some(Limit { usedPercent: j.get("usageFourHourPercentage").num() ?? 0.0, windowMinutes: .Some(240.0), resetsAt: reset, resetDescription: .Some(if band.is_empty() { "Base" } else { "Base - $band" }) })
+        secondary: .Some(Limit { usedPercent: month.num() ?? 0.0, resetsAt: either_unix(plan.get("currentPeriodEnd"))?, resetDescription: .Some("Overage") })
+        identity: login(std.text.join(words, " "))
+    }
+}
+/// The first letter in upper case, the rest as it is.
+pub fn capital(s: str) -> str {
+    if s.is_empty() { return "" }
+    let n: u64 = 1
+    while n < s.len() && !s.is_char_boundary(n) { n += 1 }
+    "${s[0..n].upper()}${s[n..s.len()]}"
+}

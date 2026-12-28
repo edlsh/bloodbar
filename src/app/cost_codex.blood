@@ -1,0 +1,996 @@
+namespace bloodbar
+
+// Codex session logs (rollouts). A record repeats the session's running totals next to the last request, a request can be
+// recorded twice in two forms, and a continued session or a subagent starts with a copy of another session's history. The rules
+// below are CodexBar's: they count every request once.
+
+priv const CODEX_META: u8 = 1
+priv const CODEX_CONTEXT: u8 = 2
+priv const CODEX_AGENT: u8 = 3
+priv const CODEX_RECORD: u8 = 4
+priv const CODEX_EVENT: u8 = 5
+priv const CODEX_COUNT: u8 = 6
+priv const CODEX_BARE: u8 = 7
+priv const CODEX_UNSURE: u8 = 8
+priv const CODEX_TIER: u8 = 9
+priv const CODEX_START: u8 = 10
+priv const CODEX_BREAK: u8 = 11
+
+priv const COST_REVIEW_CUT: f64 = 1791270000000.0   // 2026-10-06, midnight Pacific: Auto-review is free with a ChatGPT sign-in.
+priv const CODEX_NEAR: f64 = 5000.0
+priv const CODEX_NO_ORDINAL: i64 = -9007199254740991
+priv const CODEX_NO_LINE: u64 = 9007199254740991
+
+priv fn codex_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
+    let base = "$home/.codex"
+    for h in env { if h.name == "CODEX_HOME" && !trim(h.value).is_empty() { base = trim(h.value) } }
+    let out: Vec<str> = []
+    for name in ["sessions", "archived_sessions"] { if cost_folder("$base/$name") is .Some(p) { if !out.contains(p) { out.push(p) } } }
+    out
+}
+
+// What a line is, from its first bytes; 0 = of no interest.
+priv fn codex_kind(b: [u8], from: u64, to: u64) -> u8 {
+    let i = cost_gap(b, from, to)
+    if i >= to { return 0 }
+    if b[i] != '{' { return 0 }
+    i += 1
+    let event = false
+    loop {
+        let p = cost_pair(b, i, to)
+        if p.value.to == 0 { return CODEX_UNSURE }
+        let key = b[p.key.from + 1..p.key.to - 1]
+        if std.bytes.eq(key, "type") {
+            if p.next == 0 && p.value.to == to { return CODEX_UNSURE }
+            if p.value.is(b, "\"event_msg\"") { event = true }
+            else if p.value.is(b, "\"session_meta\"") { return CODEX_META }
+            else if p.value.is(b, "\"turn_context\"") { return CODEX_CONTEXT }
+            else if p.value.is(b, "\"token_usage_record\"") { return CODEX_RECORD }
+            else if p.value.is(b, "\"inter_agent_communication_metadata\"") { return CODEX_AGENT }
+            else { return 0 }
+        } else if std.bytes.eq(key, "payload") && event {
+            if b[p.value.from] != '{' { return 0 }
+            let q = cost_pair(b, p.value.from + 1, p.value.to)
+            if q.value.to == 0 || (q.next == 0 && q.value.to == to) { return CODEX_UNSURE }
+            if !std.bytes.eq(b[q.key.from + 1..q.key.to - 1], "type") { return CODEX_EVENT }
+            if q.value.is(b, "\"token_count\"") { return CODEX_COUNT }
+            return if q.value.is(b, "\"task_started\"") || q.value.is(b, "\"thread_settings_applied\"") { CODEX_EVENT } else { 0 }
+        }
+        if p.next == 0 { return if event { CODEX_EVENT } else { CODEX_BARE } }
+        i = p.next
+    }
+}
+
+@derive(Copy)
+priv struct CodexUse { input: f64 = 0.0, cached: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = -1.0 }   // -1 = not stated
+priv fn CodexUse.same(a: CodexUse, b: CodexUse) -> bool { a.input == b.input && a.cached == b.cached && a.output == b.output }
+priv fn CodexUse.covers(a: CodexUse, b: CodexUse) -> bool { a.input >= b.input && a.cached >= b.cached && a.output >= b.output }
+priv fn CodexUse.any(a: CodexUse) -> bool { a.input > 0.0 || a.cached > 0.0 || a.output > 0.0 }
+priv fn CodexUse.size(a: CodexUse) -> f64 { a.input + a.cached + a.output + most(a.reasoning, 0.0) }
+priv fn codex_both(a: f64, b: f64, x: f64) -> f64 { if a < 0.0 || b < 0.0 { -1.0 } else { x } }
+priv fn CodexUse.plus(a: CodexUse, b: CodexUse) -> CodexUse {
+    CodexUse { input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output, reasoning: codex_both(a.reasoning, b.reasoning, a.reasoning + b.reasoning) }
+}
+/// How far `a` is above `b`, never below zero.
+priv fn CodexUse.above(a: CodexUse, b: CodexUse) -> CodexUse {
+    CodexUse { input: most(a.input - b.input, 0.0), cached: most(a.cached - b.cached, 0.0), output: most(a.output - b.output, 0.0), reasoning: codex_both(a.reasoning, b.reasoning, most(a.reasoning - b.reasoning, 0.0)) }
+}
+priv fn codex_above(a: CodexUse, b: Option<CodexUse>) -> CodexUse { if b is .Some(x) { a.above(x) } else { a } }
+priv fn codex_highest(a: Option<CodexUse>, b: CodexUse) -> CodexUse {
+    let x = a ?? return b
+    CodexUse { input: most(x.input, b.input), cached: most(x.cached, b.cached), output: most(x.output, b.output), reasoning: most(x.reasoning, b.reasoning) }
+}
+priv fn codex_equal(a: Option<CodexUse>, b: Option<CodexUse>) -> bool {
+    if a is .Some(x) { if b is .Some(y) { x.same(y) } else { false } } else { b.is_none() }
+}
+
+/// Turns a session's running totals into the use of each request, also when several counters are mixed in one file.
+priv struct CodexTally { counted: Option<CodexUse> = .None, base: Option<CodexUse> = .None, top: Option<CodexUse> = .None, seen: Vec<CodexUse> = [], split: bool = false, mixed: bool = false }
+
+// A slightly lower total just after a higher one is an old value written late.
+priv fn codex_stale(now: CodexUse, before: CodexUse, last: CodexUse) -> bool {
+    let lower = now.input < before.input || now.cached < before.cached || now.output < before.output || (now.reasoning >= 0.0 && before.reasoning >= 0.0 && now.reasoning < before.reasoning)
+    let a = before.size()
+    let b = now.size()
+    let c = last.size()
+    if !lower || a <= 0.0 || b <= 0.0 || c <= 0.0 { return false }
+    b * 100.0 >= a * 98.0 || b + c * 2.0 >= a
+}
+priv fn codex_part(w: f64, k: f64, x: f64, mixed: bool) -> f64 { if x < w { most(x - k, 0.0) } else { most(x - (if mixed { most(w, k) } else { w }), 0.0) } }
+priv fn codex_recovered(top: Option<CodexUse>, counted: Option<CodexUse>, now: CodexUse, mixed: bool) -> CodexUse {
+    let zero = CodexUse { reasoning: -1.0 }
+    let t = top ?? zero
+    let c = counted ?? zero
+    CodexUse {
+        input: codex_part(t.input, c.input, now.input, mixed), cached: codex_part(t.cached, c.cached, now.cached, mixed), output: codex_part(t.output, c.output, now.output, mixed)
+        reasoning: if t.reasoning < 0.0 || c.reasoning < 0.0 || now.reasoning < 0.0 { -1.0 } else { codex_part(t.reasoning, c.reasoning, now.reasoning, mixed) }
+    }
+}
+/// The use that this record adds, or nothing when it repeats or predates an earlier one. `left` is the part of a copied history
+/// that single requests still have to be reduced by.
+priv fn CodexTally.count(mut t: CodexTally, last: Option<CodexUse>, total: Option<CodexUse>, forked: bool, mut left: Option<CodexUse>) -> Option<CodexUse> {
+    let before = if t.top.is_some() { t.top } else { t.base }
+    if total is .Some(x) {
+        for s in t.seen { if s.same(x) { return .None } }
+        if before is .Some(y) { if codex_stale(x, y, last ?? CodexUse {}) { return .None } }
+        if t.top is .Some(y) { if !x.covers(y) { t.mixed = true } }
+    }
+    let had = left.is_some()
+    let own = last
+    if last is .Some(l) { if left is .Some(r) { if total.is_none() || !forked || t.mixed {
+        own = .Some(l.above(r))
+        let rest = r.above(l)
+        left = if rest.any() { .Some(rest) } else { .None }
+    } } }
+    let add = CodexUse {}
+    if total is .Some(x) {
+        if t.mixed {
+            let grown = codex_recovered(before, t.counted, x, true)
+            add = if own is .Some(o) { CodexUse { input: least(o.input, grown.input), cached: least(o.cached, grown.cached), output: least(o.output, grown.output), reasoning: codex_both(o.reasoning, grown.reasoning, least(o.reasoning, grown.reasoning)) } } else { grown }
+            left = .None
+        } else if !forked && own.is_some() {
+            let o = own ?? add
+            let grown = codex_above(x, before)
+            let growth = !had && !t.split && o.covers(grown) && (if before is .Some(y) { x.covers(y) } else { false })
+            add = if growth { grown } else { o }
+        } else {
+            add = if t.split { codex_recovered(before, t.counted, x, false) } else { codex_above(x, before) }
+            left = .None
+        }
+        t.top = .Some(codex_highest(t.top, x))
+        t.seen.push(x)
+        if t.seen.len() > 64 { let _ = try t.seen.remove(0) }
+    } else if own is .Some(o) { add = o } else { return .None }
+    let counted = (t.counted ?? CodexUse { reasoning: if add.reasoning < 0.0 { -1.0 } else { 0.0 } }).plus(add)
+    t.counted = .Some(counted)
+    if total is .Some(x) { t.base = total; if !x.same(counted) { t.split = true } } else { t.base = .Some(counted); t.top = .Some(codex_highest(t.top, counted)) }
+    .Some(add)
+}
+
+/// What the first record of a log says about the session.
+priv struct CodexMeta { session: str = "", parent: str = "", at: str = "", sub: bool = false, ordinal: i64 = CODEX_NO_ORDINAL, page: str = "", group: str = "", account: bool = false }
+/// A record that matters to the counting. Texts that are only compared are kept as hashes; 0 = absent.
+priv struct CodexEvent {
+    kind: u8, line: u64 = 0, ordinal: i64 = CODEX_NO_ORDINAL, at: f64 = 0.0, stamp: u64 = 0, turn: u64 = 0
+    model: str = "", named: bool = false, tier: u8 = 0, trigger: bool = false
+    last: Option<CodexUse> = .None, total: Option<CodexUse> = .None, round: Option<CodexUse> = .None
+    reply: u64 = 0, thread: str = "", group: str = "", meta: CodexMeta = CodexMeta {}
+}
+
+priv fn codex_word(b: [u8], s: CostSpan, names: Vec<str>) -> str {
+    for n in names { let t = trim(s.get(b, n).text(b)); if !t.is_empty() { return t } }
+    ""
+}
+priv fn codex_meta(b: [u8], root: CostSpan) -> CodexMeta {
+    let p = root.get(b, "payload")
+    let m = CodexMeta { account: !trim(p.get(b, "creator_account_id").text(b)).is_empty(), group: p.get(b, "session_id").text(b) }
+    for s in [p.get(b, "id"), root.get(b, "id"), p.get(b, "session_id"), p.get(b, "sessionId"), root.get(b, "session_id"), root.get(b, "sessionId")] {
+        if m.session.is_empty() { m.session = s.text(b) }
+    }
+    m.parent = codex_word(b, p, ["forked_from_id", "forkedFromId", "parent_session_id", "parentSessionId"])
+    m.at = if p.get(b, "timestamp").is_text(b) { p.get(b, "timestamp").text(b) } else { root.get(b, "timestamp").text(b) }
+    let source = p.get(b, "source")
+    m.sub = trim(source.text(b)).lower() == "subagent" || source.get(b, "subagent").is_text(b) || source.get(b, "subagent").is_object(b)
+    if p.get(b, "subagent_history_start_ordinal").num(b) is .Some(x) { m.ordinal = x.to_i64() }
+    let page = p.get(b, "history_base")
+    m.page = codex_word(b, if page.is_object(b) { page } else { p.get(b, "historyBase") }, ["thread_id", "threadId"])
+    m
+}
+priv fn codex_use(b: [u8], s: CostSpan) -> Option<CodexUse> {
+    if !s.is_object(b) { return .None }
+    let output = s.get(b, "output_tokens").count(b)
+    let reasoning = if s.get(b, "reasoning_output_tokens").num(b) is .Some(x) { clamp(x, 0.0, output) } else { -1.0 }
+    .Some(CodexUse { input: s.get(b, "input_tokens").count(b), cached: most(s.get(b, "cached_input_tokens").count(b), s.get(b, "cache_read_input_tokens").count(b)), output, reasoning })
+}
+priv fn codex_whole(b: [u8], v: CostSpan, other: f64) -> f64 {
+    let x = if v.to == 0 { other } else { v.real(b) }
+    if x >= 0.0 && x < MAX_SAFE && std.f64.floor(x) == x { x } else { -1.0 }
+}
+// The newer record is only trusted when all its numbers make sense.
+priv fn codex_strict(b: [u8], s: CostSpan) -> Option<CodexUse> {
+    let u = CodexUse { input: codex_whole(b, s.get(b, "input_tokens"), -1.0), cached: codex_whole(b, s.get(b, "cached_input_tokens"), 0.0), output: codex_whole(b, s.get(b, "output_tokens"), -1.0), reasoning: codex_whole(b, s.get(b, "reasoning_output_tokens"), 0.0) }
+    if u.input < 0.0 || u.output < 0.0 || u.cached < 0.0 || u.reasoning < 0.0 || u.cached > u.input || u.reasoning > u.output { .None } else { .Some(u) }
+}
+priv fn codex_turn(b: [u8], payload: CostSpan) -> u64 {
+    for s in [payload, payload.get(b, "info")] { for n in ["turn_id", "turnId", "id"] { let t = s.get(b, n).text(b); if !t.is_empty() { return cost_hash(t) } } }
+    0
+}
+priv fn codex_event(b: [u8], line: u64, cut: bool) -> Option<CodexEvent> {
+    // The end of a long line is missing, but a model or session name stands near its start.
+    let root = if cut { CostSpan { from: cost_gap(b, 0, b.len), to: b.len } } else { cost_whole(b) }
+    if !root.is_object(b) { return .None }
+    let kind = root.get(b, "type").text(b)
+    let p = root.get(b, "payload")
+    let e = CodexEvent { kind: 0, line }
+    if root.get(b, "ordinal").num(b) is .Some(x) { e.ordinal = x.to_i64() }
+    if kind == "session_meta" {
+        e.kind = CODEX_META
+        if cut { e.meta.session = codex_word(b, p, ["id", "session_id", "sessionId"]) } else { e.meta = codex_meta(b, root) }
+        return .Some(e)
+    }
+    let stamp = root.get(b, "timestamp")
+    e.at = cost_time(b, stamp) ?? return .None
+    e.stamp = std.hash.xxh64(b[stamp.from..stamp.to], 0)
+    if cut && kind != "turn_context" { return .None }
+    let info = p.get(b, "info")
+    if kind == "turn_context" {
+        e.kind = CODEX_CONTEXT
+        for s in [p.get(b, "model"), p.get(b, "model_name"), info.get(b, "model"), info.get(b, "model_name")] {
+            if s.is_text(b) { e.named = true; if e.model.is_empty() { e.model = trim(s.text(b)) } }
+        }
+        // An empty name clears the model, but in a cut line a filled one may be missing.
+        if cut { if e.model.is_empty() { e.named = false } } else { e.turn = codex_turn(b, p) }
+        return .Some(e)
+    }
+    if kind == "inter_agent_communication_metadata" { e.kind = CODEX_AGENT; e.trigger = p.get(b, "trigger_turn").is(b, "true"); return .Some(e) }
+    e.turn = codex_turn(b, p)
+    if kind == "token_usage_record" {
+        e.kind = CODEX_RECORD
+        e.thread = codex_word(b, p, ["thread_id"])
+        e.group = codex_word(b, p, ["session_id"])
+        let reply = codex_word(b, p, ["response_id"])
+        if e.thread.is_empty() || reply.is_empty() || (p.get(b, "session_id").to > 0 && e.group.is_empty()) { return .None }
+        let used = codex_strict(b, p.get(b, "usage")) ?? return .None
+        let total = codex_strict(b, p.get(b, "thread_token_usage")) ?? return .None
+        if !total.covers(used) { return .None }
+        e.reply = cost_hash(reply)
+        e.last = .Some(used)
+        e.total = .Some(total)
+        if codex_strict(b, p.get(b, "turn_token_usage")) is .Some(r) { if r.covers(used) { e.round = .Some(r) } }
+        e.model = codex_word(b, p, ["model"])
+        return .Some(e)
+    }
+    if kind != "event_msg" { return .None }
+    let name = p.get(b, "type").text(b)
+    if name == "task_started" { e.kind = CODEX_START; return .Some(e) }
+    if name == "thread_settings_applied" {
+        e.kind = CODEX_TIER
+        let tier = trim(p.get(b, "thread_settings").get(b, "service_tier").text(b))
+        e.tier = if tier == "priority" { 2 } else if tier == "ultrafast" { 3 } else { 1 }
+        return .Some(e)
+    }
+    if name != "token_count" || !info.is_object(b) { return .None }
+    e.kind = CODEX_COUNT
+    e.last = codex_use(b, info.get(b, "last_token_usage"))
+    e.total = codex_use(b, info.get(b, "total_token_usage"))
+    e.model = codex_word(b, info, ["model", "model_name"])
+    if e.model.is_empty() { e.model = codex_word(b, p, ["model"]) }
+    if e.model.is_empty() { e.model = codex_word(b, root, ["model"]) }
+    .Some(e)
+}
+
+/// One request that was counted. A legacy count has `key` marks by which its newer record is recognized; `gone` = replaced.
+@derive(Copy)
+priv struct CodexRow { sum: CostSum, at: f64 = 0.0, turn: u64 = 0, reply: u64 = 0, key: u64 = 0, key2: u64 = 0, gone: bool = false }
+/// The last record in one form, while its twin in the other form may still follow. `step`: how the running total moved compared
+/// with the request: 0 unknown, 1 less, 2 exactly as much, 3 more, so another request came between.
+@derive(Copy)
+priv struct CodexPending { on: bool = false, a: u64 = 0, b: u64 = 0, row: u64 = 0, reply: u64 = 0, near: bool = false, size: u64 = 0, at: f64 = 0.0, step: u8 = 0 }
+priv fn CodexPending.meets(p: CodexPending, a: u64, b: u64) -> bool { p.on && (p.a == a || p.a == b || (p.b != 0 && (p.b == a || p.b == b))) }
+priv fn CodexPending.beside(p: CodexPending, q: CodexPending, late: bool) -> bool {
+    if !p.near || !q.near || p.size == 0 || p.size != q.size || p.step == 3 { return false }
+    std.f64.abs(q.at - p.at) <= CODEX_NEAR || (late && p.at >= q.at && p.step == 2 && q.step == 2)
+}
+
+/// Everything known while one log is read.
+priv struct CodexLog {
+    session: str = "", group: str = "", parent: str = "", fork_at: str = "", page: str = "", sub: bool = false, account: bool = false, ordinal: i64 = CODEX_NO_ORDINAL
+    leaf: bool = false, based: bool = false, lost: bool = false, held: bool = false, mute: bool = false, local: bool = false
+    model: str = "", turn: u64 = 0, active: u64 = 0, tier: u8 = 0, last_at: f64 = -1.0, last_stamp: u64 = 0
+    tally: CodexTally = CodexTally {}, inherited: Option<CodexUse> = .None, left: Option<CodexUse> = .None
+    rows: Vec<CodexRow> = [], legacy: Map<u64, u64> = Map.new(), owners: Map<u64, u64> = Map.new(), replies: Set<u64> = Set.new()
+    models: Map<u64, u32> = Map.new(), tiers: Map<u64, u8> = Map.new()
+    ledger: CodexPending = CodexPending {}, count: CodexPending = CodexPending {}
+    ledger_total: Option<CodexUse> = .None, count_total: Option<CodexUse> = .None
+    events: Vec<CodexEvent> = [], wait: str = "", kin: str = "", kin_size: u64 = 0
+}
+
+priv fn codex_mark(turn: u64, used: Option<CodexUse>, total: Option<CodexUse>, stamp: u64) -> u64 {
+    let h = cost_mix(7, turn)
+    if used is .Some(u) { for x in [u.input, u.cached, u.output, most(u.reasoning, 0.0)] { h = cost_mix(h, x.to_u64() + 1) } } else { h = cost_mix(h, 0) }
+    if total is .Some(u) { for x in [u.input, u.cached, u.output] { h = cost_mix(h, x.to_u64() + 1) } } else { h = cost_mix(h, 0) }
+    cost_mix(h, stamp)
+}
+priv fn codex_near(turn: u64, used: CodexUse, total: Option<CodexUse>, before: Option<CodexUse>, at: f64) -> CodexPending {
+    let p = CodexPending { near: true, at, size: if turn == 0 { 0 } else { codex_mark(turn, .Some(CodexUse { input: used.input, cached: used.cached, output: used.output }), .None, 1) } }
+    if total is .Some(t) { if before is .Some(b) {
+        let i = t.input - b.input
+        let c = t.cached - b.cached
+        let o = t.output - b.output
+        p.step = if i == used.input && c == used.cached && o == used.output { 2 } else if i > used.input || c > used.cached || o > used.output { 3 } else { 1 }
+    } }
+    p
+}
+priv fn codex_same(a: str, b: str) -> bool { let x = trim(a); !x.is_empty() && x == trim(b) }
+
+priv fn CodexLog.clear(mut p: CodexLog) { p.ledger = CodexPending {}; p.count = CodexPending {} }
+priv fn CodexLog.add(mut p: CodexLog, mut run: CostRun, used: CodexUse, model: str, at: f64, turn: u64, reply: u64, key: u64, key2: u64) -> u64 {
+    let name = cost_codex_name(model)
+    let cached = least(used.cached, used.input)
+    let tier = p.tiers.lookup(turn) ?? 0
+    if name == "codex-auto-review" && p.account && at >= COST_REVIEW_CUT { tier = 3 }
+    let sum = CostSum { day: run.zone.day(at), model: run.name(name), tier, input: used.input - cached, cached, output: used.output, reasoning: most(used.reasoning, 0.0), requests: 1.0 }
+    p.rows.push(CodexRow { sum: sum.placed(at), at, turn, reply, key, key2 })
+    p.rows.len() - 1
+}
+priv fn CodexLog.set_tier(mut p: CodexLog, turn: u64) { if p.tier >= 2 { p.tiers.insert(turn, p.tier - 1) } else { let _ = p.tiers.remove(turn) } }
+
+// A record in the newer form: it names the response, so it is counted once whatever the totals say.
+priv fn CodexLog.record(mut p: CodexLog, mut run: CostRun, e: CodexEvent) {
+    if p.mute || e.thread != p.session || !(e.group.is_empty() || e.group == p.group) { return }
+    let used = e.last ?? return
+    let turn = if e.turn != 0 { e.turn } else if p.turn != 0 { p.turn } else { p.active }
+    let keys: Vec<u64> = [codex_mark(turn, e.last, e.total, e.stamp), codex_mark(turn, e.last, .None, e.stamp)]
+    if e.round.is_some() { keys.push(codex_mark(turn, e.last, e.round, e.stamp)) }
+    let model = e.model.clone()
+    if model.is_empty() && turn != 0 { if p.models.lookup(turn) is .Some(m) { model = run.names[m.to_u64()].clone() } }
+    if model.is_empty() && (turn == p.turn || turn == p.active) { model = p.model.clone() }
+    if model.is_empty() { model = "unknown" }
+    let again = p.replies.contains(e.reply)
+    let row: Option<u64> = .None
+    for k in keys { if row.is_none() { row = p.legacy.lookup(k) } }
+    let alias = codex_mark(turn, e.last, e.total, 0)
+    let near = if !again { codex_near(turn, used, e.total, p.ledger_total, e.at) } else if p.ledger.on && p.ledger.reply == e.reply && p.ledger.a == keys[1] && p.ledger.b == alias { p.ledger } else { CodexPending {} }
+    if !again { p.ledger_total = e.total }
+    if row.is_none() && p.count.on && (p.count.meets(keys[1], alias) || near.beside(p.count, false)) { row = .Some(p.count.row) }
+    p.clear()
+    if row.is_none() { near.on = true; near.a = keys[1]; near.b = alias; near.reply = e.reply; p.ledger = near }
+    let tier: Option<u8> = .None
+    let old = CodexRow { sum: CostSum {} }
+    if row is .Some(i) {
+        old = p.rows[i]
+        for k in [old.key, old.key2] { if k != 0 { keys.push(k); if p.legacy.lookup(k) == .Some(i) { let _ = p.legacy.remove(k) } } }
+        p.rows[i].gone = true
+        if old.sum.tier == 1 || old.sum.tier == 2 { tier = .Some(old.sum.tier) }
+    }
+    if !p.lost { for k in keys { p.owners.insert(k, e.reply) } }
+    let _ = p.replies.insert(e.reply)
+    if again { return }
+    let i = p.add(mut run, used, model, e.at, turn, e.reply, 0, 0)
+    if tier is .Some(t) { if p.rows[i].sum.model == old.sum.model && p.rows[i].sum.tier != 3 { p.rows[i].sum.tier = t } }
+    p.last_at = e.at
+}
+
+// Looks whether the newer form of this count has just been read. Returns the count's own marks.
+priv fn CodexLog.observe(mut p: CodexLog, used: CodexUse, turn: u64, e: CodexEvent) -> CodexPending {
+    let near = codex_near(turn, used, e.total, p.count_total, e.at)
+    near.on = true
+    near.a = codex_mark(turn, .Some(used), .None, e.stamp)
+    near.b = if e.total.is_some() { codex_mark(turn, .Some(used), e.total, 0) } else { 0 }
+    let key = codex_mark(turn, .Some(used), e.total, e.stamp)
+    near.reply = key
+    let owner = p.owners.lookup(key) ?? 0
+    if owner != 0 && !(p.ledger.on && owner == p.ledger.reply) { return near }
+    if p.ledger.on && (owner == p.ledger.reply || p.ledger.meets(near.a, near.b) || near.beside(p.ledger, true)) { p.owners.insert(key, p.ledger.reply) }
+    p.clear()
+    near
+}
+// A record in the older form: the running total and usually the last request.
+priv fn CodexLog.counted(mut p: CodexLog, mut run: CostRun, e: CodexEvent) {
+    if p.mute { return }
+    let turn = if e.turn != 0 { e.turn } else if p.turn != 0 { p.turn } else { p.active }
+    let own = codex_mark(turn, e.last, e.total, e.stamp)
+    if (e.total.is_some() && p.legacy.contains(own)) || (e.last.is_none() && p.owners.contains(own)) { return }
+    if p.lost { p.clear(); return }
+    let first = if p.ledger.on && p.ledger.near { p.ledger.reply } else { 0 }
+    let twin: Option<CodexPending> = .None
+    if e.last is .Some(l) { twin = .Some(p.observe(l, turn, e)) }
+    let owner = if twin is .Some(t) { p.owners.lookup(t.reply) ?? 0 } else { 0 }
+    if first != 0 && owner == first && e.total.is_some() { p.count_total = e.total }
+    let total = e.total
+    if e.total is .Some(t) {
+        if e.last is .Some(l) { p.raise(t, l) }
+        if p.inherited is .Some(x) { total = .Some(t.above(x)) }
+    }
+    let .Some(add) = p.tally.count(e.last, total, !p.parent.is_empty(), mut p.left) else { if twin.is_none() { p.clear() }; return }
+    let mine = twin ?? p.observe(add, turn, e)
+    if owner == 0 && e.total.is_some() { p.count_total = e.total }
+    if p.owners.lookup(mine.reply) is .Some(r) { p.owners.insert(own, r); return }
+    if !add.any() { return }
+    let model = if !p.model.is_empty() { p.model.clone() } else if !e.model.is_empty() { e.model.clone() } else { "unknown" }
+    let extra = if e.last.is_none() { own } else { 0 }
+    let i = p.add(mut run, add, model, e.at, if e.turn != 0 { e.turn } else { p.turn }, 0, mine.reply, extra)
+    p.last_at = e.at
+    p.legacy.insert(mine.reply, i)
+    if extra != 0 { p.legacy.insert(extra, i) }
+    mine.row = i
+    mine.reply = 0
+    p.count = mine
+}
+// A later page of a long session goes on with the totals of the page before, not with those of the session it once came from.
+priv fn CodexLog.raise(mut p: CodexLog, total: CodexUse, last: CodexUse) {
+    let now = p.inherited ?? return
+    if p.tally.counted.is_some() || p.page.is_empty() || codex_same(p.page, p.parent) || !total.covers(last) { return }
+    let own = total.above(last)
+    if own.any() && own.covers(now) && !own.same(now) { p.inherited = .Some(own); p.left = .Some(own) }
+}
+
+priv fn CodexLog.fork(mut p: CodexLog, mut run: CostRun, mut kin: CodexKin) needs { std.sys.Fs, std.sys.Clock } {
+    if p.parent.is_empty() || (p.sub && !p.held) { return }
+    if p.local { p.based = true; p.lost = false; p.wait = ""; p.inherited = .None; p.left = .None; return }
+    if p.based { return }
+    p.based = true
+    let r = kin.totals(mut run, p.parent, p.fork_at, 0)
+    p.lost = !r.known
+    p.wait = if r.known { "" } else { r.miss.clone() }
+    p.kin = r.path.clone()
+    p.kin_size = r.size
+    if r.known { p.inherited = r.used; p.left = r.used }
+}
+priv fn CodexLog.enrich(mut p: CodexLog, m: CodexMeta) {
+    if p.parent.is_empty() && !m.parent.is_empty() { p.parent = m.parent.clone(); if !m.at.is_empty() { p.fork_at = m.at.clone() } }
+    if p.ordinal == CODEX_NO_ORDINAL { p.ordinal = m.ordinal }
+}
+priv fn CodexLog.opened(mut p: CodexLog, mut run: CostRun, mut kin: CodexKin, m: CodexMeta) needs { std.sys.Fs, std.sys.Clock } {
+    if p.leaf {
+        // Copied histories contain the opening records of other sessions; only the first one names this session.
+        if !codex_same(m.session, p.session) { return }
+        p.clear()
+        p.ledger_total = .None
+        p.count_total = .None
+        p.sub = p.sub || m.sub
+        if p.group.is_empty() { p.group = if m.group.is_empty() { m.session.clone() } else { m.group.clone() } }
+        let had = !p.parent.is_empty()
+        p.enrich(m)
+        if p.page.is_empty() { p.page = m.page.clone() }
+        if !had { p.fork(mut run, mut kin) }
+        return
+    }
+    p.leaf = true
+    p.session = m.session.clone()
+    p.group = if m.group.is_empty() { m.session.clone() } else { m.group.clone() }
+    p.parent = m.parent.clone()
+    p.page = m.page.clone()
+    p.fork_at = m.at.clone()
+    p.ordinal = m.ordinal
+    p.account = m.account
+    p.sub = m.sub
+    p.fork(mut run, mut kin)
+}
+priv fn CodexLog.take(mut p: CodexLog, mut run: CostRun, mut kin: CodexKin, e: CodexEvent) needs { std.sys.Fs, std.sys.Clock } {
+    match e.kind {
+        CODEX_META => p.opened(mut run, mut kin, e.meta)
+        CODEX_CONTEXT => {
+            p.clear()
+            if e.turn != 0 {
+                p.active = e.turn
+                if p.tier != 0 && (p.turn == 0 || p.turn == e.turn) { p.set_tier(e.turn) }
+            }
+            if e.named { p.model = e.model.clone() }
+            if e.turn != 0 && !p.model.is_empty() { p.models.insert(e.turn, run.name(p.model)) }
+        }
+        CODEX_TIER => p.tier = e.tier
+        CODEX_START => { p.clear(); p.turn = e.turn; p.set_tier(e.turn) }
+        CODEX_COUNT => p.counted(mut run, e)
+        CODEX_RECORD => p.record(mut run, e)
+        CODEX_BREAK => p.clear()
+        _ => {}
+    }
+}
+priv fn codex_first(b: [u8], u: CostSpan, names: Vec<str>) -> f64 {
+    for n in names { if u.get(b, n).num(b).is_some() { return u.get(b, n).count(b) } }
+    -1.0
+}
+// The one-line answers of `codex exec --json`: a usage object without the usual envelope.
+priv fn CodexLog.bare(mut p: CodexLog, mut run: CostRun, b: [u8]) -> bool {
+    let root = cost_whole(b)
+    if !root.is_object(b) || root.get(b, "type").to > 0 { return false }
+    let u = root.get(b, "usage")
+    for n in ["data", "result", "response"] { if !u.is_object(b) { u = root.get(b, n).get(b, "usage") } }
+    let input = codex_first(b, u, ["input_tokens", "prompt_tokens", "input"])
+    let output = codex_first(b, u, ["output_tokens", "completion_tokens", "output"])
+    if input < 0.0 || output < 0.0 || input + output <= 0.0 { return false }
+    let cached = clamp(codex_first(b, u, ["cached_input_tokens", "cache_read_input_tokens", "cached_tokens"]), 0.0, input)
+    let at = if root.get(b, "timestamp").is_text(b) { cost_time(b, root.get(b, "timestamp")) ?? return false } else { p.last_at }
+    if at < 0.0 { return false }
+    p.clear()
+    let model = codex_word(b, root, ["model", "model_name"])
+    if model.is_empty() { model = codex_word(b, root.get(b, "data"), ["model", "model_name"]) }
+    if model.is_empty() { model = p.model.clone() }
+    if model.is_empty() { model = "unknown" }
+    let _ = p.add(mut run, CodexUse { input, cached, output }, model, at, p.turn, 0, 0, 0)
+    p.last_at = at
+    true
+}
+
+// ---- Subagents. Their log can open with a copy of the parent's history; what follows is their own. Where that begins is only
+// clear once the whole file was read, so its records are collected first.
+
+@derive(Copy)
+priv struct CodexSuffix { line: u64, base: CodexUse, first: u64 = 0 }
+priv struct CodexShape { copied: bool = false, suffix: Option<CodexSuffix> = .None, parent_at: Option<CodexUse> = .None, sure: bool = false, parent: str = "" }
+
+priv fn codex_shape(p: CodexLog) -> CodexShape {
+    let leaf = trim(p.session)
+    let s = CodexShape {}
+    let others: Vec<str> = []
+    let metas: u64 = 0
+    let strange = false
+    for e in p.events { if e.kind == CODEX_META {
+        metas += 1
+        let id = trim(e.meta.session)
+        if id != leaf { strange = true; if !id.is_empty() && !others.contains(id) { others.push(id) } }
+    } }
+    s.copied = strange || (leaf.is_empty() && metas > 1)
+    if others.len() == 1 { s.parent = others[0].clone() }
+    let guess = !s.copied && !p.parent.is_empty()
+    if !s.copied && !guess { return s }
+    let total: Option<CodexUse> = .None
+    let pending: Option<CodexSuffix> = .None
+    let inspected = false
+    let opened = false
+    let context = false
+    let copy = false
+    for e in p.events {
+        match e.kind {
+            CODEX_META => {
+                let other = opened && (leaf.is_empty() || trim(e.meta.session) != leaf)
+                opened = true
+                if other { s.suffix = .None; s.parent_at = .None; s.sure = false; inspected = false }
+                pending = .None
+            }
+            CODEX_CONTEXT => {
+                let first = !context
+                context = true
+                pending = .None
+                if s.copied || first { if total is .Some(t) { pending = .Some(CodexSuffix { line: e.line, base: t }) } }
+                if copy && first && pending.is_some() { s.suffix = pending; inspected = false }
+            }
+            CODEX_AGENT => {
+                if pending is .Some(x) { if s.suffix.is_none() && e.trigger && e.line == x.line + 1 && (s.copied || x.base.any()) {
+                    s.suffix = pending
+                    s.parent_at = .Some(x.base)
+                    s.sure = false
+                    inspected = false
+                } }
+                pending = .None
+            }
+            CODEX_COUNT | CODEX_RECORD => {
+                if e.total is .Some(t) { if e.last is .Some(l) {
+                    if total.is_none() && guess && !context && t.any() && !l.any() {
+                        copy = true
+                        s.suffix = .Some(CodexSuffix { line: e.line, base: t })
+                        s.parent_at = .Some(t)
+                        s.sure = true
+                    }
+                    if copy && !context && l.any() && !codex_equal(e.total, total) {
+                        copy = false
+                        s.suffix = .Some(CodexSuffix { line: e.line, base: total ?? t })
+                        inspected = false
+                    }
+                } }
+                if !inspected { if s.suffix is .Some(x) { if e.total is .Some(t) { if !t.same(x.base) {
+                    inspected = true
+                    if e.last is .Some(l) {
+                        let copied = x.base.any() && t.same(l) && t.covers(x.base)
+                        s.suffix = .Some(CodexSuffix { line: x.line, base: if copied { t } else { t.above(l) }, first: e.line })
+                        inspected = !copied
+                        s.sure = true
+                    }
+                } } } }
+                if e.total.is_some() { total = e.total }
+                pending = .None
+            }
+            _ => {}
+        }
+    }
+    s
+}
+// The same, when the log itself says from which record on it is the subagent's own.
+priv fn codex_stated(p: CodexLog) -> Option<CodexSuffix> {
+    let start: Option<u64> = .None
+    let before: Option<CodexUse> = .None
+    for e in p.events {
+        if e.ordinal >= p.ordinal { start = .Some(e.line); break }
+        if e.total.is_some() && (e.kind == CODEX_COUNT || e.kind == CODEX_RECORD) { before = e.total }
+    }
+    let line = start ?? return .None
+    for e in p.events {
+        if e.ordinal < p.ordinal || (e.kind != CODEX_COUNT && e.kind != CODEX_RECORD) { continue }
+        if e.kind == CODEX_COUNT {
+            if e.total is .Some(t) { if before is .Some(b) { if t.same(b) || (b.any() && codex_equal(e.total, e.last) && t.covers(b)) { before = .Some(t); continue } } }
+            if e.total.is_none() && e.last.is_none() { continue }
+        }
+        let l = e.last ?? break
+        return .Some(CodexSuffix { line, base: if e.total is .Some(t) { t.above(l) } else { CodexUse {} }, first: e.line })
+    }
+    .Some(CodexSuffix { line, base: before ?? return .None, first: CODEX_NO_LINE })
+}
+priv fn CodexLog.settle(mut p: CodexLog, mut run: CostRun, mut kin: CodexKin) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..p.events.len() { if p.events[i].kind == CODEX_META && codex_same(p.events[i].meta.session, p.session) { let m = p.events[i].meta.clone(); p.enrich(m) } }
+    let shape = codex_shape(p)
+    if p.parent.is_empty() { p.parent = shape.parent.clone() }
+    let copied = shape.copied
+    let suffix: Option<CodexSuffix> = if copied { shape.suffix } else { .None }
+    let stated = p.ordinal >= 0
+    if stated { copied = true; suffix = codex_stated(p) } else if !copied { if shape.parent_at is .Some(at) {
+        if shape.sure { copied = true; suffix = shape.suffix } else if !p.parent.is_empty() {
+            // Only the parent's own totals at that moment can tell whether this is a copy.
+            let r = kin.totals(mut run, p.parent, p.fork_at, 0)
+            p.kin = r.path.clone()
+            p.kin_size = r.size
+            if !r.known { p.wait = r.miss.clone() } else if codex_equal(r.used, .Some(at)) { copied = true; suffix = shape.suffix }
+        }
+    } }
+    p.held = true
+    p.local = !copied || stated || suffix.is_some()
+    p.mute = copied && suffix.is_none() && (stated || p.parent.is_empty())
+    if suffix is .Some(x) { p.tally = CodexTally { base: .Some(x.base), top: .Some(x.base) }; p.model = ""; p.turn = 0 }
+    let wait = p.wait.clone()
+    p.fork(mut run, mut kin)
+    if p.wait.is_empty() { p.wait = wait }
+    let events = std.mem.take(mut p.events)
+    for e in events {
+        if suffix is .Some(x) { if e.line < x.line || (e.kind == CODEX_COUNT && e.line < x.first) { continue } }
+        p.take(mut run, mut kin, e)
+    }
+}
+
+// ---- Finding the session that another one continues.
+
+@derive(Copy)
+priv struct CodexCut { at: f64, used: Option<CodexUse> = .None, open: bool = true }
+/// A session's running totals at the moment it was continued. `size` is set while more of that file could change the answer;
+/// `miss` is the session without which there is no answer.
+priv struct CodexBase { known: bool = false, used: Option<CodexUse> = .None, path: str = "", size: u64 = 0, miss: str = "?" }
+priv struct CodexKin { paths: Vec<str> = [], sessions: Map<str, str> = Map.new(), children: Map<str, Vec<str>> = Map.new(), memo: Map<str, CodexBase> = Map.new() }
+
+priv fn CodexKin.find(k: CodexKin, id: str) -> str {
+    if k.sessions.lookup(id) is .Some(p) { return p }
+    for p in k.paths { if p.ends_with("$id.jsonl") { let c = p.byte(p.len() - id.len() - 7); if c == '-' || c == '/' { return p.clone() } } }
+    ""
+}
+priv fn CodexKin.totals(mut k: CodexKin, mut run: CostRun, id: str, at: str, deep: u64) -> CodexBase needs { std.sys.Fs, std.sys.Clock } {
+    let quoted = "\"$at\""
+    let q: [u8] = quoted
+    let when = cost_time(q, CostSpan { from: 0, to: q.len }) ?? return CodexBase {}
+    if k.memo.lookup("$id|$at") is .Some(r) { return r }
+    if deep > 60 { return CodexBase {} }
+    let path = k.find(id)
+    if path.is_empty() { return CodexBase { miss: id.clone() } }
+    let .Some(stat) = cost_stat(path) else { return CodexBase {} }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return CodexBase {} }
+    let head = codex_head(fd, stat.size, mut run)
+    let origin = CodexBase { known: true }
+    if !head.parent.is_empty() && !head.sub { origin = k.totals(mut run, head.parent, head.at, deep + 1) }
+    if head.session != id || !origin.known { std.sys.Fs.close_quiet(move fd); return CodexBase { path, size: stat.size, miss: origin.miss.clone() } }
+    // All sessions that continue this one are answered in the same pass.
+    let names = k.children.lookup(id) ?? []
+    if !names.contains(at) { names.push(at.clone()) }
+    let cuts: Vec<CodexCut> = []
+    let latest = when
+    for n in names {
+        let text = "\"$n\""
+        let t: [u8] = text
+        let x = cost_time(t, CostSpan { from: 0, to: t.len }) ?? -1.0
+        latest = most(latest, x)
+        cuts.push(CodexCut { at: x })
+    }
+    let tally = CodexTally {}
+    let l = cost_lines(COST_COUNTS, 0, stat.size)
+    while l.next(fd, mut run, false) {
+        if l.cut { continue }
+        let .Some(e) = codex_event(l.view(), l.line, false) else { continue }
+        if e.kind != CODEX_COUNT || (e.last.is_none() && e.total.is_none()) { continue }
+        if e.at > latest + 3600000.0 { for i in 0..cuts.len() { cuts[i].open = false }; break }
+        if tally.counted.is_none() { if e.total is .Some(t) { if e.last is .Some(x) { tally.counted = .Some(t.above(x)) } } }
+        let none: Option<CodexUse> = .None
+        let _ = tally.count(e.last, e.total, false, mut none)
+        for i in 0..cuts.len() { if e.at <= cuts[i].at { cuts[i].used = .Some(tally.counted ?? CodexUse {}) } else { cuts[i].open = false } }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    for i in 0..cuts.len() {
+        let r = CodexBase { known: true, used: if cuts[i].used.is_some() { cuts[i].used } else { origin.used }, path: path.clone(), size: if cuts[i].open { stat.size } else { 0 } }
+        if r.used.is_none() && !head.parent.is_empty() && head.sub { r.known = false; r.size = stat.size }
+        k.memo.insert("$id|${names[i]}", r)
+    }
+    k.memo.lookup("$id|$at") ?? CodexBase {}
+}
+priv fn codex_head(fd: std.os.Fd, size: u64, mut run: CostRun) -> CodexMeta needs { std.sys.Fs, std.sys.Clock } {
+    let l = cost_lines(COST_META, 0, size)
+    // Of an opening record over the limit, only the session's name is used, as in CodexBar.
+    while l.next(fd, mut run, false) { if codex_event(l.view(), 0, l.cut) is .Some(e) { if e.kind == CODEX_META { return e.meta.clone() } } }
+    CodexMeta {}
+}
+priv fn codex_look(path: str, size: u64, mut run: CostRun) -> CodexMeta needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return CodexMeta {} }
+    let m = codex_head(fd, size, mut run)
+    std.sys.Fs.close_quiet(move fd)
+    m
+}
+
+// ---- Reading the files.
+
+// Goes on where the last scan stopped, or starts at the beginning. False = the time ran out.
+priv fn codex_read(mut f: CostFile, stat: CostStat, head: CodexMeta, mut run: CostRun, mut kin: CodexKin) -> CodexLog needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Fs.open(f.path, .Read) else { f.done = false; return CodexLog {} }
+    let p = CodexLog {}
+    let at: u64 = 0
+    if !f.blob.is_empty() && f.inode == stat.inode && f.at <= stat.size && f.at > 0 && cost_mark(fd, f.at) == f.mark {
+        if codex_unpack(f.blob) is .Some(old) { p = old; at = f.at }
+    }
+    let size = stat.size
+    let l = cost_lines(COST_CODEX, at, size)
+    if at == 0 {
+        p.opened(mut run, mut kin, head)
+        // A file without an opening record can still hold requests.
+        if head.session.is_empty() { p.leaf = false }
+    }
+    let gather = p.sub
+    // A subagent's log and one that continues a missing session only make sense as a whole.
+    let timed = !gather && !p.lost
+    while l.next(fd, mut run, timed) {
+        if l.kind == CODEX_BARE || l.kind == CODEX_UNSURE {
+            if !l.cut { if p.bare(mut run, l.view()) { if gather { p.events.push(CodexEvent { kind: CODEX_BREAK, line: l.line }) }; continue } }
+            if l.kind == CODEX_BARE { continue }
+        }
+        let .Some(e) = codex_event(l.view(), l.line, l.cut) else { continue }
+        if gather { p.events.push(e) } else { p.take(mut run, mut kin, e) }
+    }
+    if gather { p.settle(mut run, mut kin) }
+    run.read = true
+    f.size = stat.size
+    f.time = stat.time
+    f.inode = stat.inode
+    f.at = l.at
+    f.mark = cost_mark(fd, l.at)
+    f.done = !run.stop
+    f.session = p.session.clone()
+    f.wait = p.wait.clone()
+    f.kin = p.kin.clone()
+    f.kin_size = p.kin_size
+    f.blob = if p.sub || p.lost { [] } else { codex_pack(p) }
+    std.sys.Fs.close_quiet(move fd)
+    p
+}
+
+// Copies of one session share its requests: the same request in two files counts once, in whichever form it was recorded.
+priv fn codex_join(mut logs: Vec<CodexLog>) {
+    let seen: Set<u64> = Set.new()
+    for i in 0..logs.len() {
+        let mine: Vec<u64> = []
+        for j in 0..logs[i].rows.len() {
+            let r = logs[i].rows[j]
+            if r.gone { continue }
+            let key = cost_mix(3, r.reply)
+            if r.reply == 0 { for x in [r.turn, j, (r.sum.day + 1000000).to_u64(), r.sum.model.to_u64(), r.sum.input.to_u64(), r.sum.cached.to_u64(), r.sum.output.to_u64(), r.at.to_u64()] { key = cost_mix(key, x) } }
+            if seen.contains(key) { logs[i].rows[j].gone = true } else { mine.push(key) }
+        }
+        for k in mine { let _ = seen.insert(k) }
+    }
+    let owners: Map<u64, u64> = Map.new()
+    let homes: Map<u64, (u64, u64)> = Map.new()
+    for i in 0..logs.len() {
+        logs[i].owners.for_each { k, v => owners.insert(k, v) }
+        for j in 0..logs[i].rows.len() { let r = logs[i].rows[j]; if r.reply != 0 && !r.gone { homes.insert(r.reply, (i, j)) } }
+    }
+    if homes.is_empty() { return }
+    for i in 0..logs.len() { for j in 0..logs[i].rows.len() {
+        let r = logs[i].rows[j]
+        if r.gone || r.reply != 0 { continue }
+        for k in [r.key, r.key2] {
+            if k == 0 || logs[i].rows[j].gone { continue }
+            let owner = owners.lookup(k) ?? continue
+            let home = homes.lookup(owner) ?? continue
+            logs[i].rows[j].gone = true
+            let to = logs[home.0].rows[home.1]
+            if to.sum.model == r.sum.model && to.sum.tier == 0 && (r.sum.tier == 1 || r.sum.tier == 2) { logs[home.0].rows[home.1].sum.tier = r.sum.tier }
+        }
+    } }
+}
+
+// The day in the names of the folders, as in 2026/12/28; 0 when the path has none.
+priv fn codex_folder_day(root: str, path: str) -> i64 {
+    if path.len() < root.len() + 12 { return 0 }
+    let s = path[root.len() + 1..root.len() + 11].clone()
+    if s.byte(4) != '/' || s.byte(7) != '/' || !all_digits(s[0..4].clone()) || !all_digits(s[5..7].clone()) || !all_digits(s[8..10].clone()) { return 0 }
+    days_from(to_number(s[0..4].clone()).to_i64(), to_number(s[5..7].clone()).to_i64(), to_number(s[8..10].clone()).to_i64())
+}
+priv fn codex_scan(mut run: CostRun, mut store: CostStore, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let kin = CodexKin {}
+    // All folders, because an old session can go on at any time; a file costs one look at its size and date.
+    for r in roots { cost_walk(r, 8, mut kin.paths) }
+    let paths = kin.paths.clone()
+    let known: Map<str, u64> = Map.new()
+    for i in 0..store.files.len() { known.insert(store.files[i].path.clone(), i) }
+    // Files that are gone may have been packed.
+    let listed: Set<str> = Set.new()
+    for p in paths { let _ = listed.insert(p.clone()) }
+    for f in store.files { if !listed.contains(f.path) { paths.push(f.path.clone()) } }
+
+    // Which files can touch the period, and what is known of them.
+    let old = std.mem.take(mut store.files)
+    let kept: u64 = 0
+    let files: Vec<CostFile> = []
+    let stats: Vec<CostStat> = []
+    let heads: Vec<CodexMeta> = []
+    let inodes: Set<u64> = Set.new()
+    for path in paths {
+        let at = known.lookup(path)
+        let .Some(stat) = cost_stat(path) else {
+            // Codex packs old logs; what was read before that still counts.
+            if at is .Some(i) { if std.sys.Fs.exists("$path.zst") ?? false { kept += 1; let f = old[i].clone(); stats.push(CostStat { size: f.size, time: f.time, inode: f.inode }); f.done = true; f.blob = []; files.push(f); heads.push(CodexMeta {}) } }
+            continue
+        }
+        let recent = CostFound { path: path.clone(), stat }.time_ms() >= run.oldest
+        if !recent { for r in roots { if path.starts_with("$r/") && codex_folder_day(r, path) >= run.since - 1 { recent = true } } }
+        if !recent || !inodes.insert(stat.inode) { continue }
+        kept += 1
+        let f = if at is .Some(i) { old[i].clone() } else { CostFile { path: path.clone() } }
+        files.push(f)
+        stats.push(stat)
+        heads.push(CodexMeta {})
+    }
+    if kept != old.len() || files.any({ f => !known.contains(f.path) }) { run.changed = true }
+    old.clear()
+
+    // Sessions first: a file belongs with every other file of its session.
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..files.len() {
+        if files[i].inode != stats[i].inode || files[i].size > stats[i].size { files[i].blob = []; files[i].at = 0; files[i].done = false; files[i].session = "" }
+        let f = files[i].clone()
+        if f.session.is_empty() && !f.same(stats[i]) {
+            // Kept in the cache, so that a scan that ran out of time does not look again.
+            heads[i] = codex_look(f.path, stats[i].size, mut run)
+            files[i].session = heads[i].session.clone()
+            files[i].inode = stats[i].inode
+        }
+        let id = files[i].session.clone()
+        if !heads[i].parent.is_empty() { let all = kin.children.lookup(heads[i].parent) ?? []; all.push(heads[i].at.clone()); kin.children.insert(heads[i].parent.clone(), all) }
+        if !id.is_empty() && !kin.sessions.contains(id) { kin.sessions.insert(id.clone(), f.path.clone()) }
+        let key = if id.is_empty() { "|${f.path}" } else { id }
+        let mates = groups.lookup(key) ?? []
+        mates.push(i)
+        groups.insert(key, mates)
+    }
+    let order: Vec<u64> = []
+    for i in 0..files.len() { order.push(i) }
+    order.sort_by { a, b => if stats[a].time > stats[b].time { .Less } else if stats[a].time < stats[b].time { .Greater } else { files[a].path.cmp(files[b].path) } }
+    let done: Set<u64> = Set.new()
+    run.begin()
+    for first in order {
+        if done.contains(first) { continue }
+        let id = if files[first].session.is_empty() { "|${files[first].path}" } else { files[first].session.clone() }
+        let group: Vec<u64> = []
+        let mates = groups.lookup(id) ?? []
+        if mates.len() == 1 { group.push(first) } else { for i in order { if mates.contains(i) { group.push(i) } } }
+        let need = false
+        for i in group {
+            let _ = done.insert(i)
+            let f = files[i].clone()
+            if !f.same(stats[i]) || f.mates != group.len() || (!f.wait.is_empty() && !kin.find(f.wait).is_empty()) { need = true }
+            if f.kin_size > 0 { if cost_stat(f.kin) is .Some(s) { if s.size != f.kin_size { need = true; files[i].blob = []; files[i].at = 0 } } else { need = true; files[i].blob = [] } }
+        }
+        if !need { continue }
+        if run.stop || run.over() { run.stop = true; run.partial = true; continue }
+        run.changed = true
+        let logs: Vec<CodexLog> = []
+        let whole = true
+        for i in group {
+            if run.stop { whole = false; break }
+            let f = files[i].clone()
+            // A file that was packed away has only its sums left.
+            if f.done && f.blob.is_empty() && cost_stat(f.path).is_none() { logs.push(CodexLog {}); continue }
+            if heads[i].session.is_empty() && (f.blob.is_empty() || f.inode != stats[i].inode) { heads[i] = codex_look(f.path, stats[i].size, mut run) }
+            logs.push(codex_read(mut f, stats[i], heads[i], mut run, mut kin))
+            if run.stop { whole = false }
+            files[i] = f
+        }
+        if !whole { run.partial = true }
+        if group.len() > 1 { codex_join(mut logs) }
+        for n in 0..logs.len() {
+            let i = group[n]
+            files[i].mates = if whole { group.len() } else { 0 }
+            if files[i].done && files[i].blob.is_empty() && logs[n].rows.is_empty() && !files[i].sums.is_empty() && cost_stat(files[i].path).is_none() { continue }
+            let sums = CostSums {}
+            for r in logs[n].rows { if !r.gone { sums.add(r.sum) } }
+            files[i].sums = sums.list.clone()
+            if whole && files[i].done && run.now - stats[i].time.to_f64() / 1000000.0 > COST_WARM { files[i].blob = [] }
+        }
+    }
+    store.files = files
+    store.partial = run.partial
+    store.lost = 0
+    for f in store.files { if !f.wait.is_empty() && f.sums.is_empty() { store.lost += 1 } }
+}
+
+// ---- The state between two scans.
+
+priv fn codex_put(mut o: CostOut, u: Option<CodexUse>) {
+    o.flag(u.is_some())
+    if u is .Some(x) { for v in [x.input, x.cached, x.output, x.reasoning] { o.n(v) } }
+}
+priv fn codex_got(mut c: CostIn) -> Option<CodexUse> { if c.flag() { .Some(CodexUse { input: c.n(), cached: c.n(), output: c.n(), reasoning: c.n() }) } else { .None } }
+priv fn codex_put_pending(mut o: CostOut, p: CodexPending) {
+    o.flag(p.on)
+    if !p.on { return }
+    for h in [p.a, p.b, p.reply, p.size] { o.h(h) }
+    o.u(p.row)
+    o.flag(p.near)
+    o.n(p.at)
+    o.u(p.step.to_u64())
+}
+priv fn codex_got_pending(mut c: CostIn) -> CodexPending {
+    if !c.flag() { return CodexPending {} }
+    CodexPending { on: true, a: c.h(), b: c.h(), reply: c.h(), size: c.h(), row: c.u(), near: c.flag(), at: c.n(), step: (c.u() & 3).to_u8() }
+}
+priv fn codex_pack(p: CodexLog) -> Vec<u8> {
+    let o = CostOut {}
+    o.s(p.session)
+    o.s(p.group)
+    o.s(p.parent)
+    o.s(p.fork_at)
+    o.s(p.page)
+    o.s(p.model)
+    o.s(p.kin)
+    for f in [p.leaf, p.based, p.account, p.held, p.local, p.mute, p.tally.split, p.tally.mixed] { o.flag(f) }
+    o.i(p.ordinal)
+    o.h(p.turn)
+    o.h(p.active)
+    o.u(p.tier.to_u64())
+    o.n(p.last_at)
+    o.u(p.kin_size)
+    for u in [p.tally.counted, p.tally.base, p.tally.top, p.inherited, p.left, p.ledger_total, p.count_total] { codex_put(mut o, u) }
+    o.u(p.tally.seen.len())
+    for u in p.tally.seen { codex_put(mut o, .Some(u)) }
+    codex_put_pending(mut o, p.ledger)
+    codex_put_pending(mut o, p.count)
+    o.u(p.rows.len())
+    for r in p.rows {
+        o.flag(r.gone)
+        o.sum(r.sum)
+        o.n(r.at)
+        // Which marks follow; most rows have one.
+        o.u((if r.turn != 0 { 1 } else { 0 }) + (if r.reply != 0 { 2 } else { 0 }) + (if r.key != 0 { 4 } else { 0 }) + (if r.key2 != 0 { 8 } else { 0 }))
+        for h in [r.turn, r.reply, r.key, r.key2] { if h != 0 { o.h(h) } }
+    }
+    o.u(p.owners.len())
+    p.owners.for_each { k, v => o.h(k); o.h(v) }
+    o.u(p.models.len())
+    p.models.for_each { k, v => o.h(k); o.u(v.to_u64()) }
+    o.u(p.tiers.len())
+    p.tiers.for_each { k, v => o.h(k); o.u(v.to_u64()) }
+    o.b.into_vec()
+}
+priv fn codex_unpack(blob: Vec<u8>) -> Option<CodexLog> {
+    let c = CostIn { b: blob.clone() }
+    let p = CodexLog { session: c.s(), group: c.s(), parent: c.s(), fork_at: c.s(), page: c.s(), model: c.s(), kin: c.s() }
+    p.leaf = c.flag()
+    p.based = c.flag()
+    p.account = c.flag()
+    p.held = c.flag()
+    p.local = c.flag()
+    p.mute = c.flag()
+    p.tally.split = c.flag()
+    p.tally.mixed = c.flag()
+    p.ordinal = c.i()
+    p.turn = c.h()
+    p.active = c.h()
+    p.tier = (c.u() & 3).to_u8()
+    p.last_at = c.n()
+    p.kin_size = c.u()
+    p.tally.counted = codex_got(mut c)
+    p.tally.base = codex_got(mut c)
+    p.tally.top = codex_got(mut c)
+    p.inherited = codex_got(mut c)
+    p.left = codex_got(mut c)
+    p.ledger_total = codex_got(mut c)
+    p.count_total = codex_got(mut c)
+    for _ in 0..c.size() { p.tally.seen.push(codex_got(mut c) ?? CodexUse {}) }
+    p.ledger = codex_got_pending(mut c)
+    p.count = codex_got_pending(mut c)
+    for i in 0..c.size() {
+        let r = CodexRow { gone: c.flag(), sum: c.sum(), at: c.n() }
+        let has = c.u()
+        if (has & 1) != 0 { r.turn = c.h() }
+        if (has & 2) != 0 { r.reply = c.h(); let _ = p.replies.insert(r.reply) }
+        if (has & 4) != 0 { r.key = c.h(); if !r.gone { p.legacy.insert(r.key, i) } }
+        if (has & 8) != 0 { r.key2 = c.h(); if !r.gone { p.legacy.insert(r.key2, i) } }
+        p.rows.push(r)
+        if c.bad { return .None }
+    }
+    for _ in 0..c.size() { let k = c.h(); p.owners.insert(k, c.h()) }
+    for _ in 0..c.size() { let k = c.h(); p.models.insert(k, c.u().to_u32()) }
+    for _ in 0..c.size() { let k = c.h(); p.tiers.insert(k, (c.u() & 3).to_u8()) }
+    if c.bad || c.at != c.b.len() { .None } else { .Some(p) }
+}

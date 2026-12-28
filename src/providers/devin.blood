@@ -1,0 +1,303 @@
+namespace bloodbar
+
+// Devin's website keeps its sign-in in the browser's local storage, not in a cookie. A session here is that storage as one JSON
+// object. The session with the ID "app" is the storage of the Devin app, which names only the organization.
+
+priv struct DevinWindow { used: f64, reset: Option<f64> = .None }
+
+priv fn devin_date(j: J) -> Option<f64> {
+    if j.str() is .Some(s) { if timestamp(s) is .Some(t) { return .Some(t) } }
+    let n = j.loose() ?? return .None
+    if n <= 0.0 { return .None }
+    .Some(if n > 10000000000.0 { n } else { n * 1000.0 })
+}
+priv fn devin_first(j: J, keys: [str]) -> Option<f64> {
+    for k in keys { if j.get(k).loose() is .Some(x) { return .Some(x) } }
+    .None
+}
+priv fn devin_share(x: f64) -> f64 { if x <= 1.0 { x * 100.0 } else { x } }
+priv fn devin_percent(j: J) -> Option<f64> {
+    if j.loose() is .Some(x) { return .Some(devin_share(x)) }
+    if !j.is_obj() { return .None }
+    if devin_first(j, ["used_percent", "usedPercent", "usage_percent", "usagePercent", "percent_used", "percentUsed", "percent"]) is .Some(x) { return .Some(devin_share(x)) }
+    if devin_first(j, ["remaining_percent", "remainingPercent", "percent_remaining", "percentRemaining"]) is .Some(x) { return .Some(100.0 - devin_share(x)) }
+    let all = devin_first(j, ["limit", "quota", "total", "max", "available"]) ?? return .None
+    if all <= 0.0 { return .None }
+    if devin_first(j, ["used", "usage", "used_count", "usedCount", "consumed"]) is .Some(x) { return .Some(x / all * 100.0) }
+    let left = devin_first(j, ["remaining", "left", "available"]) ?? return .None
+    .Some((all - left) / all * 100.0)
+}
+priv fn devin_window(j: J) -> Option<DevinWindow> {
+    if devin_percent(j) is .Some(x) {
+        let reset: Option<f64> = .None
+        if j.is_obj() { for k in j.keys() { if reset.is_none() && k.lower().contains("reset") { reset = devin_date(j.get(k)) } } }
+        return .Some(DevinWindow { used: x, reset })
+    }
+    if j.is_obj() { for k in j.keys() { if devin_window(j.get(k)) is .Some(w) { return .Some(w) } } }
+    .None
+}
+/// The first daily or weekly quota anywhere in the answer.
+priv fn devin_find(j: J, weekly: bool) -> Option<DevinWindow> {
+    if j.is_obj() {
+        for k in j.keys() {
+            let name = k.lower()
+            if name.contains("hide") || !name.contains(if weekly { "week" } else { "day" }) && (weekly || !name.contains("daily")) { continue }
+            if devin_window(j.get(k)) is .Some(w) { return .Some(w) }
+        }
+        for k in j.keys() { if devin_find(j.get(k), weekly) is .Some(w) { return .Some(w) } }
+    } else { for x in j.list() { if devin_find(x, weekly) is .Some(w) { return .Some(w) } } }
+    .None
+}
+priv fn devin_quota(j: J, name: str) -> Option<Limit> {
+    let weekly = name == "weekly"
+    let w = devin_find(j, weekly)
+    if j.get("${name}_percentage").loose() is .Some(x) { w = .Some(DevinWindow { used: if x < 1.0 { x * 100.0 } else { x }, reset: devin_date(j.get("${name}_reset_at")) }) }
+    let q = w ?? return .None
+    .Some(Limit { usedPercent: clamp(q.used, 0.0, 100.0), windowMinutes: .Some(if weekly { 10080.0 } else { 1440.0 }), resetsAt: q.reset, resetDescription: .Some(if weekly { "Weekly" } else { "Daily" }) })
+}
+priv fn devin_plan(j: J) -> Option<str> {
+    if j.is_obj() {
+        for k in ["plan_name", "planName", "plan", "tier", "subscription_tier", "subscriptionTier"] {
+            let words: Vec<str> = []
+            for g in all_groups(r"([^_-])([^_-]*)", j.get(k).text() ?? "") { words.push("${g[1].upper()}${g[2]}") }
+            if words.len() > 0 { return .Some(std.text.join(words, " ")) }
+        }
+        for k in j.keys() { if devin_plan(j.get(k)) is .Some(p) { return .Some(p) } }
+    } else { for x in j.list() { if devin_plan(x) is .Some(p) { return .Some(p) } } }
+    .None
+}
+
+priv fn devin_sorted(keys: Vec<str>) -> Vec<str> {
+    let out = keys.clone()
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+priv fn devin_internal(s: str) -> bool { s.starts_with("org-") || s.starts_with("org_") }
+/// "org/<name>" or "organizations/<internal ID>", from a name, an ID or a page address; "" for nothing.
+priv fn devin_org(raw: str) -> str {
+    let s = trim(raw)
+    let g = groups(r"(?i)^https?://(?:[^/?#]*\.)?devin\.ai(?::\d+)?/+(org|organizations)/+([^/?#]+)", s)
+    if g.len() > 2 { s = "${g[1]}/${g[2]}" }
+    while s.starts_with("/") { s = s[1..s.len()].clone() }
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    if s.is_empty() || s.starts_with("org/") || s.starts_with("organizations/") { return s }
+    if devin_internal(s) { "organizations/$s" } else { "org/$s" }
+}
+/// What follows "org/" or "organizations/".
+priv fn devin_tail(org: str) -> str { if seek(org, "/", 0) is .Some(i) { org[i + 1..org.len()].clone() } else { org.clone() } }
+priv fn devin_id(org: str) -> str { if org.starts_with("organizations/") { devin_tail(org) } else { "" } }
+
+priv struct DevinAuth { token: str = "", org: str = "", id: str = "" }
+priv fn devin_score(a: DevinAuth) -> i64 { (if a.org.is_empty() { 0 } else { 1 }) + (if a.id.is_empty() { 0 } else { 2 }) }
+
+priv fn devin_token(j: J) -> str {
+    if j.is_obj() {
+        for k in ["access_token", "accessToken"] {
+            let s = j.get(k).str() ?? ""
+            let t = trim(s)
+            if t.len() > 20 && (t.starts_with("eyJ") || t.contains(".")) { return s }
+        }
+        for k in j.keys() { let t = devin_token(j.get(k)); if !t.is_empty() { return t } }
+    } else { for x in j.list() { let t = devin_token(x); if !t.is_empty() { return t } } }
+    ""
+}
+priv fn devin_slug(raw: str) -> str {
+    let s = stored_text(raw)
+    while s.starts_with("/") { s = s[1..s.len()].clone() }
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s = trim(s)
+    if s == "null" || devin_internal(s) { return "" }
+    if s.starts_with("org/") { devin_tail(s) } else { s }
+}
+/// Every organization a stored value names. A name and an ID belong together only when one record holds both.
+priv fn devin_names(j: J, from: DevinAuth, mut out: Vec<DevinAuth>) {
+    let own = DevinAuth {}
+    if j.is_obj() {
+        for k in ["orgName", "org_name", "externalOrgId", "external_org_id"] { if own.org.is_empty() { own.org = devin_slug(j.get(k).str() ?? "") } }
+        for k in ["internalOrgId", "internal_org_id", "org_id", "orgId"] {
+            let id = stored_text(j.get(k).str() ?? "")
+            if own.id.is_empty() && devin_internal(id) { own.id = id }
+        }
+    }
+    let clash = !own.org.is_empty() && !from.org.is_empty() && own.org != from.org || !own.id.is_empty() && !from.id.is_empty() && own.id != from.id
+    if !clash {
+        if own.org.is_empty() { own.org = from.org.clone() }
+        if own.id.is_empty() { own.id = from.id.clone() }
+    }
+    if devin_score(own) > 0 { out.push(own) }
+    if clash { out.push(from.clone()) }
+    if j.is_obj() { for k in devin_sorted(j.keys()) { devin_names(j.get(k), DevinAuth {}, mut out) } } else { for x in j.list() { devin_names(x, DevinAuth {}, mut out) } }
+}
+/// The organization that a browser's storage points to. `chosen` is the user's own setting.
+priv fn devin_where(store: J, chosen: str) -> DevinAuth {
+    if !devin_id(chosen).is_empty() { return DevinAuth { org: chosen.clone(), id: devin_id(chosen) } }
+    let mark = "last-internal-org-for-external-org-v1-"
+    let first = ""
+    for k in store.keys() {
+        let at = seek(k, mark, 0) ?? continue
+        let name = k[at + mark.len()..k.len()].clone()
+        let id = stored_text(store.get(k).str() ?? "")
+        if !devin_internal(id) { id = "" }
+        if first.is_empty() { first = id.clone() }
+        if !chosen.is_empty() && name == devin_tail(chosen) { return DevinAuth { org: chosen.clone(), id } }
+        if chosen.is_empty() && name != "null" { return DevinAuth { org: "org/$name", id } }
+    }
+    let all: Vec<DevinAuth> = []
+    for k in devin_sorted(store.keys()) {
+        let from = DevinAuth { id: pick(r"(org[-_][A-Za-z0-9]{8,})", k) ?? "" }
+        if seek(k, "-org_name-", 0) is .Some(at) { from.org = devin_slug(k[at + 10..k.len()]) }
+        match try read(stored_text(store.get(k).str() ?? ""), garbled("")) {
+            .Ok(d) => devin_names(J.of(d), from, mut all)
+            .Err(_) => { if devin_score(from) > 0 { all.push(from) } }
+        }
+    }
+    if !chosen.is_empty() {
+        let id = ""
+        for a in all { if id.is_empty() && a.org == devin_tail(chosen) { id = a.id.clone() } }
+        return DevinAuth { org: chosen.clone(), id }
+    }
+    for need in [3i64, 1, 2] {
+        for a in all { if devin_score(a) == need || need == 1 && !a.org.is_empty() { return DevinAuth { org: if a.org.is_empty() { "organizations/${a.id}" } else { "org/${a.org}" }, id: a.id.clone() } } }
+    }
+    if first.is_empty() { DevinAuth {} } else { DevinAuth { org: "organizations/$first", id: first } }
+}
+priv fn devin_session(text: str, chosen: str) -> Option<DevinAuth> {
+    let d = (try read(text, garbled(""))).ok() ?? return .None
+    let store = J.of(d)
+    let token = ""
+    for turn in 0..3 {
+        for k in store.keys() {
+            if !token.is_empty() || turn == 0 && !k.ends_with("auth1_session") || turn == 1 && !k.contains("auth0spajs@@::") { continue }
+            match try read(stored_text(store.get(k).str() ?? ""), garbled("")) {
+                .Ok(v) => {
+                    if turn > 0 { token = devin_token(J.of(v)) } else {
+                        let t = J.of(v).get("token").text() ?? ""
+                        if t.starts_with("auth1_") && t.len() > 20 { token = t }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if token.is_empty() { return .None }
+    let out = devin_where(store, chosen)
+    out.token = token
+    .Some(out)
+}
+
+/// The sign-ins of the Devin app. They are encrypted with a password from its own Keychain item.
+priv fn devin_app(ctx: Ctx, chosen: str) -> Vec<DevinAuth> needs { Net } {
+    let out: Vec<DevinAuth> = []
+    let password = ctx.setting("DEVIN_SAFE_STORAGE")
+    if password.is_empty() { return out }
+    let path = "${ctx.setting("HOME")}/Library/Application Support/Devin/User/globalStorage/state.vscdb"
+    let rows = editor_query(path, "SELECT hex(key), CASE WHEN key LIKE 'secret://%' THEN hex(value) END FROM ItemTable WHERE key LIKE 'secret://%' OR key LIKE 'devin.desktopShell.%';") ?? return out
+    let tokens: Vec<str> = []
+    let ids: Vec<str> = []
+    for line in rows.split("\n") {
+        let bar = seek(line, "|", 0) ?? continue
+        let key = editor_text(line[0..bar]) ?? continue
+        if key.starts_with("devin.desktopShell.") {
+            if pick(r"(org[-_][A-Za-z0-9]{8,})", key) is .Some(id) { if !ids.contains(id) { ids.push(id) } }
+            continue
+        }
+        let name = (try read(key[9..key.len()], garbled(""))).ok() ?? continue
+        if J.of(name).get("key").str() != .Some("windsurf_auth.sessions") { continue }
+        let text = editor_text(line[bar + 1..line.len()]) ?? continue
+        let secret = (try read(text, garbled(""))).ok() ?? continue
+        if J.of(secret).get("type").str() != .Some("Buffer") { continue }
+        let sealed: Vec<u8> = []
+        let fine = true
+        for x in J.of(secret).get("data").list() {
+            let n = x.int64() ?? -1.0
+            if n < 0.0 || n > 255.0 { fine = false; break }
+            sealed.push(n.to_u8())
+        }
+        if !fine { continue }
+        let open = safe_storage_open(password, sealed) ?? continue
+        let plain = std.text.from_utf8(open) catch { _ => continue }
+        let list = (try read(plain, garbled(""))).ok() ?? continue
+        for s in J.of(list).list() { if s.get("accessToken").text() is .Some(t) { if !tokens.contains(t) { tokens.push(t) } } }
+    }
+    let place = DevinAuth {}
+    for s in ctx.sessions { if s.id == "app" { if (try read(s.header, garbled(""))).ok() is .Some(d) { place = devin_where(J.of(d), chosen) } } }
+    if devin_score(place) == 0 {
+        // One organization in the app's own rows is certain; several are not.
+        if !chosen.is_empty() { place = DevinAuth { org: chosen.clone(), id: devin_id(chosen) } } else if ids.len() == 1 { place = DevinAuth { org: "organizations/${ids[0]}", id: ids[0].clone() } }
+    }
+    for token in tokens { out.push(DevinAuth { token: token.clone(), org: place.org.clone(), id: place.id.clone() }) }
+    out
+}
+
+priv fn devin_usage(ctx: Ctx, a: DevinAuth) -> Snapshot needs { Net } fails { Failure } {
+    let lost = missing("Devin did not name an organization. Open its Usage page in your browser, or set the organization ID (org-...) in BloodBar's settings.")
+    if a.org.is_empty() { fail lost }
+    let paths: Vec<str> = []
+    if !a.id.is_empty() { paths.push(a.id.clone()) }
+    paths.push(a.org.clone())
+    if a.org.starts_with("org/") { paths.push(devin_tail(a.org)) }
+    if !a.id.is_empty() { paths.push("organizations/${a.id}") }
+    let trouble = lost.clone()
+    let tried: Vec<str> = []
+    for path in paths {
+        if tried.contains(path) { continue }
+        tried.push(path.clone())
+        let parts: Vec<str> = []
+        for p in path.split("/") { parts.push(encode(p)) }
+        let call = ask("https://app.devin.ai/api/${std.text.join(parts, "/")}/billing/quota/usage").with("Accept-Language", "en-US,en;q=0.9")
+            .with("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36").with("Authorization", "Bearer ${a.token}")
+        if !a.id.is_empty() { call = call.with("x-cog-org-id", a.id) }
+        let r = match try ctx.reach(call, "Devin") { .Ok(r) => r, .Err(f) => { trouble = f; continue } }
+        if r.status == 401 || r.status == 403 {
+            if (try read(r.body, garbled(""))).ok() is .Some(d) { if J.of(d).get("detail").str() == .Some("No organizations found for auth1 user") { fail lost } }
+            fail expired("Devin refused this sign-in. Sign in to app.devin.ai again, or replace the token in BloodBar's settings.")
+        }
+        if r.status != 200 { trouble = usual(r, "Devin returned HTTP ${r.status}.") ?? api("Devin returned HTTP ${r.status}."); continue }
+        let bad = unrecognized("Devin")
+        let d = r.json(bad)?
+        let j = J.of(d)
+        let out = Snapshot { secondary: devin_quota(j, "weekly"), identity: .Some(Identity { organization: some(devin_tail(a.org)), loginMethod: devin_plan(j) }) }
+        if !j.get("hide_daily_quota").is_true() { out.primary = devin_quota(j, "daily") }
+        if out.primary.is_none() && out.secondary.is_none() { fail bad }
+        let extra = j.get("overage_balance").loose()
+        if (extra ?? -1.0) < 0.0 { extra = if j.get("overage_balance_cents").loose() is .Some(c) { .Some(c / 100.0) } else { .None } }
+        if extra is .Some(x) { if x >= 0.0 { out.cost = .Some(Cost { used: x, limit: 0.0, period: .Some("Extra usage balance") }) } }
+        return out
+    }
+    fail trouble
+}
+
+pub fn devin(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let chosen = devin_org(ctx.setting("DEVIN_ORGANIZATION"))
+    let own = trim(pick(r"(?i)^(?:authorization:\s*)?(?:bearer\s+)?([\s\S]*)$", trim(ctx.setting("DEVIN_BEARER_TOKEN"))) ?? "")
+    if !own.is_empty() { return devin_usage(ctx, DevinAuth { token: own, org: chosen, id: devin_id(chosen) })? }
+    let all: Vec<DevinAuth> = []
+    for s in ctx.sessions {
+        if s.id == "app" { continue }
+        let a = devin_session(s.header, chosen) ?? continue
+        let known = false
+        for i in 0..all.len() { if all[i].token == a.token { known = true; if devin_score(a) > devin_score(all[i]) { all[i] = a.clone() } } }
+        if !known { all.push(a) }
+    }
+    let trouble = missing("No Devin session found. Sign in to app.devin.ai in Chrome and open Usage & Limits, or add a token in BloodBar's settings.")
+    let last = ""
+    // Sessions that name their organization come first.
+    for score in [3i64, 2, 1, 0] {
+        for a in all {
+            if devin_score(a) != score { continue }
+            match try devin_usage(ctx, a) {
+                .Ok(s) => return s
+                .Err(f) => { last = f.kind.clone(); if last == offline("").kind || last == garbled("").kind { fail f }; trouble = f }
+            }
+        }
+    }
+    // Another sign-in cannot help when the service itself is in trouble.
+    if !last.is_empty() && last != expired("").kind && last != missing("").kind { fail trouble }
+    for a in devin_app(ctx, chosen) {
+        match try devin_usage(ctx, a) {
+            .Ok(s) => return s
+            .Err(f) => { if f.kind == offline("").kind || f.kind == garbled("").kind { fail f }; trouble = f }
+        }
+    }
+    fail trouble
+}

@@ -78,7 +78,6 @@ pub fn ns(s: str) -> Obj needs { Cocoa } { provide { std.mem.Arena } { Cocoa.utf
 pub enum Act {
     Quit
     Refresh
-    Allow
     // Asks for a value. The name is a setting of the provider.
     Ask { id: str, name: str }
     Cookies { id: str }
@@ -219,7 +218,7 @@ priv fn render(status: Obj, mut m: Menu, mut state: State, now: f64) needs { Coc
     m.pages = menu_pages(state.settings)
     let page: u64 = 1
     for i in 0..m.pages.len() { if m.pages[i] == state.chosen { page = i + 1 } }
-    for x in state.reports { if x.error.contains("Keychain") && m.pages.contains(x.provider) { locked = true } }
+    for x in state.reports { if (x.approvals.len() > 0 || x.error.contains("Keychain")) && m.pages.contains(x.provider) { locked = true } }
     if m.pages.len() > 0 {
         let scenes = provide { Ruler.System } { menu_scenes(m.pages, state.reports, now, state.settings, state.busy) }
         draw_pages(mut m, menu, scenes, page, state, now)
@@ -227,7 +226,7 @@ priv fn render(status: Obj, mut m: Menu, mut state: State, now: f64) needs { Coc
         if spending is .Some(s) { let _ = draw_chart(mut m, menu, "Spending", "dollarsign.circle", s); m.line(menu) }
     } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu) }
     draw_button(Cocoa.button(status), state, m.pages, now)
-    if locked { m.act(menu, "Allow Keychain Access…", "", false, .Allow) }
+    if locked { m.act(menu, "Keychain Access…", "", false, .Window { pane: "advanced" }) }
     m.line(menu)
     if state.busy { m.text(menu, "Refreshing…") } else { m.act(menu, "Refresh Now", "r", false, .Refresh) }
     m.act(menu, "Settings…", ",", false, .Window { pane: "" })
@@ -270,7 +269,7 @@ priv fn edit_menu(app: Obj) needs { Cocoa } {
 }
 struct Asked { note: str = "", value: Option<str> = .None, stored: bool = false }
 // Asks for a value in a small window. A secret goes straight to the Keychain; anything else is handed back.
-priv fn ask_value(app: Obj, w: Wiring, f: Field, s: Settings) -> Asked needs { Cocoa, Security } {
+priv fn ask_value(home: str, app: Obj, w: Wiring, f: Field, s: Settings) -> Asked needs { Cocoa, Security, std.sys.Fs } {
     let place = secret_name(w.id, f.name)
     let alert = Cocoa.new_obj(Cocoa.alert())
     defer Cocoa.release(alert)
@@ -285,12 +284,12 @@ priv fn ask_value(app: Obj, w: Wiring, f: Field, s: Settings) -> Asked needs { C
     Cocoa.accessory(alert, field)
     Cocoa.activate(app, true)
     let answer = Cocoa.run_modal(alert)
-    if answer == 1002 { return Asked { note: if keychain_delete(KEYCHAIN_SERVICE, place) { "${w.name}: deleted" } else { "macOS did not delete the key" } } }
+    if answer == 1002 { return Asked { note: if forget_secret(home, place) { "${w.name}: deleted" } else { "macOS did not delete the key" } } }
     if answer != 1000 { return Asked {} }
     let value = trim(Cocoa.chars(Cocoa.value(field)).to_str() ?? "")
     if !f.secret { return Asked { note: "${w.name}: saved", value: .Some(value) } }
     if value.is_empty() { return Asked {} }
-    let stored = keychain_set(KEYCHAIN_SERVICE, place, value)
+    let stored = save_secret(home, place, value)
     Asked { stored, note: if stored { "${w.name}: saved" } else { "macOS did not save the key" } }
 }
 
@@ -310,7 +309,7 @@ pub fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { s
         }
         .Ask { id, name } => {
             let w = wiring(id) ?? return false
-            for f in w.fields { if f.name == name { asked = ask_value(app, w, f, state.settings) } }
+            for f in w.fields { if f.name == name { asked = ask_value(at.home, app, w, f, state.settings) } }
             state.note = asked.note.clone()
             if asked.value.is_none() && !asked.stored { return !state.note.is_empty() }
             place = secret_name(id, name)
@@ -405,7 +404,6 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let stamp = settings_stamp(at.folder)
     let due: f64 = 0.0
     let redraw: f64 = 0.0
-    let allow = false
     let windows: u64 = 0
     let opened: f64 = 0.0
     let asked: f64 = 0.0
@@ -422,7 +420,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             Cocoa.set_tag(m.target, 0)
             let act = m.acts.get_cloned(tag.to_u64() - 1) ?? .Refresh
             if act is .Quit { break }
-            if act is .Allow { allow = true; due = 0.0 } else if act is .Window(pane) { if start_copy(program, at, if pane.is_empty() { ["settings"] } else { ["settings", pane.clone()] }) is .Some(c) { copies.push_linear(move c) } } else if change(mut state, app, act, at) { due = 0.0 }
+            if act is .Window(pane) { if start_copy(program, at, if pane.is_empty() { ["settings"] } else { ["settings", pane.clone()] }) is .Some(c) { copies.push_linear(move c) } } else if change(mut state, app, act, at) { due = 0.0 }
             redraw = 0.0
         }
         let written = settings_stamp(at.folder)
@@ -450,15 +448,14 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         if !only.is_empty() && running.len() == 0 {
             waiting = [only.clone()]
             since = now
-            if start_refresh(program, at, false, waiting) is .Some(c) { running.push_linear(move c) }
+            if start_refresh(program, at, "", waiting) is .Some(c) { running.push_linear(move c) }
             for i in 0..state.reports.len() { if state.reports[i].provider == only { state.reports[i].retry = .None } }
             text.clear()
         }
         if running.len() == 0 && now >= due && state.settings.providers.len() > 0 {
             waiting = state.settings.providers.clone()
             since = now
-            if start_refresh(program, at, allow, waiting) is .Some(c) { running.push_linear(move c) }
-            allow = false
+            if start_refresh(program, at, "", waiting) is .Some(c) { running.push_linear(move c) }
             text.clear()
             state.busy = running.len() > 0
             asked = now
@@ -486,7 +483,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 // Each new copy has at least one provider less to ask, and none may show a prompt.
                 if waiting.len() > 0 {
                     since = now
-                    if start_refresh(program, at, false, waiting) is .Some(n) { running.push_linear(move n) }
+                    if start_refresh(program, at, "", waiting) is .Some(n) { running.push_linear(move n) }
                 }
                 state.busy = state.busy && running.len() > 0
                 redraw = 0.0

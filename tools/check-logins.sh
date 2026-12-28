@@ -9,6 +9,15 @@ temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 export HOME="$temp/home" BLOODBAR_HOME="$temp/desk"
 mkdir -p "$HOME" "$temp/bin"
+# No account, a whole provider list, or no item must never start a Keychain dialog.
+for scope in '' all 'claude,factory' factory; do
+    if "$bb" allow --provider "$scope" >"$temp/denied" 2>&1; then echo "Accepted a bulk approval" >&2; exit 1; fi
+    grep -q 'Bulk approval is not supported' "$temp/denied"
+done
+if "$bb" allow --provider all --name saved >"$temp/denied" 2>&1; then exit 1; fi
+grep -q 'Bulk approval is not supported' "$temp/denied"
+echo "Bulk and unnamed approvals refused."
+
 provider='claude@My Work'
 "$bb" account add --provider claude --name 'My Work'
 for id in claude "$provider"; do "$bb" source --provider "$id" --set statusline; done

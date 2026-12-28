@@ -1,0 +1,84 @@
+namespace bloodbar
+
+// One generic-password item in the user's login Keychain. No credential data is written to config.json or the lock file.
+// Only credentials explicitly saved in BloodBar belong here, never another app's Keychain items.
+priv const BOOK_NAME: str = "Saved keys"
+priv const BOOK_BYTES: i64 = 1048576
+pub const SAVED_ACCESS: str = "saved"
+@derive(std.Json)
+priv struct SavedKeys { version: u64, values: Map<str, str> = Map.new() }
+
+priv fn read_book(text: str) -> Option<SavedKeys> {
+    let .Ok(book) = try std.json.decode<SavedKeys>(text) else { return .None }
+    if book.version != 1 { return .None }
+    .Some(book)
+}
+// The caller needs only the access state. Never hand the whole item to a provider.
+priv fn book_status(service: str, prompt: bool) -> Secret needs { Security } {
+    match keychain_get(service, BOOK_NAME, prompt) {
+        .Found(text) => if read_book(text).is_some() { .Found { value: "" } } else { .Failed { status: -50 } }
+        other => other
+    }
+}
+
+pub fn saved_lock(home: str, label: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    // Keychain accounts are per Mac user even with an alternate BLOODBAR_HOME.
+    if !home.starts_with("/") { return .None }
+    let dir = "$home/.config/bloodbar"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .None }
+    (std.sys.Fs.try_lock_path("$dir/$label") ?? .None)
+}
+
+// Importing never replaces a newer key. Removing an account explicitly removes both copies so a previous value cannot return.
+priv enum Save { Put, Import, Remove }
+priv fn edit_book(home: str, service: str, account: str, value: str, change: Save) -> bool needs { Security, std.sys.Fs } {
+    if !account.contains("/") || account == BOOK_NAME || value.len() > 65536 { return false }
+    let .Some(held) = saved_lock(home, "saved-keys") else { return false }
+    defer std.sys.Fs.Lock.release(move held)
+    let create = false
+    let book = match keychain_get(service, BOOK_NAME, false) {
+        .Found(text) => read_book(text) ?? return false
+        .Missing => { create = true; SavedKeys { version: 1 } }
+        _ => return false
+    }
+    if change is .Remove {
+        if !keychain_delete(service, account) { return false }
+        if !book.values.contains(account) { return true }
+        let _ = book.values.remove(account)
+    } else {
+        if change is .Import && book.values.contains(account) { return false }
+        if value.is_empty() { return false }
+        book.values.insert(account.clone(), value.clone())
+    }
+    let encoded = std.json.encode(book)
+    encoded.len() <= BOOK_BYTES.to_u64() && keychain_write(service, BOOK_NAME, encoded, create)
+}
+pub fn save_secret(home: str, account: str, value: str) -> bool needs { Security, std.sys.Fs } {
+    edit_book(home, KEYCHAIN_SERVICE, account, value, .Put)
+}
+pub fn forget_secret(home: str, account: str) -> bool needs { Security, std.sys.Fs } {
+    edit_book(home, KEYCHAIN_SERVICE, account, "", .Remove)
+}
+// A pre-0.4.1 key remains usable when unlocked. Read it interactively only for an explicit, named import.
+// In particular, a locked book never falls back to an older value of that key.
+priv fn saved_read(home: str, service: str, account: str, import_one: bool) -> Secret needs { Security, std.sys.Fs } {
+    match keychain_get(service, BOOK_NAME, false) {
+        .Locked => return .SavedLocked
+        .Found(text) => {
+            let .Some(book) = read_book(text) else { return .Failed { status: -50 } }
+            if book.values.lookup(account) is .Some(value) { return .Found { value } }
+        }
+        .Missing => ()
+        _ => return .Failed { status: -50 }
+    }
+    if !import_one {
+        return match keychain_get(service, account, false) {
+            .Found(value) => .Legacy { value }
+            other => other
+        }
+    }
+    match keychain_get(service, account, true) {
+        .Found(value) => if edit_book(home, service, account, value, .Import) { .Found { value } } else { .Failed { status: -50 } }
+        other => other
+    }
+}

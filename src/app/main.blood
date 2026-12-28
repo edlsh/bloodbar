@@ -15,7 +15,7 @@ bloodbar set --provider ID --name NAME --value TEXT     for settings that are no
 bloodbar account add|remove --provider ID --name NAME   another account of a provider; its ID is then ID@NAME
 bloodbar login --provider ID [--with tool|github|app|web]   signs in; an added account gets a sign-in of its own
 bloodbar profiles                                  the browser profiles that an account can use as its BROWSER_PROFILE
-bloodbar allow [--provider ID]                     let macOS ask for Keychain access, once per item
+bloodbar allow --provider ID --name ITEM            approve one locked item listed by usage
 bloodbar settings [PANE|PROVIDER]                  opens the settings window
 bloodbar cost [--provider codex|claude] [--json]   what the session logs on this Mac add up to
 bloodbar feed set|off                              quotas for T3 Code at http://127.0.0.1:59744/limits, while the menu
@@ -78,27 +78,28 @@ priv fn list_providers(s: Settings, o: Options) needs { std.sys.Stdio } {
 }
 
 // Saves or deletes a key. It arrives on standard input, so that it is never in a list of processes.
-priv fn change_key(w: Wiring, o: Options) -> u8 needs { std.sys.Stdio, Security } {
+priv fn change_key(home: str, w: Wiring, o: Options) -> u8 needs { std.sys.Stdio, Security, std.sys.Fs } {
     let name = o.flag("name")
     if name.is_empty() { if main_secret(w) is .Some(f) { name = f.name.clone() } }
     let known = false
     for f in w.fields { if f.name == name && f.secret && f.open() { known = true } }
     if !known { return refuse(o, "${w.name} has no key with that name.") }
-    if o.verb == "delete" { return if keychain_delete(KEYCHAIN_SERVICE, secret_name(w.id, name)) { 0 } else { refuse(o, "macOS did not delete the key.") } }
+    if o.verb == "delete" { return if forget_secret(home, secret_name(w.id, name)) { 0 } else { refuse(o, "macOS did not delete the key.") } }
     if o.verb != "set" { return refuse(o, "Use bloodbar key set or bloodbar key delete.") }
     let value = ""
     if (try std.sys.Stdio.read_all_bytes(65536)) is .Ok(b) { value = trim(b.to_str() ?? "") }
     if value.is_empty() || (value.contains("\n") && name != "COOKIE_HEADER") { return refuse(o, "Send one key on standard input.") }
-    if keychain_set(KEYCHAIN_SERVICE, secret_name(w.id, name), value) { 0 } else { refuse(o, "macOS did not save the key.") }
+    if save_secret(home, secret_name(w.id, name), value) { 0 } else { refuse(o, "macOS did not save the key.") }
 }
 // The keys of an account that is being removed. Nothing else would ever delete them.
-priv fn drop_keys(o: Options) -> u8 needs { std.sys.Stdio, Security } {
+priv fn drop_keys(home: str, o: Options) -> u8 needs { std.sys.Stdio, Security, std.sys.Fs } {
     let id = "${o.flag("provider")}@${trim(o.flag("name"))}"
     let .Some(w) = wiring(id) else { return refuse(o, "There is no such account.") }
-    for f in w.fields { if f.secret && f.open() { if !keychain_delete(KEYCHAIN_SERVICE, secret_name(id, f.name)) { return refuse(o, "macOS did not delete the account's ${f.label}. The account stays.") } } }
+    for f in w.fields { if f.secret && f.open() { if !forget_secret(home, secret_name(id, f.name)) { return refuse(o, "macOS did not delete the account's ${f.label}. The account stays.") } } }
     0
 }
-priv fn change_settings(folder: str, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Security } {
+priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Security } {
+    let folder = at.folder.clone()
     let id = o.flag("provider")
     let .Some(first) = load_settings(folder) else { return refuse(o, UNREADABLE) }
     let .Some(w) = wiring(id) else { return refuse(o, "Unknown provider. Run bloodbar providers.") }
@@ -107,10 +108,10 @@ priv fn change_settings(folder: str, o: Options) -> u8 needs { std.sys.Stdio, st
     let target = "$id@${trim(o.flag("name"))}"
     if removing {
         if !first.accounts.contains(target) || !direct_home(folder, target) { return refuse(o, "There is no such account, or its folder is a link.") }
-        let code = drop_keys(o)
+        let code = drop_keys(at.home, o)
         if code != 0 { return code }
     }
-    if o.command == "key" { let code = change_key(w, o); if code != 0 || o.verb == "delete" { return code } }
+    if o.command == "key" { let code = change_key(at.home, w, o); if code != 0 || o.verb == "delete" { return code } }
     // Read only now: the key may have taken a while to arrive.
     let held = hold_settings(folder)
     defer free_settings(move held)
@@ -230,11 +231,16 @@ priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, Cryp
     for x in ids { if !is_known(x, s) { return refuse(o, "Unknown provider. Run bloodbar providers.") } }
     if guard_mode && (id.is_empty() || id == "all" || ids.len() != 1) { return refuse(o, "Choose one provider. Run bloodbar providers.") }
     let reports: Vec<Report> = []
-    // A refresh from the menu must never raise a prompt; a command typed by a person may, with `allow`.
+    let item = if o.command == "allow" { o.flag("name") } else { "" }
+    if o.command == "allow" && !valid_approval(id, item, s) { return refuse(o, "Choose one --provider and --name from bloodbar usage. Bulk approval is not supported.") }
+    // Don't queue another dialog behind one that is already open in another process.
+    let held: Option<std.sys.Fs.Lock> = if item.is_empty() { .None } else { saved_lock(at.home, "approval") }
+    if !item.is_empty() && held.is_none() { free_settings(move held); return refuse(o, "A Keychain request is already open or the lock is unavailable.") }
+    defer free_settings(move held)
     let keys = BrowserKeys {}
     for x in ids {
         let place = account_place(at, x, s)
-        let r = provide { Tool.Mac(place), Memory.File(at.folder, account_of(x)) } { fetch_report(x, s, place, o.command == "allow", mut keys) }
+        let r = provide { Tool.Mac(place), Memory.File(at.folder, account_of(x)) } { fetch_report(x, s, place, item, mut keys) }
         if !guard_mode {
             scan_costs(mut r, place)
             if s.incidents { provide { Http.Curl(at.folder), Memory.File(at.folder, "") } { r.trouble = service_trouble(x, r.at) } }
@@ -260,6 +266,7 @@ priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, Cryp
         if o.on("json") { continue }
         let w = wiring(r.provider) ?? continue
         say(w.name)
+        for name in r.approvals { say("  Keychain: ${approval_label(w, name)} · --name '$name'") }
         let lines = lines_for(r, w, now, s.showUsed)
         for line in lines.main { say("  $line") }
         for d in lines.more {
@@ -271,7 +278,7 @@ priv fn query(s: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, Cryp
 }
 
 // Copilot's sign-in with a code on GitHub's page. The token goes into the Keychain.
-priv fn login_github(id: str, s: Settings) -> str needs { Hands, Http, Security, std.sys.Stdio, std.sys.Clock } {
+priv fn login_github(home: str, id: str, s: Settings) -> str needs { Hands, Http, Security, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let c = match try github_code(s.values.lookup(secret_name(id, "COPILOT_ENTERPRISE_HOST")) ?? "", device_client(id, s), now_ms()) { .Ok(x) => x, .Err(f) => return f.message.clone() }
     say("Your code:  ${c.code}\n\nEnter it at ${c.page}, which opens now. If your browser is signed in to another GitHub account, switch there first.\nWaiting…")
     let _ = Hands.open(c.page)
@@ -279,7 +286,7 @@ priv fn login_github(id: str, s: Settings) -> str needs { Hands, Http, Security,
         std.sys.Clock.sleep(std.time.seconds(c.pause.to_i64()))
         match try github_token(mut c) {
             .Ok(t) if t.is_empty() => ()
-            .Ok(t) => return if keychain_set(KEYCHAIN_SERVICE, secret_name(id, "COPILOT_API_TOKEN"), t) { "" } else { "macOS did not save the token in the Keychain." }
+            .Ok(t) => return if save_secret(home, secret_name(id, "COPILOT_API_TOKEN"), t) { "" } else { "macOS did not save the token in the Keychain." }
             .Err(f) if f.kind == "transport" => ()
             .Err(f) => return f.message.clone()
         }
@@ -308,10 +315,10 @@ priv fn login_command(s: Settings, at: Place, program: str, o: Options) -> u8 ne
     say("Signing in to ${w.name}.")
     if w.added() { say("In your browser, choose the account you want to track. Confirm the account name before authorizing.") }
     say("")
-    let problem = if way == "github" { login_github(id, s) } else { run_login_tool(at, s, id) }
+    let problem = if way == "github" { login_github(at.home, id, s) } else { run_login_tool(at, s, id) }
     if !problem.is_empty() { say("\n$problem"); return 1 }
-    say("\nChecking this account. macOS may ask for permission to use the sign-in.")
-    let ask_it = Options { command: "allow" }
+    say("\nChecking this account without prompting.")
+    let ask_it = Options { command: "usage" }
     ask_it.flags.insert("provider", id.clone())
     let .Some(latest) = save_login(at.folder, id, way) else { return refuse(o, "Could not save the sign-in choice. Check the account in Settings.") }
     let code = query(latest, at, ask_it)
@@ -345,17 +352,17 @@ pub fn main() -> u8 {
             "" | "usage" | "guard" | "allow" => {
                 sweep_requests(at.folder, std.sys.Clock.wall().ns)
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
-                provide { Keys.Login, Http.Curl(at.folder) } { query(s, at, o) }
+                provide { Keys.Login(at.home), Http.Curl(at.folder) } { query(s, at, o) }
             }
             "login" => {
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
-                provide { Kit } { provide { Keys.Login, Http.Curl(at.folder), Hands.Mac } { login_command(s, at, program, o) } }
+                provide { Kit } { provide { Keys.Login(at.home), Http.Curl(at.folder), Hands.Mac(at.home) } { login_command(s, at, program, o) } }
             }
             "providers" => { list_providers(s, o); 0 }
             "feed" => feed_command(at.folder, o)
             "cost" => cost_command(s, at, o)
             "profiles" => { for p in browser_profiles(at.home, ["/Applications", "${at.home}/Applications"]) { say("${p.0}  ·  ${p.1}") }; 0 }
-            "enable" | "disable" | "source" | "browser" | "set" | "key" | "account" => change_settings(at.folder, o)
+            "enable" | "disable" | "source" | "browser" | "set" | "key" | "account" => change_settings(at, o)
             _ => refuse(o, "Unknown command. Run bloodbar --help.")
         }
     }

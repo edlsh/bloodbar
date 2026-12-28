@@ -27,15 +27,18 @@ pub shareable extern service Security {
 
 pub const KEYCHAIN_SERVICE: str = "BloodBar"
 priv const NOT_FOUND: i32 = -25300
-priv const DUPLICATE: i32 = -25299
 priv const UTF8: u32 = 0x08000100
 priv const RTLD_DEFAULT: i64 = -2
 
 pub enum Secret {
     Found { value: str }
+    // Readable pre-0.4.1 item; keep using it until the owner chooses Import.
+    Legacy { value: str }
     Missing
     // The item exists, but macOS wants the user to approve this build of the app.
     Locked
+    // The single BloodBar item, not a specific legacy key or external login.
+    SavedLocked
     Failed { status: i32 }
 }
 
@@ -100,7 +103,7 @@ priv fn find_one(mut owned: Vec<u64>, names: [u64], values: [u64]) -> Result<Ref
 }
 priv fn data_text(data: Ref) -> Secret needs { Security } {
     let n = Security.length(data)
-    if n <= 0 || n > 65536 { return .Failed { status: -50 } }
+    if n <= 0 || n > BOOK_BYTES { return .Failed { status: -50 } }
     let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
     let .Some(at) = Security.bytes(data) else { return .Failed { status: -50 } }
     let _ = Security.peek(mut out.items.slice_mut(0, n.to_u64()), at, std.ffi.CSize.from_u64(n.to_u64()))
@@ -109,7 +112,9 @@ priv fn data_text(data: Ref) -> Secret needs { Security } {
 
 /// A generic password. Without an account, the first one of the service.
 pub fn keychain_get(service: str, account: str, prompt: bool) -> Secret needs { Security } {
-    let _ = Security.interaction(prompt)
+    let mode = Security.interaction(prompt)
+    if mode != 0 { return .Failed { status: mode } }
+    defer { if prompt { let _ = Security.interaction(false) } }
     let owned: Vec<u64> = []
     let names: [u64; 4] = [global(c"kSecClass"), global(c"kSecAttrService"), global(c"kSecReturnData"), global(c"kSecAttrAccount")]
     let values: [u64; 4] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), global(c"kCFBooleanTrue"), cf_text(mut owned, account)]
@@ -121,7 +126,9 @@ pub fn keychain_get(service: str, account: str, prompt: bool) -> Secret needs { 
 
 /// The internet password of a server, as "account password".
 pub fn keychain_internet(server: str, prompt: bool) -> Secret needs { Security } {
-    let _ = Security.interaction(prompt)
+    let mode = Security.interaction(prompt)
+    if mode != 0 { return .Failed { status: mode } }
+    defer { if prompt { let _ = Security.interaction(false) } }
     let owned: Vec<u64> = []
     let names: [u64; 4] = [global(c"kSecClass"), global(c"kSecAttrServer"), global(c"kSecReturnData"), global(c"kSecReturnAttributes")]
     let values: [u64; 4] = [global(c"kSecClassInternetPassword"), cf_text(mut owned, server), global(c"kCFBooleanTrue"), global(c"kCFBooleanTrue")]
@@ -141,30 +148,26 @@ priv fn internet_text(item: Ref) -> Secret needs { Security } {
     match data_text(data) { .Found(value) => .Found { value: "$account $value" }, other => other }
 }
 
-pub fn keychain_set(service: str, account: str, value: str) -> bool needs { Security } {
-    let _ = Security.interaction(true)
+// Never replace by delete/add. An update preserves the access list and a failed update preserves the old value.
+// On creation a duplicate is a concurrent change, not permission to overwrite.
+priv fn keychain_write(service: str, account: str, value: str, create: bool) -> bool needs { Security } {
+    if Security.interaction(false) != 0 { return false }
     let owned: Vec<u64> = []
-    let item = cf_data(mut owned, value)
+    defer drop_all(move owned)
     let names: [u64; 4] = [global(c"kSecClass"), global(c"kSecAttrService"), global(c"kSecAttrAccount"), global(c"kSecValueData")]
-    let values: [u64; 4] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), cf_text(mut owned, account), item]
-    let ok = false
-    if build(mut owned, names, values) is .Some(full) {
-        let status = Security.add(full, 0)
-        if status == DUPLICATE {
-            // Replace the item: updating one made by an older build would need an extra approval.
-            if build(mut owned, names[0..3], values[0..3]) is .Some(plain) {
-                if Security.remove(plain) == 0 { status = Security.add(full, 0) }
-            }
-        }
-        ok = status == 0
+    let values: [u64; 4] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), cf_text(mut owned, account), cf_data(mut owned, value)]
+    if create {
+        let query = build(mut owned, names, values) ?? return false
+        return Security.add(query, 0) == 0
     }
-    drop_all(move owned)
-    ok
+    let query = build(mut owned, names[0..3], values[0..3]) ?? return false
+    let changes = build(mut owned, names[3..4], values[3..4]) ?? return false
+    Security.update(query, changes) == 0
 }
 
 /// True when the item is gone, including when it never existed.
 pub fn keychain_delete(service: str, account: str) -> bool needs { Security } {
-    let _ = Security.interaction(true)
+    if Security.interaction(false) != 0 { return false }
     let owned: Vec<u64> = []
     let names: [u64; 3] = [global(c"kSecClass"), global(c"kSecAttrService"), global(c"kSecAttrAccount")]
     let values: [u64; 3] = [global(c"kSecClassGenericPassword"), cf_text(mut owned, service), cf_text(mut owned, account)]
@@ -184,8 +187,14 @@ pub shareable service Keys {
     /// The internet password of a server, as "account password".
     fn internet(server: str, prompt: bool) -> Secret
 }
-pub layer Keys.Login: Keys needs { Security } {
-    fn password(service: str, account: str, prompt: bool) -> Secret { keychain_get(service, account, prompt) }
+pub layer Keys.Login(home: str): Keys needs { Security, std.sys.Fs } {
+    fn password(service: str, account: str, prompt: bool) -> Secret {
+        if service == KEYCHAIN_SERVICE {
+            if account == BOOK_NAME { return book_status(service, prompt) }
+            return saved_read(home, service, account, prompt)
+        }
+        keychain_get(service, account, prompt)
+    }
     fn internet(server: str, prompt: bool) -> Secret { keychain_internet(server, prompt) }
 }
 /// Passwords for tests, named by service or server.

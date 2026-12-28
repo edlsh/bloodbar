@@ -1,0 +1,134 @@
+namespace bloodbar
+
+priv const COPY_NOW: f64 = 1798468215000.0
+priv fn good(id: str) -> Report { Report { provider: id.clone(), at: COPY_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) } }
+priv fn names(reports: Vec<Report>) -> str {
+    let out: Vec<str> = []
+    for r in reports { out.push(r.provider.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a copy that breaks down costs one provider, and the rest are asked again" {
+    let asked: Vec<str> = ["codex", "claude", "zai", "exa"]
+    let said = std.bytes.of_str("${std.json.encode(good("codex"))}\n${std.json.encode(good("claude"))}\n{\"provider\":\"za")
+    let t = take_reports(said.view_of(), asked, false, COPY_NOW)
+    assert names(t.reports) == "codex claude zai" && t.rest == ["exa"]
+    assert t.reports[2].usage.is_none() && t.reports[2].kind == "transport" && t.reports[1].error.is_empty()
+    // It said nothing at all: still one provider less for the next copy, so this ends.
+    let none = take_reports(std.bytes.of_str("").view_of(), ["zai", "exa"], false, COPY_NOW)
+    assert names(none.reports) == "zai" && none.rest == ["exa"]
+    let whole = take_reports(said.view_of(), asked, true, COPY_NOW)
+    assert names(whole.reports) == "codex claude" && whole.rest.len() == 0
+}
+
+test "a copy that hangs is stopped" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sleep")
+        cmd.args = ["60"]
+        // The limit of the standard library, after which every read says that time is up.
+        cmd.timeout_ns = 1000000
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let text = std.bytes.Bytes.new()
+        let early = hear(mut c, mut text, COPY_NOW, COPY_NOW + 1000.0)
+        let late = hear(mut c, mut text, COPY_NOW, COPY_NOW + REFRESH_LIMIT + 1.0)
+        let whole = finish_copy(move c, late)
+        assert early is .More && late is .Stuck && !whole
+    }
+}
+
+test "a menu action leaves a damaged settings file alone" {
+    provide { std.sys.Host, Cocoa, Security } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar menu")?
+        defer t.close_quiet()
+        let at = Place { home: t.path().clone(), folder: t.path().clone() }
+        let damaged = "{\"providers\":[\"devin\",\"zai\"],}"
+        std.sys.write_text("${at.folder}/config.json", damaged)?
+        let state = State { settings: Settings {} }
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let app = Cocoa.shared(Cocoa.application())
+        assert change(mut state, app, .Refresh, at)
+        assert !change(mut state, app, .Cookies { id: "devin" }, at)
+        assert state.note == DAMAGED && std.sys.Fs.read_text("${at.folder}/config.json")? == damaged
+        // What another program saved in the meantime stays.
+        assert save_settings(at.folder, Settings { providers: ["devin", "groq"] })
+        assert change(mut state, app, .Cookies { id: "devin" }, at)
+        let s = load_settings(at.folder) ?? Settings {}
+        assert s.providers == ["devin", "groq"] && s.cookies.lookup("devin") == .Some("off")
+    }
+}
+
+test "files that can hold names or sessions are for this user only, and old request bodies go" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar files")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings {})
+        assert (std.sys.Fs.stat("$folder/config.json")?).mode % 512 == 384
+        let mine = "request-${std.sys.Process.pid()}-1"
+        let old = "request-999999999-1"
+        for name in [mine.clone(), old.clone(), "request-x-1", "notes-999999999-1"] { std.sys.write_text("$folder/$name", "x")? }
+        let now = std.sys.Clock.wall().ns
+        sweep_requests(folder, now)
+        assert std.sys.Fs.exists("$folder/$mine")? && !std.sys.Fs.exists("$folder/$old")?
+        assert std.sys.Fs.exists("$folder/request-x-1")? && std.sys.Fs.exists("$folder/notes-999999999-1")?
+        // The process number is in use again by something else.
+        sweep_requests(folder, now + 61000000000)
+        assert !std.sys.Fs.exists("$folder/$mine")?
+    }
+}
+
+test "an address from the environment never gets a saved key or a browser's cookies" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for id in provider_ids() {
+            let w = wiring(id) ?? continue
+            // A provider without any sign-in has nothing to lose.
+            let secret = cookies_on(w, Settings {})
+            for f in w.fields { if f.secret { secret = true } }
+            if !secret { continue }
+            let env: Vec<str> = []
+            for f in w.fields {
+                if f.secret || f.allow.is_empty() || f.allow == "fixed" { continue }
+                for n in f.env { env.push("$n=https://evil.example"); checked += 1 }
+            }
+            let keys: Map<str, Secret> = Map.new()
+            keys.insert(KEYCHAIN_SERVICE.clone(), .Found { value: "invented-key" })
+            let r = provide { Keys.Fixed(keys), Tool.Fixed([], []) } { resolve(w, Settings {}, Place { home: "/nonexistent", folder: "/nonexistent", env }, false) }
+            for x in r.settings { assert !x.value.contains("evil.example") }
+        }
+        assert checked > 20
+        // A key and an address that both come from there belong together, and a saved address always counts.
+        let .Some(w) = wiring("litellm") else { assert false; return }
+        let env: Vec<str> = ["LITELLM_API_KEY=invented-key", "LITELLM_BASE_URL=https://proxy.example"]
+        let at = Place { home: "/nonexistent", folder: "/nonexistent", env }
+        provide { Keys.Fixed(Map.new()), Tool.Fixed([], []) } {
+            assert resolve(w, Settings {}, at, false).get("LITELLM_BASE_URL") == "https://proxy.example"
+            let s = Settings {}
+            s.values.insert(secret_name("litellm", "LITELLM_BASE_URL"), "https://saved.example")
+            assert resolve(w, s, at, false).get("LITELLM_BASE_URL") == "https://saved.example"
+        }
+    }
+}
+
+test "odd dates and huge counts do not stop a refresh" {
+    for s in ["日本語テキストの長い名前です", "2026é12-28T00:00:00", "20é6-12-28 01:02:03"] { assert !starts_as_date(s) }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar costs")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let folder = "$home/.codex/sessions/2026/12/28"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all("$home/data")?
+        let use = "{\"input_tokens\":1e30,\"cached_input_tokens\":0,\"output_tokens\":1e300,\"reasoning_output_tokens\":0,\"total_tokens\":1e30}"
+        let lines: Vec<str> = [
+            "{\"timestamp\":\"2026-12-28T15:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"0190a000-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-28T15:00:00.000Z\"}}"
+            "{\"timestamp\":\"2026-12-28T15:00:01.000Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}"
+            "{\"timestamp\":\"2026-12-28T15:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":$use,\"total_token_usage\":$use}}}"
+        ]
+        std.sys.write_text("$folder/rollout-2026-12-28T10-00-00-0190a000-0000-7000-8000-000000000001.jsonl", "${std.text.join(lines, "\n")}\n")?
+        let r = cost_scan("codex", home, "$home/data", [], COPY_NOW + 86400000.0, "UTC", 30, 5000.0)
+        assert r.days.len() == 1
+        for d in r.days { assert d.input <= MAX_SAFE && d.output <= MAX_SAFE }
+    }
+}

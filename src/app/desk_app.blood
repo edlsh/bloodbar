@@ -1,0 +1,152 @@
+namespace bloodbar
+
+// The settings window's process: `BloodBar settings [pane]`. It ends when the window closes.
+
+/// The real macOS behind the window's actions.
+pub layer Hands.Mac: Hands needs { Cocoa, Kit, Security, std.sys.Process } {
+    fn open(what: str) -> bool {
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args = [what.clone()]
+        cmd.timeout_ns = 5000000000
+        match try std.sys.Process.run_status(cmd) { .Ok(out) => match out.status { .Code(c) => c == 0, _ => false }, .Err(_) => false }
+    }
+    fn keep(account: str, value: str) -> bool { keychain_set(KEYCHAIN_SERVICE, account, value) }
+    fn forget(account: str) -> bool { keychain_delete(KEYCHAIN_SERVICE, account) }
+    fn login() -> i64 { Kit.login_status(Kit.login_item(Kit.login_class())) }
+    fn set_login(on: bool) -> str {
+        let item = Kit.login_item(Kit.login_class())
+        let error: u64 = 0
+        if if on { Kit.login_on(item, mut error) } else { Kit.login_off(item, mut error) } { return "" }
+        if error == 0 { return "macOS did not change the login item." }
+        "macOS did not change it: ${text_of(Kit.error_text(Obj { raw: error }))}"
+    }
+    fn login_items() { Kit.login_settings(Kit.login_class()) }
+}
+/// What the window knows when it opens.
+pub fn first_desk(at: Place, program: str, pane: str, now: f64) -> Desk needs { DeskWork } {
+    let d = Desk { settings: Settings {}, at: at.clone(), program: program.clone() }
+    if load_settings(at.folder) is .Some(s) { d.settings = s } else { d.note = UNREADABLE }
+    d.pane = pane_for(pane, d.settings)
+    d.reports = desk_reports(at.folder, now)
+    look_up(mut d)
+    d
+}
+priv fn wall() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
+priv fn door(folder: str) -> Obj needs { Cocoa } { ns("sh.edl.bloodbar.settings $folder") }
+priv fn raise(v: DeskView) needs { DeskKit } {
+    if Kit.is_small(v.window) { Kit.unshrink(v.window, .None) }
+    Cocoa.activate(v.app, true)
+    Kit.front(v.window, .None)
+    Kit.front_anyway(v.window)
+}
+pub fn reset_alert() -> Obj needs { DeskKit } {
+    let alert = Kit.later(Cocoa.new_obj(Cocoa.alert()))
+    Cocoa.message(alert, ns("Reset all settings?"))
+    Cocoa.info(alert, ns("Only Codex stays on. Sources, options and display go back to the start. Keys in your Keychain stay."))
+    let yes = Cocoa.add_button(alert, ns("Reset"))
+    Kit.destructive(yes, true)
+    // Return must not reset.
+    Kit.key(yes, ns(""))
+    let no = Cocoa.add_button(alert, ns("Cancel"))
+    Kit.key(no, ns("\u{1B}"))
+    alert
+}
+
+/// Asks the window that is open to come to the front with a pane.
+pub fn summon(at: Place, pane: str) needs { DeskKit } { Kit.post(Kit.center_of(Kit.center_class()), door(at.folder), ns(pane), .None, true) }
+pub fn listen(v: DeskView, at: Place) needs { DeskKit } { Kit.observe(Kit.center_of(Kit.center_class()), v.target, Cocoa.selector(c"bloodbarSummoned:"), door(at.folder), .None) }
+/// Shows the settings window until it closes. A second start brings the first window to the front and ends.
+pub fn settings_app(at: Place, program: str, pane: str) -> u8 needs { DeskKit, Security, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(at.folder)
+    match try std.sys.Fs.try_lock_path("${at.folder}/settings.lock") {
+        .Ok(.None) => {
+            let pool = Cocoa.pool()
+            defer Cocoa.drain(pool)
+            summon(at, pane)
+            0
+        }
+        .Ok(.Some(lock)) => {
+            defer std.sys.Fs.Lock.release(move lock)
+            provide { Keys.Login, Hands.Mac } { run_desk(at, program, pane) }
+        }
+        // Without a lock there may be two windows, which is better than none.
+        .Err(_) => provide { Keys.Login, Hands.Mac } { run_desk(at, program, pane) }
+    }
+}
+priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, DeskWork, std.sys.Process, std.sys.Clock } {
+    let outer = Cocoa.pool()
+    defer Cocoa.drain(outer)
+    let app = Cocoa.shared(Cocoa.application())
+    // An app without a Dock icon can still have a key window and take text.
+    let _ = Cocoa.policy(app, 1)
+    Cocoa.finish(app)
+    let v = build_desk(app) ?? return 1
+    listen(v, at)
+    let d = first_desk(at, program, pane, wall())
+    show_desk(mut v, d, wall())
+    Kit.center(v.window)
+    let _ = Kit.remember(v.window, ns("BloodBarSettings"))
+    raise(v)
+    desk_loop(mut v, mut d, true, 0.0)
+    0
+}
+/// Saves the text the user is still typing when the window closes. A secret needs Return or Save.
+pub fn leave(v: DeskView, mut d: Desk) needs { DeskKit, DeskWork } {
+    let _ = Kit.focus(v.window, .None)
+    for (key, on, words) in taken(v.target) { if wanted(key, on, words) is .Some(.Edit(c)) { let _ = perform(mut d, .Edit { change: c.clone() }, "") } }
+}
+/// Works until the window closes. Checks run it with `visible` off, and until a time in milliseconds.
+pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork, std.sys.Process, std.sys.Clock } {
+    // At most one check runs at a time.
+    let running = Vec.new_linear<std.sys.IoChild>()
+    let since: f64 = 0.0
+    let text = std.bytes.Bytes.new()
+    let look_again: f64 = 0.0
+    let redraw = wall() + 30000.0
+    let open = true
+    while open {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let now = wall()
+        for (key, on, words) in taken(v.target) {
+            redraw = 0.0
+            if key == "fresh" { look_up(mut d); continue }
+            if key == "summon" {
+                if visible { raise(v) }
+                if !words.is_empty() { let _ = perform(mut d, .Pane { key: pane_for(words, d.settings) }, "") }
+                continue
+            }
+            let want = wanted(key, on, words) ?? continue
+            let secret = if want is .Keep { .. } { v.typed(key) } else { "" }
+            let step = perform(mut d, want, secret)
+            if want is .Keep { .. } { if !d.refused.contains(key) { v.empty(key) } }
+            match step {
+                .Done => ()
+                .Ask { id, allow } => {
+                    text.clear()
+                    since = now
+                    let ids: Vec<str> = if id.is_empty() { [] } else { [id.clone()] }
+                    if start_refresh(d.program, d.at, allow, ids) is .Some(c) { running.push_linear(move c) } else { answered(mut d, "") }
+                }
+                .Confirm => { if Cocoa.run_modal(reset_alert()) == 1000 { let _ = perform(mut d, .Reset, "") } }
+                .Find => { let _ = Kit.focus(v.window, .Some(v.search)); Kit.select_text(v.search, .None) }
+                .Close => { leave(v, mut d); open = false }
+            }
+        }
+        if (try running.pop_linear()) is .Ok(c) {
+            let heard = hear(mut c, mut text, since, now)
+            if heard is .More { running.push_linear(move c) } else {
+                let whole = finish_copy(move c, heard)
+                answered(mut d, if whole { text.to_str() ?? "" } else { "" })
+                text = std.bytes.Bytes.new()
+                redraw = 0.0
+            }
+        }
+        // The menu and the command line change the same files.
+        if now >= look_again { if reread(mut d, now) { redraw = 0.0 }; look_again = now + 2000.0 }
+        if now >= redraw && open { show_desk(mut v, d, now); redraw = now + 30000.0 }
+        if until > 0.0 && now >= until { open = false }
+        if open { let _ = pump(v.app, if running.len() > 0 { 0.1 } else { 2.0 }) }
+    }
+    running.drain_with { move c => std.sys.IoChild.abort(move c) }
+}

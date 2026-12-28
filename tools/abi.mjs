@@ -10,6 +10,8 @@ let bad = 0;
 for (const [file, s] of text) for (const block of s.matchAll(/extern service \w+[^{]*\{\n([\s\S]*?)\n\}/g)) {
   const first = s.slice(0, block.index).split("\n").length;
   block[1].split("\n").forEach((line, i) => {
+    // A block is passed by its address.
+    if (line.endsWith("// by address")) return;
     const args = line.match(/\bfn \w+\((.*)\)/)?.[1] ?? "";
     for (const m of args.matchAll(/(?:^|, )((?:move |mut )?)(\w+): (?:\w+\.)*(\w+)(?=,|$)/g))
       if (structs.has(m[3]) && !m[1]) { console.error(`${file}:${first + 1 + i}: ${m[2]}: ${m[3]} needs move`); bad++; }

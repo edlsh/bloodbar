@@ -1,0 +1,551 @@
+namespace bloodbar
+
+// Grok, in CodexBar's order: the installed CLI, its saved sign-in, a grok.com session, and `grok usage`.
+
+priv const GROK_CLI_API: str = "https://cli-chat-proxy.grok.com/v1"
+priv struct GrokLogin { token: str, mode: str = "", email: str = "", team: str = "", kind: str = "", expires: Option<f64> = .None }
+priv fn GrokLogin.live(l: GrokLogin, now: f64) -> bool { now < (l.expires ?? std.f64.INFINITY) }
+priv fn GrokLogin.is_team(l: GrokLogin) -> bool { trim(l.kind).lower() == "team" }
+priv fn GrokLogin.method(l: GrokLogin) -> str { match l.mode.lower() { "oidc" => "SuperGrok", "session" => "session", _ => l.mode.clone() } }
+/// What any of the billing sources said. `sure` is false when a use of 0 was only implied.
+priv struct GrokBill {
+    used: Option<f64> = .None, reset: Option<f64> = .None, minutes: Option<f64> = .None, tier: str = "", products: Vec<GrokShare> = [], prepaid: Option<f64> = .None, sure: bool = true
+}
+priv struct GrokShare { name: str, used: f64 }
+
+priv fn grok_login(text: str) -> GrokLogin fails { Failure } {
+    if text.is_empty() { fail missing("Grok auth.json not found. Run `grok login` to sign in.") }
+    let d = read(text, missing("Grok auth.json could not be read. Run `grok login`."))?
+    let j = J.of(d)
+    let found: Option<GrokLogin> = .None
+    for part in ["/sign-in", "https://auth.x.ai::"] {
+        for scope in j.keys() {
+            let e = j.get(scope)
+            let token = e.get("key").str() ?? ""
+            if token.is_empty() || !scope.contains(part) || (part != "/sign-in" && !scope.starts_with(part)) { continue }
+            found = .Some(GrokLogin {
+                token, mode: e.get("auth_mode").str() ?? "", email: e.get("email").str() ?? "", team: e.get("team_id").str() ?? ""
+                kind: e.get("principal_type").str() ?? "", expires: timestamp(e.get("expires_at").str() ?? "")
+            })
+        }
+    }
+    found ?? fail missing("Grok auth.json has no access token. Run `grok login`.")
+}
+priv fn grok_pasted(raw: str) -> str {
+    let s = trim(raw)
+    if s.lower().starts_with("bearer ") { s = trim(s[7..s.len()]) }
+    let low = s.lower()
+    if low.starts_with("cookie:") || low.starts_with("xai-") || s.contains("=") { "" } else { s }
+}
+priv fn grok_plan(raw: str) -> str {
+    let s = trim(raw)
+    let letters = ""
+    for g in all_groups(r"\p{L}+", s.lower()) { letters.push(g[0]) }
+    match letters { "supergrokheavy" | "heavy" => "SuperGrok Heavy", "supergrok" => "SuperGrok", _ => s }
+}
+
+// --- credits as JSON ---
+
+// Absent, or of the kind CodexBar expects. Anything else sends it to the next source.
+priv fn grok_fits(j: J, texts: Vec<str>, numbers: Vec<str>, objects: Vec<str>) -> bool {
+    for k in texts { if !j.get(k).absent() && !j.get(k).is_str() { return false } }
+    for k in numbers { if !j.get(k).absent() && !j.get(k).is_num() { return false } }
+    for k in objects { if !j.get(k).absent() && !j.get(k).is_obj() { return false } }
+    true
+}
+priv fn grok_shares(list: Vec<GrokShare>, used: f64) -> Vec<GrokShare> {
+    let sum = 0.0
+    for s in list { sum += s.used }
+    if std.f64.abs(sum - used) <= 1.0 { list.clone() } else { [] }
+}
+priv fn grok_prepaid(j: J) -> Option<f64> {
+    if !j.is_obj() { return .None }
+    let v = j.get("val")
+    let cents: Option<f64> = if j.keys().len() == 0 { .Some(0.0) } else if v.is_str() { if has(r"^\+?\d+$", v.str() ?? "") { .Some(to_number(v.str() ?? "")) } else { .None } } else { v.count() }
+    if cents is .Some(c) { if c < 9.2e18 { return .Some(c / 100.0) } }
+    .None
+}
+priv fn grok_credits(j: J, now: f64) -> Option<GrokBill> {
+    let c = j.get("config")
+    let period = c.get("currentPeriod")
+    let cap = c.get("onDemandCap")
+    let spent = c.get("onDemandUsed")
+    if !c.is_obj() || !grok_fits(j, ["subscriptionTier"], [], []) || !grok_fits(period, ["start", "end"], [], []) || !grok_fits(cap, [], ["val"], []) || !grok_fits(spent, [], ["val"], []) { return .None }
+    if !grok_fits(c, ["billingPeriodStart", "billingPeriodEnd", "subscriptionTier"], ["creditUsagePercent"], ["currentPeriod", "onDemandCap", "onDemandUsed"]) { return .None }
+    let end = timestamp(period.get("end").str() ?? "")
+    let start = timestamp((if end.is_some() { period.get("start") } else { c.get("billingPeriodStart") }).str() ?? "")
+    if end.is_none() { end = timestamp(c.get("billingPeriodEnd").str() ?? "") }
+    let minutes = std.f64.floor(((end ?? 0.0) - (start ?? 0.0)) / 60000.0)
+    let used = c.get("creditUsagePercent").num()
+    let products: Vec<GrokShare> = []
+    if used is .Some(x) {
+        for p in c.get("productUsage").list() {
+            let name = p.get("product").text() ?? ""
+            let share = p.get("usagePercent").amount() ?? -1.0
+            if name.is_empty() || share < 0.0 { products = []; break }
+            products.push(GrokShare { name, used: share })
+        }
+        products = grok_shares(products, x)
+    }
+    let top = cap.get("val").num() ?? 0.0
+    if used.is_none() && top > 0.0 { if spent.get("val").num() is .Some(x) { used = .Some(x / top * 100.0) } }
+    let prepaid = grok_prepaid(c.get("prepaidBalance"))
+    if used.is_none() && end.is_none() && prepaid.is_none() { return .None }
+    if used is .Some(x) { used = .Some(clamp(x, 0.0, 100.0)) }
+    let tier = c.get("subscriptionTier").str() ?? j.get("subscriptionTier").str() ?? ""
+    let known = start.is_some() && end.is_some() && (start ?? 0.0) <= now && minutes > 0.0
+    .Some(GrokBill { used, reset: end, minutes: if known { .Some(minutes) } else { .None }, tier: grok_plan(tier), products, prepaid })
+}
+// Older CLIs report money against a monthly limit.
+priv fn grok_monthly(j: J) -> Option<GrokBill> {
+    let cycle = j.get("billingCycle")
+    if !grok_fits(j, [], [], ["billingCycle", "monthlyLimit", "usage"]) || !grok_fits(cycle, ["billingPeriodStart", "billingPeriodEnd"], [], []) || !grok_fits(j.get("usage"), [], [], ["totalUsed"]) { return .None }
+    let top = j.get("monthlyLimit").get("val").whole() ?? return .None
+    let used = j.get("usage").get("totalUsed").get("val").whole() ?? return .None
+    if top <= 0.0 { return .None }
+    let start = timestamp(cycle.get("billingPeriodStart").str() ?? "")
+    let end = timestamp(cycle.get("billingPeriodEnd").str() ?? "")
+    let minutes = std.f64.trunc(((end ?? 0.0) - (start ?? 0.0)) / 60000.0)
+    .Some(GrokBill { used: .Some(pct(used, top)), reset: end, minutes: if start.is_some() && end.is_some() && minutes > 0.0 { .Some(minutes) } else { .None } })
+}
+
+// --- credits as protobuf ---
+
+priv struct GrokField { number: u64, varint: Option<u64> = .None, float: Option<f64> = .None, inner: Vec<u8> = [], nested: bool = false }
+priv struct GrokFields { list: Vec<GrokField> = [], whole: bool = true }
+priv fn grok_varint(b: Vec<u8>, mut at: u64) -> Option<u64> {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < b.len() && shift < 64 {
+        let x = b[at].to_u64()
+        at += 1
+        if shift == 63 && x > 1 { return .None }
+        value |= (x & 0x7F) << shift
+        if x < 0x80 { return .Some(value) }
+        shift += 7
+    }
+    .None
+}
+// The fields up to the first damaged one.
+priv fn grok_fields(b: Vec<u8>) -> GrokFields {
+    let out = GrokFields {}
+    let at: u64 = 0
+    while at < b.len() {
+        let key = grok_varint(b, mut at) ?? 0
+        let f = GrokField { number: key >> 3 }
+        if f.number == 0 || f.number > 536870911 { out.whole = false; return out }
+        match key & 7 {
+            0 => { f.varint = grok_varint(b, mut at); if f.varint.is_none() { out.whole = false; return out } }
+            1 => { if b.len() - at < 8 { out.whole = false; return out }; at += 8 }
+            2 => {
+                let n = grok_varint(b, mut at) ?? std.u64.MAX
+                if n > b.len() - at { out.whole = false; return out }
+                f.inner = b.slice(at, at + n)
+                f.nested = true
+                at += n
+            }
+            5 => {
+                if b.len() - at < 4 { out.whole = false; return out }
+                let bits = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+                f.float = .Some(std.f32.from_bits(bits.to_u32()).to_f64())
+                at += 4
+            }
+            _ => { out.whole = false; return out }
+        }
+        out.list.push(f)
+    }
+    out
+}
+priv struct GrokFrame { flags: u8, data: Vec<u8> }
+priv fn grok_frames(b: Vec<u8>) -> (Vec<GrokFrame>, bool) {
+    let out: Vec<GrokFrame> = []
+    let at: u64 = 0
+    while at + 5 <= b.len() {
+        let n = (b[at + 1].to_u64() << 24) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 8) | b[at + 4].to_u64()
+        if n > b.len() - at - 5 { break }
+        out.push(GrokFrame { flags: b[at], data: b.slice(at + 5, at + 5 + n) })
+        at += 5 + n
+    }
+    (out, at == b.len())
+}
+priv fn grok_payloads(b: Vec<u8>) -> Vec<Vec<u8>> {
+    let (frames, whole) = grok_frames(b)
+    let out: Vec<Vec<u8>> = []
+    for f in frames {
+        if f.flags != 0 && f.flags != 0x80 { whole = false }
+        if f.flags == 0 { out.push(f.data.clone()) }
+    }
+    if !whole { out = [] }
+    // Some answers arrive without a frame around them.
+    if out.len() == 0 && b.len() > 0 { if b[0] >= 8 && b[0] & 7 != 3 && b[0] & 7 != 4 && b[0] & 7 < 6 { out.push(b.clone()) } }
+    out
+}
+priv struct GrokScan { floats: Vec<(str, u64, f64)> = [], whole_numbers: Vec<(str, f64)> = [], whole: bool = true }
+priv const GROK_NESTED: str = r"^\.1(\.([2-8]|12|6\.[123]|8\.[23]|6\.3\.[23]))?$"
+priv fn grok_scan(mut s: GrokScan, b: Vec<u8>, path: str, depth: u64) {
+    let fields = grok_fields(b)
+    for f in fields.list {
+        let own = "$path.${f.number}"
+        if f.varint is .Some(x) { s.whole_numbers.push((own.clone(), x.to_f64())) }
+        if f.float is .Some(x) { s.floats.push((own.clone(), depth, x)) }
+        if f.nested && has(GROK_NESTED, own) { grok_scan(mut s, f.inner, own, depth + 1) }
+    }
+    if !fields.whole { s.whole = false }
+}
+// Shares by product. An unknown product in use would make the list misleading.
+priv fn grok_products(payload: Vec<u8>) -> Vec<GrokShare> {
+    let out: Vec<GrokShare> = []
+    let configs: Vec<GrokField> = []
+    for f in grok_fields(payload).list { if f.number == 1 { configs.push(f.clone()) } }
+    if configs.len() != 1 || !configs[0].nested { return out }
+    let seen: Vec<u64> = []
+    let totals: u64 = 0
+    let inner = grok_fields(configs[0].inner)
+    if !inner.whole { return out }
+    for f in inner.list {
+        if f.number == 1 { totals += 1 }
+        if f.number != 7 { continue }
+        let entry = grok_fields(f.inner)
+        let ids: u64 = 0
+        let shares: u64 = 0
+        let id: Option<u64> = .None
+        let share: Option<f64> = .None
+        for e in entry.list {
+            if e.number == 1 { ids += 1; id = e.varint }
+            if e.number == 2 { shares += 1; share = e.float }
+        }
+        let which = id ?? return []
+        let used = if shares == 0 { 0.0 } else { share ?? return [] }
+        if !f.nested || !entry.whole || ids != 1 || shares > 1 || seen.contains(which) || !std.f64.is_finite(used) || used < 0.0 { return [] }
+        seen.push(which)
+        if which == 2 { out.push(GrokShare { name: "GrokBuild", used }) } else if which == 4 { out.push(GrokShare { name: "GrokChat", used }) } else if used > 0.0 { return [] }
+    }
+    if totals == 1 { out } else { [] }
+}
+priv fn grok_binary(b: Vec<u8>, now: f64) -> GrokBill fails { Failure } {
+    let payloads = grok_payloads(b)
+    if payloads.len() == 0 { fail garbled("Grok sent an empty billing answer. Try again later.") }
+    let s = GrokScan {}
+    let best: Option<(str, u64, f64)> = .None
+    let floats: u64 = 0
+    for p in payloads {
+        grok_scan(mut s, p, "", 1)
+        let from = floats
+        floats = s.floats.len()
+        for i in from..floats {
+            let (path, depth, x) = s.floats[i]
+            if !path.ends_with(".1") || !(x >= 0.0 && x <= 100.0) { continue }
+            // The outermost number wins, then the first.
+            let rank = depth * 100000 + (i - from)
+            let better = true
+            if best is .Some(old) { better = rank < old.1 }
+            if better { best = .Some((path.clone(), rank, x)) }
+        }
+    }
+    let reset: Option<f64> = .None
+    let cycle: Option<f64> = .None
+    let start: Option<f64> = .None
+    let end: Option<f64> = .None
+    let typed = false
+    let period = false
+    for (path, x) in s.whole_numbers {
+        if path == ".1.8.1" && (x == 1.0 || x == 2.0) { typed = true }
+        if path == ".1.6" || path.starts_with(".1.6.") { period = true }
+        if x < 1700000000.0 || x > 2100000000.0 { continue }
+        let t = x * 1000.0
+        if path == ".1.8.2.1" && start.is_none() { start = .Some(t) }
+        if path == ".1.8.3.1" && end.is_none() { end = .Some(t) }
+        if t <= now { continue }
+        reset = .Some(least(t, reset ?? t))
+        if path == ".1.5.1" { cycle = .Some(least(t, cycle ?? t)) }
+    }
+    reset = or(cycle, reset)
+    let whole = payloads.len() == 1 && s.whole
+    if best is .Some(b) {
+        return GrokBill { used: .Some(b.2), reset, products: if whole && b.0 == ".1.1" { grok_shares(grok_products(payloads[0]), b.2) } else { [] } }
+    }
+    if floats > 0 || reset.is_none() || !(typed || period) { fail garbled("Grok's billing answer could not be read. Update BloodBar and try again.") }
+    let active = typed && (start ?? std.f64.INFINITY) <= now && (end ?? 0.0) > now
+    GrokBill { used: .Some(0.0), reset, sure: whole && active }
+}
+
+// --- requests ---
+
+priv const GROK_AGAIN: str = "Sign in to grok.com in your browser, or run `grok login`."
+priv const GROK_TEAM: str = "Grok does not report usage for team accounts here."
+priv struct GrokSaid { status: i64, message: str }
+priv fn grok_decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode(mut out, trim(s)) catch { _ => return "" }
+    out
+}
+priv fn grok_bytes(r: Reply) -> Vec<u8> {
+    if r.bytes.is_empty() { std.bytes.of_str(r.body) } else { std.enc.base64_decode_vec(r.bytes, .Standard) ?? [] }
+}
+// gRPC reports its own status in headers, or after the data.
+priv fn grok_said(r: Reply, b: Vec<u8>) -> GrokSaid {
+    let status = std.num.parse_i64(grok_decoded(r.header("grpc-status") ?? "")) ?? 0
+    if status != 0 { return GrokSaid { status, message: grok_decoded(r.header("grpc-message") ?? "") } }
+    let out = GrokSaid { status: 0, message: "" }
+    let (frames, _) = grok_frames(b)
+    for f in frames {
+        if f.flags & 0x80 == 0 { continue }
+        let text = std.text.from_utf8(f.data.clone()) catch { _ => continue }
+        for line in text.replace("\r", "\n").split("\n") {
+            let at = seek(line, ":", 0) ?? continue
+            let value = grok_decoded(line[at + 1..line.len()])
+            match trim(line[0..at]).lower() { "grpc-status" => { out.status = std.num.parse_i64(value) ?? 0 }, "grpc-message" => { out.message = value }, _ => () }
+        }
+    }
+    out
+}
+priv fn grok_grpc(name: str, body: str, token: str, cookies: str) -> Ask {
+    let a = Ask { url: "https://grok.com/$name", method: "POST", body: body.clone(), binary: true }
+    a = a.with("Origin", "https://grok.com").with("Referer", "https://grok.com/?_s=usage").with("Accept", "*/*").with("Content-Type", "application/grpc-web+proto")
+        .with("x-grpc-web", "1").with("x-user-agent", "connect-es/2.1.1").with("User-Agent", "BloodBar")
+    if !token.is_empty() { a = a.with("Authorization", "Bearer $token") }
+    if cookies.is_empty() { a } else { a.with("Cookie", cookies) }
+}
+priv fn grok_slow(s: str) -> bool { let low = s.lower(); low.contains("timeout") || low.contains("timed out") || low.contains("deadline") }
+priv fn grok_refused(r: Reply) -> Failure {
+    if r.status == 401 || r.status == 403 { return expired("Grok rejected this sign-in. $GROK_AGAIN") }
+    usual(r, "Grok billing failed with HTTP ${r.status}. Try again later.") ?? api("Grok billing failed with HTTP ${r.status}. Try again later.")
+}
+priv fn grok_rejected(s: GrokSaid) -> Failure {
+    let low = s.message.lower()
+    if s.status == 16 && (low.contains("no-credentials") || low.contains("no credentials presented")) { return expired("grok.com no longer accepts a browser session for billing. Run `grok login` so BloodBar can read usage.") }
+    let token = low.contains("access token") && (low.contains("invalid") || low.contains("expired") || low.contains("could not be validated"))
+    if s.status == 16 || (s.status == 7 && (token || low.contains("bad-credentials") || low.contains("unauthenticated") || (low.contains("oauth2") && low.contains("could not be validated")))) { return expired("Grok rejected this sign-in. $GROK_AGAIN") }
+    let what = trim(first_chars(s.message, 200))
+    if s.status == 9 && (what.lower() == "no personal team" || what.lower() == "no personal team.") { return denied(GROK_TEAM) }
+    api("Grok billing failed with status ${s.status}${if what.is_empty() { "." } else { ": $what" }}")
+}
+priv fn grok_web(ctx: Ctx, token: str, cookies: str) -> GrokBill needs { Net } fails { Failure } {
+    let last = garbled("")
+    for _ in 0..2 {
+        let r = Reply { status: 0 }
+        match try ctx.send(grok_grpc("grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig", "AAAAAAIIAA==", token, cookies)) {
+            .Ok(x) => { r = x.clone() }
+            .Err(f) => { last = offline("Could not reach grok.com: ${f.message}"); if grok_slow(f.message) || f.message.contains("lost") { continue }; fail last }
+        }
+        if r.status != 200 {
+            last = grok_refused(r)
+            if r.status == 408 || (r.status >= 502 && r.status <= 504) || grok_slow(first_chars(r.body, 400)) { continue }
+            fail last
+        }
+        let b = grok_bytes(r)
+        let said = grok_said(r, b)
+        if said.status == 0 { return grok_binary(b, ctx.now)? }
+        last = grok_rejected(said)
+        if said.status == 4 || (said.status == 1 && (grok_slow(said.message) || said.message.lower().contains("expired"))) { continue }
+        fail last
+    }
+    fail last
+}
+priv fn grok_ask(path: str, token: str, seconds: u64) -> Ask {
+    ask("$GROK_CLI_API/$path").within(seconds).with("Authorization", "Bearer $token").with("x-xai-token-auth", "xai-grok-cli").with("User-Agent", "BloodBar")
+}
+priv fn grok_proxy(ctx: Ctx, l: GrokLogin) -> GrokBill needs { Net } fails { Failure } {
+    let r = ctx.send(grok_ask("billing?format=credits", l.token, 15)) catch { f => fail offline("Could not reach Grok: ${f.message}") }
+    if r.status != 200 { fail grok_refused(r) }
+    let bad = garbled("Grok's billing answer could not be read. Update BloodBar and try again.")
+    let d = r.json(bad)?
+    let bill = grok_credits(J.of(d), ctx.now) ?? fail bad
+    grok_filled(ctx, l, bill)
+}
+// Some plans get a period without a percentage. grok.com may know it.
+priv fn grok_filled(ctx: Ctx, l: GrokLogin, bill: GrokBill) -> GrokBill needs { Net } {
+    if bill.used.is_some() || !l.live(ctx.now) { return bill.clone() }
+    let .Ok(web) = try grok_web(ctx, l.token, "") else { return bill.clone() }
+    if !web.sure { return bill.clone() }
+    let out = bill.clone()
+    out.used = web.used
+    out.products = web.products.clone()
+    if out.reset.is_none() { out.reset = web.reset; out.minutes = web.minutes }
+    out
+}
+priv fn grok_tier(ctx: Ctx, l: GrokLogin) -> str needs { Net } {
+    if !l.live(ctx.now) { return "" }
+    let .Ok(r) = try ctx.send(grok_ask("settings", l.token, 2)) else { return "" }
+    let d = r.doc() ?? return ""
+    if r.status == 200 { grok_plan(J.of(d).get("subscription_tier_display").str() ?? "") } else { "" }
+}
+/// "5:19 PM", "tomorrow, 5:19 PM", "Fri 5:19 PM" or "Jan 6 at 5:19 PM", in the Mac's time zone.
+pub fn agent_when(t: f64, now: f64) -> str needs { std.sys.Clock } {
+    let here = t + offset(t)
+    let c = civil(here)
+    let clock = "${if c.hour % 12 == 0 { 12 } else { c.hour % 12 }}:${if c.minute < 10 { "0" } else { "" }}${c.minute} ${if c.hour < 12 { "AM" } else { "PM" }}"
+    let day = std.f64.floor(here / DAY)
+    let ahead = day - std.f64.floor((now + offset(now)) / DAY)
+    if ahead == 0.0 { return clock }
+    if ahead == 1.0 { return "tomorrow, $clock" }
+    // 1 January 1970 was a Thursday.
+    let names: Vec<str> = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    if ahead > 0.0 && ahead < 7.0 { "${names[(day % 7.0).to_u64()]} $clock" } else { "${month_day(here)} at $clock" }
+}
+// Tokens that each clear a used-up limit once.
+priv fn grok_resets(ctx: Ctx, token: str, cookies: str) -> Option<Section> needs { Net } {
+    let .Ok(r) = try ctx.send(grok_grpc("prod_mc_billing.ConsumerUiSvc/GetRemainingResets", "AAAAAAA=", token, cookies).within(2)) else { return .None }
+    let b = grok_bytes(r)
+    if r.status != 200 || grok_said(r, b).status != 0 { return .None }
+    let count: u64 = 0
+    let next = std.f64.INFINITY
+    for p in grok_payloads(b) {
+        if p.len() == 0 { continue }
+        let fields = grok_fields(p)
+        let records: u64 = 0
+        for f in fields.list {
+            if f.number != 10 || !f.nested { continue }
+            records += 1
+            let inner = grok_fields(f.inner)
+            let id = ""
+            let end: Option<f64> = .None
+            for e in inner.list {
+                if e.nested && e.number == 10 { id = std.text.from_utf8(e.inner.clone()) ?? "" }
+                if !e.nested || e.number != 30 { continue }
+                end = .None
+                let time = grok_fields(e.inner)
+                for t in time.list {
+                    let x = (t.varint ?? 0).to_f64()
+                    if time.whole && t.number == 1 && end.is_none() && x >= 1700000000.0 && x <= 2100000000.0 { end = .Some(x * 1000.0) }
+                }
+            }
+            let t = end ?? return .None
+            if id.is_empty() || !inner.whole { return .None }
+            if t > ctx.now { count += 1; next = least(next, t) }
+        }
+        if records == 0 || !fields.whole { return .None }
+    }
+    if count == 0 { return .None }
+    let line = row("Limit Reset Credits", "$count available")
+    line.secondaryValue = .Some("Expires ${agent_when(next, ctx.now)}")
+    .Some(Section { rows: [line] })
+}
+
+// --- the installed CLI ---
+
+priv struct GrokTalk { bill: Option<GrokBill> = .None, gone: bool = false, why: Option<Failure> = .None }
+priv fn grok_talk(ctx: Ctx) -> GrokTalk needs { Net } {
+    let talk: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1\",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"_x.ai/billing\",\"params\":{}}"
+    ]
+    let out = GrokTalk {}
+    let answers = Tool.converse("grok", ["agent", "stdio"], talk, "2", 7)
+    if answers.len() == 0 { return out }
+    let ready = false
+    out.why = .Some(down("The Grok CLI did not answer. Check that `grok` works in a terminal."))
+    for line in answers {
+        let .Ok(d) = try std.json.Doc.parse(line) else { continue }
+        let j = J.of(d)
+        let id = j.get("id").num() ?? 0.0
+        if id != (if ready { 2.0 } else { 1.0 }) { continue }
+        if j.get("error").is_obj() {
+            let message = j.get("error").get("message").str() ?? "unknown error"
+            let low = message.lower()
+            out.gone = ready && j.get("error").get("code").num() == .Some(-32601.0)
+            out.why = .Some(if low.contains("authentication required") || low.contains("grok login") { expired("Grok needs you to sign in. Run `grok login`.") } else { api("The Grok CLI failed: ${first_chars(message, 200)}") })
+            return out
+        }
+        if !ready { ready = true; continue }
+        let result = j.get("result")
+        let bill = grok_credits(result, ctx.now)
+        if bill is .Some(b) {
+            if b.used.is_some() || b.prepaid.is_some() {
+                let own = b.clone()
+                let tier = grok_plan(result.get("subscription_tier").str() ?? "")
+                if !tier.is_empty() { own.tier = tier }
+                out.bill = .Some(own)
+                return out
+            }
+        }
+        out.bill = grok_monthly(result)
+        out.why = .Some(garbled("The Grok CLI did not report how much is used."))
+        return out
+    }
+    out
+}
+priv fn grok_command() -> GrokBill needs { Net } fails { Failure } {
+    let bad = garbled("`grok usage` did not report how much is used. Update the Grok CLI.")
+    let d = read(trim(Tool.run("grok", ["usage", "--json"], 15, 131072).out), bad)?
+    let j = J.of(d)
+    if j.get("status").str() == .Some("modelEndpoint") { fail missing("The Grok CLI uses an API key, which has no quota. Run `grok login`, or sign in to grok.com in your browser.") }
+    let used = j.get("usedPercent").num() ?? -1.0
+    if j.get("status").str() != .Some("ok") || !j.get("partialFailure").is_null() || used < 0.0 || used > 100.0 { fail bad }
+    GrokBill {
+        used: .Some(used), reset: timestamp(j.get("resetsAt").str() ?? ""), tier: grok_plan(j.get("plan").str() ?? "")
+        minutes: if (j.get("period").str() ?? "").lower() == "weekly" { .Some(10080.0) } else { .None }
+    }
+}
+
+// --- result ---
+
+priv fn grok_result(ctx: Ctx, bill: Option<GrokBill>, who: Option<GrokLogin>, cookies: str) -> Snapshot needs { Net } fails { Failure } {
+    let out = Snapshot { dataConfidence: EXACT }
+    let me = who ?? GrokLogin { token: "" }
+    let tier = if me.token.is_empty() { "" } else { grok_tier(ctx, me) }
+    let b = bill ?? GrokBill {}
+    if tier.is_empty() { tier = b.tier.clone() }
+    out.identity = .Some(Identity { email: some(me.email), organization: some(me.team), loginMethod: some(if tier.is_empty() { me.method() } else { tier }) })
+    if b.used is .Some(x) { out.primary = .Some(Limit { usedPercent: x, windowMinutes: b.minutes, resetsAt: b.reset }) }
+    if b.prepaid is .Some(x) { out.cost = .Some(Cost { used: 0.0, balance: .Some(x) }) }
+    if bill.is_some() && (me.token.is_empty() || me.live(ctx.now)) { if grok_resets(ctx, me.token, cookies) is .Some(s) { out.details.push(s) } }
+    let left = b.products.clone()
+    let rows: Vec<Row> = []
+    while left.len() > 0 && rows.len() < 24 {
+        let top: u64 = 0
+        for i in 0..left.len() { if left[i].used > left[top].used { top = i } }
+        let p = left.remove(top) ?? break
+        if p.used <= 0.0 { continue }
+        let label = match p.name { "GrokBuild" => "Grok Build", "GrokChat" => "Grok Chat", "GrokImagine" => "Grok Imagine", "GrokAppBuilder" => "Grok App Builder", _ => p.name.clone() }
+        rows.push(row(label, if p.used < 1.0 { "<1%" } else { "${printf(least(p.used, 100.0), 0)}%" }))
+    }
+    if rows.len() > 0 { out.details.push(section("Usage breakdown", rows)) }
+    if b.used.is_none() { out.details.push(section("Usage", [row("Status", if bill.is_none() { "Not reported for team accounts" } else { "Not reported by Grok" })])) }
+    out
+}
+pub fn grok(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let auto = mode.is_empty() || mode == "auto"
+    let home = ctx.setting("GROK_HOME")
+    let text = Tool.read("${if home.is_empty() { "${ctx.setting("HOME")}/.grok" } else { home }}/auth.json", 1048576)
+    let file: Option<GrokLogin> = .None
+    let last: Option<Failure> = .None
+    match try grok_login(text) { .Ok(l) => { file = .Some(l) }, .Err(f) => { if !text.is_empty() || mode == "oauth" { last = .Some(f) } } }
+    let broken_file = last.clone()
+    let talk = GrokTalk {}
+    let team = false
+    if file is .Some(l) { team = l.is_team() }
+    if auto || mode == "cli" {
+        talk = grok_talk(ctx)
+        if talk.bill is .Some(b) { return grok_result(ctx, .Some(if file is .Some(l) { grok_filled(ctx, l, b) } else { b.clone() }), file, "")? }
+        if file is .Some(l) { if talk.gone && team && l.live(ctx.now) { return grok_result(ctx, .None, file, "")? } }
+    }
+    let token = grok_pasted(ctx.setting("GROK_OAUTH_TOKEN"))
+    let me: Option<GrokLogin> = if token.is_empty() { file.clone() } else { .Some(GrokLogin { token, mode: "oidc" }) }
+    if me is .Some(l) {
+        last = .None
+        if !l.live(ctx.now) { last = .Some(expired("Grok's saved sign-in has expired. Open Grok once, or run `grok login`.")); me = .None }
+    } else { last = broken_file }
+    if auto || mode == "oauth" { if me is .Some(l) {
+        match try grok_proxy(ctx, l) { .Ok(b) => return grok_result(ctx, .Some(b), me, "")?, .Err(f) => { last = .Some(f) } }
+    } }
+    if auto || mode == "web" {
+        for s in ctx.sessions {
+            match try grok_web(ctx, "", s.header) { .Ok(b) => return grok_result(ctx, .Some(b), .None, s.header)?, .Err(f) => { last = .Some(f) } }
+        }
+    }
+    if auto || mode == "oauth" { if me is .Some(l) {
+        match try grok_web(ctx, l.token, "") {
+            .Ok(b) => return grok_result(ctx, .Some(b), me, "")?
+            .Err(f) => { if f.message == GROK_TEAM && l.is_team() { return grok_result(ctx, .None, me, "")? }; last = .Some(f) }
+        }
+    } }
+    if talk.gone && !team {
+        match try grok_command() { .Ok(b) => return grok_result(ctx, .Some(b), file, "")?, .Err(f) => { if mode == "cli" || last.is_none() || f.kind == "missing-credential" { last = .Some(f) } } }
+    }
+    if mode == "cli" && !talk.gone { last = talk.why.clone() }
+    if last is .Some(f) { fail f }
+    if talk.why is .Some(f) { fail f }
+    fail missing(if mode == "cli" { "Grok CLI not found. Install it from x.ai/cli, then run `grok login`." } else { "Grok is not signed in. Run `grok login`, or sign in to grok.com in your browser." })
+}

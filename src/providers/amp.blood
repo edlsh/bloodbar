@@ -1,0 +1,230 @@
+namespace bloodbar
+
+// Amp: its CLI, then its API with an access token, then the settings page. The first two say the same thing in plain text.
+
+/// Amp's texts repeat one kind of amount: @@ in a pattern stands for it.
+priv fn amp_pattern(s: str) -> str { s.replace("@@", r"([0-9][0-9,]*(?:\.[0-9]+)?)") }
+priv fn amp_odd() -> Failure { garbled("Amp's usage report could not be read. Update BloodBar and try again.") }
+priv fn amp_signed_out(s: str) -> bool { let low = s.lower(); low.contains("sign in") || low.contains("log in") || low.contains("login") }
+priv fn amp_groups(pattern: str, s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in groups(amp_pattern(pattern), s) { out.push(trim(g)) }
+    out
+}
+priv fn amp_number(s: str) -> f64 { to_number(s.replace(",", "")) }
+
+priv struct AmpPlan {
+    name: str, agent: f64, orb: Option<f64>, reset: f64, renews: str, start: Option<f64> = .None
+    left: Option<f64> = .None, orb_left: Option<f64> = .None
+}
+priv struct AmpFree { quota: f64, used: f64, hourly: f64 = 0.0, hours: Option<f64> = .None, daily: bool = false }
+
+/// The same day and time some months later, or the last day of a shorter month.
+priv fn amp_shift(t: f64, months: i64) -> f64 {
+    let c = civil(t)
+    let total = c.year * 12 + c.month - 1 + months
+    let year = total / 12
+    let month = total % 12 + 1
+    utc(year, month, std.num.min(c.day, month_days(year, month))) + (t - utc(c.year, c.month, c.day))
+}
+priv fn amp_months(now: f64, n: f64) -> f64 needs { std.sys.Clock } {
+    let t = amp_shift(now + offset(now), n.to_i64())
+    t - offset(t - offset(t))
+}
+priv fn amp_renewal(value: str, unit: str, now: f64) -> Option<f64> needs { std.sys.Clock } {
+    let n = amp_number(value)
+    if n > 100000.0 { return .None }
+    .Some(if unit.lower().starts_with("month") { amp_months(now, n) } else { now + n * DAY })
+}
+priv fn amp_tier(s: str, now: f64) -> Option<AmpPlan> needs { std.sys.Clock } {
+    let g = amp_groups(r"(?im)^\s*Amp\s+([^\r\n]+?)\s+Tier:\s*agent\s+usage\s+\$@@\s+of\s+\$@@\s+remaining\b([^\r\n]*?)resets\s+upon\s+renewal\s+in\s+([0-9][0-9,]*)\s+(days?|months?)\b", s)
+    if g.len() < 7 { return .None }
+    let left = amp_number(g[2])
+    let limit = amp_number(g[3])
+    if limit <= 0.0 { return .None }
+    let start: Option<f64> = .None
+    let end: Option<f64> = .None
+    let dates = amp_groups(r"\bperiod\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})\b", g[4])
+    if dates.len() == 3 {
+        start = parse_date(dates[1], 0.0)
+        end = parse_date(dates[2], 0.0)
+        if start.is_none() || (end ?? 0.0) <= (start ?? 0.0) { start = .None; end = .None }
+    }
+    let reset = end ?? amp_renewal(g[5], g[6], now) ?? return .None
+    let out = AmpPlan { name: g[1].clone(), agent: clamp((limit - left) / limit * 100.0, 0.0, 100.0), orb: .None, reset, renews: "renews in ${printf(amp_number(g[5]), 0)} ${g[6].lower()}", start, left: .Some(left) }
+    let orb = amp_groups(r"(?i)\borb\s+usage\s+@@h\s+of\s+@@h\s+a1\.small\s+orb\s+hours\s+remaining\b", g[4])
+    if orb.len() == 3 {
+        let top = amp_number(orb[2])
+        if top > 0.0 { out.orb = .Some(clamp((top - amp_number(orb[1])) / top * 100.0, 0.0, 100.0)); out.orb_left = .Some(amp_number(orb[1])) }
+    }
+    .Some(out)
+}
+priv fn amp_plan(s: str, now: f64) -> Option<AmpPlan> needs { std.sys.Clock } {
+    // A tier that cannot be read hides the older line, as in CodexBar.
+    if amp_groups(r"(?im)^\s*Amp\s+([^\r\n]+?)\s+Tier:\s*agent\s+usage\s+\$@@\s+of\s+\$[0,]*[1-9.][0-9,.]*\s+remaining\b([^\r\n]*?)resets\s+upon\s+renewal\s+in\s+([0-9][0-9,]*)\s+(days?|months?)\b", s).len() > 0 { return amp_tier(s, now) }
+    let rest = r":\s*@@\s*%\s+other\s+usage\s+and\s+@@\s*%\s+orb\s+usage\s+remaining\s*-\s*resets\s+upon\s+renewal\s+in\s+([0-9][0-9,]*)\s+(days?|months?)(?:\s+-\s+https?://\S+)?\s*$"
+    let g = amp_groups("(?im)^\\s*Subscription\\s+(.+?)$rest", s)
+    if g.len() < 6 { g = amp_groups("(?im)^\\s*Amp\\s+(.+?)\\s+Subscription$rest", s) }
+    if g.len() < 6 { return .None }
+    if g[1].is_empty() { return .None }
+    let reset = amp_renewal(g[4], g[5], now) ?? return .None
+    let n = amp_number(g[4])
+    let unit = if g[5].lower().starts_with("month") { "month" } else { "day" }
+    .Some(AmpPlan {
+        name: g[1].clone(), agent: 100.0 - clamp(amp_number(g[2]), 0.0, 100.0), orb: .Some(100.0 - clamp(amp_number(g[3]), 0.0, 100.0)), reset
+        renews: "renews in ${printf(n, 0)} $unit${if n == 1.0 { "" } else { "s" }}"
+    })
+}
+priv fn amp_free(s: str) -> Option<AmpFree> {
+    let g = amp_groups(r"(?im)^\s*Amp Free:\s*\$?@@\s*/\s*\$?@@\s+remaining(?:\s*\(replenishes\s*\+\$?@@\s*/\s*hour\))?", s)
+    if g.len() > 2 {
+        let quota = amp_number(g[2])
+        let hourly = if g.len() > 3 && !g[3].is_empty() { amp_number(g[3]) } else { 0.0 }
+        let hours: Option<f64> = if hourly > 0.0 { .Some(most(1.0, std.f64.floor(quota / hourly + 0.5))) } else { .None }
+        return .Some(AmpFree { quota, used: most(0.0, quota - amp_number(g[1])), hourly, hours })
+    }
+    let p = amp_groups(r"(?im)^\s*Amp Free:\s*@@\s*%\s+remaining(?:\s+today)?(?:\s*(\(resets\s+daily\)))?", s)
+    if p.len() < 2 { return .None }
+    .Some(AmpFree { quota: 100.0, used: 100.0 - clamp(amp_number(p[1]), 0.0, 100.0), hours: .Some(24.0), daily: p.len() > 2 && !p[2].is_empty() })
+}
+priv fn amp_sunday(first: f64) -> f64 { first + ((10.0 - std.f64.floor(first / DAY) % 7.0) % 7.0) * DAY }
+/// The next 20:00 in New York, where Amp's day ends. Daylight saving runs from the second Sunday in March to the first in November.
+priv fn amp_evening(now: f64) -> f64 {
+    let year = civil(now - 5.0 * 3600000.0).year
+    let march = utc(year, 3, 1)
+    let november = utc(year, 11, 1)
+    let summer = amp_sunday(march) + 7.0 * DAY + 7.0 * 3600000.0
+    let winter = amp_sunday(november) + 6.0 * 3600000.0
+    let day = std.f64.floor((now - 5.0 * 3600000.0) / DAY) - 1.0
+    loop {
+        let t = day * DAY + 25.0 * 3600000.0
+        if t - 3600000.0 >= summer && t - 3600000.0 < winter { t -= 3600000.0 }
+        if t > now { return t }
+        day += 1.0
+    }
+}
+priv fn amp_free_window(f: AmpFree, now: f64) -> Limit {
+    let out = Limit { usedPercent: if f.quota > 0.0 { least(100.0, f.used / f.quota * 100.0) } else { 0.0 } }
+    if f.hours is .Some(h) { if h > 0.0 { out.windowMinutes = .Some(std.f64.floor(h * 60.0 + 0.5)) } }
+    if f.daily { out.resetsAt = .Some(amp_evening(now)); out.resetDescription = .Some("resets daily") }
+    else if f.quota > 0.0 && f.hourly > 0.0 { out.resetsAt = .Some(now + f.used / f.hourly * 3600000.0) }
+    out
+}
+priv fn amp_text(raw: str, now: f64) -> Snapshot needs { std.sys.Clock } fails { Failure } {
+    let s = plain_text(raw).replace("**", "")
+    let who = amp_groups(r"(?im)^\s*Signed in as\s+([^\s(]+)(?:\s+\(([^\r\n)]+)\))?\s*$", s)
+    if who.len() == 0 && amp_signed_out(s) { fail missing("Amp is not signed in. Run `amp login`, or sign in at ampcode.com.") }
+    let plan = amp_plan(s, now)
+    let free = amp_free(s)
+    let rows: Vec<Row> = []
+    let own = amp_groups(r"(?im)^\s*Individual credits:\s*\$?@@\s+remaining", s)
+    if own.len() == 2 { let line = row("Individual", usd(amp_number(own[1]))); line.secondaryValue = .Some("For agent and orb usage"); rows.push(line) }
+    for g in all_groups(amp_pattern(r"(?im)^\s*Workspace\s+(.+?):\s*\$?@@\s+remaining"), s) { if !trim(g[1]).is_empty() { rows.push(row("Workspace ${trim(g[1])}", usd(amp_number(g[2])))) } }
+    let paid = false
+    for g in all_groups(r"(?im)^\s*Workspace\s+(.+?):\s*usage\s+paid\s+by\s+your\s+enterprise\b", s) { if !trim(g[1]).is_empty() { rows.push(row("Workspace ${trim(g[1])}", "Enterprise")); paid = true } }
+    if plan.is_none() && free.is_none() && rows.len() == 0 { fail amp_odd() }
+
+    let out = Snapshot { dataConfidence: EXACT }
+    let method = if free.is_some() { "Amp Free" } else if paid { "Enterprise" } else { "Amp" }
+    if free is .Some(f) {
+        let window = amp_free_window(f, now)
+        if plan.is_some() { out.extraWindows.push(Extra { id: "amp-free", title: "Amp Free", window }) } else { out.primary = .Some(window) }
+    }
+    if plan is .Some(p) {
+        method = p.name.clone()
+        // A tier without dates has no known length; an older plan runs from the same day a month before.
+        let minutes: Option<f64> = if p.start is .Some(t) { .Some(std.f64.trunc((p.reset - t) / 60000.0)) } else if p.left.is_some() { .None } else { .Some(std.f64.floor((p.reset - amp_shift(p.reset, -1)) / 60000.0 + 0.5)) }
+        out.primary = .Some(Limit { usedPercent: p.agent, windowMinutes: minutes, resetsAt: .Some(p.reset), resetDescription: .Some(p.renews.clone()) })
+        if p.orb is .Some(x) { out.secondary = .Some(Limit { usedPercent: x, windowMinutes: minutes, resetsAt: .Some(p.reset), resetDescription: .Some(p.renews.clone()) }) }
+        let left: Vec<Row> = []
+        if p.left is .Some(x) { left.push(row("Agent", usd(x))) }
+        if p.orb_left is .Some(x) {
+            let line = row("Orb", if x > 0.0 && x < 1.0 { "< 1h" } else { "${number(std.f64.floor(x))}h" })
+            line.secondaryValue = .Some("a1.small-equivalent hours")
+            left.push(line)
+        }
+        if left.len() > 0 { out.details.push(section("Monthly allowances", left)) }
+    }
+    if rows.len() > 0 { out.details.push(section("Credits", rows)) }
+    out.identity = .Some(Identity { email: if who.len() > 1 { some(who[1]) } else { .None }, organization: if who.len() > 2 { some(who[2]) } else { .None }, loginMethod: some(method) })
+    out
+}
+
+priv fn amp_api(ctx: Ctx, key: str) -> Snapshot needs { Net } fails { Failure } {
+    let bad_key = expired("Amp rejected the access token. Create a new one at ampcode.com/settings and update it in BloodBar.")
+    let r = ctx.reach(post_json("https://ampcode.com/api/internal?userDisplayBalanceInfo", "{\"method\":\"userDisplayBalanceInfo\",\"params\":{}}").with("Authorization", "Bearer $key"), "Amp")?
+    if r.status == 401 || r.status == 403 { fail bad_key }
+    if r.status != 200 { fail usual(r, "Amp returned HTTP ${r.status}. Try again later.") ?? amp_odd() }
+    let d = r.json(amp_odd())?
+    let j = J.of(d)
+    let e = j.get("error")
+    let result = j.get("result")
+    if !j.get("ok").is_bool() || (!e.absent() && !e.is_obj()) || (!e.get("code").absent() && !e.get("code").is_str()) || (!e.get("message").absent() && !e.get("message").is_str()) || (!result.absent() && !result.get("displayText").is_str()) { fail amp_odd() }
+    if !j.get("ok").is_true() {
+        if e.get("code").str() == .Some("auth-required") { fail bad_key }
+        fail api("Amp reported an error: ${first_chars(e.get("message").str() ?? "no details", 200)}")
+    }
+    let text = result.get("displayText").str() ?? ""
+    if text.is_empty() { fail amp_odd() }
+    amp_text(text, ctx.now)?
+}
+
+// --- the settings page ---
+
+/// The first {...} after a name in the page's script.
+priv fn amp_object(name: str, page: str) -> str {
+    let at = seek(page, "{", (seek(page, name, 0) ?? return "") + name.len()) ?? return ""
+    let depth: u64 = 0
+    let quoted = false
+    let skip = false
+    for i in at..page.len() {
+        let c = page.byte(i)
+        if quoted { if skip { skip = false } else if c == '\\' { skip = true } else if c == '"' { quoted = false }; continue }
+        if c == '"' { quoted = true }
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1; if depth == 0 { return page[at..i + 1].clone() } }
+    }
+    ""
+}
+priv fn amp_field(name: str, s: str) -> Option<f64> { if pick("\\b$name\\b\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)", s) is .Some(x) { .Some(to_number(x)) } else { .None } }
+priv fn amp_page(ctx: Ctx, cookies: str) -> Snapshot needs { Net } fails { Failure } {
+    let a = ask("https://ampcode.com/settings").with("Cookie", cookies).with("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .with("User-Agent", CHROME_AGENT).with("Accept-Language", "en-US,en;q=0.9").with("Origin", "https://ampcode.com").with("Referer", "https://ampcode.com/settings")
+    let r = ctx.reach(a, "Amp")?
+    let moved = (r.header("location") ?? "").lower()
+    if r.status == 401 || r.status == 403 || (r.status >= 300 && r.status < 400 && (moved.contains("auth.ampcode.com") || has(r"/(login|signin|sign-in)([/?#]|$)", moved))) { fail expired("Amp's browser session has expired. Sign in at ampcode.com again.") }
+    if r.status != 200 { fail usual(r, "Amp returned HTTP ${r.status}. Try again later.") ?? amp_odd() }
+    for name in ["freeTierUsage", "getFreeTierUsage"] {
+        let o = amp_object(name, r.body)
+        let quota = amp_field("quota", o) ?? continue
+        let used = amp_field("used", o) ?? continue
+        let hourly = amp_field("hourlyReplenishment", o) ?? continue
+        return Snapshot { dataConfidence: EXACT, identity: login("Amp Free"), primary: .Some(amp_free_window(AmpFree { quota, used, hourly, hours: amp_field("windowHours", o) }, ctx.now)) }
+    }
+    if amp_signed_out(r.body) { fail missing("Amp is not signed in. Sign in at ampcode.com in your browser.") }
+    fail amp_odd()
+}
+pub fn amp(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let auto = mode.is_empty() || mode == "auto"
+    let last = missing("Install the Amp CLI and run `amp login`, add an Amp access token in BloodBar, or sign in at ampcode.com.")
+    if auto || mode == "cli" {
+        let ran = Tool.run("amp", ["usage"], 15, 1048576)
+        let text = if trim(ran.out).is_empty() { ran.err.clone() } else { ran.out.clone() }
+        if ran.found {
+            if ran.code != 0 { last = api("The Amp CLI failed (exit ${ran.code}). Run `amp usage` in a terminal to see why.") } else if trim(text).is_empty() { last = garbled("The Amp CLI reported no usage.") } else {
+                match try amp_text(text, ctx.now) { .Ok(s) => return s, .Err(f) => { last = f } }
+            }
+        } else if mode == "cli" { last = missing("Amp CLI not found. Install it from ampcode.com, then run `amp login`.") }
+    }
+    let key = plain_secret(ctx.setting("AMP_API_KEY"))
+    if (auto || mode == "api") && !key.is_empty() { match try amp_api(ctx, key) { .Ok(s) => return s, .Err(f) => { last = f } } }
+    if auto || mode == "web" {
+        for s in ctx.sessions {
+            let own = cookie(s.header, "session")
+            if own.is_empty() { continue }
+            match try amp_page(ctx, "session=$own") { .Ok(x) => return x, .Err(f) => { last = f.clone(); if f.kind != "authentication-expired" { fail f } } }
+        }
+    }
+    fail last
+}

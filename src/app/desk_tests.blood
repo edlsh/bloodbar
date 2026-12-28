@@ -1,0 +1,281 @@
+namespace bloodbar
+
+priv const DESK_NOW: f64 = 1766900000000.0
+priv fn desk_with(providers: Vec<str>) -> Desk { Desk { settings: Settings { providers: providers.clone() }, at: Place { home: "/Users/ada", folder: "/Users/ada/.config/bloodbar" }, program: "/Applications/BloodBar.app/Contents/MacOS/BloodBar" } }
+priv fn desk_need<T>(move x: Option<T>) -> T fails { NotFound } { match move x { .Some(v) => v, .None => fail NotFound {} } }
+priv fn file_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+priv fn changed(mut s: Settings, c: Change) -> str { apply_change(mut s, c) }
+priv fn all_lines(p: DeskPage) -> Vec<DeskLine> { let out: Vec<DeskLine> = []; for g in p.groups { for l in g.lines { out.push(l.clone()) } }; out }
+priv fn line_of(p: DeskPage, key: str) -> Option<DeskLine> { for l in all_lines(p) { if l.key == key { return .Some(l.clone()) } }; .None }
+
+/// Writes what it is asked to a file, without values of secrets.
+priv layer Hands.Noted(folder: str, works: bool): Hands needs { std.sys.Fs } {
+    fn open(what: str) -> bool { noted(folder, "open $what"); works }
+    fn keep(account: str, value: str) -> bool { noted(folder, "keep $account ${value.len()}"); works }
+    fn forget(account: str) -> bool { noted(folder, "forget $account"); works }
+    fn login() -> i64 { if works { 2 } else { 0 } }
+    fn set_login(on: bool) -> str { noted(folder, "login $on"); if works { "" } else { "macOS did not change it: not signed" } }
+    fn login_items() { noted(folder, "login items") }
+}
+priv fn noted(folder: str, line: str) needs { std.sys.Fs } {
+    let old = std.sys.Fs.read_text("$folder/hands.txt") ?? ""
+    let _ = try std.sys.write_text("$folder/hands.txt", "$old$line\n")
+}
+
+test "changes to the order keep every provider" {
+    let s = Settings { providers: ["codex", "claude", "gemini"] }
+    assert changed(mut s, .Before { id: "gemini", other: "codex" }) == "" && s.providers == ["gemini", "codex", "claude"]
+    assert changed(mut s, .Before { id: "gemini", other: "" }) == "" && s.providers == ["codex", "claude", "gemini"]
+    let _ = changed(mut s, .Shift { id: "codex", up: false })
+    assert s.providers == ["claude", "codex", "gemini"]
+    let _ = changed(mut s, .Shift { id: "codex", up: false })
+    assert s.providers == ["claude", "gemini", "codex"]
+    let _ = changed(mut s, .Shift { id: "codex", up: false })
+    let _ = changed(mut s, .Shift { id: "claude", up: true })
+    assert s.providers == ["claude", "gemini", "codex"]
+    let _ = changed(mut s, .Shift { id: "codex", up: true })
+    assert s.providers == ["claude", "codex", "gemini"]
+    let _ = changed(mut s, .First { id: "gemini" })
+    assert s.providers == ["gemini", "claude", "codex"]
+    // Unknown ones and ones that are off change nothing.
+    for id in ["zed-nothing", "cursor"] { let _ = changed(mut s, .Before { id: id.clone(), other: "gemini" }); let _ = changed(mut s, .First { id: id.clone() }) }
+    assert s.providers == ["gemini", "claude", "codex"]
+}
+test "turning on twice does not add twice" {
+    let s = Settings { providers: ["codex"] }
+    for i in 0..2 { let _ = changed(mut s, .Enable { id: "claude", on: true }) }
+    assert s.providers.len() == 2 && s.providers.contains("claude")
+    let _ = changed(mut s, .Enable { id: "claude", on: false })
+    assert s.providers == ["codex"]
+    assert !changed(mut s, .Enable { id: "nothing", on: true }).is_empty()
+}
+test "the Overview has at most six and never none" {
+    let s = Settings { providers: ["codex", "claude", "gemini", "cursor", "bedrock", "moonshot", "copilot"] }
+    assert overview_ids(s).len() == 6
+    assert !changed(mut s, .Has { id: "copilot", on: true }).is_empty()
+    assert changed(mut s, .Has { id: "codex", on: false }) == ""
+    assert changed(mut s, .Has { id: "copilot", on: true }) == ""
+    assert s.overviewProviders == ["claude", "gemini", "cursor", "bedrock", "moonshot", "copilot"]
+    let one = Settings { providers: ["codex", "claude"], overviewProviders: ["claude"] }
+    assert !changed(mut one, .Has { id: "claude", on: false }).is_empty() && one.overviewProviders == ["claude"]
+    // Chosen ones that are off now do not count, so the first ones show again.
+    assert overview_ids(Settings { providers: ["codex"], overviewProviders: ["claude"] }) == ["codex"]
+    let _ = changed(mut s, .HasFirst)
+    assert s.overviewProviders.is_empty()
+}
+test "values are checked and a secret never gets into the settings" {
+    let s = Settings {}
+    assert changed(mut s, .Value { id: "bedrock", name: "AWS_REGION", text: "  us-east-1 " }) == ""
+    assert s.values.lookup("bedrock/AWS_REGION") == .Some("us-east-1")
+    let _ = changed(mut s, .Value { id: "bedrock", name: "AWS_REGION", text: "" })
+    assert !s.values.contains("bedrock/AWS_REGION")
+    for id in provider_ids() {
+        let w = wiring(id) ?? continue
+        for f in w.fields {
+            if f.secret { assert !changed(mut s, .Value { id: id.clone(), name: f.name.clone(), text: "invented" }).is_empty() }
+            if !f.allow.is_empty() && !f.secret { assert !value_problem(f, "http://elsewhere.example").is_empty() }
+            if f.open() { assert !value_problem(f, "two\nlines").is_empty() }
+        }
+    }
+    assert s.values.len() == 0
+    assert !changed(mut s, .Every { seconds: 5 }).is_empty() && !changed(mut s, .Mode { id: "codex", mode: "nonsense" }).is_empty()
+}
+test "every control of every pane means something, and every field has one" {
+    let d = desk_with(["codex", "claude"])
+    let panes = provider_ids()
+    for p in ["general", "menu", "advanced", "about"] { panes.push(p.clone()) }
+    for pane in panes {
+        d.pane = pane.clone()
+        let page = desk_page(d, DESK_NOW)
+        let keys: Vec<str> = []
+        for l in all_lines(page) {
+            match l.control {
+                .Plain | .Value(_) | .Meter { .. } => ()
+                .Switch(_) => { keys.push(l.key.clone()); assert carries(l.key) is .State; assert wanted(l.key, true, "") is .Some(_) }
+                .Entry { .. } => { keys.push(l.key.clone()); assert carries(l.key) is .Text }
+                .Choice { options, now } => {
+                    keys.push(l.key.clone())
+                    assert carries(l.key) is .Choice
+                    let there = false
+                    // Each choice is accepted, also together with the others.
+                    for o in options {
+                        if o.0 == now { there = true }
+                        if (wanted(l.key, false, o.0)) is .Some(.Edit(c)) { let s = d.settings.clone(); assert changed(mut s, c) == "" } else { assert false }
+                    }
+                    assert there
+                }
+                .Secret { forget, .. } => { keys.push(l.key.clone()); assert carries(l.key) is .Nothing; assert wanted(l.key, false, "") is .Some(.Keep { .. }); assert wanted(forget, false, "") is .Some(.Forget { .. }) }
+                .Buttons { list, .. } => { for b in list { assert carries(b.key) is .Nothing; assert wanted(b.key, false, "") is .Some(_); assert !b.title.is_empty() } }
+            }
+        }
+        for i in 0..keys.len() { for k in 0..i { assert keys[i] != keys[k] } }
+        if wiring(pane) is .Some(w) {
+            for f in w.fields {
+                let there = false
+                for k in keys { if k.ends_with("/${secret_name(w.id, f.name)}") { there = true } }
+                assert there == f.open()
+            }
+        }
+    }
+}
+test "search finds panes and providers, and says when there is nothing" {
+    let d = desk_with(["claude", "codex"])
+    let all = side_rows(d, DESK_NOW)
+    let ids: Vec<str> = []
+    for r in all { if r.kind is .On || r.kind is .Off { ids.push(r.key.clone()) } }
+    assert ids.len() == provider_ids().len() && ids[0] == "claude" && ids[1] == "codex"
+    d.search = "CLAU"
+    let some = side_rows(d, DESK_NOW)
+    assert some[0].kind is .Head && some[1].key == "claude"
+    d.search = "login"
+    assert side_rows(d, DESK_NOW)[0].key == "general"
+    d.search = "zzzz"
+    let none = side_rows(d, DESK_NOW)
+    assert none.len() == 1 && none[0].kind is .Empty && none[0].title.contains("zzzz")
+}
+priv fn desk_row(k: u64) -> SideRow { SideRow { kind: .On, key: "$k", title: "$k" } }
+test "a moved row is found, anything else is not taken for one" {
+    let old: Vec<SideRow> = []
+    for i in 0..6u64 { old.push(desk_row(i)) }
+    for from in 0..6u64 {
+        for to in 0..6u64 {
+            let rest: Vec<SideRow> = []
+            for i in 0..6u64 { if i != from { rest.push(old[i].clone()) } }
+            let new: Vec<SideRow> = []
+            for i in 0..6u64 { if i == to { new.push(old[from].clone()) } else { new.push(rest[if i < to { i } else { i - 1 }].clone()) } }
+            let got = moved_row(old, new)
+            if from == to { assert got.is_none(); continue }
+            // Neighbours that swap can be told either way.
+            let m = got ?? (9, 9)
+            assert m == (from, to) || (m == (to, from) && (from + 1 == to || to + 1 == from))
+        }
+    }
+    let other: Vec<SideRow> = [old[5].clone(), old[1].clone(), old[2].clone(), old[3].clone(), old[4].clone(), old[0].clone()]
+    assert moved_row(old, other).is_none() && moved_row(old, old.slice(0, 5)).is_none()
+}
+test "a provider can only be dropped among those that are on" {
+    let rows = side_rows(desk_with(["claude", "codex", "gemini"]), DESK_NOW)
+    // Four panes and a heading come first.
+    assert drop_row(rows, 0) == .Some(5) && drop_row(rows, 6) == .Some(6) && drop_row(rows, 40) == .Some(8) && drop_row(rows, -1) == .Some(8)
+    assert drop_row(side_rows(desk_with(["claude"]), DESK_NOW), 5).is_none()
+}
+test "the state of a provider in a few words" {
+    let d = desk_with(["codex", "claude", "cursor"])
+    let w = desk_need(wiring("codex"))?
+    assert short_state(d, w, DESK_NOW) == "No data yet"
+    d.reports = [Report { provider: "codex", at: DESK_NOW - 3600000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 38.0, resetsAt: .Some(DESK_NOW + 60000.0) }) }) }]
+    assert short_state(d, w, DESK_NOW).starts_with("62% left · ")
+    d.settings.showUsed = true
+    assert short_state(d, w, DESK_NOW).starts_with("38% used")
+    assert short_state(d, w, DESK_NOW + 120000.0).starts_with("Reset since")
+    d.reports[0].usage = .None
+    d.reports[0].kind = "missing-credential"
+    d.reports[0].error = "Sign in first."
+    assert short_state(d, w, DESK_NOW).starts_with("Sign-in needed")
+    d.pane = "codex"
+    assert (desk_need(line_of(desk_page(d, DESK_NOW), "error"))?).problem == "Sign in first."
+}
+test "a value from the environment is shown as such" {
+    let d = desk_with([])
+    d.pane = "bedrock"
+    d.at.env = ["AWS_REGION=eu-central-1"]
+    let l = desk_need(line_of(desk_page(d, DESK_NOW), "value/bedrock/AWS_REGION"))?
+    assert l.note.contains("AWS_REGION")
+    if l.control is .Entry { text, hint } { assert text == "" && hint == "eu-central-1" } else { assert false }
+}
+
+test "a change keeps what the menu saved in the meantime" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar desk")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let at = Place { home: folder.clone(), folder: folder.clone() }
+            assert save_settings(folder, Settings { providers: ["codex"] })
+            let d = first_desk(at, "/x/BloodBar", "general", DESK_NOW)
+            assert save_settings(folder, Settings { providers: ["codex", "claude"], showUsed: true })
+            let _ = perform(mut d, desk_need(wanted("every", false, "900"))?, "")
+            let s = desk_need(load_settings(folder))?
+            assert s.refreshSeconds == 900 && s.providers.len() == 2 && s.showUsed && d.settings.providers.len() == 2
+            // A refused text stays in its field and out of the file.
+            let _ = perform(mut d, .Pane { key: "azureopenai" }, "")
+            let _ = perform(mut d, desk_need(wanted("value/azureopenai/AZURE_OPENAI_ENDPOINT", false, "http://elsewhere.example"))?, "")
+            assert d.refused.len() == 1 && (desk_need(load_settings(folder))?).values.len() == 0
+            // A broken file is never replaced by a change, only by a reset.
+            let _ = try std.sys.write_text("$folder/config.json", "{ broken")
+            let _ = perform(mut d, desk_need(wanted("bar", true, ""))?, "")
+            assert !d.note.is_empty() && file_text("$folder/config.json") == "{ broken"
+            let _ = perform(mut d, .Reset, "")
+            assert (desk_need(load_settings(folder))?).providers == ["codex"]
+        }
+    }
+}
+test "secrets go to the Keychain only, and only whether one is there comes back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar desk")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let w = desk_need(wiring("moonshot"))?
+        let name = ""
+        for f in w.fields { if f.secret && f.open() && name.is_empty() { name = f.name.clone() } }
+        let key = "keep/${secret_name("moonshot", name)}"
+        let items: Map<str, Secret> = Map.new()
+        items.insert(KEYCHAIN_SERVICE.clone(), .Locked)
+        provide { Hands.Noted(folder, true), Keys.Fixed(items) } {
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "moonshot", DESK_NOW)
+            assert d.stored.contains(name)
+            let _ = perform(mut d, desk_need(wanted(key.replace("keep/", "forget/"), false, ""))?, "")
+            assert !d.stored.contains(name)
+            let _ = perform(mut d, desk_need(wanted(key, false, ""))?, "  ")
+            assert d.refused.contains(key)
+            let step = perform(mut d, desk_need(wanted(key, false, ""))?, " invented-value ")
+            assert step is .Ask { .. } && d.stored.contains(name) && !d.refused.contains(key)
+            for l in all_lines(desk_page(d, DESK_NOW)) { assert !l.note.contains("invented-value") && !l.problem.contains("invented-value") }
+        }
+        provide { Hands.Noted(folder, false), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "moonshot", DESK_NOW)
+            assert d.stored.is_empty()
+            let _ = perform(mut d, desk_need(wanted(key, false, ""))?, "invented-value")
+            assert d.stored.is_empty() && d.refused.contains(key)
+        }
+        let log = file_text("$folder/hands.txt")
+        assert log.contains("keep moonshot/$name 14") && log.contains("forget moonshot/$name")
+        assert !file_text("$folder/config.json").contains("invented")
+    }
+}
+test "the link for terminals never replaces a file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar desk")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let path = "$home/.local/bin/bloodbar"
+        assert link_state(home, "/x/BloodBar") is .Free
+        assert make_link(home, "/x/BloodBar") == "" && link_state(home, "/x/BloodBar") is .Ours
+        assert link_state(home, "/y/BloodBar") is .Other { .. }
+        assert !make_link(home, "/y/BloodBar").is_empty() && link_state(home, "/x/BloodBar") is .Ours
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, "mine")?
+        assert !make_link(home, "/x/BloodBar").is_empty() && file_text(path) == "mine"
+    }
+}
+test "one check at a time, and its answer shows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar desk")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        provide { Hands.Noted(folder, false), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "codex", DESK_NOW)
+            assert perform(mut d, desk_need(wanted("check/codex", false, ""))?, "") is .Ask { .. }
+            assert perform(mut d, desk_need(wanted("check/codex", false, ""))?, "") is .Done
+            let fresh = Report { provider: "codex", at: DESK_NOW, kind: "transport", error: "the request timed out" }
+            answered(mut d, "${std.json.encode(fresh)}\n")
+            assert d.asking.is_empty() && (desk_need(d.report("codex"))?).error == "the request timed out"
+            let _ = perform(mut d, .Check { id: "" }, "")
+            answered(mut d, "")
+            assert !d.note.is_empty()
+            // The login switch shows what macOS says, not what was asked.
+            let _ = perform(mut d, desk_need(wanted("login", true, ""))?, "")
+            assert d.login == 0 && d.login_problem.contains("not signed")
+        }
+    }
+}

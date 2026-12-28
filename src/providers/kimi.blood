@@ -1,0 +1,318 @@
+namespace bloodbar
+
+// Kimi Code: an API key, then the CLI's saved sign-in, then a kimi.com session. A session also adds the monthly pool and gifts.
+
+priv const KIMI_BAD_REQUEST: str = "Kimi did not accept the request. Check the Kimi address in BloodBar, or update BloodBar."
+priv const KIMI_RENEW: str = "Kimi Code's saved sign-in has expired. Run `kimi` once to renew it, or add an API key in BloodBar."
+priv const KIMI_NO_SESSION: str = "Kimi rejected this sign-in. Sign in to Kimi in your browser again."
+priv fn kimi_odd() -> Failure { garbled("Kimi's answer could not be read. Update BloodBar and try again.") }
+
+priv struct KimiCount { limit: Option<f64> = .None, used: Option<f64> = .None, left: Option<f64> = .None, reset: Option<f64> = .None }
+@derive(Copy)
+priv struct KimiPool { ratio: Option<f64> = .None, reset: Option<f64> = .None }
+priv struct KimiGift { name: str, ratio: f64, expires: Option<f64> }
+/// Everything that can feed the result; each source fills a part of it.
+priv struct KimiFacts {
+    weekly: Option<KimiCount> = .None, rate: Option<KimiCount> = .None, rate_minutes: Option<f64> = .Some(300.0)
+    pool_week: KimiPool = KimiPool {}, pool_session: KimiPool = KimiPool {}, pool_month: KimiPool = KimiPool {}, pool_code: Option<f64> = .None
+    month: KimiPool = KimiPool {}, month_code: Option<f64> = .None, code_week: KimiPool = KimiPool {}, gifts: Vec<KimiGift> = [], plan: str = ""
+}
+
+// Absent, null, or of the right kind; anything else makes CodexBar refuse the object.
+priv fn kimi_fits(j: J, texts: [str], numbers: [str], objects: [str]) -> bool {
+    for k in texts { if !j.get(k).absent() && !j.get(k).is_str() { return false } }
+    for k in numbers { if !j.get(k).absent() && !j.get(k).is_num() { return false } }
+    for k in objects { if !j.get(k).absent() && !j.get(k).is_obj() { return false } }
+    true
+}
+priv fn kimi_int(j: J) -> Option<f64> {
+    if j.is_num() { return j.whole() }
+    let s = j.str() ?? ""
+    if has(r"^[+-]?\d{1,18}$", s) { .Some(to_number(s)) } else { .None }
+}
+priv fn kimi_count(j: J) -> KimiCount fails { Failure } {
+    if !j.get("limit").is_str() && !j.get("limit").is_num() { fail kimi_odd() }
+    let reset = ""
+    for k in ["reset_at", "reset_time", "resetAt", "resetTime"] {
+        if j.get(k).is_num() { reset = "0" }
+        if j.get(k).str() is .Some(s) { reset = s }
+    }
+    KimiCount { limit: kimi_int(j.get("limit")), used: kimi_int(j.get("used")), left: kimi_int(j.get("remaining")), reset: timestamp(reset) }
+}
+/// The first short limit. Every entry must be readable.
+priv fn kimi_limits(j: J, mut out: KimiFacts) fails { Failure } {
+    let list = j.get("limits")
+    if list.absent() { return }
+    if !list.is_list() { fail kimi_odd() }
+    for x in list.list() {
+        let w = x.get("window")
+        let duration = w.get("duration").whole() ?? fail kimi_odd()
+        if !w.get("timeUnit").is_str() { fail kimi_odd() }
+        let count = kimi_count(x.get("detail"))?
+        if out.rate.is_some() { continue }
+        let unit: f64 = match w.get("timeUnit").str() ?? "" { "TIME_UNIT_MINUTE" => 1.0, "TIME_UNIT_HOUR" => 60.0, "TIME_UNIT_DAY" => 1440.0, _ => 0.0 }
+        out.rate = .Some(count)
+        let minutes: Option<f64> = if duration > 0.0 && unit > 0.0 { .Some(duration * unit) } else { .None }
+        out.rate_minutes = minutes
+    }
+}
+priv fn kimi_pool(j: J, ratio: str, reset: str) -> KimiPool { KimiPool { ratio: j.get(ratio).num(), reset: timestamp(j.get(reset).str() ?? "") } }
+
+priv fn kimi_window(pool: KimiPool, count: Option<KimiCount>, minutes: f64, counted: Option<f64>, rate: bool) -> Option<Limit> {
+    let share: Option<Limit> = if (pool.ratio ?? -1.0) >= 0.0 { .Some(Limit { usedPercent: least(1.0, pool.ratio ?? 0.0) * 100.0, windowMinutes: .Some(minutes), resetsAt: pool.reset }) } else { .None }
+    let .Some(c) = count else { return share }
+    let limit = c.limit ?? 0.0
+    if limit <= 0.0 { return share }
+    let used = c.used ?? -1.0
+    let left = c.left ?? -1.0
+    let sure = used >= 0.0 || (left >= 0.0 && left <= limit)
+    if used < 0.0 { used = if sure { limit - left } else { 0.0 } }
+    let length: Option<f64> = if sure { counted } else { .None }
+    let percent = clamp(used / limit * 100.0, 0.0, 100.0)
+    if share is .Some(s) {
+        // Only a higher count from the same period beats the published share.
+        if length != .Some(minutes) || percent <= s.usedPercent { return share }
+        let a = c.reset ?? return share
+        let b = s.resetsAt ?? return share
+        if std.f64.abs(a - b) > 2000.0 { return share }
+    }
+    let text = "${printf(used, 0)}/${printf(limit, 0)}"
+    if !rate { text = "$text requests" } else {
+        text = "Rate: $text"
+        if length is .Some(m) {
+            let hours = m / 60.0
+            text = if m % 60.0 == 0.0 { "$text per ${printf(hours, 0)} ${if hours == 1.0 { "hour" } else { "hours" }}" } else { "$text per ${printf(m, 0)} ${if m == 1.0 { "minute" } else { "minutes" }}" }
+        }
+    }
+    .Some(Limit { usedPercent: percent, windowMinutes: length, resetsAt: c.reset, resetDescription: .Some(text) })
+}
+priv fn kimi_percent(ratio: f64) -> str {
+    let p = clamp(ratio * 100.0, 0.0, 100.0)
+    if p > 0.0 && p < 1.0 { "<1%" } else { "${printf(p, 0)}%" }
+}
+priv fn kimi_result(f: KimiFacts, now: f64) -> Snapshot needs { std.sys.Clock } {
+    let out = Snapshot { dataConfidence: EXACT, identity: login(f.plan), empty: true }
+    out.primary = kimi_window(f.pool_week, f.weekly, 10080.0, .Some(10080.0), false)
+    out.secondary = kimi_window(f.pool_session, f.rate, 300.0, f.rate_minutes, true)
+    let month = if (f.pool_month.ratio ?? -1.0) >= 0.0 { f.pool_month } else { f.month }
+    let code = if (f.pool_month.ratio ?? -1.0) >= 0.0 { f.pool_code } else { f.month_code }
+    if month.ratio is .Some(x) { out.extraWindows.push(Extra { id: "kimi-monthly", title: "Total usage", window: Limit { usedPercent: clamp(x * 100.0, 0.0, 100.0), windowMinutes: .Some(43200.0), resetsAt: month.reset } }) }
+    if f.code_week.ratio is .Some(x) {
+        let used = clamp(x * 100.0, 0.0, 100.0)
+        let same = false
+        if out.primary is .Some(w) {
+            if w.windowMinutes.is_some() && std.f64.abs(used - w.usedPercent) <= 1.0 && w.resetsAt.is_some() && f.code_week.reset.is_some() { same = std.f64.abs((w.resetsAt ?? 0.0) - (f.code_week.reset ?? 0.0)) <= 300000.0 }
+        }
+        if !same { out.extraWindows.push(Extra { id: "kimi-code-7d", title: "Code 7-day", window: Limit { usedPercent: used, windowMinutes: .Some(10080.0), resetsAt: f.code_week.reset } }) }
+    }
+    let total = month.ratio ?? -1.0
+    let own = code ?? -1.0
+    if total >= 0.0 && own >= 0.0 {
+        let first = row("Kimi Code", "${kimi_percent(own)} used")
+        let rest = most(0.0, total - own)
+        let second = row("Other features", "${kimi_percent(rest)} used")
+        first.progress = .Some(least(1.0, own))
+        second.progress = .Some(least(1.0, rest))
+        out.details.push(section("Total usage", [first, second]))
+    }
+    let rows: Vec<Row> = []
+    for g in f.gifts {
+        if (g.expires ?? std.f64.INFINITY) <= now { continue }
+        let line = row(if trim(g.name).is_empty() { "Bonus credits" } else { trim(g.name) }, "${kimi_percent(1.0 - g.ratio)} left")
+        line.progress = .Some(least(1.0, g.ratio))
+        if g.expires is .Some(t) { line.secondaryValue = .Some("Expires ${agent_day_time(t)}") }
+        rows.push(line)
+    }
+    if rows.len() > 0 { out.details.push(section("Bonus credits", rows)) }
+    out
+}
+
+// --- kimi.com ---
+
+priv fn kimi_web_ask(ctx: Ctx, site: str, service: str, body: str, token: str) -> Ask {
+    let a = post_json("$site/apiv2/kimi.gateway.$service", body).with("Authorization", "Bearer $token").with("Cookie", "kimi-auth=$token").with("Origin", site).with("Referer", "$site/code/console").with("Accept", "*/*")
+        .with("Accept-Language", "en-US,en;q=0.9").with("connect-protocol-version", "1").with("x-language", "en-US").with("x-msh-platform", "web").with("r-timezone", ctx.zone)
+    let claims = token_claims(token)
+    if (try std.json.Doc.parse(claims)) is .Ok(d) {
+        for (name, key) in [("x-msh-device-id", "device_id"), ("x-msh-session-id", "ssid"), ("x-traffic-id", "sub")] { if J.of(d).get(key).str() is .Some(v) { a = a.with(name, v) } }
+    }
+    a
+}
+priv fn kimi_fine(j: J, texts: [str], numbers: [str]) -> bool { j.absent() || (j.is_obj() && kimi_fits(j, texts, numbers, [])) }
+priv fn kimi_balance(j: J) -> bool { kimi_fine(j, ["feature", "type", "expireTime", "displayName"], ["amountUsedRatio", "kimiCodeUsedRatio"]) }
+priv fn kimi_shared(j: J, kind: str) -> bool { (j.get("feature").str() ?? "FEATURE_OMNI") == "FEATURE_OMNI" && (j.get("type").str() ?? kind) == kind }
+/// The monthly pool, gifts and the plan's name. Usage is still useful without them.
+priv fn kimi_more(ctx: Ctx, site: str, token: str, mut out: KimiFacts) needs { Net } {
+    if (try ctx.send(kimi_web_ask(ctx, site, "membership.v2.MembershipService/GetSubscriptionStats", "{}", token).within(2))) is .Ok(r) {
+        let d = r.doc()
+        if r.status == 200 { if d is .Some(doc) { kimi_stats(J.of(doc), mut out) } }
+    }
+    if !out.plan.is_empty() { return }
+    let .Ok(r) = try ctx.send(kimi_web_ask(ctx, site, "membership.v2.MembershipService/GetSubscription", "{}", token).within(2)) else { return }
+    let d = r.doc() ?? return
+    let s = J.of(d).get("subscription")
+    let goods = s.get("goods")
+    if r.status != 200 || (!s.get("active").absent() && !s.get("active").is_bool()) || !kimi_fits(s, ["status"], [], ["goods"]) || !kimi_fits(goods, ["title"], [], []) { return }
+    if s.get("active").is_true() && s.get("status").str() == .Some("SUBSCRIPTION_STATUS_ACTIVE") { out.plan = goods.get("title").text() ?? "" }
+}
+priv fn kimi_stats(j: J, mut out: KimiFacts) {
+    let pool = j.get("subscriptionBalance")
+    let week = j.get("ratelimitCode7d")
+    if !j.is_obj() || !kimi_balance(pool) || !kimi_fine(week, ["resetTime"], ["ratio"]) || (!week.get("enabled").absent() && !week.get("enabled").is_bool()) { return }
+    if kimi_shared(pool, "SUBSCRIPTION") {
+        out.month = kimi_pool(pool, "amountUsedRatio", "expireTime")
+        out.month_code = pool.get("kimiCodeUsedRatio").num()
+    }
+    if !week.get("enabled").is_false() { out.code_week = kimi_pool(week, "ratio", "resetTime") }
+    for g in j.get("giftBalances").list() { if !g.is_obj() || !kimi_balance(g) { return } }
+    for g in j.get("giftBalances").list() {
+        let ratio = g.get("amountUsedRatio").amount() ?? continue
+        if kimi_shared(g, "GIFT") { out.gifts.push(KimiGift { name: g.get("displayName").str() ?? "", ratio, expires: timestamp(g.get("expireTime").str() ?? "") }) }
+    }
+}
+priv fn kimi_web(ctx: Ctx, site: str, token: str) -> Snapshot needs { Net } fails { Failure } {
+    let r = ctx.reach(kimi_web_ask(ctx, site, "billing.v1.BillingService/GetUsages", "{\"scope\":[\"FEATURE_CODING\"]}", token), "Kimi")?
+    if r.status == 400 { fail api(KIMI_BAD_REQUEST) }
+    if r.status != 200 { fail refused(r, KIMI_NO_SESSION, "Kimi returned HTTP ${r.status}. Try again later.") ?? api("Kimi returned HTTP ${r.status}. Try again later.") }
+    let d = r.json(kimi_odd())?
+    let j = J.of(d)
+    if !j.is_obj() || (!j.get("usages").absent() && !j.get("usages").is_list()) { fail kimi_odd() }
+    let out = KimiFacts {}
+    let found = false
+    for u in j.get("usages").list() {
+        if !u.get("scope").is_str() { fail kimi_odd() }
+        let one = KimiFacts {}
+        one.weekly = .Some(kimi_count(u.get("detail"))?)
+        kimi_limits(u, mut one)?
+        if !found && u.get("scope").str() == .Some("FEATURE_CODING") { out = one; found = true }
+    }
+    kimi_more(ctx, site, token, mut out)
+    let shown = kimi_result(out, ctx.now)
+    // A lapsed Code plan can still have a usable monthly pool.
+    if !found && shown.extraWindows.len() == 0 { fail garbled("Kimi reported no Kimi Code usage for this account.") }
+    shown
+}
+
+// --- the Code API ---
+
+priv fn kimi_code(ctx: Ctx, base: str, site: str, token: str, cli: bool, web: str) -> Snapshot needs { Net } fails { Failure } {
+    let url = base.clone()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let path = pick(r"(?i)^https://[^/]+/(.*)$", url) ?? ""
+    url = if path == "coding/v1" || path.ends_with("/coding/v1") { "$url/usages" } else if path == "coding" || path.ends_with("/coding") { "$url/v1/usages" } else { "$url/coding/v1/usages" }
+    let a = ask(url).with("Authorization", "Bearer $token")
+    if cli {
+        a = a.with("X-Msh-Platform", "kimi_code_cli")
+        let device = plain_secret(Tool.read("${kimi_home(ctx)}/device_id", 1024))
+        if !device.is_empty() { a = a.with("X-Msh-Device-Id", device) }
+    }
+    let r = ctx.reach(a, "Kimi")?
+    if r.status == 400 { fail api(KIMI_BAD_REQUEST) }
+    if r.status == 401 { fail expired(if cli { KIMI_RENEW } else { "Kimi rejected the API key. Create a new one in the Kimi Code console and update it in BloodBar." }) }
+    if r.status != 200 { fail usual(r, "Kimi returned HTTP ${r.status}${if r.status == 403 { " (no permission, or the quota is used up)" } else { "" }}. Try again later.") ?? kimi_odd() }
+    let d = r.json(kimi_odd())?
+    let j = J.of(d)
+    let pools = j.get("usages")
+    if !j.is_obj() || (!pools.absent() && !pools.is_obj()) { fail kimi_odd() }
+    for k in ["limit_5h", "limit_7d", "limit_month_total"] { if !kimi_fine(pools.get(k), ["reset_time"], ["used_ratio"]) { fail kimi_odd() } }
+    let code: Option<f64> = if kimi_fine(pools.get("limit_month_code"), ["reset_time"], ["used_ratio"]) { pools.get("limit_month_code").get("used_ratio").num() } else { .None }
+    let out = KimiFacts {
+        pool_session: kimi_pool(pools.get("limit_5h"), "used_ratio", "reset_time"), pool_week: kimi_pool(pools.get("limit_7d"), "used_ratio", "reset_time")
+        pool_month: kimi_pool(pools.get("limit_month_total"), "used_ratio", "reset_time"), pool_code: code, plan: kimi_level(j)
+    }
+    if !j.get("usage").absent() { out.weekly = .Some(kimi_count(j.get("usage"))?) }
+    kimi_limits(j, mut out)?
+    let first = kimi_result(out, ctx.now)
+    if first.primary.is_none() && first.secondary.is_none() && first.extraWindows.len() == 0 { fail kimi_odd() }
+    if web.is_empty() { return first }
+    kimi_more(ctx, site, web, mut out)
+    kimi_result(out, ctx.now)
+}
+priv fn kimi_level(j: J) -> str {
+    let member = j.get("user").get("membership")
+    if !j.get("user").is_obj() || (!member.absent() && !member.is_obj()) { return "" }
+    let level = member.get("level").text() ?? ""
+    if level == "LEVEL_UNSPECIFIED" { return "" }
+    if !j.get("version").absent() && j.get("version").str() != .Some("GOODS_VERSION_V1") { return level }
+    match level { "LEVEL_FREE" => "Adagio", "LEVEL_TRIAL" => "Andante", "LEVEL_BASIC" => "Moderato", "LEVEL_INTERMEDIATE" => "Allegretto", "LEVEL_ADVANCED" => "Allegro", _ => level }
+}
+
+// --- sign-ins ---
+
+priv fn kimi_home(ctx: Ctx) -> str { let own = plain_secret(ctx.setting("KIMI_CODE_HOME")); if own.is_empty() { "${ctx.setting("HOME")}/.kimi-code" } else { own } }
+/// The token in a pasted cookie, header or signed token; "" for anything else.
+priv fn kimi_pasted(raw: str) -> str {
+    let s = plain_secret(raw)
+    if pick(r"(?i)kimi-auth=([A-Za-z0-9._\-+=/]+)", s) is .Some(t) { return t }
+    if pick(r"(?i)kimi-auth:\s*([A-Za-z0-9._\-+=/]+)", s) is .Some(t) { return t }
+    let parts: u64 = 0
+    for p in s.split(".") { if !p.is_empty() { parts += 1 } }
+    if s.starts_with("eyJ") && parts == 3 { s } else { "" }
+}
+/// The international desktop app keeps its session in a readable cookie store.
+priv fn kimi_desktop(ctx: Ctx) -> str needs { Net } {
+    let query = "SELECT value FROM cookies WHERE name = 'kimi-auth' AND host_key IN ('www.kimi.ai', '.www.kimi.ai', '.kimi.ai', 'kimi.ai') ORDER BY last_access_utc DESC LIMIT 1"
+    let folder = "${ctx.setting("HOME")}/Library/Application Support/kimi-desktop"
+    let ran = Tool.run("/usr/bin/sqlite3", ["-readonly", "$folder/Cookies", query.clone()], 5, 65536)
+    // After a clean exit the store opens only as a file that nobody else writes to.
+    if ran.code != 0 { ran = Tool.run("/usr/bin/sqlite3", ["-readonly", "file:${folder.replace(" ", "%20")}/Cookies?immutable=1", query], 5, 65536) }
+    let token = if ran.code == 0 { trim(ran.out) } else { "" }
+    let claims = token_claims(token)
+    if (try std.json.Doc.parse(claims)) is .Ok(d) { if (J.of(d).get("exp").num() ?? std.f64.INFINITY) * 1000.0 <= ctx.now { return "" } }
+    token
+}
+priv struct KimiSaved { there: bool = false, token: str = "" }
+priv fn kimi_saved(ctx: Ctx) -> KimiSaved needs { Net } {
+    let text = Tool.read("${kimi_home(ctx)}/credentials/kimi-code.json", 1048576)
+    let .Ok(d) = try std.json.Doc.parse(text) else { return KimiSaved {} }
+    let j = J.of(d)
+    let token = j.get("access_token").str() ?? ""
+    if plain_secret(token).is_empty() && plain_secret(j.get("refresh_token").str() ?? "").is_empty() { return KimiSaved {} }
+    KimiSaved { there: true, token: if (j.get("expires_at").loose() ?? 0.0) * 1000.0 > ctx.now + 60000.0 { trim(token) } else { "" } }
+}
+
+pub fn kimi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let auto = mode != "api" && mode != "web"
+    let abroad = ctx.setting("KIMI_REGION") == "international"
+    let domain = if abroad { "kimi.ai" } else { "kimi.com" }
+    let site = "https://www.$domain"
+    let tokens: Vec<str> = []
+    let pasted = kimi_pasted(ctx.setting("KIMI_AUTH_TOKEN"))
+    if !pasted.is_empty() { tokens.push(pasted.clone()) } else {
+        if abroad { let own = kimi_desktop(ctx); if !own.is_empty() { tokens.push(own) } }
+        // A session for one of Kimi's two sites must not reach the other.
+        for s in ctx.sessions { if !s.fits(domain) && !s.fits("www.$domain") { continue }; let t = kimi_pasted(s.header); if !t.is_empty() && !tokens.contains(t) { tokens.push(t) } }
+    }
+    let web = if tokens.len() > 0 { tokens[0].clone() } else { "" }
+    let plain = plain_secret(ctx.setting("KIMI_AUTH_TOKEN"))
+    if pasted.is_empty() && !plain.is_empty() && !tokens.contains(plain) { tokens.push(plain) }
+
+    let last = missing(if mode == "web" { "Sign in to Kimi in your browser, then try again." } else { "Add a Kimi Code API key in BloodBar, run `kimi` to sign in, or sign in to Kimi in your browser." })
+    let key = plain_secret(ctx.setting("KIMI_CODE_API_KEY"))
+    let own = plain_secret(ctx.setting("KIMI_CODE_BASE_URL"))
+    let base = if own.is_empty() { "https://api.$domain" } else { own.clone() }
+    if mode != "web" && !key.is_empty() {
+        if !has(r"(?i)^https://[^/?#@\s]+(/|$)", base) { fail api("The Kimi address must start with https:// and must not hold a user name.") }
+        match try kimi_code(ctx, base, site, key, false, web) { .Ok(s) => return s, .Err(f) => { if !auto || f.message == KIMI_BAD_REQUEST { fail f }; last = f } }
+    }
+    // The CLI's file does not say which server it belongs to, so it is used only with the usual one.
+    if auto && !abroad && own.is_empty() && plain_secret(ctx.setting("KIMI_CODE_OAUTH_HOST")).is_empty() {
+        let saved = kimi_saved(ctx)
+        if saved.there {
+            if saved.token.is_empty() { last = expired(KIMI_RENEW) } else {
+                match try kimi_code(ctx, base, site, saved.token, true, web) { .Ok(s) => return s, .Err(f) => { if f.message == KIMI_BAD_REQUEST { fail f }; last = f } }
+            }
+        }
+    }
+    if mode == "api" { fail last }
+    for t in tokens {
+        match try kimi_web(ctx, site, t) { .Ok(s) => return s, .Err(f) => { if f.message != KIMI_NO_SESSION { fail f }; last = f } }
+    }
+    fail last
+}
+/// "Jan 6, 2027 at 5:19 PM", in the Mac's time zone.
+pub fn agent_day_time(t: f64) -> str needs { std.sys.Clock } {
+    let c = civil(t + offset(t))
+    "${month_day(t + offset(t))}, ${c.year} at ${if c.hour % 12 == 0 { 12 } else { c.hour % 12 }}:${if c.minute < 10 { "0" } else { "" }}${c.minute} ${if c.hour < 12 { "AM" } else { "PM" }}"
+}

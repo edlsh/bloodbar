@@ -18,7 +18,11 @@ Ad-hoc signing makes every build a new app to macOS, so it can ask for Keychain 
 
 First what you saved in BloodBar, then the environment, then the files or Keychain items of other tools (read only, never
 renewed), then a signed-in browser. A refresh never shows a Keychain prompt; only "Allow Keychain Access" in the menu or
-`bloodbar allow` can. A key is sent only to addresses its provider allows.
+`bloodbar allow` can.
+
+Most providers have one fixed address. Where you can set another one, a key goes to the address you saved: any https host, or
+plain http on this Mac or a private network where the provider runs there. An address from the environment counts only with
+a key from the environment, so a variable cannot send a saved key or a browser's cookies elsewhere.
 
 ## Costs
 
@@ -36,14 +40,16 @@ random token, of which BloodBar keeps only the SHA-256; it answers from the last
 
 - `src/host`: HTTP through the system's curl, JSON, dates, numbers.
 - `src/providers`: one function per provider. `registry.blood` is generated.
-- `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage. `wiring_data.blood` and
+- `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage. `copies` runs each refresh in a
+  short-lived process that reports provider by provider, so a hang or a trap costs one provider. `wiring_data.blood` and
   `looks_data.blood` are generated. `scene`, `charts`, `card`, `overview`, `history` and `meter` lay out what the menu shows
   without AppKit; `canvas` draws it with Core Graphics. Icons are 32 x 32 shapes that `swift tools/masks.swift` makes from
   `assets/icons`: loading the SVG files in the app cost 3 MB.
 - `src/preview`: saves any card as a picture without opening a menu, for checking the design.
 - `tools/wiring/*.json`: names, settings, pages and routes of every provider. Edit these, then run `bun tools/generate.mjs`,
-  which prints how many of the 120 providers are ported and which are missing.
+  which fails when a provider has no code or no label.
 - `tools/abi.mjs`: fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it.
+- `tools/memory.sh`: fails when an open menu piles up memory. `package.sh` runs it.
 - `tools/compare`: runs a port and CodexBar's own code on the same recorded and damaged answers. It needs
   `CODEXBAR_SOURCE` (a CodexBar 0.88.2 checkout) and `CODEXBAR_ORACLE` (the built checker). Accepted differences are
   listed with their reason in `tools/compare/cases`.
@@ -54,7 +60,8 @@ and abliteration.ai.
 
 ## Not ported
 
-In progress: the settings window. Missing: one icon per provider, widget, multiple accounts, provider incident status, notifications, updates, and the `cost`, `serve`, `cards`, `dashboard`, `sessions`, `hooks` and `plugins` commands.
+All 120 providers are ported. Missing: one icon per provider, widget, multiple accounts, updates, cost scans other than
+Codex and Claude, and the `serve`, `cards`, `dashboard`, `sessions`, `hooks` and `plugins` commands.
 
 ## Memory
 

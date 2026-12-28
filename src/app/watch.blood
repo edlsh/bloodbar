@@ -1,0 +1,95 @@
+namespace bloodbar
+
+// When to ask again, whether a service has trouble, and what is worth a notification. The rules are CodexBar's.
+
+/// The pause between refreshes in milliseconds. In automatic mode it follows how recently the menu was open.
+pub fn refresh_pause(s: Settings, opened: f64, now: f64, saving: bool) -> f64 {
+    if !s.adaptive { return s.refreshSeconds.to_f64() * 1000.0 }
+    if saving { return 1800000.0 }
+    let age = now - opened
+    if age <= 300000.0 { 120000.0 } else if age <= 3600000.0 { 300000.0 } else if age < 14400000.0 { 900000.0 } else { 1800000.0 }
+}
+
+/// What a provider's status page says. No words means that all is well, or that nobody knows.
+@derive(std.Json)
+pub struct Trouble { level: str, words: str }
+/// Reads the common answer of status pages, api/v2/status.json.
+pub fn status_trouble(text: str) -> Option<Trouble> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let s = J.of(d).get("status")
+    let level = s.get("indicator").str() ?? ""
+    if level != "minor" && level != "major" && level != "critical" && level != "maintenance" { return .None }
+    let words = trim(s.get("description").str() ?? "")
+    .Some(Trouble { level: level.clone(), words: if words.is_empty() { "Service trouble" } else { words[0..words.floor_char_boundary(least(words.len().to_f64(), 120.0).to_u64())].clone() } })
+}
+/// Google's list of incidents, for the product in the page's address. One without an end is still open.
+pub fn google_trouble(text: str, product: str) -> Option<Trouble> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    for x in J.of(d).list() {
+        if !(x.get("end").str() ?? "").is_empty() { continue }
+        let mine = false
+        for p in x.get("affected_products").list() { if p.get("id").str() == .Some(product.clone()) { mine = true } }
+        if !mine { continue }
+        let kind = x.get("status_impact").str() ?? ""
+        if kind == "SERVICE_INFORMATION" { continue }
+        return .Some(Trouble { level: if kind == "SERVICE_OUTAGE" { "critical" } else { "major" }, words: if kind == "SERVICE_OUTAGE" { "Service outage" } else { "Service disruption" } })
+    }
+    .None
+}
+/// Asks the status page, at most every ten minutes.
+pub fn service_trouble(id: str, now: f64) -> Option<Trouble> needs { Http, Memory } {
+    let page = look(id).status
+    if !page.starts_with("https://") { return .None }
+    let key = "status.$id"
+    let kept = Memory.recall(key).split("|")
+    if kept.len() == 3 { if to_number(kept[0]) > now { return if kept[1].is_empty() { .None } else { .Some(Trouble { level: kept[1].clone(), words: kept[2].clone() }) } } }
+    let product = pick("/products/([A-Za-z0-9]+)/", page) ?? ""
+    let base = if page.ends_with("/") { page[0..page.len() - 1].clone() } else { page.clone() }
+    let out: Option<Trouble> = .None
+    // A page without such an answer is not worth asking often.
+    let pause: f64 = 21600000.0
+    if (try Http.send(ask(if product.is_empty() { "$base/api/v2/status.json" } else { "https://www.google.com/appsstatus/dashboard/incidents.json" }).within(8))) is .Ok(r) {
+        if r.ok() && r.doc().is_some() {
+            pause = 600000.0
+            out = if product.is_empty() { status_trouble(r.body) } else { google_trouble(r.body, product) }
+        }
+    } else { pause = 600000.0 }
+    let (level, words) = if out is .Some(t) { (t.level.clone(), t.words.replace("|", "/")) } else { ("", "") }
+    Memory.keep(key, "${fixed(now + pause, 0)}|$level|$words")
+    out
+}
+
+/// The window that a session notification is about.
+pub fn session_window(id: str, u: Snapshot) -> Option<Limit> {
+    if id == "mimo" || id == "qoder" { return .None }
+    if id == "antigravity" {
+        let best: Option<Limit> = .None
+        let all: Vec<Limit> = []
+        for w in [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()] { if w is .Some(x) { all.push(x.clone()) } }
+        for e in u.extraWindows { if e.usageKnown { all.push(e.window.clone()) } }
+        for w in all { if w.windowMinutes == .Some(300.0) && (if best is .Some(b) { w.usedPercent > b.usedPercent } else { true }) { best = .Some(w.clone()) } }
+        return best
+    }
+    if u.primary is .Some(w) { if (w.windowMinutes ?? 0.0) <= 360.0 { return .Some(w.clone()) } }
+    if id == "copilot" { u.secondary.clone() } else { .None }
+}
+priv fn session_left(r: Report) -> Option<f64> {
+    if r.usage is .Some(u) { if session_window(r.provider, u) is .Some(w) { return .Some(100.0 - w.usedPercent) } }
+    .None
+}
+/// Titles and texts for sessions that ran out or came back between two refreshes.
+pub fn session_news(before: Vec<Report>, after: Vec<Report>, on: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in after {
+        if !on.contains(a.provider) { continue }
+        for b in before {
+            if b.provider != a.provider || b.at >= a.at { continue }
+            let was = session_left(b) ?? continue
+            let is_now = session_left(a) ?? continue
+            if (was <= 0.0001) == (is_now <= 0.0001) { continue }
+            let name = if wiring(a.provider) is .Some(w) { w.name.clone() } else { a.provider.clone() }
+            if is_now <= 0.0001 { out.push(("$name session used up", "0% left. BloodBar tells you when it is available again.")) } else { out.push(("$name session is back", "Session quota is available again.")) }
+        }
+    }
+    out
+}

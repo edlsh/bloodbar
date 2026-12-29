@@ -19,9 +19,9 @@ done
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 # A build outside Applications never looks for updates by itself, also with the settings of a new install.
-for click in '' '--with click'; do
-    # shellcheck disable=SC2086
-    code=0; env -i HOME="$temp" PATH=/usr/bin:/bin "$app/Contents/MacOS/BloodBar" update stage $click || code=$?
+for args in 'update stage' 'update stage --with click'; do
+    read -ra words <<< "$args"
+    code=0; env -i HOME="$temp" PATH=/usr/bin:/bin "$app/Contents/MacOS/BloodBar" "${words[@]}" || code=$?
     [[ $code == 3 && ! -e $temp/.config/bloodbar/automatic-update.json ]] || { echo "A development build looked for updates: $code" >&2; exit 1; }
 done
 cd "$temp"

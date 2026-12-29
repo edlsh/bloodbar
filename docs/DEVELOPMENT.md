@@ -42,7 +42,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `bun tools/generate.mjs` | Writes the generated files from `tools/wiring/*.json`. Fails when a provider has no code or no label. |
 | `swift tools/masks.swift` | Turns `assets/icons` into 32 x 32 shapes. Loading the SVG files in the app cost 3 MB. |
 | `swift tools/icon.swift` | Makes `assets/BloodBar.icns` from `assets/icon.png`. |
-| `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. |
+| `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. The chart comes from `docs/benchmarks.json`. |
+| `python3 -I tools/bench/run.py BLOODBAR.app CODEXBAR.app` | Compares size, memory, processor time and speed with CodexBar on invented data. Takes about 35 minutes; its output is `docs/benchmarks.json`. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory. `package.sh` runs it. |

@@ -22,8 +22,20 @@ THEME=color card claude 3 dark
 VIEW='{"panel":true}' card history 3 light
 VIEW='{"panel":true}' card spending 1 light
 card droid 5 light
-swift tools/shots.swift docs/images/menu.png "$t/overview.png" "$t/codex.png" "$t/claude.png"
-swift tools/shots.swift docs/images/charts.png "$t/droid.png" "$t/history.png" "$t/spending.png"
+swift tools/art.swift row docs/images/menu.png "$t/overview.png" "$t/codex.png" "$t/claude.png"
+swift tools/art.swift row docs/images/charts.png "$t/droid.png" "$t/history.png" "$t/spending.png"
 "$desk" "$t/home" pic factory@Work "$t/settings.png" dark 880 620 >/dev/null
-swift tools/shots.swift docs/images/settings.png "$t/settings.png"
+swift tools/art.swift row docs/images/settings.png "$t/settings.png"
+card one 1 dark
+card two 2 dark
+card three 3 dark
+VIEW='{"panel":true}' card four 3 dark
+VIEW='{"panel":true}' card five 1 dark
+swift tools/art.swift tour docs/images/tour.png "$t/one.png" "$t/two.png" "$t/three.png" "$t/four.png" "$t/five.png"
+levels="100 74 50 25 9 0"
+node -e 'const now = Date.now(); console.log(JSON.stringify(process.argv.slice(1).map((n) => ({ provider: "codex", at: now, usage: { primary: { usedPercent: 100 - n, resetsAt: now + 9e6 } } }))))' $levels > "$t/levels.json"
+"$cards" "$t/levels.json" "$t/levels.png" 0 >/dev/null
+swift tools/art.swift drops docs/images/drops.png "$t/levels.png" $levels
+swift tools/art.swift wall docs/images/providers.png
+swift tools/art.swift bars docs/images/performance.png docs/benchmarks.json
 ls -la docs/images

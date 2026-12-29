@@ -37,12 +37,19 @@ pub fn J.named(j: J, first: str, second: str) -> str {
 
 // --- Codex ---
 
-priv struct CodexLogin { access: str, account: str, email: str, plan: str, expires: Option<f64>, refreshed: Option<f64>, renews: bool, api_key: bool }
-priv fn codex_login(text: str) -> CodexLogin needs { std.sys.Clock } fails { Failure } {
+// `token` is a personal access token.
+priv struct CodexLogin { access: str, account: str = "", email: str = "", plan: str = "", expires: Option<f64> = .None, refreshed: Option<f64> = .None, renews: bool = false, api_key: bool = false, token: bool = false }
+// `want` is the source: "api" takes only an access token, and "oauth" none.
+priv fn codex_login(text: str, want: str) -> CodexLogin needs { std.sys.Clock } fails { Failure } {
     let d = read(text, missing("Failed to decode Codex credentials: Invalid JSON"))?
     let j = J.of(d)
+    let token = trim(j.named("personal_access_token", "personalAccessToken"))
+    // Codex prefers the token too, unless the file says that another sign-in is in use.
+    let mode = (j.get("auth_mode").str() ?? "").lower()
+    if !token.is_empty() && (want == "api" || (want == "auto" && (mode.is_empty() || mode == "personalaccesstoken"))) { return CodexLogin { access: token, token: true } }
+    if want == "api" { fail missing("Codex's auth.json has no access token. Choose another source, or sign in to Codex with one.") }
     let key_text = trim(j.get("OPENAI_API_KEY").str() ?? "")
-    if !key_text.is_empty() { return CodexLogin { access: key_text, account: "", email: "", plan: "", expires: .None, refreshed: .None, renews: false, api_key: true } }
+    if !key_text.is_empty() { return CodexLogin { access: key_text, api_key: true } }
     let t = j.get("tokens")
     let access = t.named("access_token", "accessToken")
     if access.is_empty() { fail missing("Codex auth.json exists but contains no tokens.") }
@@ -60,16 +67,22 @@ priv fn codex_login(text: str) -> CodexLogin needs { std.sys.Clock } fails { Fai
     }
     let auth = id.get("https://api.openai.com/auth")
     CodexLogin {
-        access, account, api_key: false, renews: !trim(t.named("refresh_token", "refreshToken")).is_empty()
+        access, account, renews: !trim(t.named("refresh_token", "refreshToken")).is_empty()
         email: trim(id.get("email").str() ?? id.get("https://api.openai.com/profile").get("email").str() ?? "")
         plan: trim(auth.get("chatgpt_plan_type").str() ?? id.get("chatgpt_plan_type").str() ?? "")
         expires: if claims.get("exp").int64() is .Some(x) { .Some(x * 1000.0) } else { .None }, refreshed: date(j.get("last_refresh").str() ?? "")
     }
 }
 priv fn CodexLogin.stale(l: CodexLogin, now: f64) -> bool {
-    if l.api_key { return false }
+    if l.api_key || l.token { return false }
     if l.expires is .Some(t) { return t - now <= 300000.0 }
     now - (l.refreshed ?? 0.0) > 8.0 * DAY
+}
+// What to do about a sign-in that has ended. Only its owner may renew it.
+priv fn CodexLogin.ended(l: CodexLogin, refused: bool) -> Failure {
+    if l.token { return expired("The service refused the access token in Codex's auth.json. Sign in to Codex with a new one.") }
+    if !refused { return expired("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") }
+    expired(if l.renews { "Codex OAuth token expired or invalid. Run `codex login` to re-authenticate." } else { "Renew this access token in its app or run `codex login` in the same Codex home." })
 }
 priv fn codex_window(j: J) -> Option<Limit> {
     let used = j.get("used_percent").int64() ?? return .None
@@ -144,28 +157,36 @@ priv fn codex_plan(raw: str) -> str {
     for w in s.replace("_", " ").replace("-", " ").split(" ") { if !w.is_empty() { words.push(capital(w)) } }
     std.text.join(words, " ")
 }
-priv fn codex_base(ctx: Ctx) -> str needs { Net } fails { Failure } {
-    // The sign-in goes to this address, so only the key for the whole file counts, not one inside a profile. The usual address is
-    // for a file that does not name one. A file that cannot be read or understood may name another, so then nothing is sent.
-    let path = "${ctx.setting("CODEX_HOME")}/config.toml"
-    let shown = if pick("^/(?:Users|home)/[^/]+(/.+)$", path) is .Some(rest) { "~$rest" } else { path.clone() }
-    let bad = garbled("BloodBar cannot tell from Codex's config.toml where to send the sign-in, so it sent nothing. Check $shown.")
-    let base = "https://chatgpt.com/backend-api"
-    if (Tool.find(path, 1048576) catch { _ => fail bad }) is .Some(text) {
-        // Codex skips a byte order mark. The TOML package refuses it.
-        let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
-        match try toml.select_bytes(std.bytes.of_str(text[from..text.len()]).view_of(), ["chatgpt_base_url"]) {
-            .Ok(.None) => ()
-            .Ok(.Some(.Str(x))) if !trim(x).is_empty() => { base = trim(x) }
-            _ => fail bad
-        }
+priv fn codex_shown(path: str) -> str { if pick("^/(?:Users|home)/[^/]+(/.+)$", path) is .Some(rest) { "~$rest" } else { path.clone() } }
+// The sign-in goes to the address in the config, so only the key for the whole file counts, not one inside a profile. A file that
+// cannot be read or understood may name another, so then nothing is sent. Without a file or without the key there is no address.
+priv fn codex_named(folder: str, key: str) -> Option<str> needs { Net } fails { Failure } {
+    let path = "$folder/config.toml"
+    let bad = garbled("BloodBar cannot tell from Codex's config.toml where to send the sign-in, so it sent nothing. Check ${codex_shown(path)}.")
+    let .Some(text) = Tool.find(path, 1048576) catch { _ => fail bad } else { return .None }
+    // Codex skips a byte order mark. The TOML package refuses it.
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    match try toml.select_bytes(std.bytes.of_str(text[from..text.len()]).view_of(), [key.clone()]) {
+        .Ok(.None) => .None
+        .Ok(.Some(.Str(x))) if !trim(x).is_empty() => .Some(trim(x))
+        _ => fail bad
     }
+}
+priv fn codex_server(raw: str) -> str {
+    let base = raw.clone()
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     if (base.starts_with("https://chatgpt.com") || base.starts_with("https://chat.openai.com")) && !base.contains("/backend-api") { base.push("/backend-api") }
     base
 }
+priv fn codex_usual(base: str) -> bool { base.starts_with("https://") && (host_of(base) == "chatgpt.com" || host_of(base) == "chat.openai.com") }
+// Without a config the address is the usual one.
+priv fn codex_base(ctx: Ctx) -> str needs { Net } fails { Failure } {
+    codex_server(codex_named(ctx.setting("CODEX_HOME"), "chatgpt_base_url")? ?? "https://chatgpt.com")
+}
 priv fn codex_ask(l: CodexLogin, url: str, seconds: u64) -> Ask {
-    let a = ask(url).within(seconds).with("Authorization", "Bearer ${l.access}").with("User-Agent", "BloodBar")
+    let a = ask(url).within(seconds).with("Authorization", "Bearer ${l.access}").with("User-Agent", if l.token { "codex_cli_rs" } else { "BloodBar" })
+    // Access tokens are made for the command line tool, and CodexBar uses them in its name.
+    if l.token { a = a.with("originator", "codex_cli_rs") }
     if l.account.is_empty() { a } else { a.with("ChatGPT-Account-Id", l.account) }
 }
 // The name that BloodBar last saw for this workspace.
@@ -193,7 +214,7 @@ priv fn CodexSpaces.absent(s: CodexSpaces, want: str) -> Failure {
 }
 priv fn codex_usage(ctx: Ctx, l: CodexLogin, base: str) -> Reply needs { Net } fails { Failure } {
     let r = ctx.send(codex_ask(l, "$base${if base.contains("/backend-api") { "/wham/usage" } else { "/api/codex/usage" }}", 30)) catch { f => fail offline("Network error: ${f.message}") }
-    if r.status == 401 || r.status == 403 { fail expired(if l.renews { "Codex OAuth token expired or invalid. Run `codex login` to re-authenticate." } else { "Renew this access token in its app or run `codex login` in the same Codex home." }) }
+    if r.status == 401 || r.status == 403 { fail l.ended(true) }
     if !r.ok() { fail usual(r, "Codex API error ${r.status}.") ?? api("Codex API error ${r.status}.") }
     r
 }
@@ -207,18 +228,36 @@ priv fn codex_windows(l: CodexLogin, j: J) -> Snapshot {
     let out = Snapshot { dataConfidence: .Some(if lossy { "unknown" } else { "exact" }), extraWindows: codex_extras(j.get("additional_rate_limits")) }
     weekly_second(mut out, a, b)
     let space = (if l.account.is_empty() { j.named("account_id", "accountId") } else { l.account.clone() }).lower()
-    out.identity = .Some(Identity { email: some(l.email), accountID: some(space), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
+    let email = l.email.clone()
+    if email.is_empty() && l.token { email = j.get("email").text() ?? "" }
+    out.identity = .Some(Identity { email: some(email), accountID: some(space), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
     out
 }
-priv fn codex_oauth(ctx: Ctx, own: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
+// Whose access token this is. OpenAI's own server says so, and only it can say which workspace the token is for.
+priv fn codex_whoami(ctx: Ctx, l: CodexLogin) -> CodexLogin needs { Net } fails { Failure } {
+    let r = ctx.send(codex_ask(l, "https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami", 30)) catch { f => fail offline("Network error: ${f.message}") }
+    if r.status == 401 || r.status == 403 { fail l.ended(true) }
+    if !r.ok() { fail usual(r, "OpenAI could not check the access token (error ${r.status}).") ?? api("OpenAI could not check the access token (error ${r.status}).") }
+    let d = r.json(garbled("Invalid response about the access token."))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled("Invalid response about the access token.") }
+    CodexLogin { account: j.get("chatgpt_account_id").text() ?? "", email: j.get("email").text() ?? "", plan: j.get("chatgpt_plan_type").text() ?? "", ..l.clone() }
+}
+priv fn codex_oauth(ctx: Ctx, given: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
     let base = codex_base(ctx)?
+    let own = given.clone()
+    // A token for the user's own server is not shown to OpenAI's. Then the usage answer says whose figures these are.
+    if own.token && codex_usual(base) && ctx.setting("CODEX_AUTHAPI_BASE_URL").is_empty() {
+        own = codex_whoami(ctx, own)?
+    }
     let bad = garbled("Invalid response from Codex usage API.")
     // The list of workspaces is the sign-in's own. Everything else is asked for the chosen one.
     let want = ctx.setting(WORKSPACE).lower()
     let l = own.clone()
-    if !want.is_empty() { l.account = want.clone() }
+    if own.token && !want.is_empty() && !own.account.is_empty() && own.account.lower() != want { fail denied("The access token is for another workspace than the chosen one. Choose Automatic as the workspace, or another source.") }
+    if !want.is_empty() && !own.token { l.account = want.clone() }
     let r = codex_usage(ctx, l, base) catch { f => {
-        if !want.is_empty() && !brief_trouble(f.kind) { let s = codex_spaces(ctx, own, base, want, false); if s.read == s.at && s.read > 0.0 && s.find(want).is_none() { fail s.absent(want) } }
+        if !want.is_empty() && !own.token && !brief_trouble(f.kind) { let s = codex_spaces(ctx, own, base, want, false); if s.read == s.at && s.read > 0.0 && s.find(want).is_none() { fail s.absent(want) } }
         fail f
     } }
     let sudden = false
@@ -234,7 +273,8 @@ priv fn codex_oauth(ctx: Ctx, own: CodexLogin) -> Snapshot needs { Net } fails {
     let who = out.identity.clone() ?? Identity {}
     let space = who.accountID.clone() ?? ""
     if !space.is_empty() {
-        let spaces = codex_spaces(ctx, own, base, want, account.lower() == want)
+        // An access token is for one workspace, so there is no list for it.
+        let spaces = if own.token { CodexSpaces {} } else { codex_spaces(ctx, own, base, want, account.lower() == want) }
         // A personal account can have the person's ID in the answer, so only another workspace's counts against it.
         if !want.is_empty() && account.lower() != want && (is_uuid(account) || spaces.find(want).is_none()) { fail spaces.absent(want) }
         who.organization = some((spaces.find(space) ?? CodexSpace { id: "" }).name)
@@ -265,7 +305,9 @@ priv fn codex_oauth(ctx: Ctx, own: CodexLogin) -> Snapshot needs { Net } fails {
         if month.got <= 0.0 && credits.is_obj() && !credits.get("unlimited").is_true() && ((out.cost ?? Cost { used: 0.0 }).balance ?? 0.0) <= 0.0 { month = codex_told(ctx, own, space, mark) }
         month.show(mut out, ctx.now)
     }
-    if ctx.extra(codex_ask(l, "$base/wham/rate-limit-reset-credits", 4).with("OpenAI-Beta", "codex-1").with("originator", "Codex Desktop")) is .Some(c) { if c.doc() is .Some(cd) {
+    let resets = codex_ask(l, "$base/wham/rate-limit-reset-credits", 4).with("OpenAI-Beta", "codex-1")
+    if !l.token { resets = resets.with("originator", "Codex Desktop") }
+    if ctx.extra(resets) is .Some(c) { if c.doc() is .Some(cd) {
         if codex_resets(J.of(cd), ctx.now) is .Some(x) { out.details.push(x) }
     } }
     if out.primary.is_none() && out.secondary.is_none() && out.extraWindows.len() == 0 && out.cost.is_none() && out.details.len() == 0 { fail api("Codex reported no rate limits yet.") }
@@ -329,7 +371,7 @@ priv fn codex_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
             let a = result.get("account")
             let who = Identity { email: a.get("email").text(), loginMethod: some(codex_plan(a.get("planType").str() ?? "")) }
             // Codex does not say which workspace it uses. Its own file does, unless that is left from another sign-in.
-            if (try codex_login(Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576))) is .Ok(l) {
+            if (try codex_login(Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576), "oauth")) is .Ok(l) {
                 if !l.account.is_empty() && !l.email.is_empty() && l.email.lower() == (who.email ?? "").lower() {
                     who.accountID = .Some(l.account.lower())
                     who.organization = some(codex_known_space(l.account.lower()))
@@ -371,19 +413,33 @@ priv fn codex_listed(all: J, credits: J) -> Option<Cost> {
     if !first.1.is_empty() { first.2.period = .Some(first.1.clone()) }
     .Some(first.2.clone())
 }
+// The sign-in to use, or why there is none.
+priv fn codex_found(ctx: Ctx) -> CodexLogin needs { Net } fails { Failure } {
+    let mode = ctx.setting("SOURCE_MODE")
+    let path = "${ctx.setting("CODEX_HOME")}/auth.json"
+    match try Tool.find(path, 1048576) {
+        .Err(_) => fail garbled("BloodBar could not read Codex's sign-in. Check ${codex_shown(path)}.")
+        .Ok(.Some(text)) => codex_login(text, if mode == "cli" || mode.is_empty() { "auto" } else { mode })?
+        .Ok(.None) => fail missing("Codex auth.json not found. Run `codex login` to sign in.")
+    }
+}
 pub fn codex(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
-    let s = codex_figures(ctx) catch { f => fail Failure { owner: codex_owner(ctx), ..f } }
+    let found = try codex_found(ctx)
+    let s = codex_figures(ctx, found) catch { f => fail Failure { owner: codex_owner(ctx, found), ..f } }
+    if found is .Ok(l) { if l.token { if s.identity is .Some(i) { if i.accountID is .Some(space) { Memory.keep(TOKEN_KEY, "${codex_print(l.access)}|$space") } } } }
     codex_settle(ctx, mut s)
     s
 }
 // Whose figures are missing after a failure: the chosen workspace, or else the one of the sign-in. The empty second part lets
-// earlier figures stay that do not say whose they are.
-priv fn codex_owner(ctx: Ctx) -> str needs { Net } {
+// earlier figures stay that do not say whose they are. "?" is nobody's.
+priv fn codex_owner(ctx: Ctx, found: Result<CodexLogin, Failure>) -> str needs { Net } {
     let want = ctx.setting(WORKSPACE).lower()
     if !want.is_empty() { return want }
-    if (try codex_login(Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576))) is .Ok(l) { if !l.account.is_empty() { return "${l.account.lower()}|" } }
-    ""
+    let .Ok(l) = found else { return "" }
+    if l.token { let kept = Memory.recall(TOKEN_KEY).split("|"); return if kept.len() == 2 && kept[0] == codex_print(l.access) { kept[1].clone() } else { "?" } }
+    if l.account.is_empty() { "" } else { "${l.account.lower()}|" }
 }
+priv fn codex_print(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text))[0..16].clone() }
 // The command line tool knows only the workspace that it is signed in to.
 priv fn codex_tool(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let s = codex_cli(ctx)?
@@ -391,26 +447,28 @@ priv fn codex_tool(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     if !want.is_empty() && (s.identity ?? Identity {}).accountID != .Some(want) { fail denied("The Codex command line tool is not signed in to the chosen workspace. Choose OAuth sign-in as the source, or another workspace.") }
     s
 }
-priv fn codex_figures(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+priv fn codex_figures(ctx: Ctx, found: Result<CodexLogin, Failure>) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     let want = ctx.setting(WORKSPACE).lower()
     if mode == "cli" { return codex_tool(ctx)? }
-    let text = Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576)
-    let first = missing("Codex auth.json not found. Run `codex login` to sign in.")
-    // Whether the command line tool would answer for another workspace than the chosen one.
+    let first = missing("")
+    // Whether Codex would answer for another workspace than the chosen one.
     let other = false
-    if !text.is_empty() {
-        match try codex_login(text) {
-            .Err(f) => { first = f }
-            .Ok(l) => { other = !want.is_empty() && l.account.lower() != want; if l.stale(ctx.now) { first = expired("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") } else {
+    match found {
+        .Err(f) => { first = f.clone() }
+        .Ok(l) => {
+            other = !want.is_empty() && !l.token && l.account.lower() != want
+            if l.stale(ctx.now) { first = l.ended(false) } else {
                 match try codex_oauth(ctx, l) {
                     .Ok(s) => return s
-                    .Err(f) => { if f.kind != "authentication-expired" { fail f }; first = f }
+                    // Codex itself can still know what to do with an access token that BloodBar gets no answer for.
+                    .Err(f) => { if f.kind != "authentication-expired" && (!l.token || brief_trouble(f.kind)) { fail f }; first = f }
                 }
-            } }
+            }
         }
     }
-    if mode == "oauth" || other { fail first }
+    if other || mode == "api" { fail first }
+    if mode == "oauth" { fail first }
     match try codex_tool(ctx) { .Ok(s) => s, .Err(_) => fail first }
 }
 

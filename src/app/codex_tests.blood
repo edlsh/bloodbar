@@ -705,3 +705,89 @@ test "figures of another workspace never show, and a change of workspace is no n
     }
 }
 priv fn trouble_of(owner: str) -> Report { Report { provider: "codex", at: CODEX_NOW + 300000.0, kind: "transport", error: "x", owner: owner.clone() } }
+
+// Codex's file with an access token, and more before it.
+priv fn codex_token(more: str) -> str { "{$more\"personal_access_token\":\"invented-token\"}" }
+priv fn whoami(space: str) -> CaseReply { CaseReply { matches: "/whoami", body: "{\"chatgpt_account_id\":\"$space\",\"chatgpt_plan_type\":\"business\",\"email\":\"a@x.test\"}" } }
+priv fn failure_of(r: Result<Snapshot, Failure>) -> Failure { match r { .Err(f) => f.clone(), .Ok(_) => Failure { kind: "ok", message: "" } } }
+test "an access token gives the figures of its own workspace, and goes to no server but the one it is for" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let usage = workspace_usage("business", "")
+        for mode in ["auto", "api"] {
+            let s = codex_try(codex_token(""), [("SOURCE_MODE", mode.clone())], [usage.clone(), whoami(TEAM)]).at(f, 0.0)?
+            let who = s.identity.clone() ?? Identity {}
+            assert used_of(s).0 == 12.0 && who.accountID == .Some(TEAM.clone()) && who.email == .Some("a@x.test") && who.loginMethod == .Some("Business") && starts(f) == 0
+            assert codex_servers(f) == ["auth.openai.com", "chatgpt.com"] && !sent_to(f, "/accounts")
+        }
+        // The user's own server gets the token alone. So does the usual one when Codex checks tokens elsewhere.
+        let own: Vec<CaseHeader> = [CaseHeader { name: "/codex/config.toml", value: "chatgpt_base_url = \"https://own.example/backend-api\"\n" }]
+        let mine = codex_try(codex_token(""), [("SOURCE_MODE", "api")], [usage.clone(), whoami(TEAM)])
+        mine.files = own
+        assert mine.at(f, 0.0).is_ok() && codex_servers(f) == ["own.example"]
+        mine.files = [CaseHeader { name: "/codex/config.toml", value: "chatgpt_base_url = \n" }]
+        assert mine.at(f, 0.0).is_err() && codex_servers(f).is_empty()
+        let apart = codex_try(codex_token(""), [("SOURCE_MODE", "api"), ("CODEX_AUTHAPI_BASE_URL", "https://auth.example")], [usage.clone(), whoami(TEAM)])
+        assert apart.at(f, 0.0).is_ok() && codex_servers(f) == ["chatgpt.com"]
+        // Another workspace is never used in place of the chosen one.
+        let e = failure_of(codex_try(codex_token(""), [("SOURCE_MODE", "api"), (WORKSPACE, CLUB.clone())], [usage.clone(), whoami(TEAM)]).at(f, 0.0))
+        assert e.kind == "permission-denied" && e.owner == CLUB && !sent_to(f, "/wham/usage")
+    }
+}
+test "each Codex source takes only its own kind of sign-in" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let chat = codex_signed("a@x.test", CLUB)
+        let both = "{\"personal_access_token\":\"invented-token\",${chat[1..chat.len()]}"
+        let told = "{\"auth_mode\":\"chatgpt\",${both[1..both.len()]}"
+        // The file, the source, whether the token was used, and whether there are figures.
+        let cases: Vec<(str, str, bool, bool)> = [
+            (both.clone(), "auto", true, true), (both.clone(), "api", true, true), (both, "oauth", false, true), (told.clone(), "auto", false, true), (told, "api", true, true)
+            (chat.clone(), "api", false, false), (codex_token(""), "oauth", false, false), (codex_token("").replace("personal_access_token", "personalAccessToken"), "auto", true, true)
+        ]
+        for (login, mode, token, works) in cases {
+            let r = codex_try(login, [("SOURCE_MODE", mode.clone())], [workspace_usage("business", ""), whoami(TEAM)]).at(f, 0.0)
+            assert r.is_ok() == works && sent_to(f, "/whoami") == token && starts(f) == 0
+        }
+        // The command line source learns whose token it is from Codex.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let tool = codex_try(codex_token(""), [("SOURCE_MODE", "cli")], [])
+        assert failure_of(tool.at(f, 0.0)).owner == "?"
+        tool.said = codex_says("a@x.test", TEAM, "")
+        assert tool.at(f, 1.0).is_ok()
+        tool.said = ""
+        assert failure_of(tool.at(f, 2.0)).owner == TEAM
+        // A refused token is an ended sign-in, and the last figures of its workspace may stay during a brief trouble.
+        let answers: Vec<(CaseReply, str)> = [(CaseReply { matches: "/whoami", status: 401, body: "{}" }, "authentication-expired"), (CaseReply { matches: "/whoami", status: 503, body: "{}" }, "provider-unavailable")]
+        for (reply, kind) in answers {
+            let e = failure_of(codex_try(codex_token(""), [("SOURCE_MODE", "api")], [workspace_usage("business", ""), reply.clone()]).at(f, 0.0))
+            assert e.kind == kind && e.owner == TEAM && !e.message.contains("invented") && !sent_to(f, "/wham/usage")
+        }
+        assert failure_of(codex_try(codex_token("").replace("invented-token", "invented-token-2"), [("SOURCE_MODE", "api")], [CaseReply { matches: "/whoami", error: "no answer" }]).at(f, 0.0)).owner == "?"
+        assert !std.sys.Fs.read_text("$f/state.json")?.contains("invented")
+    }
+}
+
+test "Settings offers the access token as a source" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["codex"] })
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: f.clone(), folder: f.clone() }, "/test/BloodBar", "codex", CODEX_NOW)
+            let line = line_of(desk_page(d, CODEX_NOW), "mode/codex") ?? DeskLine { title: "" }
+            assert line.control is .Choice { options, .. } && options.contains(("api", "Access token"))
+        }
+        // `codex login` writes a sign-in that the source for access tokens would not see.
+        let s = Settings { providers: ["codex"] }
+        for (mode, after) in [("api", "auto"), ("oauth", "oauth"), ("cli", "cli")] {
+            s.modes.insert("codex", mode.clone())
+            assert select_login(mut s, "codex", "tool") && (s.modes.lookup("codex") ?? "auto") == after
+        }
+    }
+}

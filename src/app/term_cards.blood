@@ -1,0 +1,233 @@
+namespace bloodbar
+
+// Quotas in a terminal: a grid of cards that follows its width, or one short table.
+
+/// What the terminal can show. `rich` adds each provider's own colour.
+@derive(Copy)
+pub struct Screen { width: u64 = 80, color: bool = false, rich: bool = false }
+
+/// One line of text from a service. Escape sequences in it must never reach the terminal.
+pub fn plain_line(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in s.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        // Controls, and the marks that reverse the direction of what follows.
+        if c < 32 || (c >= 0x7F && c < 0xA0) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) { out.push(" ") } else { out.push(s[at..at + n]) }
+        at += n
+    }
+    trim(out)
+}
+pub fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() { let z = std.text.next_grapheme(s, i); n += std.text.grapheme_width(s[i..z].clone()); i = z }
+    n
+}
+pub fn clip(s: str, width: u64) -> str {
+    if cells(s) <= width { return s.clone() }
+    if width == 0 { return "" }
+    let out = ""
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let z = std.text.next_grapheme(s, i)
+        let w = std.text.grapheme_width(s[i..z].clone())
+        if n + w > width - 1 { break }
+        out.push(s[i..z])
+        n += w
+        i = z
+    }
+    out.push("…")
+    out
+}
+priv fn pad(s: str, width: u64) -> str { let n = cells(s); if n >= width { s.clone() } else { "$s${std.text.repeat(" ", width - n)}" } }
+priv fn Screen.ink(t: Screen, code: str, s: str) -> str { if t.color && !code.is_empty() && !s.is_empty() { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+priv fn own_ink(t: Screen, color: u32) -> str { if t.rich { "38;2;${(color >> 16) & 255};${(color >> 8) & 255};${color & 255}" } else { "36" } }
+priv fn left_ink(used: f64) -> str { if used >= 90.0 { "31" } else if used >= 75.0 { "33" } else { "32" } }
+priv fn bar(percent: f64, width: u64) -> str {
+    let full = round(clamp(percent, 0.0, 100.0) / 100.0 * width.to_f64()).to_u64()
+    // The last bit stays visible until nothing is left.
+    if full == 0 && percent > 0.0 && width > 0 { full = 1 }
+    "${std.text.repeat("█", full)}${std.text.repeat("░", width - full)}"
+}
+
+priv struct Gauge { label: str, used: Option<f64>, notes: Vec<str> = [] }
+priv struct Sheet { name: str, color: u32, source: str, plan: str, who: str, gauges: Vec<Gauge> = [], rows: Vec<(str, str)> = [], trouble: str = "" }
+priv const SHEET_ROWS: u64 = 6
+priv fn sheet(r: Report, now: f64) -> Option<Sheet> {
+    let w = wiring(r.provider) ?? return .None
+    let u = r.usage ?? return .None
+    let out = Sheet { name: plain_line(w.name), color: look(r.provider).color, source: plain_line(r.source), plan: plain_line(plan_of(w.kind(), u) ?? ""), who: "" }
+    if u.identity is .Some(i) { out.who = plain_line(i.email ?? i.organization ?? "") }
+    for p in panes(w, u, now) {
+        if p.idle { continue }
+        let g = Gauge { label: plain_line(p.label), used: if p.known { .Some(p.limit.usedPercent) } else { .None } }
+        if p.limit.resetsAt is .Some(t) { g.notes.push(if t > now { "Resets ${countdown(t - now)}" } else { "Reset due" }) }
+        if p.limit.resetDescription is .Some(d) { g.notes.push(plain_line(d)) }
+        if pace_of(w.kind(), p.limit, now) is .Some(x) { if x.early && p.known { g.notes.push("Runs out ${countdown(x.empty_in)}") } }
+        out.gauges.push(g)
+    }
+    if u.cost is .Some(c) {
+        let text = cost_line(c)
+        let cut = text.find("  ") ?? text.len()
+        out.rows.push((plain_line(text[0..cut].clone()), plain_line(text[cut..text.len()].clone())))
+    }
+    for h in [r.costs.clone(), u.costUsage.clone()] {
+        let x = h ?? continue
+        let sum = 0.0
+        for e in x.entries { sum += e.cost }
+        out.rows.push((plain_line(x.historyLabel), money_in(sum, x.currency)))
+    }
+    let more: u64 = 0
+    for d in u.details { for x in d.rows { if out.rows.len() < SHEET_ROWS { out.rows.push((plain_line(x.label), plain_line(x.value))) } else { more += 1 } } }
+    if more > 0 { out.rows.push(("$more more", "bloodbar usage")) }
+    if r.trouble is .Some(t) { out.trouble = plain_line(t.words) }
+    if !r.error.is_empty() || now - r.at > 900000.0 { out.rows.push(("Last updated", age(now - r.at))) }
+    .Some(out)
+}
+
+// Two texts at the ends of a line of a card. The right one is worth more than the end of the left one.
+priv fn ends(t: Screen, inner: u64, left: str, left_code: str, right: str, right_code: str) -> str {
+    let b = clip(right, inner)
+    let room = if cells(b) == 0 { inner } else if cells(b) + 1 >= inner { 0 } else { inner - cells(b) - 1 }
+    let a = clip(left, room)
+    let gap = inner - cells(a) - cells(b)
+    "${t.ink("2", "│")} ${t.ink(left_code, a)}${std.text.repeat(" ", gap)}${t.ink(right_code, b)} ${t.ink("2", "│")}"
+}
+priv fn card_lines(s: Sheet, width: u64, show_used: bool, t: Screen) -> Vec<str> {
+    let inner = width - 4
+    let rule = std.text.repeat("─", width - 2)
+    let own = own_ink(t, s.color)
+    let out: Vec<str> = [t.ink("2", "╭$rule╮"), ends(t, inner, s.name, "1;$own", if s.plan.is_empty() { s.source } else { s.plan }, "2")]
+    if !s.who.is_empty() { out.push(ends(t, inner, s.who, "2", "", "")) }
+    out.push(t.ink("2", "├$rule┤"))
+    if s.gauges.is_empty() && s.rows.is_empty() { out.push(ends(t, inner, "No usage reported", "2", "", "")) }
+    for g in s.gauges {
+        if g.used is .Some(used) {
+            out.push(ends(t, inner, g.label, "", "${percent_text(used, show_used)} ${if show_used { "used" } else { "left" }}", left_ink(used)))
+            out.push(ends(t, inner, bar(if show_used { used } else { 100.0 - used }, inner), if used >= 75.0 || !t.rich { left_ink(used) } else { own }, "", ""))
+        } else { out.push(ends(t, inner, g.label, "", "Unavailable", "2")) }
+        if g.notes.len() > 0 { out.push(ends(t, inner, std.text.join(g.notes, " · "), "2", "", "")) }
+    }
+    for (label, value) in s.rows { out.push(ends(t, inner, label, "2", value, "")) }
+    if !s.trouble.is_empty() { out.push(ends(t, inner, "! ${s.trouble}", "33", "", "")) }
+    out.push(t.ink("2", "╰$rule╯"))
+    out
+}
+priv const CARD_LEAST: u64 = 38
+priv const CARD_MOST: u64 = 46
+priv const CARD_GAP: u64 = 2
+priv fn grid(sheets: Vec<Sheet>, show_used: bool, t: Screen) -> Vec<str> {
+    let columns: u64 = (t.width + CARD_GAP) / (CARD_LEAST + CARD_GAP)
+    if columns == 0 { columns = 1 }
+    if columns > sheets.len() { columns = sheets.len() }
+    let width = (t.width - (columns - 1) * CARD_GAP) / columns
+    if width > CARD_MOST { width = CARD_MOST }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < sheets.len() {
+        let end = if at + columns < sheets.len() { at + columns } else { sheets.len() }
+        let cards: Vec<Vec<str>> = []
+        let tall: u64 = 0
+        for i in at..end { let c = card_lines(sheets[i], width, show_used, t); if c.len() > tall { tall = c.len() }; cards.push(c) }
+        let blank = ends(t, width - 4, "", "", "", "")
+        for y in 0..tall {
+            let parts: Vec<str> = []
+            // Shorter cards are filled up, so that all of a row end together.
+            for c in cards { parts.push(if y + 1 == tall { c[c.len() - 1].clone() } else if y + 1 < c.len() { c[y].clone() } else { blank.clone() }) }
+            out.push(std.text.join(parts, std.text.repeat(" ", CARD_GAP)))
+        }
+        at = end
+    }
+    out
+}
+
+priv fn Screen.rule(t: Screen, widths: Vec<u64>, a: str, b: str, c: str) -> str { t.ink("2", "$a${std.text.join(widths.map { w => std.text.repeat("─", w + 2) }, b)}$c") }
+priv struct BriefLine { name: str, need: Option<Need> }
+priv fn table(lines: Vec<BriefLine>, show_used: bool, t: Screen, now: f64) -> Vec<str> {
+    let reset_w: u64 = 5
+    let name_w: u64 = 8
+    for l in lines {
+        if cells(l.name) > name_w { name_w = cells(l.name) }
+        if l.need is .Some(q) { let n = cells(q.rest(now)); if n > reset_w { reset_w = n } }
+    }
+    if name_w > 30 { name_w = 30 }
+    // The frame takes ten cells. The names give way first, then the bars.
+    let room: u64 = if t.width > 34 { t.width - 10 } else { 24 }
+    if reset_w > 8 { reset_w = 8 }
+    let use_w: u64 = 40
+    if name_w + use_w + reset_w > room { use_w = if room > name_w + reset_w + 20 { room - name_w - reset_w } else { 20 } }
+    if name_w + use_w + reset_w > room { name_w = if room > use_w + reset_w + 8 { room - use_w - reset_w } else { 8 } }
+    if name_w + use_w + reset_w > room { use_w = if room > name_w + reset_w + 8 { room - name_w - reset_w } else { 8 } }
+    let widths: Vec<u64> = [name_w, use_w, reset_w]
+    let side = t.ink("2", "│")
+    let out: Vec<str> = [t.rule(widths, "┌", "┬", "┐"), "$side ${pad("Provider", name_w)} $side ${pad(clip("Usage", use_w), use_w)} $side ${pad("Reset", reset_w)} $side", t.rule(widths, "├", "┼", "┤")]
+    for l in lines {
+        let usage = pad("—", use_w)
+        let rest = "—"
+        if l.need is .Some(q) {
+            let used = q.limit.usedPercent
+            let figure = percent_text(used, show_used)
+            let label = if use_w >= 30 { "${pad(clip(plain_line(q.label), 12), 12)} " } else { "" }
+            let taken = cells(label) + 5
+            usage = "$label${t.ink(left_ink(used), pad(figure, 4))} ${t.ink(left_ink(used), bar(if show_used { used } else { 100.0 - used }, if use_w > taken { use_w - taken } else { 0 }))}"
+            let text = q.rest(now)
+            if !text.is_empty() { rest = text }
+        }
+        out.push("$side ${pad(clip(l.name, name_w), name_w)} $side $usage $side ${pad(clip(rest, reset_w), reset_w)} $side")
+    }
+    out.push(t.rule(widths, "└", "┴", "┘"))
+    out
+}
+priv fn wrapped(mut out: Vec<str>, text: str, width: u64, code: str, t: Screen) {
+    let line = ""
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        if !line.is_empty() && cells(line) + 1 + cells(word) > width { out.push(t.ink(code, line)); line = "  " }
+        if !trim(line).is_empty() { line.push(" ") }
+        line.push(clip(word, if width > 2 { width - 2 } else { 1 }))
+    }
+    if !trim(line).is_empty() { out.push(t.ink(code, line)) }
+}
+
+/// Everything `bloodbar cards` prints. Providers that failed are listed below the others.
+pub fn cards_text(reports: Vec<Report>, show_used: bool, brief: bool, screen: Screen, now: f64) -> str {
+    let t = screen
+    if t.width < 20 { t.width = 20 }
+    let sheets: Vec<Sheet> = []
+    let lines: Vec<BriefLine> = []
+    let failed: Vec<str> = []
+    let soon: Option<(str, f64)> = .None
+    let late: Vec<str> = []
+    for r in reports {
+        let w = wiring(r.provider) ?? continue
+        let name = plain_line(w.name)
+        if !r.error.is_empty() || r.usage.is_none() { failed.push("$name: ${if r.error.is_empty() { "No data yet" } else { plain_line(r.error) }}") }
+        if !brief { if sheet(r, now) is .Some(s) { sheets.push(s) }; continue }
+        if r.usage.is_none() { continue }
+        let need = report_quota(.Some(r.clone()), now)
+        if need is .Some(q) {
+            if q.limit.resetsAt is .Some(at) { let first = if soon is .Some(b) { at < b.1 } else { true }; if at > now && first { soon = .Some((name.clone(), at)) } }
+            if q.late { late.push("$name ${plain_line(q.label)} ${q.figure(show_used)}") }
+        }
+        lines.push(BriefLine { name, need })
+    }
+    let out: Vec<str> = if sheets.len() > 0 { grid(sheets, show_used, t) } else if lines.len() > 0 { table(lines, show_used, t, now) } else { [] }
+    if soon is .Some(x) { wrapped(mut out, "Next reset: ${x.0} ${countdown(x.1 - now)}", t.width, "2", t) }
+    if late.len() > 0 { wrapped(mut out, "Running low: ${std.text.join(late, "; ")}", t.width, "33", t) }
+    if failed.len() > 0 {
+        out.push(t.ink("31", "Failed:"))
+        for f in failed { wrapped(mut out, "- $f", t.width, "31", t) }
+    }
+    if out.is_empty() { out.push("No providers are on. Turn one on with bloodbar enable --provider ID.") }
+    std.text.join(out, "\n")
+}
+/// Whether this terminal shows 24-bit colours. BLOODBAR_CARDS_ENHANCED=1 or 0 decides it.
+pub fn rich_terminal(at: Place) -> bool {
+    let forced = at.var("BLOODBAR_CARDS_ENHANCED")
+    if forced == "1" || forced == "0" { return forced == "1" }
+    if !at.var("KITTY_WINDOW_ID").is_empty() || !at.var("GHOSTTY_RESOURCES_DIR").is_empty() { return true }
+    let depth = at.var("COLORTERM").lower()
+    has("truecolor|24bit", depth) || has("kitty|ghostty|wezterm|foot|alacritty", at.var("TERM").lower())
+}

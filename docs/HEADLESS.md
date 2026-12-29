@@ -1,0 +1,119 @@
+# Cards, dashboard and serve
+
+Three commands show quotas without the menu. They read the same settings and ask the same providers as the app.
+
+They change no settings and no sign-ins, and never open a Keychain prompt. An item that needs approval shows as an error until you
+allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
+program, which may renew its own sign-in. BloodBar keeps small facts, such as when a service allows the next question, in
+`state.json`, and scanned costs, in its settings folder.
+
+## `bloodbar cards`
+
+Prints one card per provider, in as many columns as fit. `--brief` prints one table with the quota that needs attention first.
+
+| Flag | Meaning |
+| --- | --- |
+| `--provider ID[,ID]` | Ask these instead of all that are on. |
+| `--no-cost` | Don't scan local session logs for costs. |
+| `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
+
+`COLUMNS` sets the width; otherwise the terminal does, or 80 when the output is piped. The table needs 34 columns.
+`BLOODBAR_CARDS_ENHANCED=1` or `0` turns 24-bit colours on or off. Emails are shown in full.
+
+Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
+
+## `bloodbar dashboard`
+
+Prints one dashboard-v1 snapshot as JSON and exits. It starts no server and needs no token. Messages go to standard error.
+
+| Flag | Meaning |
+| --- | --- |
+| `--provider ID[,ID]`, `--no-cost` | As above. |
+| `--pretty` | Indent the JSON. |
+| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error. |
+| `--identity full\|redacted\|none` | `full` by default, `none` with `--all-accounts`. |
+| `--all-accounts` | One row per provider, with its accounts in `accounts`. |
+| `--output FILE` | Replace this file in one step, readable only by you. |
+
+Exit code: 0 when a snapshot was made, even if a provider in it failed. Read each row's `error`.
+
+## `bloodbar serve`
+
+Serves the snapshot and a small web page. It runs until Ctrl-C and asks providers only when a request needs it.
+
+```sh
+export BLOODBAR_DASHBOARD_TOKEN="$(openssl rand -hex 32)"
+bloodbar serve
+```
+
+The token is required, has at least 32 characters, and is read only from the environment, because other programs can see a command
+line. The server compares SHA-256 digests, never logs the token, and does not pass it on to the programs it starts.
+
+| Flag | Meaning |
+| --- | --- |
+| `--host`, `--port` | `127.0.0.1` and 8080 by default. IPv4 only. Port 0 picks a free one. |
+| `--allow-plain-http` | Needed for any address other than this computer's own. The token and quotas then cross the network unencrypted; an HTTPS proxy in front of `127.0.0.1` is safer. |
+| `--refresh-interval SECONDS` | How long an answer is kept, 60 by default. 0 asks for every request. |
+| `--request-timeout SECONDS` | How long a request waits, 30 by default. 0 means no limit. |
+| `--identity`, `--all-accounts`, `--no-cost` | As for `dashboard`, but `redacted` by default. |
+
+| Route | Token | Answer |
+| --- | --- | --- |
+| `GET /` | no | The page. It asks for the token and holds no data itself. |
+| `GET /health` | no | `{"status":"ok","version":"…"}` |
+| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. |
+| `GET /usage` | yes | The raw reports, as in `usage --json`. `?provider=ID`, and with it `&allAccounts=true`. |
+| `GET /cost` | yes | Costs from the session logs of Codex and Claude. Disabled (403) with `--no-cost`. |
+| `GET /accounts`, `/accounts/ID` | yes | The accounts of providers that have more than one. |
+
+Use `?refresh=1` to bypass an older cache on data routes. Refreshes of the same data within five seconds share the reading. The web page uses this for its Refresh button.
+
+Send the token as `Authorization: Bearer …`. Errors are `{"error":"…"}` with 400, 401, 403, 404, 405, 431, 500 or 504. A provider that
+is late costs only its own row; 504 means that none of those asked has answered. Its answer is kept for the next request.
+
+The server refuses a `Host` other than its own and an `Origin` other than its page, so a website cannot read quotas through your
+browser. With `--host 0.0.0.0` any `Host` is accepted. Behind a proxy, keep `Host` as `127.0.0.1` or `localhost`. Providers that are
+off cannot be asked. The page keeps the token in the tab's session storage and no quotas.
+
+## The snapshot
+
+`schemaVersion` 1 follows CodexBar's dashboard-v1. Times are ISO 8601 in UTC. Unknown values are `null`; ignore fields you don't know.
+
+- `host`: `codexBarVersion` is always `null`; `bloodBarVersion`, `refreshIntervalSeconds`, `usageBarsShowUsed`.
+- `staleAfterSeconds`: three times the refresh interval, at least 180.
+- `providers[]`: `id`, `name`, `enabled`, `source`, `status`, `identity` (`accountEmail`, `plan`), `windows`, `credits`, `cost`
+  (`todayUSD`, `last30DaysUSD`), `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
+  own `reason`), `updatedAt`, and `accounts` with `--all-accounts`.
+- `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used.
+- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`.
+
+`redacted` replaces the part before the @ of email addresses. `none` leaves out identities, error texts and free-text details. Both
+replace the name of an added account, also in its ID; that ID works in `?provider=`.
+
+### Not the same as CodexBar
+
+Without `--all-accounts`, an added account has a row of its own. There is no `--config` (use `BLOODBAR_HOME`), no `--json-output`
+log, no list of extra host names, and no yearly cost history on the page.
+
+## For another entry point
+
+The commands live in `src/app/headless.blood` and need only `std.sys`, not macOS:
+
+```blood
+if is_headless(command) { return headless_command(command, program, at, settings, HeadlessFlags { .. }) }
+```
+
+- `program`: the absolute path of this program. `at`: home, settings folder and environment (`at.env`, as `NAME=value`).
+- `HeadlessFlags`: the flags as typed; `""` means not given. It checks them itself. `headless_flags` in `main.blood` shows the mapping.
+- Effects: `Housing` and `std.sys.Tty`, both in `std.sys.Host`.
+
+Each provider is asked by a new process of `program`, so the entry point must also understand these, print one JSON `Report` per line,
+and never prompt (`copy_args` in `src/app/collect.blood`):
+
+```
+usage --lines [--no-cost] --provider ID
+cost --lines --provider ID
+```
+
+The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
+`serve.blood` is the server and `serve_page.blood` its page.

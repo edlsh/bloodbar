@@ -1,0 +1,354 @@
+namespace bloodbar
+
+// The dashboard-v1 snapshot: CodexBar's contract for programs that show quotas elsewhere, made from BloodBar's reports.
+// docs/HEADLESS.md describes the fields.
+
+/// How much of who is signed in leaves the program.
+@derive(Copy, Eq)
+pub enum Sight { Hidden, Redacted, Full }
+pub fn sight_named(name: str) -> Option<Sight> {
+    match name { "full" => .Some(.Full), "redacted" => .Some(.Redacted), "none" => .Some(.Hidden), _ => .None }
+}
+
+priv fn edge(s: str, i: u64) -> bool {
+    let b = s.byte(i)
+    if b <= ' ' || b == '(' || b == ')' || b == '<' || b == '>' || b == ':' || b == ',' || b == ';' || b == '/' { return true }
+    // The middle dot between two parts of a label.
+    (b == 0xB7 && i > 0 && s.byte(i - 1) == 0xC2) || (b == 0xC2 && i + 1 < s.len() && s.byte(i + 1) == 0xB7)
+}
+/// Replaces the part before the @ of everything that looks like an email address.
+pub fn redact_emails(s: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let from: u64 = 0
+    while seek(s, "@", from) is .Some(at) {
+        from = at + 1
+        let a = at
+        if a > done && s.byte(a - 1) == '"' {
+            // A quoted name may hold spaces.
+            a -= 1
+            while a > done && s.byte(a - 1) != '"' { a -= 1 }
+            if a > done { a -= 1 }
+        } else { while a > done && !edge(s, a - 1) { a -= 1 } }
+        let z = at + 1
+        if z < s.len() && s.byte(z) == '[' {
+            while z < s.len() && s.byte(z) != ']' { z += 1 }
+            if z < s.len() { z += 1 }
+        } else { while z < s.len() && !edge(s, z) { z += 1 } }
+        if a == at || z == at + 1 { continue }
+        out.push(s[done..a])
+        out.push("redacted")
+        out.push(s[at..z])
+        done = z
+        from = z
+    }
+    out.push(s[done..s.len()])
+    out
+}
+priv fn shaded(s: Option<str>) -> Option<str> { if s is .Some(t) { .Some(redact_emails(t)) } else { .None } }
+priv fn hide_limit(w: Option<Limit>) -> Option<Limit> {
+    let x = w.clone() ?? return .None
+    x.title = shaded(x.title)
+    x.resetDescription = shaded(x.resetDescription)
+    .Some(x)
+}
+/// A name for an account that says nothing about it, not even to someone who reads the settings' format. The same account
+/// always gets the same one, so whoever can guess the account's name can also check the guess.
+pub fn account_handle(id: str) -> str { "bloodbar:${feed_digest("account $id")[0..20]}" }
+/// An added account's ID holds the name that the user gave it, so only the full view shows it.
+pub fn public_id(id: str, sight: Sight) -> str { if sight == .Full || !id.contains("@") { id.clone() } else { "${kind_of(id)}@${feed_digest("account $id")[0..12]}" } }
+priv fn public_name(w: Wiring, s: Settings, sight: Sight) -> str {
+    if sight == .Full || !w.added() { return w.name.clone() }
+    let n: u64 = 1
+    for id in accounts_of(w.kind(), s) { if id == w.id { break }; n += 1 }
+    "${if wiring(w.kind()) is .Some(main) { main.name.clone() } else { w.kind() }} (Account $n)"
+}
+/// A report as someone who may see this much gets it. Quotas, costs and plan names always stay.
+pub fn hide_report(r: Report, sight: Sight) -> Report {
+    let out = r.clone()
+    if sight == .Full { return out }
+    out.provider = public_id(r.provider, sight)
+    out.error = redact_emails(r.error)
+    out.approvals = if sight == .Hidden { [] } else { r.approvals.map { a => redact_emails(a) } }
+    if (sight == .Hidden || r.provider.contains("@")) && !r.error.is_empty() { out.error = "Account usage unavailable" }
+    let u = out.usage.clone() ?? return out
+    u.primary = hide_limit(u.primary)
+    u.secondary = hide_limit(u.secondary)
+    u.tertiary = hide_limit(u.tertiary)
+    for i in 0..u.extraWindows.len() {
+        u.extraWindows[i].id = redact_emails(u.extraWindows[i].id)
+        u.extraWindows[i].title = redact_emails(u.extraWindows[i].title)
+        u.extraWindows[i].window = hide_limit(.Some(u.extraWindows[i].window.clone())) ?? u.extraWindows[i].window.clone()
+    }
+    if u.cost is .Some(c) { let copy = c.clone(); copy.period = shaded(c.period); u.cost = .Some(copy) }
+    // Free text of a service can name people, teams and machines.
+    if sight == .Hidden { u.details = []; u.identity = .None; out.usage = .Some(u); return out }
+    let details: Vec<Section> = []
+    for d in u.details {
+        let one = Section { title: shaded(d.title), chart: d.chart.clone() }
+        for x in d.rows { one.rows.push(Row { label: redact_emails(x.label), value: redact_emails(x.value), secondaryValue: shaded(x.secondaryValue), ..x.clone() }) }
+        if d.chart is .Some(c) {
+            let chart = c.clone()
+            chart.title = shaded(c.title)
+            for i in 0..chart.points.len() { chart.points[i].label = redact_emails(chart.points[i].label) }
+            one.chart = .Some(chart)
+        }
+        details.push(one)
+    }
+    u.details = details
+    if u.identity is .Some(i) { u.identity = .Some(Identity { email: shaded(i.email), loginMethod: shaded(i.loginMethod) }) }
+    out.usage = .Some(u)
+    out
+}
+
+/// One quota as the headless commands show it.
+pub struct Pane { kind: str, label: str, limit: Limit, known: bool = true, idle: bool = false }
+priv const SUMMARY: str = "antigravity-quota-summary-"
+priv fn family_of(e: Extra) -> str {
+    let id = e.id.lower()
+    let title = e.title.lower()
+    if id.contains("gemini") { return "gemini" }
+    if id.contains("3p") || id.contains("third-party") { return "other" }
+    if title.contains("gemini") { return "gemini" }
+    if title.contains("claude") || title.contains("gpt") { return "other" }
+    for tail in [" 5-hour", " weekly"] { if title.ends_with(tail) { return title[0..title.len() - tail.len()].clone() } }
+    title
+}
+/// Every quota of a report in the provider's order.
+pub fn panes(w: Wiring, u: Snapshot, now: f64) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    // Antigravity repeats two of its lanes in the main slots, and lists model families that were never used.
+    let lanes = u.extraWindows.filter { e => e.id.starts_with(SUMMARY) }
+    let summary = w.kind() == "antigravity" && lanes.len() > 0
+    if summary {
+        let busy: Vec<str> = []
+        for e in lanes { if !e.usageKnown || e.window.usedPercent > 0.0 { busy.push(family_of(e)) } }
+        for e in u.extraWindows { out.push(Pane { kind: e.id.clone(), label: e.title.clone(), limit: e.window.clone(), known: e.usageKnown, idle: busy.len() > 0 && e.id.starts_with(SUMMARY) && !busy.contains(family_of(e)) }) }
+        return out
+    }
+    let names = window_labels(w, u, now)
+    let kinds = if w.kind() == "amp" && u.secondary.is_some() { ["other", "orb", "tertiary"] } else { ["session", "weekly", "tertiary"] }
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    for i in 0..3 { if slots[i] is .Some(l) { out.push(Pane { kind: kinds[i].clone(), label: window_title(l, names[i]), limit: l.clone() }) } }
+    for e in u.extraWindows { out.push(Pane { kind: e.id.clone(), label: e.title.clone(), limit: e.window.clone(), known: e.usageKnown }) }
+    out
+}
+
+@derive(std.Json)
+pub struct BoardWindow {
+    kind: str
+    label: str
+    usedPercent: Option<f64>
+    remainingPercent: Option<f64>
+    resetAt: Option<str>
+    @std.Json(omit_empty) idle: Option<bool> = .None
+}
+@derive(std.Json)
+pub struct BoardStatus { level: str, label: str, updatedAt: Option<str> }
+@derive(std.Json)
+pub struct BoardIdentity { accountEmail: Option<str>, plan: Option<str> }
+@derive(std.Json)
+pub struct BoardCredits { remaining: f64, unit: str }
+@derive(std.Json)
+pub struct BoardCost { todayUSD: Option<f64>, last30DaysUSD: Option<f64> }
+@derive(std.Json)
+pub struct BoardDisplay { accentColor: str, sortKey: u64, priority: str = "normal" }
+// `reason` is BloodBar's own kind of failure, such as "authentication-expired".
+@derive(std.Json)
+pub struct BoardError { code: u64 = 1, message: str, kind: str = "provider", reason: str }
+@derive(std.Json)
+pub struct BoardPace {
+    stage: str
+    deltaPercent: f64
+    expectedUsedPercent: f64
+    willLastToReset: bool
+    etaSeconds: Option<f64>
+    runOutProbability: Option<f64> = .None
+    summary: str
+}
+@derive(std.Json)
+pub struct BoardPaces { primary: Option<BoardPace>, secondary: Option<BoardPace>, tertiary: Option<BoardPace> }
+@derive(std.Json)
+pub struct BoardAccount {
+    id: str
+    label: str
+    active: bool
+    identity: Option<BoardIdentity>
+    windows: Vec<BoardWindow>
+    pace: Option<BoardPaces>
+    error: Option<str>
+    updatedAt: Option<str>
+}
+@derive(std.Json)
+pub struct BoardRow {
+    id: str
+    name: str
+    enabled: bool
+    source: str
+    status: Option<BoardStatus>
+    identity: Option<BoardIdentity>
+    windows: Vec<BoardWindow>
+    credits: Option<BoardCredits>
+    cost: Option<BoardCost>
+    display: BoardDisplay
+    error: Option<BoardError>
+    updatedAt: Option<str>
+    @std.Json(omit_empty) accounts: Option<Vec<BoardAccount>> = .None
+}
+/// A row before anything was asked.
+@derive(std.Json)
+pub struct ShellRow { id: str, name: str, enabled: bool, display: BoardDisplay }
+// `codexBarVersion` belongs to the contract and is always null here: this is not CodexBar.
+@derive(std.Json)
+pub struct BoardHost { codexBarVersion: Option<str> = .None, bloodBarVersion: str, refreshIntervalSeconds: u64, usageBarsShowUsed: bool }
+@derive(std.Json)
+pub struct Board { schemaVersion: u64 = 1, generatedAt: str, staleAfterSeconds: u64, host: BoardHost, providers: Vec<BoardRow> }
+@derive(std.Json)
+pub struct ShellBoard { schemaVersion: u64 = 1, generatedAt: str, staleAfterSeconds: u64, host: BoardHost, providers: Vec<ShellRow> }
+
+priv fn board_windows(w: Wiring, u: Snapshot, now: f64) -> Vec<BoardWindow> {
+    let out: Vec<BoardWindow> = []
+    for p in panes(w, u, now) {
+        let used = clamp(p.limit.usedPercent, 0.0, 100.0)
+        let reset: Option<str> = .None
+        if p.limit.resetsAt is .Some(t) { reset = .Some(iso(t)) }
+        out.push(BoardWindow {
+            kind: p.kind.clone(), label: p.label.clone(), usedPercent: if p.known { .Some(used) } else { .None }
+            remainingPercent: if p.known { .Some(100.0 - used) } else { .None }, resetAt: reset, idle: if p.idle { .Some(true) } else { .None }
+        })
+    }
+    out
+}
+/// The plan's name. Kiro says there how the user signed in, and names the plan in its details.
+pub fn plan_of(kind: str, u: Snapshot) -> Option<str> {
+    if kind == "kiro" {
+        for d in u.details { for x in d.rows { if x.label == "Plan" { return .Some(x.value.clone()) } } }
+        return .None
+    }
+    if u.identity is .Some(i) { i.loginMethod.clone() } else { .None }
+}
+// Takes the plan from the full report, because hiding the details also hides Kiro's.
+priv fn board_identity(kind: str, r: Report, sight: Sight) -> Option<BoardIdentity> {
+    if sight == .Hidden { return .None }
+    let u = r.usage ?? return .None
+    let email: Option<str> = if u.identity is .Some(i) { i.email.clone() } else { .None }
+    let plan = plan_of(kind, u)
+    if sight == .Redacted { email = shaded(email); plan = shaded(plan) }
+    if email.is_none() && plan.is_none() { .None } else { .Some(BoardIdentity { accountEmail: email, plan }) }
+}
+priv fn board_pace(kind: str, l: Option<Limit>, now: f64) -> Option<BoardPace> {
+    let w = l.clone() ?? return .None
+    let p = pace_of(kind, w, now) ?? return .None
+    let delta = round(w.usedPercent - p.expected)
+    let size = std.f64.abs(delta)
+    let ahead = delta > 0.0
+    let stage = if size <= 2.0 { "onTrack" } else if size <= 6.0 { if ahead { "slightlyAhead" } else { "slightlyBehind" } } else if size <= 12.0 { if ahead { "ahead" } else { "behind" } } else if ahead { "farAhead" } else { "farBehind" }
+    let lasts = p.empty_in >= p.rest
+    let words = if size <= 2.0 { "On pace" } else if ahead { "${fixed(size, 0)}% in deficit" } else { "${fixed(size, 0)}% in reserve" }
+    .Some(BoardPace {
+        stage: stage.clone(), deltaPercent: delta, expectedUsedPercent: round(p.expected), willLastToReset: lasts
+        etaSeconds: if lasts { .None } else { .Some(round(p.empty_in / 1000.0)) }
+        summary: "$words | Expected ${fixed(p.expected, 0)}% used | ${if lasts { "Lasts until reset" } else { "Runs out in ${span_text(p.empty_in)}" }}"
+    })
+}
+priv fn board_cost(r: Report) -> Option<BoardCost> {
+    if r.costs is .Some(h) {
+        let today = 0.0
+        let all = 0.0
+        for e in h.entries { all += e.cost; if e.date == h.windowEnd { today += e.cost } }
+        return .Some(BoardCost { todayUSD: .Some(today), last30DaysUSD: .Some(all) })
+    }
+    let u = r.usage ?? return .None
+    let h = u.costUsage ?? return .None
+    if h.currency != "USD" || h.historyDays != 30.0 { return .None }
+    let all = 0.0
+    for e in h.entries { all += e.cost }
+    // The service's day may end at another hour than the one here.
+    .Some(BoardCost { todayUSD: .None, last30DaysUSD: .Some(all) })
+}
+priv fn color_text(x: u32) -> str { "#${hex6(x)}" }
+priv fn display_of(id: str, s: Settings) -> BoardDisplay {
+    let at: u64 = 10000
+    for i in 0..s.providers.len() { if at == 10000 && (s.providers[i] == id || (!id.contains("@") && kind_of(s.providers[i]) == id)) { at = i * 10 } }
+    BoardDisplay { accentColor: color_text(look(id).color), sortKey: at }
+}
+
+pub struct BoardOptions { sight: Sight, all_accounts: bool = false, refresh_seconds: u64 = 0 }
+priv fn board_host(s: Settings, o: BoardOptions) -> BoardHost { BoardHost { bloodBarVersion: VERSION.clone(), refreshIntervalSeconds: o.refresh_seconds, usageBarsShowUsed: s.showUsed } }
+priv fn stale_after(o: BoardOptions) -> u64 { if o.refresh_seconds * 3 > 180 { o.refresh_seconds * 3 } else { 180 } }
+/// The rows of a snapshot, each with the accounts behind it. Without `all_accounts` every account has a row of its own.
+pub fn board_groups(ids: Vec<str>, all_accounts: bool) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for id in ids {
+        let key = if all_accounts { kind_of(id) } else { id.clone() }
+        let known = false
+        for i in 0..out.len() { if out[i].0 == key { out[i].1.push(id.clone()); known = true } }
+        if !known { out.push((key, [id.clone()])) }
+    }
+    out
+}
+priv fn any_on(ids: Vec<str>, s: Settings) -> bool { for id in ids { if s.providers.contains(id) { return true } }; false }
+pub fn shell_board(s: Settings, ids: Vec<str>, o: BoardOptions, now: f64) -> ShellBoard {
+    let rows: Vec<ShellRow> = []
+    for (key, all) in board_groups(ids, o.all_accounts) {
+        let w = wiring(key) ?? continue
+        rows.push(ShellRow { id: public_id(key, o.sight), name: public_name(w, s, o.sight), enabled: any_on(all, s), display: display_of(key, s) })
+    }
+    ShellBoard { generatedAt: iso(now), staleAfterSeconds: stale_after(o), host: board_host(s, o), providers: rows }
+}
+priv fn seen_at(r: Report) -> Option<str> { if r.usage.is_some() { .Some(iso(r.at)) } else { .None } }
+priv fn board_account(r: Report, n: u64, active: bool, o: BoardOptions, now: f64) -> Option<BoardAccount> {
+    let w = wiring(r.provider) ?? return .None
+    let shown = hide_report(r, o.sight)
+    let who = account_of(r.provider)
+    let out = BoardAccount {
+        id: account_handle(r.provider), label: if o.sight != .Full { "Account $n" } else if who.is_empty() { "Main account" } else { who }
+        active, identity: board_identity(w.kind(), r, o.sight), windows: [], pace: .None
+        error: if r.error.is_empty() { .None } else if o.sight == .Full { .Some(r.error.clone()) } else { .Some("Account usage unavailable") }, updatedAt: seen_at(r)
+    }
+    if shown.usage is .Some(u) {
+        out.windows = board_windows(w, u, now)
+        let p = BoardPaces { primary: board_pace(w.kind(), u.primary, now), secondary: board_pace(w.kind(), u.secondary, now), tertiary: board_pace(w.kind(), u.tertiary, now) }
+        if p.primary.is_some() || p.secondary.is_some() || p.tertiary.is_some() { out.pace = .Some(p) }
+    }
+    .Some(out)
+}
+/// The whole snapshot. A provider without a report gets a row that says so.
+pub fn board(s: Settings, ids: Vec<str>, reports: Vec<Report>, o: BoardOptions, now: f64) -> Board {
+    let rows: Vec<BoardRow> = []
+    for (key, all) in board_groups(ids, o.all_accounts) {
+        let w = wiring(key) ?? continue
+        // The main account speaks for the provider when it is on, and the first added one otherwise.
+        let first = if all.contains(key) { key.clone() } else { all[0].clone() }
+        let mine: Vec<Report> = []
+        for id in all {
+            let one = timed_out(id, now)
+            for r in reports { if r.provider == id { one = r.clone() } }
+            mine.push(one)
+        }
+        let r = mine[0].clone()
+        for x in mine { if x.provider == first { r = x.clone() } }
+        let shown = hide_report(r, o.sight)
+        let line = BoardRow {
+            id: public_id(key, o.sight), name: public_name(w, s, o.sight), enabled: any_on(all, s), source: if r.source.is_empty() { "unknown" } else { r.source.clone() }
+            status: .None, identity: board_identity(w.kind(), r, o.sight), windows: [], credits: .None, cost: board_cost(r)
+            display: display_of(key, s), error: .None, updatedAt: if r.usage.is_some() || !r.error.is_empty() { .Some(iso(r.at)) } else { .None }
+        }
+        if r.trouble is .Some(t) { line.status = .Some(BoardStatus { level: if t.level == "minor" || t.level == "maintenance" { "warning" } else { "critical" }, label: t.words.clone(), updatedAt: .Some(iso(r.at)) }) }
+        if !r.error.is_empty() || r.usage.is_none() {
+            let words = if o.all_accounts && o.sight != .Full { "Account usage unavailable" } else if shown.error.is_empty() { "No data yet" } else { shown.error.clone() }
+            line.error = .Some(BoardError { message: words, reason: r.kind.clone() })
+        }
+        if shown.usage is .Some(u) {
+            line.windows = board_windows(w, u, now)
+            if u.cost is .Some(c) { if c.balance is .Some(b) { line.credits = .Some(BoardCredits { remaining: b, unit: if c.currency == "Credits" { "credits" } else { c.currency.clone() } }) } }
+        }
+        if o.all_accounts {
+            let accounts: Vec<BoardAccount> = []
+            for i in 0..mine.len() { if board_account(mine[i], i + 1, mine[i].provider == first, o, now) is .Some(a) { accounts.push(a) } }
+            line.accounts = .Some(accounts)
+        }
+        rows.push(line)
+    }
+    Board { generatedAt: iso(now), staleAfterSeconds: stale_after(o), host: board_host(s, o), providers: rows }
+}

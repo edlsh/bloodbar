@@ -1,14 +1,15 @@
-// No test may start a program that is installed on the computer: it would use the real sign-in of whoever runs the tests.
+// A test that starts a program installed on the computer uses the real sign-in of whoever runs the tests. This finds the few direct ways
+// to one that it knows, line by line. It is no proof: a call through another function, or written differently, goes unnoticed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// These search the usual folders and the installed apps, or start what they find there.
+// Functions that search the usual folders and the installed apps, or start what they find there. Others can do so too.
 const REAL = /\bTool\.Mac\b|\b(?:find_tool|find_program|program_folders|run_login_tool)\s*\(|\bfind_codex\s*\(.*"\/Applications/;
 
-/** The lines of a source file in which a test could reach an installed program. */
+/** The lines of a source file in which a test takes one of these ways. */
 export function reaches(name, text) {
   const found = [];
   const whole = name.endsWith("_tests.blood");
@@ -25,13 +26,13 @@ export function reaches(name, text) {
 
 const source = fileURLToPath(new URL("../src", import.meta.url));
 
-test("no test can start a program that is installed on this computer", () => {
+test("no test takes a known direct way to an installed program", () => {
   const files = readdirSync(source, { recursive: true }).filter((f) => f.endsWith(".blood"));
   assert.ok(files.some((f) => f.endsWith("codex_tests.blood")));
   assert.deepEqual(files.flatMap((f) => reaches(f, readFileSync(join(source, f), "utf8"))), []);
 });
 
-test("the rule finds each way to an installed program, and allows a test's own folders", () => {
+test("the rule finds the direct ways it knows, and allows a test's own folders", () => {
   const inTest = (line) => 'test "x" {\n    ' + line + "\n}\n";
   for (const line of ['provide { Tool.Mac(place) } { run() }', 'find_tool(at, "codex", .No)', "run_login_tool(at, s, id)", 'find_codex(at, [], ["/Applications"], .No)']) {
     assert.deepEqual(reaches("a_tests.blood", inTest(line)), ["a_tests.blood:2"]);

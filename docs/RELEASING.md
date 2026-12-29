@@ -2,7 +2,7 @@
 
 1. Update the stable `MAJOR.MINOR.PATCH` constant in [src/host/http.blood](../src/host/http.blood).
    Use a patch for fixes, minor for features, major for incompatible changes.
-2. Open a PR. The macOS job checks generated files, tests, lint, memory, CLI sign-ins and native controls.
+2. Open a PR. Two Ubuntu jobs check and package the Linux CLI and desktop. The macOS job checks generated files, tests, lint, memory, CLI sign-ins and native controls.
    Review **all** build and workflow code before merging. The release runs trusted code from main.
 3. Merge after checks pass. GitHub rebuilds that commit, signs with Developer ID and hardened runtime,
    submits to Apple, staples the accepted ticket and checks the extracted ZIP with Gatekeeper.
@@ -11,13 +11,13 @@
    [release environment](https://github.com/edlsh/bloodbar/deployments).
    A PR or ordinary main commit doesn't publish anything.
 
-The CLI, Info.plist, tag and ZIP all use the same version. The build number is the commit count with full history.
+The CLI, Info.plist, tag, ZIPs and Linux archives all use the same version. Both Mac architectures are built separately, including [the widget](WIDGET.md). Both go in one notarization submission and each extracted ZIP must pass verification. The Linux archives and their checksums come from this run’s two Linux jobs; the signing job does not execute Linux code. The build number is the commit count with full history.
 An ad-hoc build from `tools/package.sh` is for local development only. Never publish one.
 
 ## Deployment to a Mac
 
 Use `tools/deploy.sh` from a trusted checkout, or the signed app's **Check for Updates…** command.
-Both use the private GitHub release and its digest, not a fresh build of the current branch.
+Both use the matching private GitHub release asset and its digest, not a fresh build of the current branch.
 A machine needs access via GitHub CLI, command line tools (for stapler) and write access to Applications.
 The first switch from ad-hoc to Developer ID signing may require fresh Keychain authorization.
 GitHub never gets remote control of a user's Mac.

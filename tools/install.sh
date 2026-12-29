@@ -4,9 +4,12 @@ set -eu
 cd "$(dirname "$0")/.."
 sh tools/package.sh build/New.app >/dev/null
 target=/Applications/BloodBar.app
+# A compiler running under Rosetta would build for the wrong processor.
+arch=$(/bin/bash tools/update.sh arch)
+lipo build/New.app/Contents/MacOS/BloodBar -verify_arch "$arch" || { echo "The build is not for $arch." >&2; exit 1; }
 # Never kill an editor with pending changes or let an older window handle the new app's settings.
-if pgrep -f "^$target/Contents/MacOS/BloodBar settings( |$)" >/dev/null; then
-    echo "Close BloodBar Settings to finish saving, then run tools/install.sh again." >&2
+if ! /bin/bash tools/update.sh idle; then
+    echo "Close BloodBar Settings and finish any sign-in, then run tools/install.sh again." >&2
     exit 1
 fi
 pkill -f "^$target/Contents/MacOS/BloodBar$" || true

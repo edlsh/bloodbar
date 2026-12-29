@@ -1,0 +1,211 @@
+namespace bloodbar
+
+// Automatic updates, off by default. A short-lived copy of the app looks for a release and prepares it in private.
+// The menu lets it be installed only while nothing is going on, and does nothing else meanwhile.
+
+pub const UPDATES_OFF: str = "off"
+pub const UPDATES_CHECK: str = "check"
+pub const UPDATES_INSTALL: str = "install"
+pub const UPDATE_MODES: [(str, str); 3] = [(UPDATES_OFF, "Off"), (UPDATES_CHECK, "Check daily"), (UPDATES_INSTALL, "Install when idle")]
+// What the copies end with.
+pub const AUTO_READY: u8 = 0
+pub const AUTO_NOTHING: u8 = 3
+pub const AUTO_BUSY: u8 = 23
+
+/// What is known between two checks: automatic-update.json in the settings folder.
+@derive(std.Json)
+pub struct AutoState {
+    at: f64 = 0.0
+    // The newest release, when it is newer than the app that looked.
+    version: str = ""
+    // Where the update is prepared, and whether it passed verification at `at`.
+    folder: str = ""
+    ready: bool = false
+    // A version that did not start or needs a newer macOS. Only a person can try it again.
+    refused: str = ""
+    problem: str = ""
+}
+/// The file can be changed by others, and its folder gets deleted. Accept only one that BloodBar could have made.
+pub fn staged_folder(s: str) -> bool { has("^/private/tmp/bloodbar-[0-9]{1,10}-[0-9]{1,20}$", s) }
+pub fn load_auto(folder: str) -> AutoState needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/automatic-update.json", 65536) else { return AutoState {} }
+    let k = (try std.json.decode_bytes<AutoState>(b)).ok() ?? AutoState {}
+    if !staged_folder(k.folder) { k.folder = ""; k.ready = false }
+    if release_number(k.version).is_none() { k.version = ""; k.ready = false }
+    k
+}
+priv fn save_auto(folder: str, k: AutoState) -> bool needs { std.sys.Fs } { (try write_private("$folder/automatic-update.json", std.json.encode(k))).is_ok() }
+/// The version to name in the menu, or "".
+pub fn AutoState.newer(k: AutoState) -> str {
+    let n = release_number(k.version) ?? return ""
+    if n > (release_number(VERSION) ?? return "") { k.version.clone() } else { "" }
+}
+priv fn clear_stage(mut k: AutoState) needs { std.sys.Fs } {
+    if staged_folder(k.folder) { let _ = try std.sys.Fs.remove_tree(k.folder) }
+    k.folder = ""
+    k.ready = false
+}
+
+/// Automatic updates were turned off: deletes what was prepared.
+pub fn forget_update(folder: str) needs { std.sys.Fs } {
+    let k = load_auto(folder)
+    if k.folder.is_empty() { return }
+    clear_stage(mut k)
+    let _ = save_auto(folder, k)
+}
+
+// Runs one step to its end. The script stays in this copy's process group, so stopping the copy stops it too.
+priv fn finish_step(mut u: Update, program: str, home: str) -> u8 needs { Machine } {
+    let code: u8 = 1
+    if u.command(program, home) is .Some(cmd) {
+        cmd.timeout_ns = if u.phase is .Checking { 30000000000 } else { 180000000000 }
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) { if out.status is .Code(n) { code = n } }
+    }
+    let _ = u.finished(code, program, auto_now(), home)
+    code
+}
+priv fn auto_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
+
+/// `BloodBar update stage`: looks for a release and, when updates may be installed, downloads and verifies it.
+pub fn stage_update(at: Place, program: str, mode: str) -> u8 needs { Machine } {
+    if mode != UPDATES_CHECK && mode != UPDATES_INSTALL { return AUTO_NOTHING }
+    match try std.sys.Fs.try_lock_path("${at.folder}/automatic-update.lock") {
+        .Ok(.Some(lock)) => {
+            defer std.sys.Fs.Lock.release(move lock)
+            prepare_update(at, program, mode)
+        }
+        .Ok(.None) => AUTO_NOTHING
+        .Err(_) => AUTO_NOTHING
+    }
+}
+priv fn prepare_update(at: Place, program: str, mode: str) -> u8 needs { Machine } {
+    let k = load_auto(at.folder)
+    if !k.ready || mode != UPDATES_INSTALL { clear_stage(mut k) }
+    let u = Update {}
+    u.begin(auto_now())
+    if u.phase is .Failed { return 1 }
+    let _ = finish_step(mut u, program, at.home)
+    k.at = auto_now()
+    k.problem = u.problem.clone()
+    if u.phase is .Failed { u.discard(); let _ = save_auto(at.folder, k); return 1 }
+    if u.phase is .Current {
+        u.discard()
+        clear_stage(mut k)
+        let _ = save_auto(at.folder, AutoState { at: k.at })
+        return AUTO_NOTHING
+    }
+    let same = u.version == k.version
+    k.version = u.version.clone()
+    if mode != UPDATES_INSTALL || k.refused == u.version { u.discard(); clear_stage(mut k); let _ = save_auto(at.folder, k); return AUTO_NOTHING }
+    if k.ready && same {
+        // It waited for a quiet moment. The files may have changed since.
+        let kept = Update { phase: .Installing, folder: k.folder.clone(), version: k.version.clone() }
+        let check = kept.command(program, at.home)
+        if check is .Some(cmd) {
+            cmd.timeout_ns = 180000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(out) { if out.status is .Code(0) {
+                u.discard()
+                k.at = auto_now()
+                return if save_auto(at.folder, k) { AUTO_READY } else { 1 }
+            } }
+        }
+    }
+    clear_stage(mut k)
+    // Saved first, so that a stopped download is found and deleted next time.
+    k.folder = u.folder.clone()
+    if !save_auto(at.folder, k) { u.discard(); return 1 }
+    u.begin(auto_now())
+    let _ = finish_step(mut u, program, at.home)
+    let code: u8 = if u.phase is .Verifying { finish_step(mut u, program, at.home) } else { 1 }
+    k.at = auto_now()
+    k.ready = u.phase is .Ready
+    k.problem = u.problem.clone()
+    if !k.ready {
+        if code == NEEDS_MACOS { k.refused = k.version.clone() }
+        clear_stage(mut k)
+    }
+    if save_auto(at.folder, k) && k.ready { AUTO_READY } else { 1 }
+}
+
+/// `BloodBar update finish`: replaces the app and restarts the menu. `stage` verified the candidate just before.
+/// It holds the settings window's lock, so that window can neither be open nor open meanwhile.
+pub fn finish_update(at: Place, program: str, mode: str, parent: u32) -> u8 needs { Machine } {
+    if parent <= 1 || mode != UPDATES_INSTALL || program != "$INSTALLED_APP/Contents/MacOS/BloodBar" { return AUTO_NOTHING }
+    match try std.sys.Fs.try_lock_path("${at.folder}/settings.lock") {
+        .Ok(.Some(window)) => {
+            defer std.sys.Fs.Lock.release(move window)
+            match try std.sys.Fs.try_lock_path("${at.folder}/automatic-update.lock") {
+                .Ok(.Some(lock)) => {
+                    defer std.sys.Fs.Lock.release(move lock)
+                    install_prepared(at, program, parent)
+                }
+                .Ok(.None) => AUTO_BUSY
+                .Err(_) => AUTO_BUSY
+            }
+        }
+        .Ok(.None) => AUTO_BUSY
+        .Err(_) => AUTO_BUSY
+    }
+}
+priv fn install_prepared(at: Place, program: str, parent: u32) -> u8 needs { Machine } {
+    let k = load_auto(at.folder)
+    let age = auto_now() - k.at
+    if !k.ready || k.newer().is_empty() || k.refused == k.version || age < 0.0 || age > 120000.0 { return AUTO_NOTHING }
+    // A sign-in or Keychain request in another process, or an app that something else replaced meanwhile.
+    let idle = std.sys.command("/bin/bash")
+    idle.args = ["$INSTALLED_APP/Contents/Resources/update.sh", "idle", VERSION.clone(), "$parent"]
+    idle.timeout_ns = 5000000000
+    let quiet = match try std.sys.Process.run_status(idle) { .Ok(out) => out.status is .Code(0), _ => false }
+    if !quiet { return AUTO_BUSY }
+    let u = Update { phase: .Installing, folder: k.folder.clone(), version: k.version.clone(), parent }
+    // Never take a ready flag in JSON as permission to swap in unchecked code.
+    // Verify the exact staged bundle again under both locks, immediately before exchange.
+    if (load_settings(at.folder) ?? return AUTO_NOTHING).updates != UPDATES_INSTALL { return AUTO_NOTHING }
+    let _ = finish_step(mut u, program, at.home)
+    let swapped = u.swapped
+    if swapped { let _ = finish_step(mut u, program, at.home) }
+    if u.phase is .Failed {
+        k.problem = u.problem.clone()
+        // It was installed and did not start. Never try the same one again by itself.
+        if swapped { k.refused = k.version.clone() }
+        // A rollback that failed leaves the only good copy there.
+        if u.swapped { k.folder = ""; k.ready = false } else { clear_stage(mut k) }
+        let _ = save_auto(at.folder, k)
+        return 1
+    }
+    u.discard()
+    let _ = save_auto(at.folder, AutoState { at: k.at })
+    0
+}
+
+/// When the menu starts which copy.
+pub enum AutoStep { Wait, Stage, Finish }
+pub struct AutoPlan {
+    // Not before this time.
+    next: f64
+    // A verified update waits for a quiet moment, and when it was verified.
+    waiting: bool = false
+    verified: f64 = 0.0
+}
+pub const QUIET: f64 = 600000.0
+/// The first check is a day after the last one, also when BloodBar was started again, and never right at the start.
+pub fn first_plan(k: AutoState, now: f64) -> AutoPlan {
+    AutoPlan { next: if k.ready || k.at > now { now + 60000.0 } else { most(now + 60000.0, k.at + 86400000.0) } }
+}
+pub fn AutoPlan.step(p: AutoPlan, mode: str, quiet: bool, now: f64) -> AutoStep {
+    if (mode != UPDATES_CHECK && mode != UPDATES_INSTALL) || now < p.next { return .Wait }
+    if !p.waiting { return .Stage }
+    if !quiet { return .Wait }
+    if now - p.verified < 60000.0 { .Finish } else { .Stage }
+}
+pub fn AutoPlan.staged(mut p: AutoPlan, code: u8, now: f64) {
+    p.waiting = code == AUTO_READY
+    p.verified = now
+    p.next = if p.waiting { now } else if code == AUTO_NOTHING { now + 86400000.0 } else { now + 21600000.0 }
+}
+/// The app was not replaced after all.
+pub fn AutoPlan.put_off(mut p: AutoPlan, code: u8, now: f64) {
+    if code != AUTO_BUSY { p.waiting = false }
+    p.verified = 0.0
+    p.next = now + (if code == AUTO_BUSY { QUIET } else { 86400000.0 })
+}

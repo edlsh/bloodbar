@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REF:-} == refs/heads/main && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ ${RELEASE_VERSION:?} == "$(node tools/version.mjs)" ]]
-app=build/BloodBar.app
+apps=(build/BloodBar.app build/intel/BloodBar.app)
+arches=(arm64 x86_64)
 tmp=$(mktemp -d "${RUNNER_TEMP:?}/sign.XXXXXXXX")
 chain="$tmp/build.keychain-db"
 cleanup() {
@@ -48,12 +49,20 @@ printf 'set-key-partition-list -S apple-tool:,apple: -s -k %s "%s"\n' \
 unset password
 echo "Checking trust, team and signing identity"
 security find-identity -v -p codesigning | grep -Fi "$identity" | grep -F 'Developer ID Application:' | grep -F "(${APPLE_TEAM_ID:?})" >/dev/null
-echo "Signing $app with a secure timestamp"
-/usr/bin/tools/widget.sh sign "$app" "$identity" "$APPLE_TEAM_ID"
-codesign --verify --strict --deep "$app"
+# Submit both signed bundles together. Neither archive ships unless Apple accepts both.
+mkdir "$tmp/submission"
+for i in 0 1; do
+    app=${apps[i]}
+    arch=${arches[i]}
+    lipo "$app/Contents/MacOS/BloodBar" -verify_arch "$arch"
+    echo "Signing $app with a secure timestamp"
+    tools/widget.sh sign "$app" "$identity" "$APPLE_TEAM_ID"
+    codesign --verify --strict --deep "$app"
+    ditto "$app" "$tmp/submission/$arch/BloodBar.app"
+done
 security delete-keychain "$chain"
 echo "Submitting to Apple"
-ditto -c -k --keepParent "$app" "$tmp/submission.zip"
+ditto -c -k --keepParent "$tmp/submission" "$tmp/submission.zip"
 
 # The API key file is private; the identifiers are public metadata.
 xcrun notarytool submit "$tmp/submission.zip" --key "$tmp/notary.p8" \
@@ -61,8 +70,12 @@ xcrun notarytool submit "$tmp/submission.zip" --key "$tmp/notary.p8" \
     --wait --timeout 35m --output-format json > "$tmp/status.json"
 jq '{id, status, message}' "$tmp/status.json"
 jq -e '.status == "Accepted"' "$tmp/status.json" >/dev/null
-xcrun stapler staple "$app"
-tools/verify-app.sh "$app" "$RELEASE_VERSION"
-archive="BloodBar-$RELEASE_VERSION-macos-arm64.zip"
-ditto -c -k --keepParent "$app" "build/$archive"
-(cd build && shasum -a 256 "$archive" > "$archive.sha256")
+for i in 0 1; do
+    app=${apps[i]}
+    arch=${arches[i]}
+    xcrun stapler staple "$app"
+    tools/verify-app.sh "$app" "$RELEASE_VERSION" "$arch"
+    archive="BloodBar-$RELEASE_VERSION-macos-$arch.zip"
+    ditto -c -k --keepParent "$app" "build/$archive"
+    (cd build && shasum -a 256 "$archive" > "$archive.sha256")
+done

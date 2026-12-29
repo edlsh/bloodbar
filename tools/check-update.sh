@@ -5,6 +5,16 @@ cd "$(dirname "$0")/.."
 app="$PWD/build/BloodBar.app"
 worker="$app/Contents/Resources/update.sh"
 version=$(node tools/version.mjs)
+python3 tools/release_test.py
+python3 -I tools/check-restart.py
+# A sign-in through the app or through the command's link holds an update back.
+for name in "$app/Contents/MacOS/BloodBar login codex" 'bloodbar allow'; do
+    (exec -a "$name" sleep 20) & busy=$!
+    sleep 0.3
+    code=0; /bin/bash "$worker" idle || code=$?
+    kill "$busy"; wait "$busy" 2>/dev/null || true
+    [[ $code == 23 ]] || { echo "Would interrupt: $name" >&2; exit 1; }
+done
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 cd "$temp"

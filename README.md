@@ -1,16 +1,17 @@
 <div align="center">
   <img src="docs/images/icon.png" alt="BloodBar icon: two quota bars, the lower one dripping" width="168" height="168">
   <h1>BloodBar</h1>
-  <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 121 AI services, in one small macOS menu.</p>
+  <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 121 AI services. On your desktop or in your terminal.</p>
   <p>
     <a href="https://github.com/edlsh/bloodbar/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/download-macOS%2015%2B-e5343d?style=for-the-badge&logo=apple&logoColor=white"></a>
-    <a href="#performance"><img alt="8.2 MB app" src="https://img.shields.io/badge/app-8.2%20MB-111?style=for-the-badge"></a>
+    <a href="docs/LINUX.md"><img alt="Linux build guide" src="https://img.shields.io/badge/Linux-desktop%20%26%20CLI-111?style=for-the-badge&logo=linux&logoColor=white"></a>
     <a href="#121-providers"><img alt="121 providers" src="https://img.shields.io/badge/providers-121-111?style=for-the-badge"></a>
     <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-7a0f1a?style=for-the-badge"></a>
   </p>
   <p>
     <a href="#performance">Performance</a> ·
     <a href="#what-it-does">Features</a> ·
+    <a href="#desktop">Desktop</a> ·
     <a href="#install">Install</a> ·
     <a href="#several-accounts">Accounts</a> ·
     <a href="#your-keys">Security</a> ·
@@ -35,7 +36,7 @@ small such an app can be.
 
 <img src="docs/images/performance.png" alt="Bar chart. App size 8.2 MB against 114 MB, memory at rest 18 MB against 51 MB, reading Codex logs 131 ms against 939 ms. BloodBar is lower in every bar.">
 
-Same Mac, same invented data, same local server, each app's published release: BloodBar 0.9.0 and CodexBar 0.88.3.
+Measured on the same Mac with the same sample data and local server. These results are for **BloodBar 0.9.0** and **CodexBar 0.88.3**, before the new widget, Linux desktop and plugin host. They are not measurements of the development builds.
 
 | | BloodBar | CodexBar | |
 | --- | ---: | ---: | ---: |
@@ -111,6 +112,23 @@ company set for you.
 
 <img src="docs/images/charts.png" alt="A Droid plan with its computer hours, the usage history of a Claude plan, and combined spending with an activity map">
 
+## Desktop
+
+**One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
+
+**Desktop widget.** The [small and medium widgets](docs/WIDGET.md) show the three or four quotas that need attention first. The widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
+
+<p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>
+
+<details>
+<summary><strong>Linux desktop and tray</strong></summary>
+
+The [GTK desktop](docs/LINUX.md) uses the same providers as the CLI. You can switch accounts, watch reset times and spending, and store keys in your desktop keyring. Sign-in methods vary by platform.
+
+<img src="docs/images/linux.png" width="580" alt="Ubuntu usage window showing quotas, an early run-out warning, and daily, weekly and monthly costs">
+
+</details>
+
 ## 121 providers
 
 <img src="docs/images/providers.png" alt="The icons of the providers that BloodBar supports">
@@ -127,15 +145,21 @@ Nous and abliteration.ai.
 
 ## Install
 
-1. Download the ZIP from [Releases](https://github.com/edlsh/bloodbar/releases/latest) and unzip it. You need macOS 15 or later on Apple silicon.
+**Which build?** Version 0.9.0 requires macOS 15+ on Apple silicon. The new builds target macOS 14.4+ on Apple silicon and Intel, and Linux on arm64 and x86_64. Check the [release files](https://github.com/edlsh/bloodbar/releases/latest) for your architecture. If it's not there yet, use the build instructions below or the [Linux guide](docs/LINUX.md).
+
+1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
 3. Click the drop in the menu bar, then the gear. Choose **Add Provider…** and turn on yours.
 
 If an item is locked, click **Allow Keychain Access…** in the menu, and macOS asks you. For the `bloodbar` command, open
 **Settings → Advanced** and link it.
 
+**Homebrew.** From a checkout, run `tools/homebrew.sh` with GitHub CLI signed in. It creates a local cask for the latest signed release. Use the [in-app updater](docs/UPDATES.md) for later versions.
+
 <details>
 <summary><strong>Update</strong></summary>
+
+On builds with **Settings → General → Automatic updates**, choose **Off** (default), **Check daily** or **Install when idle**. The last option waits for the menu to be idle for ten minutes and for Settings, sign-in and permission prompts to close.
 
 In 0.6.0 and later, choose **Check for Updates…** in the menu or **Settings → General → Check**.
 The private repository requires [GitHub CLI](https://cli.github.com/) in `/opt/homebrew/bin` or `/usr/local/bin`,
@@ -153,7 +177,7 @@ new one starts.
 <details>
 <summary><strong>Build it yourself</strong></summary>
 
-You need macOS 15 or later on Apple silicon, [Blood](https://blood-lang.org) 0.0.25, Node, and the Xcode command line tools.
+Build on an Apple silicon Mac with [Blood](https://blood-lang.org) 0.0.25, Node 22+ with npm, and Xcode Command Line Tools. To cross-compile for Intel, run `tools/package.sh build/intel/BloodBar.app x86_64` with Rosetta available for the checks.
 
 ```sh
 git clone https://github.com/edlsh/bloodbar && cd bloodbar
@@ -206,8 +230,7 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 ## Your keys
 
 **No telemetry.** BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for prices once a
-day. A key goes only to its provider's address, or to the server that you entered. Your keys stay in the login Keychain, and
-nothing asks for access until you click.
+day. Saved keys go in the Mac login Keychain or Linux Secret Service. Automatic updates are opt-in and contact GitHub. [Hooks](docs/AUTOMATION.md) run local programs with your user permissions; [plugins](docs/PLUGINS.md) have a separate, restricted runtime. Neither runs without approval.
 
 <details>
 <summary><strong>How keys and sign-ins are handled</strong></summary>
@@ -241,23 +264,32 @@ bloodbar guard --provider claude --window session --min-remaining 20 && ./long-j
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
-bloodbar profiles                                    # available browser profiles
+bloodbar profiles                                    # available Mac browser profiles
+bloodbar cards --brief                               # compact terminal table
+bloodbar dashboard --identity none --pretty          # JSON snapshot without identities
+bloodbar sessions --json-v2                          # local Codex, Claude, Pi and OMP processes
+bloodbar hooks list                                  # local event rules, disabled by default
+bloodbar plugins list                                # local JavaScript and TypeScript providers
 bloodbar help
 ```
+
+**Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
+
+[Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
 
 **T3 Code:** `node --experimental-import-meta-resolve tools/t3-connect.mjs` adds BloodBar's figures to Usage → Limits.
 
 ## BloodBar or CodexBar?
 
-CodexBar is the original, and it does more. Both are worth your time.
+[CodexBar](https://github.com/steipete/CodexBar) is the original. BloodBar keeps the compact tile menu, Droid plan and computer details and Cloudflare AI Gateway spending limits. Both projects offer desktop and terminal tools, but they aren't interchangeable.
 
-| Choose BloodBar for | Choose CodexBar for |
-| --- | --- |
-| A smaller app that reads logs faster | macOS 14, Intel Macs and Linux |
-| Every provider's limits on one short menu | One menu bar icon per provider |
-| Droid plan names, Computer hours and company limits | A desktop widget |
-| Cloudflare AI Gateway spend and caps | Homebrew and automatic updates |
-| | The `serve`, `cards`, `dashboard`, `sessions`, `hooks` and `plugins` commands |
+| If you need… | BloodBar's implementation | Where CodexBar goes further |
+| --- | --- | --- |
+| Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
+| Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
+| Session monitoring | `sessions` lists local agents and can activate their Mac app | Remote SSH hosts and richer session metadata |
+| Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
+| Installation | Signed Mac app, private Homebrew cask and opt-in automatic updates | Public Homebrew distribution |
 
 ## Good to know
 
@@ -275,7 +307,7 @@ blood test && blood lint
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): the layout, how ports are compared with CodexBar, how to add a provider, and
   how memory is kept low.
 - [docs/RELEASING.md](docs/RELEASING.md): the version, tag and signing workflow.
-- `tools/shots.sh` redraws every picture on this page, except the icon, with the app's own code and invented figures.
+- `bash tools/shots.sh` redraws the Mac previews and benchmark chart. The Linux screenshot is from an Ubuntu virtual display. All screenshots use invented data.
 
 ## Thanks
 

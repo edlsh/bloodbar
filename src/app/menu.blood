@@ -127,6 +127,8 @@ priv struct State {
     // The Mac's offset from UTC in milliseconds.
     zone: f64 = 0.0
     note: str = ""
+    // A newer version that an automatic check found.
+    newer: str = ""
     busy: bool = false
     // The account whose locked item macOS is asking about.
     asking: str = ""
@@ -174,16 +176,16 @@ priv fn draw_pages(mut m: Menu, menu: Obj, deck: Deck, page: u64, state: State, 
     m.card = .Some(card)
     let more = m.sub(menu, "More")
     for i in 0..m.pages.len() { draw_provider(mut m, more, i + 1, deck, state) }
-    draw_app(mut m, more, state.busy)
+    draw_app(mut m, more, state)
     let view = prior.clone()
     view.page = page
     show_view(card, deck, view)
 }
 // What belongs to the app.
-priv fn draw_app(mut m: Menu, menu: Obj, busy: bool) needs { Cocoa, Canvas } {
-    if busy { m.text(menu, "Refreshing…") } else { Canvas.identify(m.item(menu, "Refresh Now", "r", false, .Refresh), ns(act_name(0, DO_REFRESH))) }
+priv fn draw_app(mut m: Menu, menu: Obj, state: State) needs { Cocoa, Canvas } {
+    if state.busy { m.text(menu, "Refreshing…") } else { Canvas.identify(m.item(menu, "Refresh Now", "r", false, .Refresh), ns(act_name(0, DO_REFRESH))) }
     Canvas.identify(m.item(menu, "Settings…", ",", false, .Window { pane: "" }), ns(act_name(0, DO_SETTINGS)))
-    m.act(menu, "Check for Updates…", "", false, .Window { pane: "updates" })
+    m.act(menu, if state.newer.is_empty() { "Check for Updates…" } else { "Update to ${state.newer}…" }, "", false, .Window { pane: "updates" })
     m.line(menu)
     m.act(menu, "Quit BloodBar", "q", false, .Quit)
 }
@@ -250,7 +252,7 @@ priv fn render_one(status: Obj, mut m: Menu, state: State, now: f64, view: View,
         deck.asking = !state.asking.is_empty()
         deck.zone = state.zone
         draw_pages(mut m, menu, deck, page, state, view)
-    } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu); draw_app(mut m, menu, state.busy) }
+    } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu); draw_app(mut m, menu, state) }
     let id = if group.is_empty() { state.settings.providers.get_cloned(0) ?? "" } else { m.pages[page - 1].clone() }
     draw_button(Cocoa.button(status), state, id, group, now)
     Cocoa.set_menu(status, menu)
@@ -368,6 +370,14 @@ priv fn saving_power() -> bool needs { Cocoa } {
     Cocoa.low_power(info) || Cocoa.heat(info) >= 2
 }
 
+// Lets the prepared update replace the app. The menu handles no click meanwhile, so nothing can begin that the restart
+// would cut off. This ends with this process, or with the reason why nothing was replaced.
+priv fn give_way(program: str, at: Place) -> u8 needs { std.sys.Process } {
+    let c = start_copy(program, at, ["update", "finish", "--value", "${std.sys.Process.pid()}"]) ?? return 1
+    // The worker owns its step deadlines and rollback. It must never enter
+    // the interruptible child list, even during a slow Gatekeeper assessment.
+    match try std.sys.IoChild.close_exit(move c) { .Ok(.Code(n)) => n, _ => 1 }
+}
 // The quota feed runs in its own small copy, which ends when this process is gone.
 priv fn start_feed(program: str, at: Place) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
@@ -444,7 +454,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let due: f64 = 0.0
     let redraw: f64 = 0.0
     let windows: u64 = 0
-    let opened: f64 = 0.0
+    let opened = now_ms()
     let asked: f64 = 0.0
     let copies = Vec.new_linear<std.sys.IoChild>()
     let hooks = HookState {}
@@ -459,6 +469,11 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let widget_due = widget
     let syncing = Vec.new_linear<std.sys.IoChild>()
     let sync_since: f64 = 0.0
+    let auto = Vec.new_linear<std.sys.IoChild>()
+    let auto_since: f64 = 0.0
+    let known = load_auto(at.folder)
+    let plan = first_plan(known, std.sys.Clock.wall().ns.to_f64() / 1000000.0)
+    state.newer = known.newer()
     loop {
         let pool = Cocoa.pool()
         defer Cocoa.drain(pool)
@@ -485,6 +500,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             stamp = written
             widget_due = widget
             if load_settings(at.folder) is .Some(s) {
+                if s.updates != state.settings.updates { plan = AutoPlan { next: now }; if s.updates == UPDATES_OFF { auto.drain_with { move c => std.sys.IoChild.abort(move c) }; auto = Vec.new_linear<std.sys.IoChild>(); forget_update(at.folder) } }
                 // An identical file with a new stamp signals a completed sign-in or Keychain change.
                 if asks_again(state.settings, s) || std.json.encode(state.settings) == std.json.encode(s) { due = 0.0 } else { due = least(due, asked + refresh_pause(s, opened, now, false)) }
                 state.settings = s
@@ -573,6 +589,25 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             redraw = now + 30000.0
         }
         if (try copies.pop_linear()) is .Ok(c) { match try c.try_wait() { .Ok(.None) => { copies.push_linear(move c) }, _ => { std.sys.IoChild.abort(move c) } } }
+        if (try auto.pop_linear()) is .Ok(c) {
+            let status = try c.try_wait()
+            if status is .Ok(.None) && now - auto_since < 600000.0 { auto.push_linear(move c) } else {
+                std.sys.IoChild.abort(move c)
+                plan.staged(match status { .Ok(.Some(.Code(n))) => n, _ => 1 }, now)
+                state.newer = load_auto(at.folder).newer()
+                redraw = 0.0
+            }
+        }
+        if auto.len() == 0 && !saving_power() && program == "$INSTALLED_APP/Contents/MacOS/BloodBar" && at.var("BLOODBAR_HOME").is_empty() {
+            let quiet = running.len() == 0 && syncing.len() == 0 && jobs.len() == 0 && queue.is_empty() && granting.len() == 0 && copies.len() == 0 && now - opened > QUIET
+            match plan.step(state.settings.updates, quiet, now) {
+                .Wait => ()
+                .Stage => {
+                    if start_copy(program, at, ["update", "stage"]) is .Some(c) { auto.push_linear(move c); auto_since = now } else { plan.staged(1, now) }
+                }
+                .Finish => plan.put_off(give_way(program, at), now)
+            }
+        }
         if running.len() > 0 { running = check_hooks(move running) }
         let used = pump(app, if jobs.len() > 0 || granting.len() > 0 || running.len() > 0 { 0.1 } else { clamp((least(least(redraw, due), if retry is .Some(x) { x.1 } else { due }) - now) / 1000.0, 1.0, 30.0) })
         if used {
@@ -583,6 +618,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     for bar in bars { remove_bar(bar.status) }
     Cocoa.release(m.target)
     running.drain_with { move job => stop_hook(move job) }
+    auto.drain_with { move c => std.sys.IoChild.abort(move c) }
     granting.drain_with { move c => std.sys.IoChild.abort(move c) }
     copies.drain_with { move c => std.sys.IoChild.abort(move c) }
     syncing.drain_with { move c => std.sys.IoChild.abort(move c) }

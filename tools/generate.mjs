@@ -19,6 +19,7 @@ const waiting = [];
 
 const text = (s) => '"' + String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", " ").replaceAll("$", "$$$$") + '"';
 const list = (a) => "[" + (a ?? []).map(text).join(", ") + "]";
+const list_of = (parts) => (parts.length ? "[" + parts.join(", ") + "]" : undefined);
 const functionName = (id) => id.replaceAll("-", "_");
 const make = (type, parts) => type + " { " + Object.entries(parts).filter(([, v]) => v !== undefined && v !== "" && v !== false && v !== "[]").map(([k, v]) => k + ": " + v).join(", ") + " }";
 const some = (s) => (s ? text(s) : undefined);
@@ -62,6 +63,21 @@ function site(id, c) {
   }) + ")";
 }
 
+// The pages for a region, workspace or tenant. "if" has settings with their value, or with "@" what the last report says of the
+// account; the last page that fits counts. "{NAME}" in an address stands for a setting, and the page needs it.
+function link(id, d, fields) {
+  if (d.skip) return undefined;
+  if (!d.if) problems.push(id + ": " + d.url + ' needs an "if", or a "skip" with the reason');
+  const when = Object.entries(d.if ?? {});
+  for (const [name, value] of when) {
+    if (name === "@organization" || name === "@loginMethod") continue;
+    const f = fields.find((x) => x.name === name);
+    if (!f?.choices?.some((c) => c.value === value)) problems.push(id + ": " + name + " cannot be " + value);
+  }
+  for (const [, name] of d.url.matchAll(/\{(\w+)\}/g)) if (!fields.some((f) => f.name === name)) problems.push(id + ": " + name + " is not a setting");
+  return make("Link", { url: text(d.url), when: "[" + when.map(([k, v]) => "(" + text(k) + ", " + text(v) + ")").join(", ") + "]" });
+}
+
 const arms = [];
 for (const c of catalog) {
   const w = wiring[c.id];
@@ -84,7 +100,8 @@ for (const c of catalog) {
     id: text(r.id), modes: list(r.modes.filter((m) => m !== "auto" || r.auto)), needs: some(routeRules[r.id]?.needs), next: routeRules[r.id]?.next,
   }));
   arms.push("        " + text(c.id) + " => .Some(" + make("Wiring", {
-    id: text(c.id), name: text(c.name), labels: list(c.labels), dashboard: some(w.dashboard || c.dashboard), sign_in: some(w.sign_in),
+    id: text(c.id), name: text(c.name), labels: list(c.labels), dashboard: some(w.dashboard || c.dashboard),
+    links: list_of((w.dashboards ?? []).map((d) => link(c.id, d, fields)).filter(Boolean)), sign_in: some(w.sign_in), charges: some(w.charges),
     fields: lines.length ? "[\n            " + lines.join("\n            ") + "\n        ]" : undefined,
     site: cookies && site(c.id, cookies), modes: modes.length > 1 ? list(modes) : undefined, routes: rules.length ? "[" + rules.join(", ") + "]" : undefined,
   }) + ")");

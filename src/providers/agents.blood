@@ -143,13 +143,22 @@ priv fn codex_plan(raw: str) -> str {
     for w in s.replace("_", " ").replace("-", " ").split(" ") { if !w.is_empty() { words.push(capital(w)) } }
     std.text.join(words, " ")
 }
-priv fn codex_base(ctx: Ctx) -> str needs { Net } {
-    let base = ""
-    for line in Tool.read("${ctx.setting("CODEX_HOME")}/config.toml", 1048576).split("\n") {
-        let g = groups(r#"^\s*chatgpt_base_url\s*=\s*["']?([^"'#]*)["']?"#, line)
-        if g.len() > 1 { base = trim(g[1]); break }
+priv fn codex_base(ctx: Ctx) -> str needs { Net } fails { Failure } {
+    // The sign-in goes to this address, so only the key for the whole file counts, not one inside a profile. The usual address is
+    // for a file that does not name one. A file that cannot be read or understood may name another, so then nothing is sent.
+    let path = "${ctx.setting("CODEX_HOME")}/config.toml"
+    let shown = if pick("^/(?:Users|home)/[^/]+(/.+)$", path) is .Some(rest) { "~$rest" } else { path.clone() }
+    let bad = garbled("BloodBar cannot tell from Codex's config.toml where to send the sign-in, so it sent nothing. Check $shown.")
+    let base = "https://chatgpt.com/backend-api"
+    if (Tool.find(path, 1048576) catch { _ => fail bad }) is .Some(text) {
+        // Codex skips a byte order mark. The TOML package refuses it.
+        let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+        match try toml.select_bytes(std.bytes.of_str(text[from..text.len()]).view_of(), ["chatgpt_base_url"]) {
+            .Ok(.None) => ()
+            .Ok(.Some(.Str(x))) if !trim(x).is_empty() => { base = trim(x) }
+            _ => fail bad
+        }
     }
-    if base.is_empty() { base = "https://chatgpt.com/backend-api" }
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     if (base.starts_with("https://chatgpt.com") || base.starts_with("https://chat.openai.com")) && !base.contains("/backend-api") { base.push("/backend-api") }
     base
@@ -158,8 +167,25 @@ priv fn codex_ask(l: CodexLogin, url: str, seconds: u64) -> Ask {
     let a = ask(url).within(seconds).with("Authorization", "Bearer ${l.access}").with("User-Agent", "BloodBar")
     if l.account.is_empty() { a } else { a.with("ChatGPT-Account-Id", l.account) }
 }
+priv const CODEX_SPACE: str = "codex.workspace"
+// The name that BloodBar last saw for this workspace.
+priv fn codex_known_space(id: str) -> str needs { Net } {
+    let kept = Memory.recall(CODEX_SPACE).split("|")
+    if kept.len() == 3 && kept[1] == id { kept[2].clone() } else { "" }
+}
+// The name of the workspace that the sign-in is for; "" for a personal one. Names seldom change, so one request a day is enough,
+// also when it brings no answer. Then the last known name stays.
+priv fn codex_space(ctx: Ctx, l: CodexLogin, base: str, id: str) -> str needs { Net } {
+    let kept = Memory.recall(CODEX_SPACE).split("|")
+    let age = ctx.now - to_number(kept[0])
+    if kept.len() == 3 && kept[1] == id && age >= 0.0 && age < DAY { return kept[2].clone() }
+    let name = codex_known_space(id)
+    if ctx.extra(codex_ask(l, "$base/accounts", 4)) is .Some(r) { if r.doc() is .Some(d) { for x in J.of(d).get("items").list() { if (x.get("id").text() ?? "").lower() == id { name = first_chars(trim((x.get("name").str() ?? "").replace("|", "/").replace("\n", " ")), 80) } } } }
+    Memory.keep(CODEX_SPACE, "${fixed(ctx.now, 0)}|$id|$name")
+    name
+}
 priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
-    let base = codex_base(ctx)
+    let base = codex_base(ctx)?
     let r = ctx.send(codex_ask(l, "$base${if base.contains("/backend-api") { "/wham/usage" } else { "/api/codex/usage" }}", 30)) catch { f => fail offline("Network error: ${f.message}") }
     if r.status == 401 || r.status == 403 { fail expired(if l.renews { "Codex OAuth token expired or invalid. Run `codex login` to re-authenticate." } else { "Renew this access token in its app or run `codex login` in the same Codex home." }) }
     if !r.ok() { fail usual(r, "Codex API error ${r.status}.") ?? api("Codex API error ${r.status}.") }
@@ -174,16 +200,19 @@ priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { F
     let plan = j.get("plan_type").str() ?? ""
     let out = Snapshot { dataConfidence: .Some(if lossy { "unknown" } else { "exact" }), extraWindows: codex_extras(j.get("additional_rate_limits")) }
     weekly_second(mut out, a, b)
-    out.identity = .Some(Identity { email: some(l.email), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
+    let account = j.named("account_id", "accountId")
+    let space = (if l.account.is_empty() { account } else { l.account }).lower()
+    let name = if space.is_empty() || !base.contains("/backend-api") { "" } else { codex_space(ctx, l, base, space) }
+    out.identity = .Some(Identity { email: some(l.email), organization: some(name), accountID: some(space), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
     let credits = j.get("credits")
     let cap = j.either("individual_limit", "individualLimit")
     if !cap.is_obj() { cap = limits.either("individual_limit", "individualLimit") }
     if !cap.is_obj() { cap = j.either("spend_control", "spendControl").either("individual_limit", "individualLimit") }
     out.cost = codex_cost(cap, credits, false)
     if out.primary.is_none() && out.secondary.is_none() && out.extraWindows.len() == 0 && out.cost.is_none() { fail api("Codex reported no rate limits yet.") }
-    // Workspace accounts keep the balance elsewhere.
-    let account = j.named("account_id", "accountId")
-    if credits.get("has_credits").is_true() && !credits.get("unlimited").is_true() && credits.get("balance").loose().is_none() && is_name(account, 200) && base.contains("/backend-api") && (l.account.is_empty() || l.account.lower() == account.lower()) {
+    // Workspace accounts keep the balance elsewhere. Without any limit it is the main figure, not an extra one.
+    let limited = out.primary.is_some() || out.secondary.is_some()
+    if (ctx.wants_extra() || !limited) && credits.get("has_credits").is_true() && !credits.get("unlimited").is_true() && credits.get("balance").loose().is_none() && is_name(account, 200) && base.contains("/backend-api") && (l.account.is_empty() || l.account.lower() == account.lower()) {
         if ctx.extra(codex_ask(l, "$base/accounts/$account/remaining_balance", 4)) is .Some(w) { if w.doc() is .Some(wd) {
             if J.of(wd).get("balance").loose() is .Some(x) {
                 let own = out.cost.clone() ?? Cost { used: 0.0, currency: "Credits", period: .Some("Extra usage") }
@@ -225,7 +254,15 @@ priv fn codex_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         if j.get("error").get("message").str() is .Some(m) { why = m }
         if id == 2.0 {
             let a = result.get("account")
-            out.identity = .Some(Identity { email: a.get("email").text(), loginMethod: some(codex_plan(a.get("planType").str() ?? "")) })
+            let who = Identity { email: a.get("email").text(), loginMethod: some(codex_plan(a.get("planType").str() ?? "")) }
+            // Codex does not say which workspace it uses. Its own file does, unless that is left from another sign-in.
+            if (try codex_login(Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576))) is .Ok(l) {
+                if !l.account.is_empty() && !l.email.is_empty() && l.email.lower() == (who.email ?? "").lower() {
+                    who.accountID = .Some(l.account.lower())
+                    who.organization = some(codex_known_space(l.account.lower()))
+                }
+            }
+            out.identity = .Some(who)
         }
         if id == 3.0 && result.get("rateLimits").is_obj() {
             let limits = result.get("rateLimits")

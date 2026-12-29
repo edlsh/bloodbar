@@ -30,7 +30,7 @@ priv fn bedrock_signed(k: BedrockKeys, area: str, service: str, host: str, targe
     let sum = bedrock_sum(body)
     let headers: Vec<Header> = [header("content-type", kind), header("host", host), header("x-amz-content-sha256", sum), header("x-amz-date", time)]
     if !k.token.is_empty() { headers.push(header("x-amz-security-token", k.token)) }
-    headers.push(header("x-amz-target", target))
+    if !target.is_empty() { headers.push(header("x-amz-target", target)) }
     let lines = "POST\n/\n\n"
     let names: Vec<str> = []
     for h in headers {
@@ -90,7 +90,8 @@ priv fn bedrock_cost(groups: J) -> f64 {
     }
     sum
 }
-priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys) -> f64 needs { Net } fails { Failure } {
+// `heard` becomes true with the first answer, whatever it says.
+priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys, mut heard: bool) -> f64 needs { Net } fails { Failure } {
     let today = civil(ctx.now)
     let bad = unrecognized("AWS Cost Explorer")
     let start = iso_day(utc(today.year, today.month, 1))
@@ -102,6 +103,7 @@ priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys) -> f64 needs { Net } fails { Fai
     loop {
         let body = if page.is_empty() { "{$period}" } else { "{$period,\"NextPageToken\":${std.json.encode(page)}}" }
         let r = ctx.reach(bedrock_signed(k, "us-east-1", "ce", "ce.us-east-1.amazonaws.com", "AWSInsightsIndexService.GetCostAndUsage", "application/x-amz-json-1.1", body, ctx.now), "AWS Cost Explorer")?
+        heard = true
         if r.status != 200 {
             if r.doc() is .Some(d) {
                 let j = J.of(d)
@@ -126,6 +128,64 @@ priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys) -> f64 needs { Net } fails { Fai
         if seen.contains(page) { fail bad }
         seen.push(page.clone())
     }
+}
+
+priv const BEDROCK_SPEND: str = "bedrock.spend"
+priv const BEDROCK_REUSE: f64 = 21600000.0
+// The last answer of Cost Explorer, good or bad. `key`, `account` and `role` are hashes: of these exact keys, of their AWS account,
+// and of the user or role in it. An account's number is short enough to be found from its hash, but it is no secret.
+@derive(std.Json)
+priv struct BedrockKept { key: str, account: str, role: str, month: str, at: f64, sum: f64 = 0.0, kind: str = "", message: str = "" }
+// The marks of the account and the role. AWS answers this for free and without any permission. When it does not, the keys stand for
+// themselves, so other keys count as another account.
+priv fn bedrock_owner(ctx: Ctx, k: BedrockKeys, key: str) -> (str, str) needs { Net } {
+    let a = bedrock_signed(k, "us-east-1", "sts", "sts.us-east-1.amazonaws.com", "", "application/x-www-form-urlencoded", "Action=GetCallerIdentity&Version=2011-06-15", ctx.now)
+    let r = ctx.extra(a.with("Accept", "text/xml")) ?? return (key.clone(), key.clone())
+    let account = pick("<Account>([0-9]{12})</Account>", r.body) ?? return (key.clone(), key.clone())
+    // "ROLE:session" for a role, whose session can change with the keys. A federated user has the account in front instead.
+    let who = pick("<UserId>([^<]+)</UserId>", r.body) ?? key.clone()
+    let role = who.split(":")[0].clone()
+    if role == account { role = who }
+    (bedrock_sum(account)[0..16].clone(), bedrock_sum("$account $role")[0..16].clone())
+}
+// This month's spend, when AWS said so, and the mark of the account. AWS charges for every request, so an answer counts for six
+// hours, for all of BloodBar's processes, unless the user asks for a new one. A failure counts too, but only for the role that got
+// it, and an ended sign-in only for its own keys. Then new keys or a new role help at once.
+priv fn bedrock_spend_kept(ctx: Ctx, k: BedrockKeys) -> (f64, f64, str) needs { Net } fails { Failure } {
+    let key = bedrock_hex(bedrock_mac(std.bytes.of_str(k.secret), k.id).view_of())[0..16].clone()
+    let now = BedrockKept { key: key.clone(), account: "", role: "", month: iso_day(ctx.now)[0..7].clone(), at: ctx.now }
+    let old = (try std.json.decode<BedrockKept>(Memory.recall(BEDROCK_SPEND))).ok()
+    let known = false
+    if old is .Some(x) { if x.key == key { now.account = x.account.clone(); now.role = x.role.clone(); known = true } }
+    // Asked again while AWS has not named the account, so that the next keys are recognized.
+    if !known || now.account == key { let (account, role) = bedrock_owner(ctx, k, key); now.account = account; now.role = role }
+    if old is .Some(x) && ctx.setting("BY_HAND").is_empty() && ctx.now - x.at >= 0.0 && ctx.now - x.at < BEDROCK_REUSE {
+        let same = match x.kind { "" => (known || x.account == now.account) && x.month == now.month, "authentication-expired" => known, _ => known || x.role == now.role }
+        if same {
+            now.at = x.at
+            now.sum = x.sum
+            now.kind = x.kind.clone()
+            now.message = x.message.clone()
+            Memory.keep(BEDROCK_SPEND, std.json.encode(now))
+            return now.told()?
+        }
+    }
+    let heard = false
+    match try bedrock_spend(ctx, k, mut heard) {
+        .Ok(sum) => { now.sum = sum }
+        .Err(f) => {
+            if !heard { fail Failure { kind: f.kind.clone(), message: f.message.clone(), owner: now.account.clone() } }
+            now.kind = f.kind.clone()
+            now.message = f.message.clone()
+        }
+    }
+    Memory.keep(BEDROCK_SPEND, std.json.encode(now))
+    now.told()?
+}
+priv fn BedrockKept.told(x: BedrockKept) -> (f64, f64, str) fails { Failure } {
+    if x.kind.is_empty() { return (x.sum, x.at, x.account.clone()) }
+    let stop = if x.message.ends_with(".") { "" } else { "." }
+    fail Failure { kind: x.kind.clone(), message: "${x.message}$stop BloodBar asks AWS again after 6 hours, or when you choose Check Now.", owner: x.account.clone() }
 }
 
 // --- CloudWatch ---
@@ -181,7 +241,7 @@ priv fn bedrock_count(n: f64) -> str {
 }
 pub fn bedrock(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let k = bedrock_keys(ctx)?
-    let spend = bedrock_spend(ctx, k)?
+    let (spend, asked, owner) = bedrock_spend_kept(ctx, k)?
     let activity = bedrock_use(ctx, k)
     let budget = std.num.parse_f64(ctx.setting("BLOODBAR_BEDROCK_BUDGET")) ?? 0.0
     if !std.f64.is_finite(budget) || budget < 0.0 { budget = 0.0 }
@@ -196,7 +256,9 @@ pub fn bedrock(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         parts.push("Requests: ${bedrock_count(u.requests)}")
     }
     Snapshot {
+        identity: .Some(Identity { loginMethod: .Some(std.text.join(parts, " - ")), accountID: .Some(owner) })
+        details: if asked < ctx.now { [Section { rows: [row("Spend checked", agent_when(asked, ctx.now))] }] } else { [] }
         primary: if budget > 0.0 { .Some(Limit { usedPercent: clamp(spend / budget * 100.0, 0.0, 100.0), resetsAt: reset, resetDescription: .Some("Monthly budget") }) } else { .None }
-        cost: .Some(Cost { used: spend, limit: budget, period: .Some("Monthly"), resetsAt: reset }), identity: login(std.text.join(parts, " - "))
+        cost: .Some(Cost { used: spend, limit: budget, period: .Some("Monthly"), resetsAt: reset })
     }
 }

@@ -1,0 +1,204 @@
+namespace bloodbar
+
+// Codex with an invented sign-in. Every request is written down, so a test sees which server would get the token.
+
+// Monday, 28 December 2026, 14:30:15 UTC.
+priv const CODEX_NOW: f64 = 1798468215000.0
+priv const CODEX_USAGE: str = "{\"account_id\":\"acc-1\",\"plan_type\":\"pro\",\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000,\"reset_at\":1798471815}}}"
+
+/// Answers like `Http.Script` and keeps the address of each request that carries the token.
+layer Http.Traced(folder: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        for h in a.headers { if h.value.contains("invented-token") {
+            let old = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+            let _ = try std.sys.write_text("$folder/sent.txt", "$old${a.url}\n")
+        } }
+        for r in replies { if !r.error.is_empty() && "${a.method} ${a.url} ${a.body}".contains(r.matches) { fail offline(r.error) } }
+        scripted(a, replies, "")
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(.Ok(scripted(a, replies, ""))) }; out }
+}
+priv const CODEX_LOGIN: str = "{\"tokens\":{\"access_token\":\"invented-token\",\"account_id\":\"acc-1\"},\"last_refresh\":\"2026-12-28T13:30:15Z\"}"
+priv fn codex_asked(folder: str, config: str, extra: str, now: f64, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let files: Vec<CaseHeader> = [CaseHeader { name: "/codex/auth.json", value: CODEX_LOGIN.clone() }, CaseHeader { name: "/codex/config.toml", value: config.clone() }]
+    let settings = set_of([("SOURCE_MODE", "oauth"), ("CODEX_HOME", "/codex"), ("OPTIONAL_USAGE", extra.clone())])
+    provide { Http.Traced(folder, replies), Tool.Fixed(files, []), Memory.File(folder, "") } { try run_provider("codex", now, "UTC", settings, []) }
+}
+/// Asks Codex with this config.toml. Gives the answer and the servers that got the token.
+priv fn codex_case(folder: str, config: str, replies: Vec<CaseReply>) -> (Result<Snapshot, Failure>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let r = codex_asked(folder, config, "true", CODEX_NOW, replies)
+    (r, codex_servers(folder))
+}
+priv fn codex_servers(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let servers: Vec<str> = []
+    for line in (std.sys.Fs.read_text("$folder/sent.txt") ?? "").split("\n") { let host = host_of(line); if !host.is_empty() && !servers.contains(host) { servers.push(host) } }
+    servers
+}
+
+test "the Codex sign-in goes to the address for the whole config file, never to one from a table" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let answers: Vec<CaseReply> = [CaseReply { matches: "/wham/usage", body: CODEX_USAGE.clone() }]
+        let own = "https://own.example/backend-api"
+        let other = "https://other.example/backend-api"
+        let cases: Vec<(str, str)> = [
+            ("", "chatgpt.com")
+            ("[profiles.spare]\nchatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("  [ profiles . \"spare\" ] # chosen by hand\n  chatgpt_base_url = '$other'\n", "chatgpt.com")
+            ("[[servers]]\nchatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("profiles.spare.chatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("profiles = { spare = { chatgpt_base_url = \"$other\" } }\n", "chatgpt.com")
+            ("# chatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("notes = \"\"\"\nchatgpt_base_url = \"$other\"\n\"\"\"\n", "chatgpt.com")
+            ("notes = '''\n[not.a.table]\n'''\nchatgpt_base_url = \"$own\" # mine\n", "own.example")
+            ("model = \"x\"\nchatgpt_base_url = \"$own/\"\n\n[profiles.spare]\nchatgpt_base_url = \"$other\"\n", "own.example")
+            ("\"chatgpt_base_url\" = '$own'\n", "own.example")
+            ("chatgpt_base_url = \"https://own.example/backend-api#part\"\n", "own.example")
+            // Codex skips a byte order mark.
+            ("\u{feff}chatgpt_base_url = \"$own\"\n", "own.example")
+            ("\u{feff}model = \"x\"\n", "chatgpt.com")
+        ]
+        for c in cases {
+            let (r, servers) = codex_case(t.path(), c.0, answers)
+            assert servers == [c.1.clone()]
+            assert r.is_ok()
+        }
+    }
+}
+
+test "a Codex config that cannot be read or understood keeps the sign-in on this Mac" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Credits without a balance: then all four requests carry the token.
+        let usage = "{\"account_id\":\"acc-1\",\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000,\"reset_at\":1798471815}},\"credits\":{\"has_credits\":true}}"
+        let answers: Vec<CaseReply> = [CaseReply { matches: "/wham/usage", body: usage }]
+        let own = std.bytes.of_str("chatgpt_base_url = \"https://own.example/backend-api\"\n")
+        let long = own.clone()
+        while long.len() <= 1048576 { long.push('\n') }
+        // A comment with a letter that is not UTF-8.
+        let latin = own.clone()
+        let letter: Vec<u8> = [0x23, 0xe9, 0x0a]
+        for b in letter { latin.push(b) }
+        let cases: Vec<(str, Vec<u8>)> = [
+            ("broken", std.bytes.of_str("chatgpt_base_url = \"https://own.example\"\nmodel = \n")), ("list", std.bytes.of_str("chatgpt_base_url = [\"https://own.example\"]\n"))
+            ("empty", std.bytes.of_str("chatgpt_base_url = \"\"\n")), ("long", long), ("latin", latin), ("folder", []), ("sound", own), ("missing", [])
+        ]
+        for (name, bytes) in cases {
+            let home = "$f/$name"
+            std.sys.Fs.make_dir_all(if name == "folder" { "$home/config.toml" } else { home.clone() })?
+            std.sys.write_text("$home/auth.json", CODEX_LOGIN)?
+            if bytes.len() > 0 { std.sys.Fs.write("$home/config.toml", bytes)? }
+            for mode in ["oauth", "auto"] {
+                let _ = try std.sys.Fs.remove("$f/state.json")
+                std.sys.write_text("$f/sent.txt", "")?
+                let r = provide { Http.Traced(f, answers), Tool.Mac(Place { home: f.clone(), folder: f.clone() }), Memory.File(f, "") } { try run_provider("codex", CODEX_NOW, "UTC", set_of([("SOURCE_MODE", mode.clone()), ("CODEX_HOME", home.clone())]), []) }
+                let sent = std.sys.Fs.read_text("$f/sent.txt")?.lines().len()
+                if name == "sound" || name == "missing" {
+                    assert r.is_ok() && sent == 4 && codex_servers(f) == [if name == "sound" { "own.example" } else { "chatgpt.com" }]
+                } else {
+                    assert sent == 0
+                    let .Err(e) = r else { assert false; return }
+                    assert e.message.contains("$home/config.toml")
+                }
+            }
+        }
+    }
+}
+test "Codex shows the credits of an account without limits, also with extra usage off" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let credits = "\"account_id\":\"acc-1\",\"credits\":{\"has_credits\":true}"
+        let balance = CaseReply { matches: "/remaining_balance", body: "{\"balance\":37.5}" }
+        for extra in ["true", "false"] {
+            let s = codex_asked(t.path(), "", extra, CODEX_NOW, [CaseReply { matches: "/wham/usage", body: "{$credits}" }, balance.clone()])?
+            assert (s.cost ?? Cost { used: 0.0 }).balance == .Some(37.5)
+        }
+        // Next to a limit the credits are extra: neither shown nor asked for.
+        let limit = "\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000,\"reset_at\":1798471815}}"
+        let s = codex_asked(t.path(), "", "false", CODEX_NOW, [CaseReply { matches: "/wham/usage", body: "{$credits,$limit}" }, balance])?
+        assert s.primary.is_some() && s.cost.is_none() && !sent_to(t.path(), "/remaining_balance")
+    }
+}
+
+priv const CODEX_SPACES: str = "{\"items\":[{\"id\":\"acc-0\",\"name\":null},{\"id\":\"ACC-1\",\"name\":\"Night | Shift\"},{\"id\":\"acc-9\",\"name\":\"Day Shift\"}]}"
+priv fn sent_to(folder: str, end: str) -> bool needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("$folder/sent.txt") ?? "").split("\n") { if line.ends_with(end) { return true } }
+    false
+}
+test "Codex names the workspace of the sign-in, and asks for the name once a day" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let usage = CaseReply { matches: "/wham/usage", body: CODEX_USAGE.clone() }
+        let spaces = CaseReply { matches: "/backend-api/accounts", body: CODEX_SPACES.clone() }
+        let odd = CaseReply { matches: "/backend-api/accounts", body: "{}" }
+        let gone = CaseReply { matches: "/backend-api/accounts", error: "no answer" }
+        let shift = "Night / Shift"
+        // Hours since the first check, the answer about names, the name that shows, and whether BloodBar asked for it. Without an
+        // answer the figures still come, the last known name stays, and it is not asked for again before the next day.
+        let checks: Vec<(f64, CaseReply, str, bool)> = [
+            (0.0, gone.clone(), "", true), (1.0, spaces.clone(), "", false), (23.9, spaces.clone(), "", false), (24.0, spaces.clone(), shift.clone(), true)
+            (47.9, odd.clone(), shift.clone(), false), (48.0, odd.clone(), shift.clone(), true), (49.0, odd, shift.clone(), false)
+            (72.0, gone.clone(), shift.clone(), true), (73.0, gone, shift.clone(), false), (96.0, CaseReply { matches: "/backend-api/accounts", status: 403, body: "{}" }, shift.clone(), true), (97.0, spaces, shift, false)
+        ]
+        for (hours, names, shown, asks) in checks {
+            // The sign-in in the test does not say when it ends, so it is used for eight days.
+            let s = codex_asked(t.path(), "", "true", CODEX_NOW + hours * 3600000.0, [usage.clone(), names.clone()])?
+            let who = s.identity ?? Identity {}
+            assert (who.organization ?? "") == shown && who.accountID == .Some("acc-1") && sent_to(t.path(), "/accounts") == asks
+        }
+        // The name request follows the configured server like every other one.
+        let (_, servers) = codex_case(t.path(), "chatgpt_base_url = \"https://own.example\"\n", [CaseReply { matches: "/api/codex/usage", body: CODEX_USAGE.clone() }])
+        assert servers == ["own.example"]
+    }
+}
+priv fn codex_report(id: str, email: str, space: Option<str>, name: Option<str>) -> Report {
+    Report { provider: id.clone(), at: CODEX_NOW, usage: .Some(Snapshot {
+        primary: .Some(Limit { usedPercent: 12.0, windowMinutes: .Some(300.0), resetsAt: .Some(CODEX_NOW + 3600000.0) })
+        identity: .Some(Identity { email: .Some(email.clone()), organization: name.clone(), accountID: space.clone(), loginMethod: .Some("Team") })
+    }) }
+}
+test "two workspaces of one email are two accounts, and their names tell them apart" {
+    let mine = codex_report("codex", "a@x.test", .Some("acc-1"), .None)
+    let team = codex_report("codex@Work", "a@x.test", .Some("acc-2"), .Some("Night Shift"))
+    assert twin_of(team, [mine.clone(), team.clone()]).is_empty()
+    // The same sign-in twice is still noticed, also while one of them lacks the name.
+    assert twin_of(codex_report("codex@Again", "A@x.test", .Some("ACC-1"), .Some("Mine")), [mine.clone()]) == "Codex"
+    // Colleagues share the workspace, not the account. And without its ID nobody can tell.
+    assert twin_of(codex_report("codex@Peer", "b@x.test", .Some("acc-1"), .None), [mine.clone()]).is_empty()
+    assert twin_of(codex_report("codex@Old", "a@x.test", .None, .None), [codex_report("codex", "a@x.test", .None, .None)]).is_empty()
+    let shown = provide { Ruler.Even } { menu_scenes(["codex", "codex@Work"], [mine, team], [], CODEX_NOW, Settings { accounts: ["codex@Work"] }, false) }
+    let pages: Vec<str> = []
+    for s in shown {
+        let text = ""
+        for i in s.items { if i.shape is .Words { text: x, .. } { text.push("$x|") } }
+        pages.push(text)
+    }
+    assert pages[0].contains("Team  ·  a@x.test") && pages[1].contains("Team  ·  Night Shift  ·  a@x.test")
+    for p in pages { assert !p.contains("The same account") }
+}
+test "Codex's history goes on when its workspace becomes known" {
+    let all: Vec<Track> = []
+    note_reports(mut all, [codex_report("codex", "a@x.test", .None, .None)])
+    let later = codex_report("codex", "a@x.test", .Some("acc-1"), .Some("Night Shift"))
+    later.at += 600000.0
+    note_reports(mut all, [later.clone()])
+    assert all.len() == 1 && tracks_of(all, later).len() == 1
+}
+test "the Codex command line tells workspaces apart by its own file" {
+    provide { std.sys.Host } {
+        let answers = "{\"id\":2,\"result\":{\"account\":{\"email\":\"a@x.test\",\"planType\":\"team\"}}}\n{\"id\":3,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":5,\"resetsAt\":1798471815,\"windowDurationMins\":300}}}}"
+        // The email is in the signed token of the file: a@x.test, then b@x.test.
+        for (claims, space) in [("eyJlbWFpbCI6ImFAeC50ZXN0In0", true), ("eyJlbWFpbCI6ImJAeC50ZXN0In0", false)] {
+            let login = "{\"tokens\":{\"access_token\":\"invented-token\",\"account_id\":\"acc-1\",\"id_token\":\"x.$claims.x\"}}"
+            let settings: Vec<Setting> = [Setting { name: "SOURCE_MODE", value: "cli" }, Setting { name: "CODEX_HOME", value: "/codex" }]
+            let s = provide { Http.Script([], ""), Tool.Fixed([CaseHeader { name: "/codex/auth.json", value: login }], [CaseHeader { name: "codex ", value: answers.clone() }]), Memory.Fixed([]) } { run_provider("codex", CODEX_NOW, "UTC", settings, [])? }
+            assert (s.identity ?? Identity {}).accountID == (if space { .Some("acc-1") } else { .None })
+        }
+    }
+}

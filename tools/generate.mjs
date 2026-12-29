@@ -101,7 +101,7 @@ for (const c of catalog) {
   }));
   arms.push("        " + text(c.id) + " => .Some(" + make("Wiring", {
     id: text(c.id), name: text(c.name), labels: list(c.labels), dashboard: some(w.dashboard || c.dashboard),
-    links: list_of((w.dashboards ?? []).map((d) => link(c.id, d, fields)).filter(Boolean)), sign_in: some(w.sign_in),
+    links: list_of((w.dashboards ?? []).map((d) => link(c.id, d, fields)).filter(Boolean)), sign_in: some(w.sign_in), charges: some(w.charges),
     fields: lines.length ? "[\n            " + lines.join("\n            ") + "\n        ]" : undefined,
     site: cookies && site(c.id, cookies), modes: modes.length > 1 ? list(modes) : undefined, routes: rules.length ? "[" + rules.join(", ") + "]" : undefined,
   }) + ")");

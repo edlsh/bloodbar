@@ -63,6 +63,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 1. Write `pub fn name(ctx: Ctx) -> Snapshot needs { Net } fails { Failure }` in `src/providers`. `cloudflare.blood` is a
    small one with an API key.
 2. Add it to `catalog`, `wiring`, `looks` and `plans` in `tools/wiring`, and its icon to `assets/icons`.
+   In `wiring`, `dashboards` has the usage pages of other regions or tenants, and `charges` says what being asked costs.
+   Credits and spending next to a quota belong in `src/providers/extra.blood`, for the "Show extra usage" switch.
 3. Run `bun tools/generate.mjs` and `swift tools/masks.swift`.
 4. Test it with invented answers, as in `src/app/accounts_tests.blood`.
 

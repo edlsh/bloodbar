@@ -2,7 +2,8 @@ namespace bloodbar
 
 // AWS Bedrock: this month's spend from Cost Explorer, and two weeks of Claude use from CloudWatch.
 
-priv struct BedrockKeys { id: str, secret: str, token: str = "", area: str }
+// `who` stays the same while a profile's short-lived keys change.
+priv struct BedrockKeys { id: str, secret: str, token: str = "", area: str, who: str = "" }
 priv struct BedrockUse { input: f64 = 0.0, output: f64 = 0.0, requests: f64 = 0.0 }
 priv const BEDROCK_SETUP: str = "AWS sign-in is not set up. Add an access key ID and a secret access key in BloodBar, or choose an AWS profile."
 
@@ -66,10 +67,11 @@ priv fn bedrock_keys(ctx: Ctx) -> BedrockKeys needs { Net } fails { Failure } {
         let d = read(run.out, bad)?
         let j = J.of(d)
         if area.is_empty() { area = trim(Tool.run("aws", ["configure", "get", "region", "--profile", profile.clone()], 20, 4096).out) }
-        return BedrockKeys { id: j.get("AccessKeyId").text() ?? fail bad, secret: j.get("SecretAccessKey").text() ?? fail bad, token: j.get("SessionToken").text() ?? "", area: if area.is_empty() { "us-east-1" } else { area } }
+        let key = j.get("AccessKeyId").text() ?? fail bad
+        return BedrockKeys { id: key.clone(), who: if key.starts_with("ASIA") { "profile $profile" } else { key }, secret: j.get("SecretAccessKey").text() ?? fail bad, token: j.get("SessionToken").text() ?? "", area: if area.is_empty() { "us-east-1" } else { area } }
     }
     if !has_keys { fail missing(BEDROCK_SETUP) }
-    BedrockKeys { id, secret, token: ctx.setting("AWS_SESSION_TOKEN"), area: if area.is_empty() { "us-east-1" } else { area } }
+    BedrockKeys { id: id.clone(), who: id, secret, token: ctx.setting("AWS_SESSION_TOKEN"), area: if area.is_empty() { "us-east-1" } else { area } }
 }
 
 // --- Cost Explorer ---
@@ -128,6 +130,23 @@ priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys) -> f64 needs { Net } fails { Fai
     }
 }
 
+priv const BEDROCK_SPEND: str = "bedrock.spend"
+priv const BEDROCK_REUSE: f64 = 21600000.0
+// This month's spend and when AWS said so. AWS charges for every request, so an answer counts for six hours, for all of
+// BloodBar's processes, unless the user asks for a new one.
+priv fn bedrock_spend_kept(ctx: Ctx, k: BedrockKeys) -> (f64, f64) needs { Net } fails { Failure } {
+    let mark = "${bedrock_sum(k.who)[0..16]}|${iso_day(ctx.now)[0..7]}"
+    let kept = Memory.recall(BEDROCK_SPEND).split("|")
+    if ctx.setting("BY_HAND").is_empty() && kept.len() == 4 && "${kept[0]}|${kept[1]}" == mark {
+        let at = to_number(kept[2])
+        let sum = to_number(kept[3])
+        if ctx.now - at >= 0.0 && ctx.now - at < BEDROCK_REUSE && std.f64.is_finite(sum) { return (sum, at) }
+    }
+    let sum = bedrock_spend(ctx, k)?
+    Memory.keep(BEDROCK_SPEND, "$mark|${fixed(ctx.now, 0)}|${show_num(sum)}")
+    (sum, ctx.now)
+}
+
 // --- CloudWatch ---
 
 priv fn bedrock_host(area: str) -> Option<str> {
@@ -181,7 +200,7 @@ priv fn bedrock_count(n: f64) -> str {
 }
 pub fn bedrock(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let k = bedrock_keys(ctx)?
-    let spend = bedrock_spend(ctx, k)?
+    let (spend, asked) = bedrock_spend_kept(ctx, k)?
     let activity = bedrock_use(ctx, k)
     let budget = std.num.parse_f64(ctx.setting("BLOODBAR_BEDROCK_BUDGET")) ?? 0.0
     if !std.f64.is_finite(budget) || budget < 0.0 { budget = 0.0 }
@@ -196,6 +215,7 @@ pub fn bedrock(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         parts.push("Requests: ${bedrock_count(u.requests)}")
     }
     Snapshot {
+        details: if asked < ctx.now { [Section { rows: [row("Spend checked", agent_when(asked, ctx.now))] }] } else { [] }
         primary: if budget > 0.0 { .Some(Limit { usedPercent: clamp(spend / budget * 100.0, 0.0, 100.0), resetsAt: reset, resetDescription: .Some("Monthly budget") }) } else { .None }
         cost: .Some(Cost { used: spend, limit: budget, period: .Some("Monthly"), resetsAt: reset }), identity: login(std.text.join(parts, " - "))
     }

@@ -63,6 +63,7 @@ class Desktop(Gtk.Application):
         self.choices_revision = 0
         self.loading = False
         self.recheck = False
+        self.by_hand = False
         self.focus_id = ""
         self.frame = None
         self.processes = set()
@@ -96,7 +97,7 @@ class Desktop(Gtk.Application):
         self.window.set_icon_from_file(str(ROOT / "icon.png"))
         top = Gtk.HeaderBar(title="BloodBar", show_close_button=True)
         self.window.set_titlebar(top)
-        self.reload = button("Refresh", self.refresh)
+        self.reload = button("Refresh", self.refresh_by_hand)
         top.pack_start(self.reload)
         top.pack_end(button("Quit", self.quit))
         self.stack = Gtk.Stack()
@@ -151,6 +152,11 @@ class Desktop(Gtk.Application):
             finish(ok, value)
         child.communicate_utf8_async(data, None, done)
 
+    def refresh_by_hand(self):
+        # Only then may BloodBar pay again for an answer that costs money.
+        self.by_hand = True
+        self.refresh()
+
     def refresh(self, live=True):
         if self.loading:
             self.recheck |= live
@@ -181,7 +187,9 @@ class Desktop(Gtk.Application):
             else:
                 self.timer = GLib.timeout_add_seconds(frame["seconds"] if ok and frame else 300, self.tick)
 
-        self.run_cli(["desktop-data"] + (["--set", "refresh"] if live else []), done)
+        how = "fresh" if self.by_hand else "refresh"
+        self.by_hand &= not live
+        self.run_cli(["desktop-data"] + (["--set", how] if live else []), done)
 
     def tick(self):
         self.timer = None
@@ -257,7 +265,7 @@ class Desktop(Gtk.Application):
             menu = Gtk.Menu()
             for name, action in [("Usage & Spend", self.present_usage), *[
                 (row["name"] + "   " + row["summary"], lambda ident=row["id"]: self.settings(ident)) for row in rows
-            ], ("Refresh", self.refresh), ("Settings", self.settings), ("Quit", self.quit)]:
+            ], ("Refresh", self.refresh_by_hand), ("Settings", self.settings), ("Quit", self.quit)]:
                 item = Gtk.MenuItem(label=name)
                 item.connect("activate", lambda _, run=action: run())
                 menu.append(item)

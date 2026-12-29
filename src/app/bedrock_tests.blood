@@ -1,0 +1,106 @@
+namespace bloodbar
+
+// What AWS charges for. Invented keys; every request is written down, and each check has a memory of its own, as its own process has.
+
+// Monday, 28 December 2026, 14:30:15 UTC.
+priv const PAID_NOW: f64 = 1798468215000.0
+priv const HOUR: f64 = 3600000.0
+priv fn paid_answers(amount: str) -> Vec<CaseReply> {
+    [
+        CaseReply { matches: "://ce.", body: "{\"ResultsByTime\":[{\"Groups\":[{\"Keys\":[\"Amazon Bedrock\"],\"Metrics\":{\"UnblendedCost\":{\"Amount\":\"$amount\"}}}]}]}" }
+        CaseReply { matches: "://monitoring.", body: "{\"MetricDataResults\":[]}" }
+    ]
+}
+// How many requests AWS charged for since the last look.
+priv fn charged(folder: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for line in (std.sys.Fs.read_text("$folder/sent.txt") ?? "").split("\n") { if line.starts_with("https://ce.") { n += 1 } }
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    n
+}
+priv fn paid_check(folder: str, who: str, set: Vec<(str, str)>, tools: Vec<CaseHeader>, now: f64, amount: str) -> f64 needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let s = provide { Http.Traced(folder, paid_answers(amount)), Tool.Fixed([], tools), Memory.File(folder, who) } { run_provider("bedrock", now, "UTC", set_of(set), [])? }
+    (s.cost ?? Cost { used: -1.0 }).used
+}
+test "AWS is paid for the spending every six hours, or when the user asks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let key: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", "AKIA-invented-token"), ("AWS_SECRET_ACCESS_KEY", "s")]
+        assert paid_check(f, "", key, [], PAID_NOW, "42.5")? == 42.5 && charged(f) == 1
+        for hours in [0.1f64, 5.9] { assert paid_check(f, "", key, [], PAID_NOW + hours * HOUR, "50")? == 42.5 && charged(f) == 0 }
+        // By hand, and the new answer counts from then on.
+        let hand = key.clone()
+        hand.push(("BY_HAND", "1"))
+        assert paid_check(f, "", hand, [], PAID_NOW + 5.9 * HOUR, "50")? == 50.0 && charged(f) == 1
+        assert paid_check(f, "", key, [], PAID_NOW + 11.8 * HOUR, "60")? == 50.0 && charged(f) == 0
+        assert paid_check(f, "", key, [], PAID_NOW + 11.91 * HOUR, "60")? == 60.0 && charged(f) == 1
+        // Another key or account has its own spending, and a new month starts at nothing. So does a clock that was set back.
+        let other: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", "AKIA-invented-token-2"), ("AWS_SECRET_ACCESS_KEY", "s")]
+        assert paid_check(f, "", other, [], PAID_NOW + 12.0 * HOUR, "7")? == 7.0 && charged(f) == 1
+        assert paid_check(f, "Work", other, [], PAID_NOW + 12.0 * HOUR, "8")? == 8.0 && charged(f) == 1
+        assert paid_check(f, "", other, [], PAID_NOW, "9")? == 9.0 && charged(f) == 1
+        let night = utc(2026, 12, 31) + 23.0 * HOUR
+        assert paid_check(f, "", key, [], night, "99")? == 99.0 && paid_check(f, "", key, [], night + 2.0 * HOUR, "1")? == 1.0 && charged(f) == 2
+        // Neither the key nor its ID is in the file.
+        assert !std.sys.Fs.read_text("$f/state.json")?.contains("invented")
+    }
+}
+test "a profile's short-lived keys do not make AWS charge again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+        defer t.close_quiet()
+        for (profile, id, paid) in [("work", "ASIA-invented-token-1", 1u64), ("work", "ASIA-invented-token-2", 0), ("home", "ASIA-invented-token-3", 1)] {
+            let tools: Vec<CaseHeader> = [CaseHeader { name: "export-credentials --profile $profile", value: "{\"AccessKeyId\":\"$id\",\"SecretAccessKey\":\"s\",\"SessionToken\":\"x\"}" }]
+            let _ = paid_check(t.path(), "", [("AWS_PROFILE", profile.clone())], tools, PAID_NOW, "3")?
+            assert charged(t.path()) == paid
+        }
+    }
+}
+test "spending that was not asked for just now says from when it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+        defer t.close_quiet()
+        for (hours, shown) in [(0.0f64, false), (3.0, true)] {
+            let s = provide { Http.Traced(t.path(), paid_answers("3")), Tool.Fixed([], []), Memory.File(t.path(), "") } { run_provider("bedrock", PAID_NOW + hours * HOUR, "UTC", set_of([("AWS_ACCESS_KEY_ID", "AKIA-invented-token"), ("AWS_SECRET_ACCESS_KEY", "s")]), [])? }
+            assert row_of(s, "Spend checked") == (if shown { agent_when(PAID_NOW, PAID_NOW + hours * HOUR) } else { "" })
+        }
+    }
+}
+test "only a check that the user starts pays again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // From the program's arguments: this one only repeats them.
+        let program = "$f/copy"
+        std.sys.write_text(program, "#!/bin/sh\nprintf '{\"provider\":\"bedrock\",\"at\":1,\"source\":\"%s\"}\\n' \"$$*\"\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", program.clone()]
+        let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+        for by_hand in [true, false] {
+            let jobs = Vec.new_linear<Job>()
+            let queue: Vec<str> = ["bedrock"]
+            let out: Vec<Report> = []
+            let start = std.sys.Clock.now()
+            while (jobs.len() > 0 || !queue.is_empty()) && std.sys.Clock.now() - start < 20000000000 { jobs = step_jobs(move jobs, mut queue, mut out, program, Place { home: f.clone(), folder: f.clone() }, now_ms(), by_hand) }
+            stop_jobs(move jobs)
+            assert out.len() == 1 && out[0].source.contains("--fresh") == by_hand
+        }
+        // To the requests.
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["AWS_ACCESS_KEY_ID=AKIA-invented-token", "AWS_SECRET_ACCESS_KEY=s"] }
+        for (by_hand, paid) in [(false, 1u64), (false, 0), (true, 1)] {
+            let keys = BrowserKeys {}
+            let r = provide { Http.Traced(f, paid_answers("3")), Keys.Fixed(Map.new()), Tool.Fixed([], []), Memory.File(f, ""), Crypt } { fetch_report("bedrock", Settings { providers: ["bedrock"] }, at, "", by_hand, mut keys) }
+            assert r.usage.is_some() && charged(f) == paid
+        }
+    }
+}
+test "Settings says that AWS charges, for added accounts too" {
+    for id in ["bedrock", "bedrock@Work", "codex"] {
+        let d = Desk { settings: Settings { providers: [id.clone()], accounts: ["bedrock@Work"] }, at: Place { home: "/nonexistent", folder: "/nonexistent" }, pane: id.clone() }
+        let note = if line_of(desk_page(d, PAID_NOW), "charges") is .Some(l) { l.note.clone() } else { "" }
+        assert note.contains("AWS charges $$0.01") == (id != "codex")
+    }
+}

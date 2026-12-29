@@ -24,6 +24,11 @@ menu_parent() {
 case "$1" in
     arch) echo "$arch" ;;
     check|download)
+        # Moving the app takes write access to it and to its folder. Without that, the download would be for nothing.
+        if [[ $1 = download && ! ( -w ${app%/*} && ( ! -e $app || -w $app ) ) ]]; then
+            echo 'BloodBar needs write access to Applications.' >&2
+            exit 27
+        fi
         gh=/opt/homebrew/bin/gh
         [[ -x "$gh" ]] || gh=/usr/local/bin/gh
         [[ -x "$gh" ]] || exit 20

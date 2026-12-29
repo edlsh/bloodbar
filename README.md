@@ -23,7 +23,8 @@
 <img src="docs/images/menu.png" alt="Three BloodBar menus: a tile for every provider, the same with Codex open, and Claude open in the Color theme">
 
 BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 115 other AI quotas is left, when they
-reset, and what you spend. Red means one thing only: a quota is nearly used up, or will run out before it resets.
+reset, and what you spend. Red figures and bars mean one thing only: a quota is nearly used up, or will run out before it
+resets. The small drop next to an update is the only other red.
 
 It is a rewrite of [CodexBar](https://github.com/steipete/CodexBar) in [Blood](https://blood-lang.org), made to find out how
 small such an app can be.
@@ -159,14 +160,16 @@ If an item is locked, click **Allow Keychain Access…** in the menu, and macOS 
 <details>
 <summary><strong>Update</strong></summary>
 
-In **Settings → General → Automatic updates**, choose **Off** (default), **Check daily** or **Install when idle**. The last option waits for the menu to be idle for ten minutes and for Settings, sign-in and permission prompts to close.
+BloodBar updates itself in a quiet moment: after ten minutes without the menu, and never while Settings, a sign-in or a permission prompt is open. The bottom line of the menu says **Update to X** before that. Click it to install the update now. A drop next to it fills as the download runs. Afterwards the line says **Updated to X** once, or **Update failed** in orange, which opens Settings with the reason.
 
-In 0.6.0 and later, choose **Check for Updates…** in the menu or **Settings → General → Check**.
+In **Settings → General → Automatic updates** you can choose **Check daily** or **Off** instead of **Install when idle**. A choice that you saved earlier stays. Only the app in Applications updates itself.
+
+To look yourself, choose **Check for Updates…** in the menu or **Settings → General → Check Now**.
 The private repository requires [GitHub CLI](https://cli.github.com/) in `/opt/homebrew/bin` or `/usr/local/bin`,
-signed in with `gh auth login` and permission to read this repository. Click **Update** to download.
-You can cancel before verification. **Restart** appears only when the download matches GitHub’s SHA-256,
+signed in with `gh auth login` and permission to read this repository. One click on **Update** downloads, verifies and restarts.
+You can cancel during the download. BloodBar is replaced only when the download matches GitHub’s SHA-256,
 the app is signed by BloodBar’s Apple team, and macOS accepts its notarization. The updater only replaces
-`/Applications/BloodBar.app`. Closing Settings before restarting discards the download.
+`/Applications/BloodBar.app`. Closing Settings before the restart discards the download.
 
 You can also run `tools/deploy.sh` in a checkout, with GitHub CLI signed in and the macOS command line tools installed. It
 downloads and verifies the latest stable release, refuses downgrades, and moves the previous app to the Trash only after the
@@ -230,7 +233,7 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 ## Your keys
 
 **No telemetry.** BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for prices once a
-day. Saved keys go in the Mac login Keychain or Linux Secret Service. Automatic updates are opt-in and contact GitHub. [Hooks](docs/AUTOMATION.md) run local programs with your user permissions; [plugins](docs/PLUGINS.md) have a separate, restricted runtime. Neither runs without approval.
+day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac app looks for updates on GitHub once a day, unless you turn that off. [Hooks](docs/AUTOMATION.md) run local programs with your user permissions; [plugins](docs/PLUGINS.md) have a separate, restricted runtime. Neither runs without approval.
 
 <details>
 <summary><strong>How keys and sign-ins are handled</strong></summary>
@@ -289,7 +292,7 @@ bloodbar help
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
 | Session monitoring | `sessions` lists local agents and can activate their Mac app | Remote SSH hosts and richer session metadata |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
-| Installation | Signed Mac app, private Homebrew cask and opt-in automatic updates | Public Homebrew distribution |
+| Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 
 ## Good to know
 

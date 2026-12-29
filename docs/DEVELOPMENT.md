@@ -32,8 +32,11 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `canvas` draws it with Core Graphics.
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
     window, which runs in its own process.
+  - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
+    `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
-- `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window.
+- `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
+  `UPDATE_PREVIEW` draw the states of an update.
 
 ## Tools
 
@@ -46,7 +49,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `python3 -I tools/bench/run.py BLOODBAR.app CODEXBAR.app` | Compares size, memory, processor time and speed with CodexBar on invented data. Takes about 35 minutes; its output is `docs/benchmarks.json`. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
-| `tools/memory.sh` | Fails when an open menu piles up memory. `package.sh` runs it. |
+| `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
+| `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |

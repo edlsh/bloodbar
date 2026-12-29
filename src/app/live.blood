@@ -187,14 +187,107 @@ pub fn find_program(at: Place, name: str) -> Option<str> needs { std.sys.Fs } {
     for folder in program_folders(at.person(), at.var("PATH")) { if std.sys.Fs.exists("$folder/$name") ?? false { return .Some("$folder/$name") } }
     .None
 }
+/// When the user's login shell may be asked for its PATH: never, once a day, or now.
+@derive(Copy, Eq)
+pub enum AskShell { No, Daily, Now }
+/// A program, and the PATH it needs for its own helpers.
+pub struct Program { path: str, folders: Vec<str> }
+pub fn find_tool(at: Place, name: str, ask: AskShell) -> Option<Program> needs { Machine } {
+    let folders = program_folders(at.person(), at.var("PATH"))
+    if name == "codex" { return find_codex(at, folders, ["${at.person()}/Applications", "/Applications"], ask) }
+    .Some(Program { path: find_program(at, name) ?? return .None, folders })
+}
+// Installers often leave a link to the program, so what counts is the file at its end.
+priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    s.kind is .File && s.mode & 73 != 0
+}
+/// Codex can be the user's own choice, a program in a usual folder, a part of the ChatGPT or Codex app, or where only the login shell
+/// knows, as with nvm. The shell is asked last.
+pub fn find_codex(at: Place, folders: Vec<str>, apps: Vec<str>, ask: AskShell) -> Option<Program> needs { Machine } {
+    let own = at.var("CODEX_CLI_PATH")
+    let all: Vec<str> = if own.starts_with("/") { [own] } else { [] }
+    for f in folders { all.push("$f/codex") }
+    for a in apps { for inside in ["ChatGPT.app/Contents/Resources/codex", "ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "Codex.app/Contents/Resources/codex"] { all.push("$a/$inside") } }
+    for path in all { if can_run(path) { return .Some(Program { path: path.clone(), folders: folders.clone() }) } }
+    let known = login_folders(at, ask)
+    for f in known {
+        if !can_run("$f/codex") { continue }
+        let path = "$f/codex"
+        for x in folders { if !known.contains(x) { known.push(x.clone()) } }
+        return .Some(Program { path, folders: known })
+    }
+    .None
+}
+@derive(std.Json)
+priv struct ShellPath { at: f64, shell: str, path: str }
+priv const SHELL_PATH: str = "shell.path"
+priv const PATH_MARK: str = "bloodbar-path"
+// The folders in the login shell's PATH. One answer counts for a day, also when there was none.
+priv fn login_folders(at: Place, ask: AskShell) -> Vec<str> needs { Machine } {
+    let shell = if at.var("SHELL").starts_with("/") { at.var("SHELL") } else { "/bin/zsh" }
+    let kept = provide { Memory.File(at.folder, "") } { std.json.decode<ShellPath>(Memory.recall(SHELL_PATH)) ?? ShellPath { at: 0.0, shell: "", path: "" } }
+    let now = now_ms()
+    let fresh = kept.shell == shell && now >= kept.at && now - kept.at < 86400000.0
+    if ask == .Now || (ask == .Daily && !fresh) {
+        kept = ShellPath { at: now, shell: shell.clone(), path: shell_path(at, shell) }
+        provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+    }
+    let out: Vec<str> = []
+    if kept.shell == shell { for p in kept.path.split(":") { if p.starts_with("/") && !out.contains(p) { out.push(p.clone()) } } }
+    out
+}
+// The line between the marks. Only this one must be readable text: startup files can print anything before it.
+priv fn marked_path(text: [u8]) -> str {
+    let mark = std.bytes.of_str(PATH_MARK)
+    let opened = false
+    let found: Option<(u64, u64)> = .None
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] != '\n' { continue }
+        let is_mark = text[from..i] == mark.view_of()
+        if is_mark { if found is .Some(x) { return std.text.from_utf8_slice(text[x.0..x.1]) ?? "" } }
+        found = if opened && !is_mark && i - from <= 8192 { .Some((from, i)) } else { .None }
+        opened = is_mark
+        from = i + 1
+    }
+    ""
+}
+// Starts the shell as a new terminal window would, but in a session of its own, so that it cannot take over a terminal. What its
+// startup files print is before the marks, and may end without a line break. Whatever they started ends with it.
+priv fn shell_path(at: Place, shell: str) -> str needs { Machine } {
+    if !can_run(shell) { return "" }
+    let cmd = std.sys.command(shell)
+    // csh and tcsh take "-l" only alone. Without it they skip ~/.login.
+    let name = shell.split("/")[shell.split("/").len() - 1]
+    cmd.args = if name == "csh" || name == "tcsh" { ["-i", "-c"] } else { ["-l", "-i", "-c"] }
+    cmd.args.push("echo; echo $PATH_MARK; /usr/bin/printenv PATH; echo $PATH_MARK")
+    cmd.cwd = at.person()
+    cmd.timeout_ns = SHELL_LIMIT
+    let env: Vec<str> = ["HOME=${at.person()}", "SHELL=$shell", "TERM=dumb", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    for name in ["USER", "LOGNAME", "TMPDIR", "LANG"] { let value = at.var(name); if !value.is_empty() { env.push("$name=$value") } }
+    cmd.env = .Some(env)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return "" }
+    let until = std.sys.Clock.now() + SHELL_LIMIT
+    let text = std.bytes.Bytes.new()
+    let out = ""
+    while out.is_empty() && std.sys.Clock.now() < until && text.len() < 262144 {
+        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
+        out = marked_path(text.view_of())
+        if n == 0 { break }
+    }
+    std.sys.IoChild.abort(move child)
+    out
+}
+priv const SHELL_LIMIT: u64 = 3000000000
 // Agents need the user's environment, with a PATH that finds their own helpers. They run in BloodBar's folder,
 // away from any project's settings.
-priv fn tool_command(at: Place, program: str, args: Vec<str>, seconds: u64) -> std.sys.Command {
-    let cmd = std.sys.command(program)
+priv fn tool_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program.path)
     cmd.args = args.clone()
     cmd.cwd = at.folder.clone()
     cmd.timeout_ns = seconds * 1000000000
-    let env: Vec<str> = ["PATH=${std.text.join(program_folders(at.person(), at.var("PATH")), ":")}", "NO_COLOR=1", "TERM=dumb"]
+    let env: Vec<str> = ["PATH=${std.text.join(program.folders, ":")}", "NO_COLOR=1", "TERM=dumb"]
     for e in at.env { if !e.starts_with("PATH=") && !e.starts_with("NO_COLOR=") && !e.starts_with("TERM=") { env.push(e.clone()) } }
     cmd.env = .Some(env)
     cmd
@@ -213,15 +306,15 @@ pub layer Tool.Mac(at: Place): Tool needs { Machine } {
         }
     }
     fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
-        let path = find_program(at, program) ?? return Ran {}
-        let .Ok(r) = try std.sys.run_bytes(tool_command(at, path, args, seconds), limit) else { return Ran { found: true } }
+        let found = find_tool(at, program, .Daily) ?? return Ran {}
+        let .Ok(r) = try std.sys.run_bytes(tool_command(at, found, args, seconds), limit) else { return Ran { found: true } }
         let code: u8 = if r.timed_out || r.truncated { 255 } else { match r.status { .Code(c) => c, _ => 255 } }
         Ran { found: true, code, out: std.text.from_utf8(r.stdout) ?? "", err: std.text.from_utf8(r.stderr) ?? "" }
     }
     fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
         let out: Vec<str> = []
-        let path = find_program(at, program) ?? return out
-        let .Ok(child) = try std.sys.spawn_io(tool_command(at, path, args, seconds), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+        let found = find_tool(at, program, .Daily) ?? return out
+        let .Ok(child) = try std.sys.spawn_io(tool_command(at, found, args, seconds), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
         let until = std.sys.Clock.now() + seconds * 1000000000
         let text = std.bytes.Bytes.new()
         let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
@@ -238,10 +331,11 @@ pub layer Tool.Mac(at: Place): Tool needs { Machine } {
     }
 }
 
+priv const STATE_ROOM: u64 = 262144
 /// Small facts in a file next to the settings. `who` keeps an added account's facts apart.
 pub layer Memory.File(folder: str, who: str): Memory needs { std.sys.Fs, std.sys.Clock } {
     fn recall(key: str) -> str {
-        let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 65536) else { return "" }
+        let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", STATE_ROOM) else { return "" }
         let .Ok(m) = try std.json.decode_bytes<Map<str, str>>(b) else { return "" }
         m.lookup(if who.is_empty() { key.clone() } else { "$who/$key" }) ?? ""
     }
@@ -251,7 +345,7 @@ pub layer Memory.File(folder: str, who: str): Memory needs { std.sys.Fs, std.sys
         let .Ok(lock) = try std.sys.Fs.lock_path_within("$folder/state.json", std.time.seconds(1)) else { return }
         defer std.sys.Fs.Lock.release(move lock)
         let m: Map<str, str> = Map.new()
-        if (try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 65536)) is .Ok(b) { m = std.json.decode_bytes<Map<str, str>>(b) ?? Map.new() }
+        if (try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", STATE_ROOM)) is .Ok(b) { m = std.json.decode_bytes<Map<str, str>>(b) ?? Map.new() }
         if m.lookup(key) == .Some(value.clone()) || (value.is_empty() && !m.contains(key)) { return }
         if value.is_empty() { let _ = m.remove(key) } else { m.insert(key.clone(), value.clone()) }
         let _ = try write_private("$folder/state.json", std.json.encode(m))

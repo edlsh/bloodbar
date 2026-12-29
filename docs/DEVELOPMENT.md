@@ -47,7 +47,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `swift tools/icon.swift` | Makes `assets/BloodBar.icns` from `assets/icon.png`. |
 | `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. The chart comes from `docs/benchmarks.json`. |
 | `python3 -I tools/bench/run.py BLOODBAR.app CODEXBAR.app` | Compares size, memory, processor time and speed with CodexBar on invented data. Takes about 35 minutes; its output is `docs/benchmarks.json`. |
-| `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. |
+| `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
+| `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. Such a program would use the real sign-in. It misses every other way, so it is a reminder and no proof. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |

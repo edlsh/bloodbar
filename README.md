@@ -238,6 +238,28 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 
 </details>
 
+<details>
+<summary><strong>Codex: sources, workspaces and other apps' sign-ins</strong></summary>
+
+| Source | What it uses |
+| --- | --- |
+| Automatic | An access token in Codex's `auth.json`, else its ChatGPT sign-in, else the installed Codex |
+| OAuth sign-in | The ChatGPT sign-in. When it has ended, BloodBar asks the installed Codex, which renews it. |
+| Access token | Only the personal access token in `auth.json` |
+| Command line tool | Only the installed Codex |
+
+- **Workspace** lists the ChatGPT workspaces of each account after its first check. If the chosen one is gone, BloodBar says so
+  and never shows another one instead. In a terminal: `bloodbar set --provider codex --name CODEX_WORKSPACE --value "Name or ID"`.
+  The command line tool and an access token only know their own workspace.
+- **Use another app's sign-in** is off by default and for the main account only. When Codex has no sign-in in `~/.codex`,
+  BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
+- BloodBar looks for the Codex program at `CODEX_CLI_PATH`, in the usual folders, inside the ChatGPT and Codex apps, and last in
+  your login shell's `PATH`. It starts that shell at most once a day, or when you check by hand.
+- When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
+  check at most.
+
+</details>
+
 ## Your keys
 
 **No telemetry.** BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for prices once a

@@ -44,10 +44,29 @@ priv fn wall() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64()
 priv fn door(folder: str) -> Obj needs { Cocoa } { ns("sh.edl.bloodbar.settings $folder") }
 priv fn raise(v: DeskView) needs { DeskKit } {
     if Kit.is_small(v.window) { Kit.unshrink(v.window, .None) }
-    Cocoa.activate(v.app, true)
     Kit.front(v.window, .None)
     Kit.front_anyway(v.window)
+    // Last, because showing the window takes long the first time, and macOS drops events that are not read in time.
+    Cocoa.activate(v.app, true)
 }
+priv fn in_front() -> bool needs { DeskKit } { Kit.is_active(Kit.this_app(Kit.running_class())) }
+// macOS can lose the event that tells the app it is active now. The window is then in front without the keyboard, and its
+// list ignores clicks. Not so when another app is in front: that is the user's choice.
+priv fn asleep(v: DeskView) -> bool needs { DeskKit } { !Kit.is_active(v.app) && in_front() }
+// Gives the app the event that was lost. Apple does not document sending it to oneself. But on macOS 27.3, asking again to
+// be activated did nothing while the app was in front already, and the window stayed asleep.
+priv fn wake(v: DeskView) needs { DeskKit, std.sys.Clock } {
+    // What macOS says about the front app changes only while events are read. The lost event may also just be late.
+    let _ = pump(v.app, 0.0)
+    if !asleep(v) { return }
+    // NSEventTypeAppKitDefined and NSEventSubtypeApplicationActivated.
+    let event = Kit.event(Kit.event_class(), 13, Spot { x: 0.0, y: 0.0 }, 0, Kit.uptime(Cocoa.this_process(Cocoa.process_info())), 0, .None, 1, 0, 0) ?? return
+    Cocoa.send(v.app, event)
+}
+// In milliseconds. The tries are for each time the app is in front.
+priv const WAKE_WATCH: f64 = 2000.0
+priv const WAKE_AFTER: f64 = 300.0
+priv const WAKE_MOST: u64 = 3
 pub fn reset_alert() -> Obj needs { DeskKit } { question("Reset all settings?", "Only Codex stays on. Sources, options and display go back to the start. Added accounts, your choice for automatic updates and the keys in your Keychain stay.", "Reset") }
 priv fn question(title: str, info: str, word: str) -> Obj needs { DeskKit } {
     let alert = Kit.later(Cocoa.new_obj(Cocoa.alert()))
@@ -136,6 +155,10 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
     let look_again: f64 = 0.0
     let redraw = wall() + 30000.0
     let open = true
+    // When the window was last brought to the front, and when it last was not asleep.
+    let raised = wall()
+    let calm = raised
+    let wakes: u64 = 0
     while open {
         let pool = Cocoa.pool()
         defer Cocoa.drain(pool)
@@ -145,7 +168,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             if d.update.swapped && d.update.phase is .Restarting { continue }
             if key == "fresh" { look_up(mut d); continue }
             if key == "summon" {
-                if visible { raise(v) }
+                if visible { raise(v); raised = wall(); calm = raised; wakes = 0 }
                 if !words.is_empty() { let _ = perform(mut d, .Pane { key: pane_for(words, d.settings) }, "") }
                 if visible && (words == UPDATES_PANE || words == UPDATE_FAILED) {
                     if words == UPDATES_PANE { d.update.look(now) } else if !d.update.busy() && !(d.update.phase is .Ready) && !d.update.swapped { know_update(mut d) }
@@ -273,8 +296,17 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
         }
         last_frame = now
         if open {
-            let pause = if rising && d.pane == "general" { 0.032 } else if running.len() > 0 || updater.len() > 0 { 0.1 } else { 2.0 }
+            let watch = visible && wakes < WAKE_MOST && !Kit.is_active(v.app) && (in_front() || wall() - raised < WAKE_WATCH)
+            let pause = if rising && d.pane == "general" { 0.032 } else if running.len() > 0 || updater.len() > 0 || watch { 0.1 } else { 2.0 }
             let _ = pump(v.app, pause)
+            if visible {
+                if !in_front() { wakes = 0 }
+                if !asleep(v) { calm = wall() } else if wakes < WAKE_MOST && wall() - calm >= WAKE_AFTER {
+                    wakes += 1
+                    calm = wall()
+                    wake(v)
+                }
+            }
         }
     }
     updater.drain_with { move job => std.sys.IoChild.abort(move job) }

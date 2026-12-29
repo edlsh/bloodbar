@@ -41,6 +41,19 @@ pub extern service Shot {
     @objc("colorUsingColorSpaceName:") fn as_gray(color: bloodbar.Obj, space: bloodbar.Obj) -> Option<bloodbar.Obj>
     @objc("whiteComponent") fn white(color: bloodbar.Obj) -> f64
     @objc("isVisible") fn seen(w: bloodbar.Obj) -> bool
+    @objc_class("NSRunningApplication") fn running_class() -> bloodbar.Obj
+    @objc("currentApplication") fn this_app(cls: bloodbar.Obj) -> bloodbar.Obj
+    @c_symbol("bloodbar_preview_ready") fn ready_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>
+    @c_symbol("bloodbar_preview_front") fn front_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>
+    @c_symbol("bloodbar_preview_asks") fn asks_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bool) -> ()>
+    @c_symbol("bloodbar_preview_told") fn told_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bloodbar.Obj) -> ()>
+    @c_symbol("bloodbar_preview_shows") fn shows_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, Option<bloodbar.Obj>) -> ()>
+    fn answer(cls: bloodbar.Obj, sel: bloodbar.Obj, imp: std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>, types: std.ffi.CStr) -> Option<bloodbar.Obj> = "class_replaceMethod"
+    fn hear_ask(cls: bloodbar.Obj, sel: bloodbar.Obj, imp: std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bool) -> ()>, types: std.ffi.CStr) -> Option<bloodbar.Obj> = "class_replaceMethod"
+    fn hear_event(cls: bloodbar.Obj, sel: bloodbar.Obj, imp: std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bloodbar.Obj) -> ()>, types: std.ffi.CStr) -> Option<bloodbar.Obj> = "class_replaceMethod"
+    @objc("type") fn kind_of(event: bloodbar.Obj) -> u64
+    @objc("subtype") fn what_of(event: bloodbar.Obj) -> i16
+    fn hear_show(cls: bloodbar.Obj, sel: bloodbar.Obj, imp: std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, Option<bloodbar.Obj>) -> ()>, types: std.ffi.CStr) -> Option<bloodbar.Obj> = "class_replaceMethod"
 }
 /// Says what it would do.
 pub layer Quiet: bloodbar.Hands needs { std.sys.Stdio } {
@@ -264,6 +277,70 @@ priv fn drive(mut v: bloodbar.DeskView, at: bloodbar.Place, now: f64) needs { bl
     say("never on the screen", !Shot.seen(v.window))
 }
 
+// Stand-ins for what macOS says about the front app, so that the real loop runs without a window or the focus.
+// macOS can put the app in front and lose the event that tells it so: then READY is 0 and FRONT is 1. As seen on
+// macOS 27.3, asking again to be activated changes nothing then. Only the event itself does.
+priv const READY: std.ffi.CStr = c"previewReady"
+priv const FRONT: std.ffi.CStr = c"previewFront"
+priv const ASKS: std.ffi.CStr = c"previewAsks"
+priv const TOLD: std.ffi.CStr = c"previewTold"
+// The event that works, or 0 when none does.
+priv const HELPS: std.ffi.CStr = c"previewHelps"
+priv fn put(name: std.ffi.CStr, n: u64) needs { bloodbar.Cocoa, bloodbar.Canvas } { bloodbar.Canvas.attach(bloodbar.Cocoa.shared(bloodbar.Cocoa.application()), bloodbar.Cocoa.selector(name), .Some(bloodbar.Canvas.number(bloodbar.Canvas.number_class(), n)), 1) }
+priv fn got(name: std.ffi.CStr) -> u64 needs { bloodbar.Cocoa, bloodbar.Canvas } { if bloodbar.Canvas.attached(bloodbar.Cocoa.shared(bloodbar.Cocoa.application()), bloodbar.Cocoa.selector(name)) is .Some(n) { bloodbar.Canvas.number_value(n) } else { 0 } }
+@c_fn("bloodbar_preview_ready")
+pub fn says_ready(_me: bloodbar.Obj, _cmd: bloodbar.Obj) -> bool { provide { bloodbar.Cocoa, bloodbar.Canvas } { got(READY) == 1 } }
+@c_fn("bloodbar_preview_front")
+pub fn says_front(_me: bloodbar.Obj, _cmd: bloodbar.Obj) -> bool { provide { bloodbar.Cocoa, bloodbar.Canvas } { got(FRONT) == 1 } }
+@c_fn("bloodbar_preview_asks")
+pub fn hears_ask(_me: bloodbar.Obj, _cmd: bloodbar.Obj, _yes: bool) { provide { bloodbar.Cocoa, bloodbar.Canvas } { put(ASKS, got(ASKS) + 1) } }
+@c_fn("bloodbar_preview_told")
+pub fn hears_event(_me: bloodbar.Obj, _cmd: bloodbar.Obj, event: bloodbar.Obj) {
+    provide { bloodbar.Cocoa, bloodbar.Canvas, Shot } {
+        if Shot.kind_of(event) != 13 || Shot.what_of(event) != 1 { return }
+        put(TOLD, got(TOLD) + 1)
+        if got(TOLD) == got(HELPS) { put(READY, 1) }
+    }
+}
+@c_fn("bloodbar_preview_shows")
+pub fn hears_show(_me: bloodbar.Obj, _cmd: bloodbar.Obj, _sender: Option<bloodbar.Obj>) {}
+/// How often the real loop asks macOS to activate the app and gives itself the lost event, and whether it is awake after
+/// two seconds that begin in this state.
+priv fn two_seconds(mut v: bloodbar.DeskView, mut d: bloodbar.Desk, front: bool, ready: bool, helps: u64) -> (u64, u64, bool) needs { bloodbar.DeskKit, bloodbar.DeskWork } {
+    put(ASKS, 0)
+    put(TOLD, 0)
+    put(HELPS, helps)
+    put(FRONT, if front { 1 } else { 0 })
+    put(READY, if ready { 1 } else { 0 })
+    bloodbar.desk_loop(mut v, mut d, true, std.sys.Clock.wall().ns.to_f64() / 1000000.0 + 2000.0)
+    (got(ASKS), got(TOLD), got(READY) == 1)
+}
+priv fn wakes(mut v: bloodbar.DeskView, at: bloodbar.Place, now: f64) needs { bloodbar.DeskKit, bloodbar.DeskWork, Shot, std.sys.Stdio } {
+    let d = bloodbar.first_desk(at, "/usr/bin/false", "general", now)
+    bloodbar.show_desk(mut v, d, now)
+    let app = Shot.class_of(v.app)
+    let window = Shot.class_of(v.window)
+    let _ = Shot.answer(app, bloodbar.Cocoa.selector(c"isActive"), Shot.ready_fn(), c"B@:")
+    let _ = Shot.answer(window, bloodbar.Cocoa.selector(c"isKeyWindow"), Shot.ready_fn(), c"B@:")
+    let _ = Shot.answer(Shot.class_of(Shot.this_app(Shot.running_class())), bloodbar.Cocoa.selector(c"isActive"), Shot.front_fn(), c"B@:")
+    let _ = Shot.hear_ask(app, bloodbar.Cocoa.selector(c"activateIgnoringOtherApps:"), Shot.asks_fn(), c"v@:B")
+    let _ = Shot.hear_event(app, bloodbar.Cocoa.selector(c"sendEvent:"), Shot.told_fn(), c"v@:@")
+    for name in [c"makeKeyAndOrderFront:", c"orderFrontRegardless"] { let _ = Shot.hear_show(window, bloodbar.Cocoa.selector(name), Shot.shows_fn(), c"v@:@") }
+    let (asks, told, awake) = two_seconds(mut v, mut d, true, false, 1)
+    say("a window that is in front but asleep wakes by itself ($asks, $told)", awake && asks == 0 && told == 1)
+    let (asks, told, awake) = two_seconds(mut v, mut d, true, false, 0)
+    say("it tries three times and then stops ($asks, $told)", !awake && asks == 0 && told == 3)
+    let (asks, told, _) = two_seconds(mut v, mut d, false, false, 1)
+    say("it does nothing while another app is in front ($asks, $told)", asks == 0 && told == 0)
+    let (asks, told, _) = two_seconds(mut v, mut d, true, true, 1)
+    say("a window that works is left alone ($asks, $told)", asks == 0 && told == 0)
+    bloodbar.listen(v, at)
+    bloodbar.summon(at, "")
+    let (asks, told, awake) = two_seconds(mut v, mut d, true, false, 1)
+    say("a window that is called back wakes too ($asks, $told)", awake && asks == 1 && told == 1)
+    say("still never on the screen", !Shot.seen(v.window))
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let args = std.os.args()
     if args.len() < 2 || (args.len() < 3 && args[1] != "drive") { return 2 }
@@ -307,7 +384,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             std.sys.Stdio.eprintln("pane ${d.pane}, asking '${d.asking}', codex: ${bloodbar.figure(r, now, false)}, note '${d.note}', refresh ${d.settings.refreshSeconds}, on screen ${Shot.seen(v.window)}")
             return 0
         }
-        if args[1] == "drive" { drive(mut v, at, now); return 0 }
+        if args[1] == "drive" { drive(mut v, at, now); wakes(mut v, at, now); return 0 }
         if args[1] == "fill" {
             let d = bloodbar.first_desk(at, program, "general", now)
             d.update = bloodbar.Update { phase: .Downloading, version: "0.11.0", size: 5854502, since: now, go: true }

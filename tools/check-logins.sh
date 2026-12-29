@@ -52,7 +52,8 @@ echo "Main and added account status lines stayed separate."
 
 # Stop the simulated login before any quota request. If the command is wrong, the
 # directory changes, or a real credential variable leaks, the witness won't exist.
-cat > "$temp/bin/codex" <<'SH'
+# Installers leave a link to the program, often with a relative path.
+cat > "$temp/codex-program" <<'SH'
 #!/bin/sh
 set -eu
 [ "$#" = 1 ] && [ "$1" = login ] || exit 9
@@ -61,7 +62,8 @@ set -eu
 : > "$CODEX_HOME/login-witness"
 exit 6
 SH
-chmod 700 "$temp/bin/codex"
+chmod 700 "$temp/codex-program"
+ln -s ../codex-program "$temp/bin/codex"
 "$bb" account add --provider codex --name 'My Work'
 if PATH="$temp/bin:$PATH" OPENAI_API_KEY=sentinel "$bb" login --provider 'codex@My Work' --with tool >"$temp/out"; then
     echo "A cancelled sign-in reported success" >&2; exit 1

@@ -5,11 +5,13 @@ namespace bloodbar
 // Monday, 28 December 2026, 14:30:15 UTC.
 priv const PAID_NOW: f64 = 1798468215000.0
 priv const HOUR: f64 = 3600000.0
+// How AWS says whose keys these are, in the words of its documentation.
+priv fn paid_owner(account: str, user: str) -> CaseReply {
+    CaseReply { matches: "://sts.", body: "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\n  <GetCallerIdentityResult>\n    <Arn>arn:aws:sts::$account:assumed-role/x/y</Arn>\n    <UserId>$user</UserId>\n    <Account>$account</Account>\n  </GetCallerIdentityResult>\n</GetCallerIdentityResponse>" }
+}
+priv fn paid_page(amount: str, more: str) -> str { "{\"ResultsByTime\":[{\"Groups\":[{\"Keys\":[\"Amazon Bedrock\"],\"Metrics\":{\"UnblendedCost\":{\"Amount\":\"$amount\"}}}]}]$more}" }
 priv fn paid_answers(amount: str) -> Vec<CaseReply> {
-    [
-        CaseReply { matches: "://ce.", body: "{\"ResultsByTime\":[{\"Groups\":[{\"Keys\":[\"Amazon Bedrock\"],\"Metrics\":{\"UnblendedCost\":{\"Amount\":\"$amount\"}}}]}]}" }
-        CaseReply { matches: "://monitoring.", body: "{\"MetricDataResults\":[]}" }
-    ]
+    [CaseReply { matches: "://ce.", body: paid_page(amount, "") }, CaseReply { matches: "://monitoring.", body: "{\"MetricDataResults\":[]}" }]
 }
 // How many requests AWS charged for since the last look.
 priv fn charged(folder: str) -> u64 needs { std.sys.Fs } {
@@ -47,14 +49,121 @@ test "AWS is paid for the spending every six hours, or when the user asks" {
         assert !std.sys.Fs.read_text("$f/state.json")?.contains("invented")
     }
 }
-test "a profile's short-lived keys do not make AWS charge again" {
+test "a profile's new keys cost nothing for the same account, and never show another account's spending" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
         defer t.close_quiet()
-        for (profile, id, paid) in [("work", "ASIA-invented-token-1", 1u64), ("work", "ASIA-invented-token-2", 0), ("home", "ASIA-invented-token-3", 1)] {
-            let tools: Vec<CaseHeader> = [CaseHeader { name: "export-credentials --profile $profile", value: "{\"AccessKeyId\":\"$id\",\"SecretAccessKey\":\"s\",\"SessionToken\":\"x\"}" }]
-            let _ = paid_check(t.path(), "", [("AWS_PROFILE", profile.clone())], tools, PAID_NOW, "3")?
-            assert charged(t.path()) == paid
+        let one = paid_owner("111111111111", "AROAONE:first")
+        let two = paid_owner("222222222222", "AROATWO:first")
+        let unknown = CaseReply { matches: "://sts.", error: "no answer" }
+        // The keys, whose they are, what AWS would say now, what shows, and the requests that AWS charged for.
+        let checks: Vec<(str, CaseReply, str, f64, u64)> = [
+            ("1", one.clone(), "3", 3.0, 1), ("2", paid_owner("111111111111", "AROAONE:second"), "4", 3.0, 0), ("3", paid_owner("111111111111", "AROAOTHER:x"), "4", 3.0, 0)
+            ("4", two.clone(), "50", 50.0, 1), ("5", two.clone(), "60", 50.0, 0), ("6", one.clone(), "5", 5.0, 1)
+            // An account that AWS does not name gets no figure from before, but its own keys do not pay twice.
+            ("7", unknown.clone(), "7", 7.0, 1), ("7", unknown, "8", 7.0, 0), ("7", two.clone(), "8", 7.0, 0), ("8", two, "9", 7.0, 0)
+        ]
+        for (n, owner, amount, shown, paid) in checks {
+            let tools: Vec<CaseHeader> = [CaseHeader { name: "export-credentials --profile work", value: "{\"AccessKeyId\":\"ASIA-invented-token-$n\",\"SecretAccessKey\":\"s\",\"SessionToken\":\"x\"}" }]
+            let all = paid_answers(amount)
+            all.push(owner.clone())
+            let s = provide { Http.Traced(t.path(), all), Tool.Fixed([], tools), Memory.File(t.path(), "") } { run_provider("bedrock", PAID_NOW, "UTC", set_of([("AWS_PROFILE", "work")]), [])? }
+            assert (s.cost ?? Cost { used: -1.0 }).used == shown && charged(t.path()) == paid
+        }
+        let kept = std.sys.Fs.read_text("${t.path()}/state.json")?
+        for word in ["invented", "222222222222", "AROA"] { assert !kept.contains(word) }
+    }
+}
+// One check of Bedrock, as a report without the words that the program adds.
+priv fn paid_report(folder: str, id: str, by_hand: bool, now: f64, replies: Vec<CaseReply>) -> Report needs { std.sys.Fs, std.sys.Clock } {
+    let set: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", id.clone()), ("AWS_SECRET_ACCESS_KEY", "s")]
+    if by_hand { set.push(("BY_HAND", "1")) }
+    let out = Report { provider: "bedrock", at: now }
+    match provide { Http.Traced(folder, replies), Tool.Fixed([], []), Memory.File(folder, "") } { try run_provider("bedrock", now, "UTC", set_of(set), []) } {
+        .Ok(s) => { out.usage = .Some(s) }
+        .Err(f) => { out.kind = f.kind.clone(); out.error = f.message.clone() }
+    }
+    out
+}
+test "AWS is not paid again for six hours after a failure, unless the user asks" {
+    provide { std.sys.Host } {
+        let more = ",\"NextPageToken\":\"p2\""
+        let second = "\"NextPageToken\":\"p2\""
+        let first_page = CaseReply { matches: "://ce.", body: paid_page("1", more) }
+        // What goes wrong, the requests until then, and a part of the reason.
+        let cases: Vec<(Vec<CaseReply>, u64, str)> = [
+            ([CaseReply { matches: "://ce.", status: 400, body: "{\"__type\":\"AccessDeniedException\"}" }], 1, "ce:GetCostAndUsage")
+            ([CaseReply { matches: "://ce.", status: 400, body: "{\"__type\":\"ExpiredTokenException\"}" }], 1, "session token has expired")
+            ([CaseReply { matches: "://ce.", status: 400, body: "{\"__type\":\"DataUnavailableException\"}" }], 1, "no spend to report yet")
+            ([CaseReply { matches: "://ce.", status: 429, body: "{}" }], 1, "HTTP 429")
+            ([CaseReply { matches: "://ce.", status: 500, body: "{}" }], 1, "HTTP 500")
+            ([CaseReply { matches: "://ce.", body: "<html>" }], 1, "unrecognized response")
+            ([first_page.clone()], 2, "unrecognized response")
+            ([CaseReply { matches: second.clone(), status: 500, body: "{}" }, first_page.clone()], 2, "HTTP 500")
+            ([CaseReply { matches: second, error: "no answer" }, first_page], 2, "no answer")
+        ]
+        for (bad, paid, reason) in cases {
+            let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+            defer t.close_quiet()
+            let f = t.path().clone()
+            let id = "AKIA-invented-token"
+            let first = paid_report(f, id, false, PAID_NOW, bad)
+            assert first.usage.is_none() && first.error.contains(reason) && charged(f) == paid
+            // The user may have repaired it, so the reason names the way to find out now.
+            assert first.error.contains("Check Now")
+            for hours in [0.1f64, 5.9] {
+                let again = paid_report(f, id, false, PAID_NOW + hours * HOUR, paid_answers("5"))
+                assert again.kind == first.kind && again.error == first.error && charged(f) == 0
+            }
+            assert paid_report(f, id, false, PAID_NOW + 6.0 * HOUR, bad).kind == first.kind && charged(f) == paid
+            assert paid_report(f, id, true, PAID_NOW + 6.1 * HOUR, paid_answers("5")).usage.is_some() && charged(f) == 1
+            assert paid_report(f, id, false, PAID_NOW + 6.2 * HOUR, bad).usage.is_some() && charged(f) == 0
+        }
+    }
+}
+test "AWS is asked again when it did not answer, and when the sign-in is another one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let silent = CaseReply { matches: "://ce.", error: "no answer" }
+        let denied_reply = CaseReply { matches: "://ce.", status: 400, body: "{\"__type\":\"AccessDeniedException\"}" }
+        let ended = CaseReply { matches: "://ce.", status: 400, body: "{\"__type\":\"ExpiredTokenException\"}" }
+        for i in 0..2 { assert paid_report(f, "AKIA-invented-token-1", false, PAID_NOW + i.to_f64(), [silent.clone()]).usage.is_none() && charged(f) == 1 }
+        // The same role is refused for the same reason. Another one may be allowed, and new keys end an expired sign-in.
+        let checks: Vec<(str, str, CaseReply, u64)> = [("1", "AROAONE:a", denied_reply.clone(), 1), ("2", "AROAONE:b", denied_reply.clone(), 0), ("3", "AROATWO:a", ended.clone(), 1), ("3", "AROATWO:a", ended.clone(), 0), ("4", "AROATWO:a", ended, 1)]
+        for (n, user, reply, paid) in checks {
+            assert paid_report(f, "ASIA-invented-token-$n", false, PAID_NOW, [reply.clone(), paid_owner("111111111111", user)]).usage.is_none() && charged(f) == paid
+        }
+    }
+}
+test "the mark of the AWS account stays out of what others may see" {
+    let good_one = Report { provider: "bedrock", at: PAID_NOW, usage: .Some(Snapshot { identity: .Some(Identity { loginMethod: .Some("Spend: 3"), accountID: .Some("mark-1") }) }) }
+    let bad_one = Report { provider: "bedrock", at: PAID_NOW, kind: "provider-unavailable", error: "x", owner: "mark-1" }
+    for r in [good_one, bad_one] {
+        assert std.json.encode(hide_report(r, .Full)).contains("mark-1")
+        for sight in [Sight.Redacted, Sight.Hidden] { assert !std.json.encode(hide_report(r, sight)).contains("mark-1") }
+    }
+}
+test "another account's spending is not kept next to this one's trouble" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["bedrock"] })
+        let down_reply = CaseReply { matches: "://ce.", status: 500, body: "{}" }
+        for (account, stays) in [("111111111111", true), ("222222222222", false)] {
+            let keys = BrowserKeys {}
+            let first = paid_answers("3")
+            first.push(paid_owner("111111111111", "AROAONE:a"))
+            for replies in [first, [down_reply.clone(), paid_owner(account, "AROAONE:a")]] {
+                let n = if replies.len() == 3 { "1" } else { "2-$account" }
+                let at = Place { home: f.clone(), folder: f.clone(), env: ["AWS_ACCESS_KEY_ID=ASIA-invented-token-$n", "AWS_SECRET_ACCESS_KEY=s"] }
+                let r = provide { Http.Traced(f, replies), Keys.Fixed(Map.new()), Tool.Fixed([], []), Memory.File(f, ""), Crypt } { fetch_report("bedrock", Settings { providers: ["bedrock"] }, at, "", true, mut keys) }
+                assert publish_reports(f, [r]).is_some()
+            }
+            let saved = all_reports(f)
+            assert saved.len() == 1 && saved[0].error.contains("HTTP 500") && saved[0].usage.is_some() == stays
         }
     }
 }

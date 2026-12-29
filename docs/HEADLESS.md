@@ -6,7 +6,7 @@ They change no settings and no sign-ins, and never open a Keychain prompt. An it
 allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
 program, which may renew its own sign-in. BloodBar keeps small facts, such as when a service allows the next question, in
 `state.json`, and scanned costs, in its settings folder. AWS charges for the spending of Bedrock, so these commands reuse an
-answer for six hours; `bloodbar usage --fresh` pays for a new one.
+answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one.
 
 ## `bloodbar cards`
 

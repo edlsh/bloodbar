@@ -35,7 +35,9 @@ export default {
       };
     },
     tidy: (s, now) => {
-      for (const r of s.seen ?? []) {
+      // Asking whose keys these are is BloodBar's own, for the answer that it keeps.
+      s.seen = (s.seen ?? []).filter((r) => !r.url.includes("://sts."));
+      for (const r of s.seen) {
         const said = signature(r);
         r.headers = [...r.headers.filter((h) => !/^(authorization|x-amz-date|x-amz-content-sha256|host):/i.test(h)), `signature: ${said}`];
         r.url = new URL(r.url).href;

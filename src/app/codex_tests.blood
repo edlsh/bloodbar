@@ -467,3 +467,82 @@ test "a monthly limit that only the Codex command line knows shows for the same 
         for x in ["x.test", "invented", "user-1"] { assert !kept.contains(x) }
     }
 }
+
+priv const DAYS: f64 = 1440.0
+// Codex with a session of five hours and a week that ends in `days` days.
+priv fn weekly_usage(plan: str, session: f64, week: f64, days: f64) -> CaseReply {
+    CaseReply { matches: "/wham/usage", body: "{\"user_id\":\"user-1\",\"account_id\":\"$TEAM\",\"plan_type\":\"$plan\",\"rate_limit\":{\"primary_window\":{\"used_percent\":${fixed(session, 0)},\"limit_window_seconds\":18000,\"reset_at\":${fixed(CODEX_NOW / 1000.0 + 14400.0, 0)}},\"secondary_window\":{\"used_percent\":${fixed(week, 0)},\"limit_window_seconds\":604800,\"reset_at\":${fixed(CODEX_NOW / 1000.0 + days * 86400.0, 0)}}}}" }
+}
+priv fn used_of(s: Snapshot) -> (f64, f64) { ((s.primary ?? Limit { usedPercent: -1.0 }).usedPercent, (s.secondary ?? Limit { usedPercent: -1.0 }).usedPercent) }
+priv fn asked_usage(folder: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/sent.txt") ?? "").lines().filter { x => x.ends_with("/wham/usage") }.len() }
+test "a week that suddenly drops to nothing is asked for again, and shows after one more check at most" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for mode in ["oauth", "cli"] {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let one = codex_try(codex_signed("a@x.test", TEAM), [("SOURCE_MODE", mode.clone())], [])
+            // The plan, both windows, when the week ends, when it is asked, what shows, and how often BloodBar asks.
+            let checks: Vec<(str, (f64, f64), f64, f64, (f64, f64), u64)> = [
+                ("pro", (60.0, 40.0), 3.0, 0.0, (60.0, 40.0), 1), ("pro", (0.0, 0.0), 7.0, 2.0, (60.0, 40.0), 2), ("pro", (0.0, 1.0), 7.0, 4.0, (0.0, 1.0), 1), ("pro", (5.0, 0.0), 7.0, 6.0, (5.0, 0.0), 1)
+                // A mistake is over at the next check, and the one after that is doubted again.
+                ("pro", (9.0, 30.0), 6.0, 8.0, (9.0, 30.0), 1), ("pro", (0.0, 0.0), 7.0, 10.0, (9.0, 30.0), 2), ("pro", (9.0, 31.0), 6.0, 12.0, (9.0, 31.0), 1), ("pro", (9.0, 0.0), 7.0, 14.0, (9.0, 31.0), 2), ("pro", (9.0, 0.0), 7.0, 16.0, (9.0, 0.0), 1)
+                // Another plan has another limit. A small change is none.
+                ("pro", (9.0, 50.0), 6.0, 18.0, (9.0, 50.0), 1), ("plus", (0.0, 0.0), 7.0, 20.0, (0.0, 0.0), 1), ("plus", (0.0, 1.0), 7.0, 22.0, (0.0, 1.0), 1), ("plus", (0.0, 0.0), 7.0, 24.0, (0.0, 0.0), 1)
+                // At once when the week was over anyway.
+                ("plus", (0.0, 80.0), 0.1, 26.0, (0.0, 80.0), 1), ("plus", (0.0, 0.0), 7.1, 143.0, (0.0, 0.0), 1)
+            ]
+            for (plan, now, days, minutes, shown, asks) in checks {
+                let reply = weekly_usage(plan, now.0, now.1, days)
+                one.replies = [reply.clone()]
+                one.said = codex_weekly_words(plan, now.0, now.1, days)
+                let s = one.at(f, minutes)?
+                assert used_of(s) == shown
+                if mode == "oauth" { assert asked_usage(f) == asks } else { assert starts(f) == 1 }
+                let doubted = shown.1 != now.1
+                assert (s.secondary ?? Limit { usedPercent: 0.0 }).resetDescription.is_some() == doubted
+            }
+        }
+    }
+}
+priv fn codex_weekly_words(plan: str, session: f64, week: f64, days: f64) -> str {
+    "{\"id\":2,\"result\":{\"account\":{\"email\":\"a@x.test\",\"planType\":\"$plan\"}}}\n{\"id\":3,\"result\":{\"accountId\":\"$TEAM\",\"rateLimits\":{\"primary\":{\"usedPercent\":${fixed(session, 0)},\"resetsAt\":${fixed(CODEX_NOW / 1000.0 + 14400.0, 0)},\"windowDurationMins\":300},\"secondary\":{\"usedPercent\":${fixed(week, 0)},\"resetsAt\":${fixed(CODEX_NOW / 1000.0 + days * 86400.0, 0)},\"windowDurationMins\":10080}}}}"
+}
+/// Answers the first question with one body and later ones with another.
+layer Http.Twice(folder: str, first: CaseReply, then: Option<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        if !a.url.ends_with("/wham/usage") { fail offline("no answer") }
+        let old = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+        let _ = try std.sys.write_text("$folder/sent.txt", "$old${a.url}\n")
+        if old.is_empty() { return scripted(a, [first.clone()], "") }
+        if then is .Some(x) { return scripted(a, [x.clone()], "") }
+        fail offline("no answer")
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { [] }
+}
+test "the second answer about a sudden drop counts, a check by hand shows it at once, and accounts do not mix" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let drop = weekly_usage("pro", 0.0, 0.0, 7.0)
+        let real = weekly_usage("pro", 61.0, 41.0, 3.0)
+        // What the second question brings, whether the user asked by hand, whose sign-in it is, and what shows.
+        let cases: Vec<(Option<CaseReply>, bool, (str, str), (f64, f64))> = [
+            (.Some(real.clone()), false, ("a@x.test", TEAM.clone()), (61.0, 41.0)), (.Some(drop.clone()), false, ("a@x.test", TEAM.clone()), (60.0, 40.0)), (.None, false, ("a@x.test", TEAM.clone()), (60.0, 40.0))
+            (.Some(real), true, ("a@x.test", TEAM.clone()), (61.0, 41.0)), (.Some(drop.clone()), true, ("a@x.test", TEAM.clone()), (0.0, 0.0)), (.None, true, ("a@x.test", TEAM.clone()), (0.0, 0.0))
+            (.None, false, ("b@x.test", TEAM.clone()), (0.0, 0.0)), (.None, false, ("a@x.test", CLUB.clone()), (0.0, 0.0)), (.None, false, ("", TEAM.clone()), (0.0, 0.0))
+        ]
+        for (then, hand, who, shown) in cases {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            assert used_of(codex_try(codex_signed("a@x.test", TEAM), [], [weekly_usage("pro", 60.0, 40.0, 3.0)]).at(f, 0.0)?) == (60.0, 40.0)
+            std.sys.write_text("$f/sent.txt", "")?
+            let settings = set_of([("SOURCE_MODE", "oauth"), ("CODEX_HOME", "/codex"), ("BY_HAND", if hand { "1" } else { "" })])
+            let files: Vec<CaseHeader> = [CaseHeader { name: "/codex/auth.json", value: codex_signed(who.0, who.1) }]
+            let s = provide { Http.Twice(f, drop, then), Tool.Fixed(files, []), Memory.File(f, "") } { run_provider("codex", CODEX_NOW + 120000.0, "UTC", settings, [])? }
+            assert used_of(s) == shown
+        }
+        assert !std.sys.Fs.read_text("$f/state.json")?.contains("x.test")
+    }
+}

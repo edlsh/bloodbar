@@ -185,15 +185,14 @@ priv fn codex_space(ctx: Ctx, l: CodexLogin, base: str, id: str) -> str needs { 
     Memory.keep(CODEX_SPACE, "${fixed(ctx.now, 0)}|$id|$name")
     name
 }
-priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
-    let base = codex_base(ctx)?
+priv fn codex_usage(ctx: Ctx, l: CodexLogin, base: str) -> Reply needs { Net } fails { Failure } {
     let r = ctx.send(codex_ask(l, "$base${if base.contains("/backend-api") { "/wham/usage" } else { "/api/codex/usage" }}", 30)) catch { f => fail offline("Network error: ${f.message}") }
     if r.status == 401 || r.status == 403 { fail expired(if l.renews { "Codex OAuth token expired or invalid. Run `codex login` to re-authenticate." } else { "Renew this access token in its app or run `codex login` in the same Codex home." }) }
     if !r.ok() { fail usual(r, "Codex API error ${r.status}.") ?? api("Codex API error ${r.status}.") }
-    let bad = garbled("Invalid response from Codex usage API.")
-    let d = r.json(bad)?
-    let j = J.of(d)
-    if !j.is_obj() { fail bad }
+    r
+}
+// The windows of a usage answer, and whose they are. The name of the workspace is not in it.
+priv fn codex_windows(l: CodexLogin, j: J) -> Snapshot {
     let limits = j.get("rate_limit")
     let a = codex_window(limits.get("primary_window"))
     let b = codex_window(limits.get("secondary_window"))
@@ -201,10 +200,27 @@ priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { F
     let plan = j.get("plan_type").str() ?? ""
     let out = Snapshot { dataConfidence: .Some(if lossy { "unknown" } else { "exact" }), extraWindows: codex_extras(j.get("additional_rate_limits")) }
     weekly_second(mut out, a, b)
+    let space = (if l.account.is_empty() { j.named("account_id", "accountId") } else { l.account.clone() }).lower()
+    out.identity = .Some(Identity { email: some(l.email), accountID: some(space), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
+    out
+}
+priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
+    let base = codex_base(ctx)?
+    let bad = garbled("Invalid response from Codex usage API.")
+    let r = codex_usage(ctx, l, base)?
+    let sudden = false
+    if r.doc() is .Some(d) { sudden = codex_sudden(ctx, codex_windows(l, J.of(d))) }
+    if sudden { if (try codex_usage(ctx, l, base)) is .Ok(again) { if again.doc() is .Some(d) { if J.of(d).is_obj() { r = again.clone() } } } }
+    let d = r.json(bad)?
+    let j = J.of(d)
+    if !j.is_obj() { fail bad }
+    let limits = j.get("rate_limit")
+    let plan = j.get("plan_type").str() ?? ""
+    let out = codex_windows(l, j)
     let account = j.named("account_id", "accountId")
-    let space = (if l.account.is_empty() { account } else { l.account }).lower()
-    let name = if space.is_empty() || !base.contains("/backend-api") { "" } else { codex_space(ctx, l, base, space) }
-    out.identity = .Some(Identity { email: some(l.email), organization: some(name), accountID: some(space), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
+    let who = out.identity.clone() ?? Identity {}
+    let space = who.accountID.clone() ?? ""
+    if !space.is_empty() && base.contains("/backend-api") { who.organization = some(codex_space(ctx, l, base, space)); out.identity = .Some(who) }
     let credits = j.get("credits")
     let cap = j.either("individual_limit", "individualLimit")
     if !cap.is_obj() { cap = limits.either("individual_limit", "individualLimit") }
@@ -337,6 +353,11 @@ priv fn codex_listed(all: J, credits: J) -> Option<Cost> {
     .Some(first.2.clone())
 }
 pub fn codex(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let s = codex_figures(ctx)?
+    codex_settle(ctx, mut s)
+    s
+}
+priv fn codex_figures(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     if mode == "cli" { return codex_cli(ctx)? }
     let text = Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576)

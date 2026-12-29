@@ -227,6 +227,7 @@ priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { F
     if !codex_personal(if plan.is_empty() { l.plan } else { plan }) && (out.cost ?? Cost { used: 0.0 }).limit <= 0.0 && (ctx.wants_extra() || out.bare()) {
         let month = CodexMonth {}
         if spends && base.contains("/backend-api") && is_name(space, 200) && (account.is_empty() || same) { month = codex_used(ctx, l, base, space, mark) }
+        if month.got <= 0.0 && credits.is_obj() && !credits.get("unlimited").is_true() && ((out.cost ?? Cost { used: 0.0 }).balance ?? 0.0) <= 0.0 { month = codex_told(ctx, l, space, mark) }
         month.show(mut out, ctx.now)
     }
     if ctx.extra(codex_ask(l, "$base/wham/rate-limit-reset-credits", 4).with("OpenAI-Beta", "codex-1").with("originator", "Codex Desktop")) is .Some(c) { if c.doc() is .Some(cd) {
@@ -248,6 +249,21 @@ priv fn codex_used(ctx: Ctx, l: CodexLogin, base: str, space: str, mark: str) ->
     if ctx.extra(codex_ask(l, "$base/accounts/$space/spend-controls/current-user/monthly-usage", 4)) is .Some(r) { if r.doc() is .Some(d) { new = codex_month(J.of(d), ctx.now) } }
     codex_note(ctx, "codex.month", old, new)
 }
+// A limit that only the installed Codex knows. It must be signed in to the same workspace with the same email.
+priv fn codex_told(ctx: Ctx, l: CodexLogin, space: str, mark: str) -> CodexMonth needs { Net } {
+    if ctx.setting("SOURCE_MODE") != "auto" || l.email.is_empty() || space.is_empty() { return CodexMonth {} }
+    let (old, again) = codex_kept(ctx, "codex.limit", mark, 1800000.0)
+    if !again { return old }
+    // Written down before Codex starts, so that a check that breaks down does not start it again and again.
+    let _ = codex_note(ctx, "codex.limit", old, .None)
+    let .Ok(s) = try codex_cli(ctx) else { return old }
+    let who = s.identity ?? Identity {}
+    let new = CodexMonth {}
+    if (who.email ?? "").lower() == l.email.lower() && who.accountID == .Some(space.clone()) {
+        if s.cost is .Some(c) { if c.limit > 0.0 { new = CodexMonth { got: ctx.now, used: c.used, limit: c.limit, currency: c.currency, title: c.period ?? "", reset: c.resetsAt } } }
+    }
+    codex_note(ctx, "codex.limit", old, .Some(new))
+}
 priv fn codex_rpc_window(j: J) -> Option<Limit> {
     let used = j.get("usedPercent").num() ?? return .None
     let reset = j.get("resetsAt").int64() ?? 0.0
@@ -267,6 +283,7 @@ priv fn codex_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let out = Snapshot { dataConfidence: EXACT }
     let known = false
     let why = ""
+    let space = ""
     for line in answers {
         let .Ok(d) = try std.json.Doc.parse(line) else { continue }
         let j = J.of(d)
@@ -289,12 +306,35 @@ priv fn codex_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
             let limits = result.get("rateLimits")
             weekly_second(mut out, codex_rpc_window(limits.get("primary")), codex_rpc_window(limits.get("secondary")))
             out.cost = codex_cost(limits.get("individualLimit"), limits.get("credits"), true)
+            if (out.cost ?? Cost { used: 0.0 }).limit <= 0.0 { if codex_listed(result.get("rateLimitsByLimitId"), limits.get("credits")) is .Some(c) { out.cost = .Some(c) } }
+            space = result.get("accountId").text() ?? ""
             if codex_resets(result.get("rateLimitResetCredits"), ctx.now) is .Some(x) { out.details.push(x) }
             known = out.primary.is_some() || out.secondary.is_some() || out.cost.is_some()
         }
     }
     if !known { fail api(if why.is_empty() { "Codex reported no rate limits yet." } else { "Codex connection failed: ${first_chars(why, 200)}" }) }
+    // What it says itself about the workspace counts more than the file. A personal account can have the person's ID there.
+    if is_uuid(space) { if out.identity is .Some(i) { if i.accountID != .Some(space.lower()) {
+        let who = i.clone()
+        who.accountID = .Some(space.lower())
+        who.organization = some(codex_known_space(space.lower()))
+        out.identity = .Some(who)
+    } } }
     out
+}
+// The first monthly limit among those that the tool lists by ID, in the order of their names.
+priv fn codex_listed(all: J, credits: J) -> Option<Cost> {
+    let found: Vec<(str, str, Cost)> = []
+    for x in all.values() {
+        let c = codex_cost(x.get("individualLimit"), credits, true) ?? continue
+        if c.limit <= 0.0 { continue }
+        let name = first_chars(x.get("limitName").text() ?? "", 80)
+        found.push((if name.is_empty() { x.get("limitId").text() ?? "" } else { name.clone() }, name, c))
+    }
+    found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let first = found.get_cloned(0) ?? return .None
+    if !first.1.is_empty() { first.2.period = .Some(first.1.clone()) }
+    .Some(first.2.clone())
 }
 pub fn codex(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")

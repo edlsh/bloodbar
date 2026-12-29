@@ -37,7 +37,7 @@ small such an app can be.
 
 <img src="docs/images/performance.png" alt="Bar chart. App size 8.2 MB against 114 MB, memory at rest 18 MB against 51 MB, reading Codex logs 131 ms against 939 ms. BloodBar is lower in every bar.">
 
-Measured on the same Mac with the same sample data and local server. These results are for **BloodBar 0.9.0** and **CodexBar 0.88.3**, before the new widget, Linux desktop and plugin host. They do not measure BloodBar 0.10.0.
+Measured on the same Mac with the same sample data and local server. These results are for **BloodBar 0.9.0** and **CodexBar 0.88.3**, before the new widget, Linux desktop and plugin host. They do not measure later versions.
 
 | | BloodBar | CodexBar | |
 | --- | ---: | ---: | ---: |

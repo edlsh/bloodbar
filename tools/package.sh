@@ -40,6 +40,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+tools/widget.sh build "$app" "$arch" "$version" "$build"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 test "$("$app/Contents/MacOS/BloodBar" --version)" = "BloodBar $version"

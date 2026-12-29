@@ -49,7 +49,7 @@ unset password
 echo "Checking trust, team and signing identity"
 security find-identity -v -p codesigning | grep -Fi "$identity" | grep -F 'Developer ID Application:' | grep -F "(${APPLE_TEAM_ID:?})" >/dev/null
 echo "Signing $app with a secure timestamp"
-/usr/bin/codesign --force --sign "$identity" --timestamp --options runtime "$app"
+/usr/bin/tools/widget.sh sign "$app" "$identity" "$APPLE_TEAM_ID"
 codesign --verify --strict --deep "$app"
 security delete-keychain "$chain"
 echo "Submitting to Apple"

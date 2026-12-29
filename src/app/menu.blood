@@ -29,6 +29,8 @@ pub extern service Cocoa {
     @objc("systemStatusBar") fn system(cls: Obj) -> Obj
     @objc("statusItemWithLength:") fn status(bar: Obj, length: f64) -> Obj
     @objc("button") fn button(item: Obj) -> Obj
+    @objc("retain") fn retain(item: Obj) -> Obj
+    @objc("removeStatusItem:") fn remove_item(bar: Obj, item: Obj)
     @objc("setTitle:") fn title(obj: Obj, text: Obj)
     @objc("setToolTip:") fn tip(obj: Obj, text: Obj)
     @objc("setMenu:") fn set_menu(item: Obj, menu: Obj)
@@ -128,9 +130,6 @@ priv struct State {
     busy: bool = false
     // The account whose locked item macOS is asking about.
     asking: str = ""
-    // The provider whose card shows.
-    chosen: str = ""
-    view: View = View {}
 }
 
 // An item for one page, which the drawing can stand for.
@@ -165,7 +164,7 @@ priv fn draw_provider(mut m: Menu, menu: Obj, page: u64, deck: Deck, state: Stat
     Cocoa.add_item(menu, line)
 }
 // The drawing, and one submenu with every command, for the keyboard and VoiceOver. The drawing's icons stand for its items.
-priv fn draw_pages(mut m: Menu, menu: Obj, deck: Deck, page: u64, state: State) needs { Cocoa, Canvas } {
+priv fn draw_pages(mut m: Menu, menu: Obj, deck: Deck, page: u64, state: State, prior: View) needs { Cocoa, Canvas } {
     let card = menu_view(m.canvas, deck)
     let item = Cocoa.new_obj(Cocoa.item())
     Canvas.set_view(item, card)
@@ -176,7 +175,7 @@ priv fn draw_pages(mut m: Menu, menu: Obj, deck: Deck, page: u64, state: State) 
     let more = m.sub(menu, "More")
     for i in 0..m.pages.len() { draw_provider(mut m, more, i + 1, deck, state) }
     draw_app(mut m, more, state.busy)
-    let view = state.view.clone()
+    let view = prior.clone()
     view.page = page
     show_view(card, deck, view)
 }
@@ -201,48 +200,69 @@ pub fn preview_menu(canvas: Obj, deck: Deck, page: u64, settings: Settings) -> O
     Cocoa.auto_enable(menu, false)
     let m = Menu { target: if target_class() is .Some(cls) { Cocoa.new_obj(cls) } else { menu }, canvas, pages: [] }
     m.pages = deck.pages.clone()
-    draw_pages(mut m, menu, deck, page, State { settings: settings.clone(), reports: deck.reports.clone() })
+    draw_pages(mut m, menu, deck, page, State { settings: settings.clone(), reports: deck.reports.clone() }, View {})
     menu
 }
-priv fn render(status: Obj, mut m: Menu, mut state: State, now: f64) needs { Cocoa, Canvas } {
-    // The page may have changed while the menu was open.
-    if m.card is .Some(v) {
-        let n = shown_page(v)
-        if n >= 1 && n <= m.pages.len() { state.chosen = m.pages[n - 1].clone() }
-        state.view = menu_state(v)
-        state.view.list = 0
-        state.view.more = false
-        state.view.selected.retain { id => state.settings.providers.contains(id) }
-    }
+// The status bar doesn't keep a strong reference on our behalf. Keep one retain
+// for the entire life of each item, not a new status item every refresh.
+priv struct Bar { status: Obj, group: str = "", pages: Vec<str> = [], card: Option<Obj> = .None }
+priv fn remove_bar(item: Obj) needs { Cocoa } {
+    Cocoa.remove_item(Cocoa.system(Cocoa.status_bar()), item)
+    Cocoa.release(item)
+}
+priv fn render(mut bars: Vec<Bar>, mut m: Menu, state: State, now: f64) needs { Cocoa, Canvas } {
+    let groups = status_groups(state.settings)
+    while bars.len() > groups.len() { if (try bars.pop()) is .Ok(old) { remove_bar(old.status) } }
     m.acts = []
-    m.pages = []
-    m.card = .None
+    for i in 0..groups.len() {
+        if i == bars.len() { bars.push(Bar { status: Cocoa.retain(Cocoa.status(Cocoa.system(Cocoa.status_bar()), -1.0)) }) }
+        let bar = bars[i].clone()
+        let pages = groups[i].clone()
+        let group = if state.settings.separateIcons && pages.len() > 0 { kind_of(pages[0]) } else { "" }
+        let view = View {}
+        if bar.group == group { if bar.card is .Some(v) {
+            view = menu_state(v)
+            let n = shown_page(v)
+            view.page = 1
+            if n >= 1 && n <= bar.pages.len() {
+                let id = bar.pages[n - 1].clone()
+                for j in 0..pages.len() { if pages[j] == id { view.page = j + 1 } }
+            }
+            view.list = 0
+            view.more = false
+            view.selected.retain { id => pages.contains(id) }
+        } }
+        m.pages = pages
+        m.card = .None
+        render_one(bar.status, mut m, state, now, view, group)
+        bars[i] = Bar { status: bar.status, group, pages: m.pages.clone(), card: m.card }
+    }
+}
+
+priv fn render_one(status: Obj, mut m: Menu, state: State, now: f64, view: View, group: str) needs { Cocoa, Canvas } {
     let menu = Cocoa.new_obj(Cocoa.menu())
     defer Cocoa.release(menu)
     Cocoa.auto_enable(menu, false)
     if !state.note.is_empty() { m.text(menu, state.note); m.line(menu) }
-    m.pages = menu_pages(state.settings)
-    let page: u64 = 1
-    for i in 0..m.pages.len() { if m.pages[i] == state.chosen { page = i + 1 } }
+    let page = view.page
     if m.pages.len() > 0 {
         let deck = menu_deck(m.pages, state.reports, state.history, now, state.settings, state.busy)
         deck.asking = !state.asking.is_empty()
         deck.zone = state.zone
-        draw_pages(mut m, menu, deck, page, state)
+        draw_pages(mut m, menu, deck, page, state, view)
     } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu); draw_app(mut m, menu, state.busy) }
-    draw_button(Cocoa.button(status), state, m.pages, now)
+    let id = if group.is_empty() { state.settings.providers.get_cloned(0) ?? "" } else { m.pages[page - 1].clone() }
+    draw_button(Cocoa.button(status), state, id, group, now)
     Cocoa.set_menu(status, menu)
 }
 // The first provider's figures as an icon, with the percentage on request.
-priv fn draw_button(button: Obj, state: State, pages: Vec<str>, now: f64) needs { Cocoa, Canvas } {
+priv fn draw_button(button: Obj, state: State, id: str, group: str, now: f64) needs { Cocoa, Canvas } {
     let first: Option<Report> = .None
-    let id = ""
-    for x in pages { if id.is_empty() && x != OVERVIEW { id = x.clone() } }
     for x in state.reports { if x.provider == id { first = .Some(x.clone()) } }
-    let image = template_image(meter_icon(first, now, state.settings.showUsed))
+    let image = template_image(if group.is_empty() { meter_icon(first, now, state.settings.showUsed) } else { status_icon(group, first, now, state.settings.showUsed) })
     Canvas.set_image(button, image)
     Cocoa.release(image)
-    let words = "BloodBar"
+    let words = if group.is_empty() { "BloodBar" } else { short_name(group) }
     let title = ""
     if first is .Some(x) {
         if wiring(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
@@ -411,7 +431,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let cls = target_class() ?? return 1
     let canvas = canvas_class() ?? return 1
     let m = Menu { target: Cocoa.new_obj(cls), canvas }
-    let status = Cocoa.status(Cocoa.system(Cocoa.status_bar()), -1.0)
+    let bars: Vec<Bar> = []
     let state = State { settings: settings.clone(), reports: kept_reports(at.folder, std.sys.Clock.wall().ns.to_f64() / 1000000.0), history: load_history(at.folder) }
     // At most one refresh runs at a time.
     // The providers that this refresh still has to ask, and the copies that are asking.
@@ -434,6 +454,11 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let granted = std.bytes.Bytes.new()
     let grant_since: f64 = 0.0
     let grant_item = ""
+    // The copy that hands the figures to the desktop widget: never two, so an older one cannot win.
+    let widget = has_widget(program, at)
+    let widget_due = widget
+    let syncing = Vec.new_linear<std.sys.IoChild>()
+    let sync_since: f64 = 0.0
     loop {
         let pool = Cocoa.pool()
         defer Cocoa.drain(pool)
@@ -458,6 +483,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         let written = settings_stamp(at.folder)
         if written != stamp {
             stamp = written
+            widget_due = widget
             if load_settings(at.folder) is .Some(s) {
                 // An identical file with a new stamp signals a completed sign-in or Keychain change.
                 if asks_again(state.settings, s) || std.json.encode(state.settings) == std.json.encode(s) { due = 0.0 } else { due = least(due, asked + refresh_pause(s, opened, now, false)) }
@@ -471,6 +497,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         let update = report_stamp(at.folder)
         if update != observed {
             observed = update
+            widget_due = widget
             for r in desk_reports(at.folder, now) {
                 if state.settings.providers.contains(r.provider) && put_report(mut state.reports, r) { redraw = 0.0 }
             }
@@ -529,10 +556,20 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             redraw = 0.0
         }
         if state.busy && jobs.len() == 0 { state.busy = false; redraw = 0.0 }
+        if (try syncing.pop_linear()) is .Ok(c) {
+            let status = try c.try_wait()
+            if status is .Ok(.Some(.Code(n))) { if n == WIDGET_REFUSED { widget = false; widget_due = false } }
+            let over = match status { .Ok(.None) => now - sync_since > 30000.0, _ => true }
+            if over { std.sys.IoChild.abort(move c) } else { syncing.push_linear(move c) }
+        } else if widget_due && jobs.len() == 0 && queue.is_empty() {
+            widget_due = false
+            sync_since = now
+            if start_copy(program, at, ["widget-sync"]) is .Some(c) { syncing.push_linear(move c) }
+        }
         if now >= redraw {
             windows = plain_colors(app, windows)
             state.zone = offset(now)
-            render(status, mut m, mut state, now)
+            render(mut bars, mut m, state, now)
             redraw = now + 30000.0
         }
         if (try copies.pop_linear()) is .Ok(c) { match try c.try_wait() { .Ok(.None) => { copies.push_linear(move c) }, _ => { std.sys.IoChild.abort(move c) } } }
@@ -543,9 +580,12 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             due = least(due, asked + refresh_pause(state.settings, opened, opened, false))
         }
     }
+    for bar in bars { remove_bar(bar.status) }
+    Cocoa.release(m.target)
     running.drain_with { move job => stop_hook(move job) }
     granting.drain_with { move c => std.sys.IoChild.abort(move c) }
     copies.drain_with { move c => std.sys.IoChild.abort(move c) }
+    syncing.drain_with { move c => std.sys.IoChild.abort(move c) }
     stop_jobs(move jobs)
     sweep_requests(at.folder, std.sys.Clock.wall().ns)
     feed.drain_with { move c => std.sys.IoChild.abort(move c) }

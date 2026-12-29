@@ -38,4 +38,6 @@ node -e 'const now = Date.now(); console.log(JSON.stringify(process.argv.slice(1
 swift tools/art.swift drops docs/images/drops.png "$t/levels.png" $levels
 swift tools/art.swift wall docs/images/providers.png
 swift tools/art.swift bars docs/images/performance.png docs/benchmarks.json
+tools/widget.sh preview "$t/widget"
+cp "$t/widget/widget.png" docs/images/widget.png
 ls -la docs/images

@@ -3,7 +3,6 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_HOST=github.com GH_PAGER=cat
 repo=edlsh/bloodbar
 app=/Applications/BloodBar.app
 # The Mac's own processor, also when this runs under Rosetta. Names of release files use the same words.
@@ -29,21 +28,23 @@ case "$1" in
             echo 'BloodBar needs write access to Applications.' >&2
             exit 27
         fi
-        gh=/opt/homebrew/bin/gh
-        [[ -x "$gh" ]] || gh=/usr/local/bin/gh
-        [[ -x "$gh" ]] || exit 20
+        # Releases are public: no sign-in, and nothing that macOS does not have. -q: without the user's own ~/.curlrc.
+        fetch() {
+            /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"
+        }
         if [[ $1 = check ]]; then
-            "$gh" api --hostname github.com "repos/$repo/releases/latest" \
-                --jq '{arch:"'"$arch"'",tag:.tag_name,draft:.draft,preview:.prerelease,assets:[.assets[] | {name,size,digest,id}]}' > manifest.json || exit 21
+            ulimit -f 1024
+            # Without a sign-in GitHub answers 60 times an hour per network address, and then refuses.
+            status=$(fetch --header 'Accept: application/vnd.github+json' --output release.json --write-out '%{http_code}' \
+                "https://api.github.com/repos/$repo/releases/latest") || case $status in 403|429) exit 20 ;; *) exit 21 ;; esac
+            { printf '{"arch":"%s","release":' "$arch"; cat release.json; echo '}'; } > manifest.json
         else
             # Verification needs stapler and lipo. Without the tools, macOS would open its install dialog.
             xcode-select -p >/dev/null 2>&1 || exit 26
-            [[ $2 =~ ^[1-9][0-9]{0,17}$ ]]
+            [[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
             ulimit -f 131072
-            # Binary assets may contain terminal escape bytes; the only output is this private file.
-            set -- --hostname github.com -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$2"
-            if grep -q -- --allow-escape-sequences < <("$gh" api --help); then set -- --allow-escape-sequences "$@"; fi
-            exec "$gh" api "$@" > update.zip
+            # curl's own exit codes mean something else here.
+            fetch --output update.zip "https://github.com/$repo/releases/download/v$2/BloodBar-$2-macos-$arch.zip" || exit 21
         fi
         ;;
     verify)

@@ -20,9 +20,9 @@ trap cleanup EXIT
 cd "$stage"
 /bin/bash "$worker" check
 python3 -I "$release" asset manifest.json "$target" > selection
-read -r version asset digest < selection
+read -r version digest < selection
 echo "Downloading BloodBar $version…"
-/bin/bash "$worker" download "$asset"
+/bin/bash "$worker" download "$version"
 /bin/bash "$worker" verify "$version" "$digest"
 [[ $("$candidate/Contents/MacOS/BloodBar" --version) == "BloodBar $version" ]]
 if ! /bin/bash "$worker" idle; then

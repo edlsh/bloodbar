@@ -4,6 +4,13 @@ set -eu
 cd "$(dirname "$0")/.."
 # Another name builds a copy next to the app in use.
 app=${1:-build/BloodBar.app}
+arch=${2:-$(uname -m)}
+case "$arch" in
+    arm64) target=macos-arm64 ;;
+    x86_64) target=macos-x64 ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+export MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD_CPU=generic
 version=$(node tools/version.mjs)
 build=$(git rev-list --count HEAD)
 node tools/abi.mjs
@@ -12,9 +19,10 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R assets/icons "$app/Contents/Resources/"
 cp assets/BloodBar.icns tools/verify-app.sh tools/update.sh "$app/Contents/Resources/"
-blood build -o "$app/Contents/MacOS/BloodBar"
+blood build --target "$target" -o "$app/Contents/MacOS/BloodBar"
 # Xcode 16 consumes every argument after -verify_arch as an architecture.
-lipo "$app/Contents/MacOS/BloodBar" -verify_arch arm64
+lipo "$app/Contents/MacOS/BloodBar" -verify_arch "$arch"
+vtool -show-build "$app/Contents/MacOS/BloodBar" | grep -Eq 'minos 14\.4(\.0)?$'
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,7 +34,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$build</string>
-<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST

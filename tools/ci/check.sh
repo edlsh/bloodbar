@@ -11,6 +11,8 @@ tools/package.sh
 build/Preview.app/Contents/MacOS/preview tools/samples.json tabs
 tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar
 tools/check-update.sh
+tools/package.sh build/intel/BloodBar.app x86_64
+build/intel/BloodBar.app/Contents/MacOS/BloodBar providers --json | jq -e 'any(.[]; .provider == "codex")'
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 desk=build/DeskPreview.app/Contents

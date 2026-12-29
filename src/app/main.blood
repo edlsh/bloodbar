@@ -84,18 +84,18 @@ priv fn change_key(home: str, w: Wiring, o: Options) -> u8 needs { std.sys.Stdio
     let known = false
     for f in w.fields { if f.name == name && f.secret && f.open() { known = true } }
     if !known { return refuse(o, "${w.name} has no key with that name.") }
-    if o.verb == "delete" { return if forget_secret(home, secret_name(w.id, name)) { 0 } else { refuse(o, "macOS did not delete the key.") } }
+    if o.verb == "delete" { return if forget_secret(home, secret_name(w.id, name)) { 0 } else { refuse(o, "Could not remove the saved key.") } }
     if o.verb != "set" { return refuse(o, "Use bloodbar key set or bloodbar key delete.") }
     let value = ""
     if (try std.sys.Stdio.read_all_bytes(65536)) is .Ok(b) { value = trim(b.to_str() ?? "") }
     if value.is_empty() || (value.contains("\n") && name != "COOKIE_HEADER") { return refuse(o, "Send one key on standard input.") }
-    if save_secret(home, secret_name(w.id, name), value) { 0 } else { refuse(o, "macOS did not save the key.") }
+    if save_secret(home, secret_name(w.id, name), value) { 0 } else { refuse(o, "Could not save the key. Check that your keyring is unlocked.") }
 }
 // The keys of an account that is being removed. Nothing else would ever delete them.
 priv fn drop_keys(home: str, o: Options) -> u8 needs { std.sys.Stdio, Security, std.sys.Fs } {
     let id = "${o.flag("provider")}@${trim(o.flag("name"))}"
     let .Some(w) = wiring(id) else { return refuse(o, "There is no such account.") }
-    for f in w.fields { if f.secret && f.open() { if !forget_secret(home, secret_name(id, f.name)) { return refuse(o, "macOS did not delete the account's ${f.label}. The account stays.") } } }
+    for f in w.fields { if f.secret && f.open() { if !forget_secret(home, secret_name(id, f.name)) { return refuse(o, "Could not remove the account's ${f.label}. The account stays.") } } }
     0
 }
 priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Security } {
@@ -326,12 +326,30 @@ priv fn login_command(s: Settings, at: Place, program: str, o: Options) -> u8 ne
     code
 }
 
+priv fn linux_desktop(program: str, o: Options) -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let dir = std.path.parent(program) ?? return 1
+    let script = "$dir/desktop.py"
+    if !(std.sys.Fs.exists(script) ?? false) { return refuse(o, "Install the Linux desktop files beside bloodbar.") }
+    let python = "/usr/bin/python3"
+    let _ = try std.sys.exec_replace(python, [python.clone(), "-I", script, o.command.clone(), o.verb.clone()], std.sys.Env.snapshot())
+    refuse(o, "Could not start the GTK desktop. See the Linux installation guide.")
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, Security, Crypt, Cocoa, Canvas } {
+    provide { std.sys.Host, Security, Crypt } {
         let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") || args.contains("help") { say(HELP); return 0 }
+        if args.contains("--help") || args.contains("-h") || args.contains("help") {
+            if std.os.target_os() == 0u8 {
+                for line in HELP.split("\n") {
+                    if !line.starts_with("bloodbar browser ") && !line.starts_with("bloodbar profiles ") && !line.starts_with("bloodbar login ") {
+                        say(line.replace("this Mac", "this computer").replace("the login Keychain", "the desktop Secret Service").replace("Keychain", "Secret Service"))
+                    }
+                }
+            } else { say(HELP) }
+            return 0
+        }
         if args.contains("--version") { say("BloodBar $VERSION"); return 0 }
-        if args.len() == 3 && args[0] == "notify" { return provide { Notices } { notify() } }
+        if std.os.target_os() == 1u8 && args.len() == 3 && args[0] == "notify" { return provide { Cocoa, Canvas, Notices } { notify() } }
         let .Some(o) = options(args) else { std.sys.Stdio.eprintln("Unknown argument. Run bloodbar --help."); return 64 }
         let at = Place { home: std.sys.Env.var("HOME") ?? "", folder: "" }
         for (name, value) in std.sys.Env.vars() { at.env.push("$name=$value") }
@@ -346,8 +364,20 @@ pub fn main() -> u8 {
             return keep_line(own_folder(at.folder, id), kind)
         }
         let program = std.sys.Process.self_path() ?? ""
-        if o.command == "settings" { return provide { Kit } { settings_app(at, program, o.verb) } }
-        if o.command == "menu" || (args.is_empty() && program.ends_with(".app/Contents/MacOS/BloodBar")) { return menu_app(at, program, s) }
+        if std.os.target_os() == 1u8 {
+            if o.command == "settings" { return provide { Cocoa, Canvas, Kit } { settings_app(at, program, o.verb) } }
+            if o.command == "menu" || (args.is_empty() && program.ends_with(".app/Contents/MacOS/BloodBar")) { return provide { Cocoa, Canvas } { menu_app(at, program, s) } }
+        } else {
+            if o.command == "settings" || o.command == "menu" { return provide { std.sys.ProcSys } { linux_desktop(program, o) } }
+            if o.command == "desktop-choices" { say(desktop_choices(s)); return 0 }
+            if o.command == "desktop-data" {
+                if o.on("set") && o.flag("set") != "refresh" { return refuse(o, "Expected --set refresh.") }
+                return desktop_data(program, at, s, o.on("set"))
+            }
+            if o.command == "login" || o.command == "profiles" || o.command == "browser" {
+                return refuse(o, "Browser and app sign-in are Mac-only. Use a provider CLI, an environment variable, or bloodbar key set.")
+            }
+        }
         match o.command {
             "" | "usage" | "guard" | "allow" => {
                 sweep_requests(at.folder, std.sys.Clock.wall().ns)
@@ -355,13 +385,14 @@ pub fn main() -> u8 {
                 provide { Keys.Login(at.home), Http.Curl(at.folder) } { query(s, at, o) }
             }
             "login" => {
+                if std.os.target_os() != 1u8 { return 64 }
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
-                provide { Kit } { provide { Keys.Login(at.home), Http.Curl(at.folder), Hands.Mac(at.home) } { login_command(s, at, program, o) } }
+                provide { Cocoa, Canvas, Kit } { provide { Keys.Login(at.home), Http.Curl(at.folder), Hands.Mac(at.home) } { login_command(s, at, program, o) } }
             }
             "providers" => { list_providers(s, o); 0 }
             "feed" => feed_command(at.folder, o)
             "cost" => cost_command(s, at, o)
-            "profiles" => { for p in browser_profiles(at.home, ["/Applications", "${at.home}/Applications"]) { say("${p.0}  ·  ${p.1}") }; 0 }
+            "profiles" => { if std.os.target_os() != 1u8 { return 64 }; for p in browser_profiles(at.home, ["/Applications", "${at.home}/Applications"]) { say("${p.0}  ·  ${p.1}") }; 0 }
             "enable" | "disable" | "source" | "browser" | "set" | "key" | "account" => change_settings(at, o)
             _ => refuse(o, "Unknown command. Run bloodbar --help.")
         }

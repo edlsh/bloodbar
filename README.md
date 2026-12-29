@@ -103,7 +103,7 @@ looking at still shows up when it runs out early.
 **Droid plans.** Which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit your
 company set for you.
 
-**Notices.** When a session runs out or is back, and when a service reports an outage.
+**Notices.** When a session runs out or is back. An outage that a service reports shows in the menu, under its name.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 

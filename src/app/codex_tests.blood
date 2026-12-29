@@ -772,16 +772,86 @@ test "each Codex source takes only its own kind of sign-in" {
     }
 }
 
-test "Settings offers the access token as a source" {
+priv fn opencode_file(expires: f64) -> CaseHeader { CaseHeader { name: "/home/.local/share/opencode/auth.json", value: "{\"anthropic\":{\"type\":\"api\",\"key\":\"invented-other\"},\"openai\":{\"type\":\"oauth\",\"access\":\"invented-token\",\"refresh\":\"invented-renewal\",\"expires\":${fixed(expires, 0)},\"accountId\":\"$CLUB\"}}" } }
+priv fn old_file(text: str) -> CaseHeader { CaseHeader { name: "/home/.config/codex/auth.json", value: text.clone() } }
+priv fn lent(login: str, on: str, files: Vec<CaseHeader>, replies: Vec<CaseReply>) -> CodexTry {
+    let c = codex_try("", [("HOME", "/home"), ("CODEX_HOME", "/home/.codex"), (OTHER_SIGN_INS, on.clone())], replies)
+    c.files = files.clone()
+    if !login.is_empty() { c.files.push(CaseHeader { name: "/home/.codex/auth.json", value: login.clone() }) }
+    c
+}
+test "another app's sign-in stands in only when it is allowed and Codex has none" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
         defer t.close_quiet()
         let f = t.path().clone()
-        assert save_settings(f, Settings { providers: ["codex"] })
+        let soon = CODEX_NOW + 3600000.0
+        let club = CaseReply { matches: "/wham/usage", body: workspace_usage("team", "").body.replace(TEAM, CLUB) }
+        let team = workspace_usage("team", "")
+        let old = old_file(codex_signed("a@x.test", TEAM))
+        // The old folder comes before OpenCode. Its API key is no ChatGPT sign-in.
+        let cases: Vec<(Vec<CaseHeader>, CaseReply, str, str)> = [
+            ([old.clone(), opencode_file(soon)], team.clone(), TEAM.clone(), OLD_FOLDER.clone()), ([opencode_file(soon)], club.clone(), CLUB.clone(), OPENCODE.clone())
+            ([old_file("{\"OPENAI_API_KEY\":\"invented-token\"}"), opencode_file(soon)], club.clone(), CLUB.clone(), OPENCODE.clone())
+        ]
+        for (files, reply, space, lender) in cases {
+            let s = lent("", "on", files, [reply.clone()]).at(f, 0.0)?
+            assert ((s.identity.clone() ?? Identity {}).accountID ?? "") == space && codex_servers(f) == ["chatgpt.com"] && starts(f) == 0
+            assert std.sys.Fs.read_text("$f/state.json")?.contains(lender)
+            // Codex itself knows nothing about this sign-in, so it is not asked for a limit either.
+            let bare = CaseReply { matches: "/wham/usage", body: reply.body.replace("\"rate_limit\"", "\"email\":\"a@x.test\",\"credits\":{\"balance\":\"0\"},\"rate_limit\"") }
+            assert lent("", "on", files, [bare]).at(f, 0.0).is_ok() && starts(f) == 0
+            // Off, which is the default, nothing of theirs is sent.
+            for off in ["off", ""] { assert lent("", off, files, [reply.clone()]).at(f, 0.0).is_err() && codex_servers(f).is_empty() }
+        }
+        // A file of Codex's own never gives way, whatever is wrong with it.
+        for own in ["{", "{}", codex_signed("a@x.test", TEAM).replace("2026-12-28", "2026-11-28")] { assert lent(own, "on", [opencode_file(soon)], [club.clone()]).at(f, 0.0).is_err() && codex_servers(f).is_empty() }
+        // An ended one says whose it is. BloodBar neither renews it nor asks Codex.
+        let ended: Vec<(Vec<CaseHeader>, str)> = [([opencode_file(CODEX_NOW + 30000.0)], "OpenCode"), ([old_file(codex_signed("a@x.test", TEAM).replace("2026-12-28", "2026-11-28")), opencode_file(soon)], "~/.config/codex")]
+        for (files, name) in ended {
+            let e = failure_of(lent("", "on", files, [club.clone()]).at(f, 0.0))
+            assert e.kind == "authentication-expired" && e.message.contains(name) && codex_servers(f).is_empty() && starts(f) == 0
+        }
+        // A broken old file, Codex's sign-in in the Keychain, and a folder of the user's own choice all end the search.
+        assert lent("", "on", [old_file("{"), opencode_file(soon)], [club.clone()]).at(f, 0.0).is_err() && codex_servers(f).is_empty()
+        for store in ["keyring", "auto"] { assert lent("", "on", [CaseHeader { name: "/home/.codex/config.toml", value: "cli_auth_credentials_store = \"$store\"\n" }, opencode_file(soon)], [club.clone()]).at(f, 0.0).is_err() && codex_servers(f).is_empty() }
+        let moved = lent("", "on", [opencode_file(soon)], [club.clone()])
+        moved.more.push(("CODEX_HOME", "/elsewhere"))
+        assert moved.at(f, 0.0).is_err() && codex_servers(f).is_empty()
+        // The address: the user's server gets the old folder's sign-in, never OpenCode's, and nothing goes out when it is unclear.
+        let server = "chatgpt_base_url = \"https://own.example/backend-api\"\n"
+        let places: Vec<(Vec<CaseHeader>, Vec<str>)> = [
+            ([old.clone(), CaseHeader { name: "/home/.config/codex/config.toml", value: server.clone() }], ["own.example"]), ([old.clone(), CaseHeader { name: "/home/.codex/config.toml", value: server.clone() }], ["own.example"])
+            ([old.clone(), CaseHeader { name: "/home/.codex/config.toml", value: server.clone() }, CaseHeader { name: "/home/.config/codex/config.toml", value: server.replace("own", "other") }], [])
+            ([old.clone(), CaseHeader { name: "/home/.config/codex/config.toml", value: "chatgpt_base_url = 5\n" }], []), ([opencode_file(soon), CaseHeader { name: "/home/.codex/config.toml", value: server }], [])
+        ]
+        for (files, servers) in places { let _ = lent("", "on", files, [team.clone()]).at(f, 0.0); assert codex_servers(f) == servers }
+        // An added account has no such switch, and its own folder is not the home folder.
+        let .Some(more) = wiring("codex@Work") else { assert false; return }
+        for x in more.fields { assert x.name != OTHER_SIGN_INS }
+    }
+}
+test "Settings offers the access token and says whose sign-in is used" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["codex", "codex@Work"], accounts: ["codex@Work"] })
         provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
             let d = first_desk(Place { home: f.clone(), folder: f.clone() }, "/test/BloodBar", "codex", CODEX_NOW)
-            let line = line_of(desk_page(d, CODEX_NOW), "mode/codex") ?? DeskLine { title: "" }
+            let key = "flag/codex/$OTHER_SIGN_INS"
+            let line = line_of(desk_page(d, CODEX_NOW), key) ?? DeskLine { title: "" }
+            assert line.control is .Switch(on) && !on && line.note.contains("OpenCode") && line.note.contains("~/.config/codex")
+            let want = wanted(key, true, "") ?? return
+            let _ = perform(mut d, want, "")
+            assert lent("", "on", [opencode_file(CODEX_NOW + 3600000.0)], [workspace_usage("team", "")]).at(f, 0.0).is_ok()
+            look_up(mut d)
+            line = line_of(desk_page(d, CODEX_NOW), key) ?? DeskLine { title: "" }
+            assert line.control is .Switch(now) && now && line.note.contains("Now in use: OpenCode’s")
+            line = line_of(desk_page(d, CODEX_NOW), "mode/codex") ?? DeskLine { title: "" }
             assert line.control is .Choice { options, .. } && options.contains(("api", "Access token"))
+            let _ = perform(mut d, .Pane { key: "codex@Work" }, "")
+            assert line_of(desk_page(d, CODEX_NOW), "flag/codex@Work/$OTHER_SIGN_INS").is_none()
         }
         // `codex login` writes a sign-in that the source for access tokens would not see.
         let s = Settings { providers: ["codex"] }

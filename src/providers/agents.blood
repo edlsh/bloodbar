@@ -116,7 +116,8 @@ priv fn codex_extras(list: J) -> Vec<Extra> {
 }
 // A monthly credit limit and what is left of bought credits.
 priv fn codex_cost(cap: J, credits: J, camel: bool) -> Option<Cost> {
-    let top = cap.get("limit").loose() ?? 0.0
+    let currency = codex_unit(cap.get("unit"))
+    let top = if currency.is_empty() { 0.0 } else { cap.get("limit").loose() ?? 0.0 }
     let balance = credits.get("balance").loose()
     let on = credits.get(if camel { "hasCredits" } else { "has_credits" }).is_true() && !credits.get("unlimited").is_true()
     if top <= 0.0 && balance.is_none() && !on { return .None }
@@ -125,10 +126,10 @@ priv fn codex_cost(cap: J, credits: J, camel: bool) -> Option<Cost> {
     if top > 0.0 { used = cap.get("used").loose() ?? (if left is .Some(p) { top * clamp(100.0 - p, 0.0, 100.0) / 100.0 } else { 0.0 }) }
     let reset = or(cap.get("resetsAt").loose(), or(cap.get("resets_at").loose(), cap.get("reset_at").loose())) ?? 0.0
     let own = balance ?? 0.0
-    let same_as_limit = top > 0.0 && std.f64.abs(own - most(0.0, top - used)) <= 0.0001
+    let apart = top > 0.0 && (currency != "Credits" || std.f64.abs(own - most(0.0, top - used)) <= 0.0001)
     .Some(Cost {
-        used, limit: most(0.0, top), currency: "Credits", period: .Some(if top > 0.0 { "Monthly credit limit" } else { "Extra usage" })
-        resetsAt: if top > 0.0 && reset > 0.0 { .Some(std.f64.trunc(reset) * 1000.0) } else { .None }, balance: if own > 0.0 && !same_as_limit { .Some(own) } else { .None }
+        used, limit: most(0.0, top), currency: if top > 0.0 { currency.clone() } else { "Credits" }, period: .Some(if top > 0.0 { codex_limit_title(currency) } else { "Extra usage" })
+        resetsAt: if top > 0.0 && reset > 0.0 { .Some(std.f64.trunc(reset) * 1000.0) } else { .None }, balance: if own > 0.0 && !apart { .Some(own) } else { .None }
     })
 }
 priv fn codex_plan(raw: str) -> str {
@@ -209,22 +210,43 @@ priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { F
     if !cap.is_obj() { cap = limits.either("individual_limit", "individualLimit") }
     if !cap.is_obj() { cap = j.either("spend_control", "spendControl").either("individual_limit", "individualLimit") }
     out.cost = codex_cost(cap, credits, false)
-    if out.primary.is_none() && out.secondary.is_none() && out.extraWindows.len() == 0 && out.cost.is_none() { fail api("Codex reported no rate limits yet.") }
     // Workspace accounts keep the balance elsewhere. Without any limit it is the main figure, not an extra one.
     let limited = out.primary.is_some() || out.secondary.is_some()
-    if (ctx.wants_extra() || !limited) && credits.get("has_credits").is_true() && !credits.get("unlimited").is_true() && credits.get("balance").loose().is_none() && is_name(account, 200) && base.contains("/backend-api") && (l.account.is_empty() || l.account.lower() == account.lower()) {
+    let same = is_name(account, 200) && (l.account.is_empty() || l.account.lower() == account.lower())
+    if (ctx.wants_extra() || !limited) && credits.get("has_credits").is_true() && !credits.get("unlimited").is_true() && credits.get("balance").loose().is_none() && base.contains("/backend-api") && same {
         if ctx.extra(codex_ask(l, "$base/accounts/$account/remaining_balance", 4)) is .Some(w) { if w.doc() is .Some(wd) {
             if J.of(wd).get("balance").loose() is .Some(x) {
                 let own = out.cost.clone() ?? Cost { used: 0.0, currency: "Credits", period: .Some("Extra usage") }
-                own.balance = .Some(most(0.0, x))
-                out.cost = .Some(own)
+                // It counts credits, so it does not go next to a limit in dollars.
+                if own.currency == "Credits" { own.balance = .Some(most(0.0, x)); out.cost = .Some(own) }
             }
         } }
+    }
+    let spends = j.get("spend_control").exists() || j.get("spendControl").exists()
+    let mark = std.enc.hex_32(std.crypto.sha256("${j.get("user_id").str() ?? ""}|${l.email.lower()}|$space|$base"))[0..16].clone()
+    if !codex_personal(if plan.is_empty() { l.plan } else { plan }) && (out.cost ?? Cost { used: 0.0 }).limit <= 0.0 && (ctx.wants_extra() || out.bare()) {
+        let month = CodexMonth {}
+        if spends && base.contains("/backend-api") && is_name(space, 200) && (account.is_empty() || same) { month = codex_used(ctx, l, base, space, mark) }
+        month.show(mut out, ctx.now)
     }
     if ctx.extra(codex_ask(l, "$base/wham/rate-limit-reset-credits", 4).with("OpenAI-Beta", "codex-1").with("originator", "Codex Desktop")) is .Some(c) { if c.doc() is .Some(cd) {
         if codex_resets(J.of(cd), ctx.now) is .Some(x) { out.details.push(x) }
     } }
+    if out.primary.is_none() && out.secondary.is_none() && out.extraWindows.len() == 0 && out.cost.is_none() && out.details.len() == 0 { fail api("Codex reported no rate limits yet.") }
     out
+}
+// Whether nothing says yet how much is used or left.
+priv fn Snapshot.bare(s: Snapshot) -> bool {
+    if s.primary.is_some() || s.secondary.is_some() || s.extraWindows.len() > 0 { return false }
+    if s.cost is .Some(c) { c.limit <= 0.0 && c.balance.is_none() } else { true }
+}
+// What this person used of the workspace's credits this month.
+priv fn codex_used(ctx: Ctx, l: CodexLogin, base: str, space: str, mark: str) -> CodexMonth needs { Net } {
+    let (old, again) = codex_kept(ctx, "codex.month", mark, 900000.0)
+    if !again { return old }
+    let new: Option<CodexMonth> = .None
+    if ctx.extra(codex_ask(l, "$base/accounts/$space/spend-controls/current-user/monthly-usage", 4)) is .Some(r) { if r.doc() is .Some(d) { new = codex_month(J.of(d), ctx.now) } }
+    codex_note(ctx, "codex.month", old, new)
 }
 priv fn codex_rpc_window(j: J) -> Option<Limit> {
     let used = j.get("usedPercent").num() ?? return .None

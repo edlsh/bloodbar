@@ -278,3 +278,144 @@ test "Codex names its windows by their length, and a 30-day limit keeps its char
         assert all.len() == 2 && all[0].label == "Monthly" && all[0].samples.len() == 2 && all[0].past.len() == 1 && all[1].label == "Session"
     }
 }
+
+/// Files as in `Tool.Fixed`. Each start of a program is written down, and Codex answers with `said`.
+layer Tool.Counted(folder: str, files: Vec<CaseHeader>, said: str): Tool needs { std.sys.Fs } {
+    fn read(path: str, limit: u64) -> str {
+        for f in files { if f.name == path { return f.value.clone() } }
+        ""
+    }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } {
+        for f in files { if f.name == path { return .Some(f.value.clone()) } }
+        .None
+    }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran { Ran {} }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
+        let old = std.sys.Fs.read_text("$folder/started.txt") ?? ""
+        let _ = try std.sys.write_text("$folder/started.txt", "$old$program\n")
+        if said.is_empty() { [] } else { said.split("\n") }
+    }
+}
+// A sign-in with an email, which is in its signed part.
+priv fn codex_signed(email: str, space: str) -> str {
+    let claims = std.enc.base64_str(std.bytes.of_str("{\"email\":\"$email\"}").view_of(), .Standard)
+    "{\"tokens\":{\"access_token\":\"invented-token\",\"refresh_token\":\"invented-renewal\",\"account_id\":\"$space\",\"id_token\":\"x.$claims.x\"},\"last_refresh\":\"2026-12-28T13:30:15Z\"}"
+}
+priv const TEAM: str = "0a0a0a0a-1111-4111-8111-0a0a0a0a0a0a"
+priv const CLUB: str = "0b0b0b0b-2222-4222-8222-0b0b0b0b0b0b"
+priv struct CodexTry { login: str, said: str = "", more: Vec<(str, str)> = [], files: Vec<CaseHeader> = [], replies: Vec<CaseReply> = [] }
+priv fn codex_try(login: str, more: Vec<(str, str)>, replies: Vec<CaseReply>) -> CodexTry { CodexTry { login: login.clone(), more: more.clone(), replies: replies.clone() } }
+/// Asks Codex once, `minutes` after CODEX_NOW. What it sent and started is then in the folder, without what earlier ones did.
+priv fn CodexTry.at(c: CodexTry, folder: str, minutes: f64) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let _ = try std.sys.write_text("$folder/started.txt", "")
+    let files = c.files.clone()
+    if !c.login.is_empty() { files.push(CaseHeader { name: "/codex/auth.json", value: c.login.clone() }) }
+    let settings = set_of([("SOURCE_MODE", "auto"), ("CODEX_HOME", "/codex"), ("OPTIONAL_USAGE", "true")])
+    for (name, value) in c.more { settings.retain { x => x.name != name }; settings.push(Setting { name: name.clone(), value: value.clone() }) }
+    provide { Http.Traced(folder, c.replies), Tool.Counted(folder, files, c.said), Memory.File(folder, "") } { try run_provider("codex", CODEX_NOW + minutes * 60000.0, "UTC", settings, []) }
+}
+priv fn starts(folder: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/started.txt") ?? "").lines().len() }
+// The cost, or else the credits without a limit, as one text.
+priv fn credits_shown(s: Snapshot) -> str {
+    let out = ""
+    if s.cost is .Some(c) { out = "${c.period ?? ""} ${show_num(c.used)}/${show_num(c.limit)} ${c.currency}${if c.balance is .Some(b) { ", ${show_num(b)} left" } else { "" }}" }
+    for d in s.details { for r in d.rows { if r.label.ends_with("this month") { out.push("${if out.is_empty() { "" } else { " + " }}${r.label}: ${r.value}, ${r.secondaryValue ?? ""}") } } }
+    out
+}
+priv fn workspace_usage(plan: str, more: str) -> CaseReply {
+    CaseReply { matches: "/wham/usage", body: "{\"user_id\":\"user-1\",\"account_id\":\"$TEAM\",\"plan_type\":\"$plan\",\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000,\"reset_at\":1798471815}}$more}" }
+}
+priv const SPENDS: str = ",\"credits\":{\"has_credits\":true,\"unlimited\":false,\"balance\":null},\"spend_control\":{\"reached\":false,\"individual_limit\":null}"
+priv const MONTHLY: str = "/spend-controls/current-user/monthly-usage"
+
+test "Codex shows the credits a workspace used this month, and its limit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let login = codex_signed("a@x.test", TEAM)
+        let cases: Vec<(str, str)> = [
+            ("{\"balance_unit\":\"credit\",\"current_month_usage\":\"120.5\",\"effective_monthly_limit\":{\"limit\":\"6000\",\"enforcement_mode\":\"hard\"}}", "Monthly credit limit 120.5/6000 Credits")
+            ("{\"current_month_usage\":120,\"effective_monthly_limit\":null}", "Credits this month: 120 used, No limit")
+            ("{\"current_month_usage\":120,\"effective_monthly_limit\":{\"limit\":6000,\"enforcement_mode\":\"no_limit\"}}", "Credits this month: 120 used, No limit")
+            ("{\"balance_unit\":\"usd\",\"current_month_usage\":8,\"effective_monthly_limit\":{\"limit\":25}}", "Monthly spending limit 8/25 USD")
+            ("{\"balance_unit\":\"usd\",\"current_month_usage\":8}", "Spent this month: $$8.00, No limit")
+            // Nothing that cannot be understood turns into a figure.
+            ("{\"balance_unit\":\"seconds\",\"current_month_usage\":8}", "Extra usage 0/0 Credits")
+            ("{\"current_month_usage\":\"many\",\"effective_monthly_limit\":{\"limit\":6000}}", "Extra usage 0/0 Credits")
+            ("{\"current_month_usage\":8,\"effective_monthly_limit\":{\"limit\":\"many\"}}", "Extra usage 0/0 Credits")
+            ("[]", "Extra usage 0/0 Credits")
+        ]
+        for (body, shown) in cases {
+            for plan in ["business", "enterprise", "edu", "team", "new-plan"] {
+                let _ = try std.sys.Fs.remove("$f/state.json")
+                let s = codex_try(login, [("SOURCE_MODE", "oauth")], [workspace_usage(plan, SPENDS), CaseReply { matches: "$TEAM$MONTHLY", body: body.clone() }]).at(f, 0.0)?
+                assert credits_shown(s) == shown
+            }
+        }
+        let good = CaseReply { matches: MONTHLY, body: "{\"current_month_usage\":120}" }
+        // A bought balance stays next to it.
+        let bought = CaseReply { matches: "/remaining_balance", body: "{\"balance\":37.5}" }
+        assert credits_shown(codex_try(login, [("BY_HAND", "1")], [workspace_usage("team", SPENDS), good.clone(), bought]).at(f, 0.0)?) == "Extra usage 0/0 Credits, 37.5 left + Credits this month: 120 used, No limit"
+        // A limit in dollars never gets the balance, which counts credits.
+        let dollars = ",\"credits\":{\"has_credits\":true,\"balance\":null},\"spend_control\":{\"individual_limit\":{\"unit\":\"usd\",\"limit\":\"25\",\"used\":\"8\",\"reset_at\":1799000000}}"
+        for more in [dollars.clone(), dollars.replace("null", "\"5\"")] {
+            assert credits_shown(codex_try(login, [("SOURCE_MODE", "oauth")], [workspace_usage("team", more), CaseReply { matches: "/remaining_balance", body: "{\"balance\":37.5}" }]).at(f, 0.0)?) == "Monthly spending limit 8/25 USD"
+        }
+        // Not for a plan of one person, a limit that is known already, a service that says nothing about spending, or extra usage off.
+        let known = ",\"spend_control\":{\"individual_limit\":{\"unit\":\"credit\",\"limit\":\"500\",\"used\":\"5\",\"reset_at\":1799000000}}"
+        let silent: Vec<(str, str, str)> = [("pro", SPENDS.clone(), "true"), ("team", known, "true"), ("team", ",\"credits\":{\"has_credits\":true}", "true"), ("team", SPENDS.clone(), "false")]
+        for (plan, more, extra) in silent {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let _ = codex_try(login, [("SOURCE_MODE", "oauth"), ("OPTIONAL_USAGE", extra.clone())], [workspace_usage(plan, more), good.clone()]).at(f, 0.0)?
+            assert !sent_to(f, MONTHLY)
+        }
+        // With extra usage off it is still the figure of an account that has no other one.
+        let bare = CaseReply { matches: "/wham/usage", body: "{\"account_id\":\"$TEAM\",\"plan_type\":\"business\",\"rate_limit\":null$SPENDS}" }
+        assert credits_shown(codex_try(login, [("OPTIONAL_USAGE", "false")], [bare, good]).at(f, 0.0)?) == "Credits this month: 120 used, No limit"
+    }
+}
+test "Codex asks for a workspace's credits only now and then, and never shows another account's" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let month = month_reply("120")
+        let gone = CaseReply { matches: MONTHLY, error: "no answer" }
+        let shown = "Credits this month: 120 used, No limit"
+        let none = "Extra usage 0/0 Credits"
+        // Minutes, the answer, whether the figure shows, whether BloodBar asked.
+        let checks: Vec<(f64, CaseReply, bool, bool)> = [
+            (0.0, gone.clone(), false, true), (2.0, month.clone(), false, false), (14.0, month.clone(), false, false), (15.0, month.clone(), true, true)
+            (17.0, month_reply("130"), true, false), (30.0, gone.clone(), true, true), (32.0, gone.clone(), true, false), (45.0, gone.clone(), true, true)
+            // An hour after it was read the figure is too old, and a service that is down is still not asked at every check.
+            (76.0, gone.clone(), false, true), (78.0, gone.clone(), false, false)
+        ]
+        let team = codex_try(codex_signed("a@x.test", TEAM), [("SOURCE_MODE", "oauth")], [])
+        for (minutes, reply, shows, asks) in checks {
+            team.replies = [workspace_usage("team", SPENDS), reply.clone()]
+            let s = team.at(f, minutes)?
+            assert credits_shown(s) == (if shows { shown } else { none }) && sent_to(f, MONTHLY) == asks
+        }
+        team.replies = [workspace_usage("team", SPENDS), month]
+        assert credits_shown(team.at(f, 100.0)?) == shown
+        // Another workspace of the same email, and another person in the same workspace.
+        let club = codex_try(codex_signed("a@x.test", CLUB), team.more, [CaseReply { matches: "/wham/usage", body: workspace_usage("team", SPENDS).body.replace(TEAM, CLUB) }, gone.clone()])
+        assert credits_shown(club.at(f, 101.0)?) == none && sent_to(f, "$CLUB$MONTHLY")
+        assert credits_shown(team.at(f, 102.0)?) == shown && sent_to(f, "$TEAM$MONTHLY")
+        let peer = codex_try(codex_signed("b@x.test", TEAM), team.more, [workspace_usage("team", SPENDS), gone.clone()])
+        assert credits_shown(peer.at(f, 103.0)?) == none && sent_to(f, MONTHLY)
+        // The clock was set back, a new month began, and the user asked by hand: each asks at once.
+        let turns: Vec<(f64, f64, bool)> = [(200.0, 100.0, false), (4880.0, 4892.0, false), (5000.0, 5001.0, true)]
+        for (first, second, hand) in turns {
+            team.more = [("SOURCE_MODE", "oauth"), ("BY_HAND", "1")]
+            team.replies = [workspace_usage("team", SPENDS), month_reply("120")]
+            assert credits_shown(team.at(f, first)?) == shown
+            if !hand { team.more = [("SOURCE_MODE", "oauth")] }
+            team.replies = [workspace_usage("team", SPENDS), gone.clone()]
+            assert credits_shown(team.at(f, second)?) == (if hand { shown } else { none }) && sent_to(f, MONTHLY)
+        }
+    }
+}
+priv fn month_reply(used: str) -> CaseReply { CaseReply { matches: MONTHLY, body: "{\"current_month_usage\":$used}" } }

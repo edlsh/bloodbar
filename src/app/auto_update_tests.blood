@@ -1,0 +1,82 @@
+namespace bloodbar
+
+test "a waiting update is checked again just before it replaces the app, and only in a quiet moment" {
+    let day: f64 = 86400000.0
+    let p = first_plan(AutoState { at: 1000.0 }, 2000.0)
+    assert p.step(UPDATES_CHECK, true, day) is .Wait && p.step(UPDATES_CHECK, false, day + 1000.0) is .Stage
+    for off in [UPDATES_OFF, "", "always"] { assert p.step(off, true, 9.0 * day) is .Wait }
+    // A date in the future must not stop the checks for good.
+    assert first_plan(AutoState { at: 9.0 * day }, day).step(UPDATES_CHECK, true, 2.0 * day) is .Stage
+    p.staged(AUTO_READY, day)
+    assert p.step(UPDATES_INSTALL, false, day) is .Wait && p.step(UPDATES_INSTALL, true, day + 59000.0) is .Finish
+    assert p.step(UPDATES_INSTALL, false, 2.0 * day) is .Wait && p.step(UPDATES_INSTALL, true, 2.0 * day) is .Stage
+    p.staged(AUTO_READY, 2.0 * day)
+    p.put_off(AUTO_BUSY, 2.0 * day)
+    assert p.step(UPDATES_INSTALL, true, 2.0 * day + QUIET - 1.0) is .Wait && p.step(UPDATES_INSTALL, true, 2.0 * day + QUIET) is .Stage
+    // One that was rolled back waits for a day.
+    p.put_off(1, 3.0 * day)
+    assert p.step(UPDATES_INSTALL, true, 4.0 * day - 1.0) is .Wait
+}
+
+test "an automatic update never replaces the app while the settings window is open" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        let at = Place { home: t.path().clone(), folder: t.path().clone() }
+        match std.sys.Fs.try_lock_path("${at.folder}/settings.lock")? {
+            .Some(window) => {
+                assert finish_update(at, "$INSTALLED_APP/Contents/MacOS/BloodBar", UPDATES_INSTALL, std.sys.Process.pid()) == AUTO_BUSY
+                std.sys.Fs.Lock.release(move window)
+            }
+            .None => assert false
+        }
+    }
+}
+
+// Stands in for GitHub and Apple: what each step answers is in files next to it, and it writes down what it was asked.
+priv const STAND_IN: str = """
+here=$$(dirname "$$0")
+echo "$$1" >> "$$here/asked"
+case "$$1" in
+    check) cp "$$here/manifest" manifest.json ;;
+    download) printf 123456789 > update.zip ;;
+    verify) mkdir BloodBar.app; exit $$(cat "$$here/verdict") ;;
+esac
+"""
+priv fn steps_asked(res: str) -> str needs { std.sys.Fs } { match try std.sys.Fs.read_regular_bounded_nofollow("$res/asked", 4096) { .Ok(b) => b.to_str() ?? "", _ => "" } }
+test "an update is prepared once, checked again later, and deleted when it is not wanted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        let at = Place { home: t.path().clone(), folder: t.path().clone() }
+        let res = "${at.home}/Test.app/Contents/Resources"
+        let program = "${at.home}/Test.app/Contents/MacOS/BloodBar"
+        std.sys.Fs.make_dir_all(res)?
+        std.sys.write_text("$res/update.sh", STAND_IN)?
+        std.sys.write_text("$res/verdict", "0")?
+        std.sys.write_text("$res/manifest", SAMPLE_ASSET.replace("1.10.0", "9999.0.0"))?
+        // Someone else's folder in the file is not deleted.
+        std.sys.Fs.make_dir_all("${at.home}/mine")?
+        std.sys.write_text("${at.folder}/automatic-update.json", "{\"folder\":\"${at.home}/mine\",\"ready\":true,\"version\":\"9999.0.0\"}")?
+        assert stage_update(at, program, UPDATES_OFF) == AUTO_NOTHING && !std.sys.Fs.exists("$res/asked")?
+        assert stage_update(at, program, UPDATES_CHECK) == AUTO_NOTHING
+        assert std.sys.Fs.exists("${at.home}/mine")? && load_auto(at.folder).newer() == "9999.0.0"
+        assert steps_asked(res) == "check\n"
+        assert stage_update(at, program, UPDATES_INSTALL) == AUTO_READY
+        let k = load_auto(at.folder)
+        assert k.ready && std.sys.Fs.exists("${k.folder}/BloodBar.app")?
+        assert stage_update(at, program, UPDATES_INSTALL) == AUTO_READY && load_auto(at.folder).folder == k.folder
+        assert steps_asked(res) == "check\ncheck\ndownload\nverify\ncheck\nrecheck\n"
+        assert stage_update(at, program, UPDATES_CHECK) == AUTO_NOTHING && !std.sys.Fs.exists(k.folder)?
+        // Turned off while one waits.
+        assert stage_update(at, program, UPDATES_INSTALL) == AUTO_READY
+        let left = load_auto(at.folder).folder
+        forget_update(at.folder)
+        assert !std.sys.Fs.exists(left)? && !load_auto(at.folder).ready
+        // One that needs a newer macOS is not downloaded every day.
+        std.sys.write_text("$res/verdict", "$NEEDS_MACOS")?
+        std.sys.write_text("$res/asked", "")?
+        for _ in 0..2 { assert stage_update(at, program, UPDATES_INSTALL) != AUTO_READY }
+        assert steps_asked(res) == "check\ndownload\nverify\ncheck\n" && load_auto(at.folder).folder == ""
+    }
+}

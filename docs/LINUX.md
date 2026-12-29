@@ -27,4 +27,4 @@ The list of providers is shared; sign-in support differs. Linux does not read Ma
 
 ## Build
 
-Use Blood 0.0.25 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.
+Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.

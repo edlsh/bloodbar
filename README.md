@@ -3,7 +3,7 @@
   <h1>BloodBar</h1>
   <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 121 AI services. On your desktop or in your terminal.</p>
   <p>
-    <a href="https://github.com/edlsh/bloodbar/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/download-macOS%2015%2B-e5343d?style=for-the-badge&logo=apple&logoColor=white"></a>
+    <a href="https://github.com/edlsh/bloodbar/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/download-macOS%2014.4%2B-e5343d?style=for-the-badge&logo=apple&logoColor=white"></a>
     <a href="docs/LINUX.md"><img alt="Linux build guide" src="https://img.shields.io/badge/Linux-desktop%20%26%20CLI-111?style=for-the-badge&logo=linux&logoColor=white"></a>
     <a href="#121-providers"><img alt="121 providers" src="https://img.shields.io/badge/providers-121-111?style=for-the-badge"></a>
     <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-7a0f1a?style=for-the-badge"></a>
@@ -36,7 +36,7 @@ small such an app can be.
 
 <img src="docs/images/performance.png" alt="Bar chart. App size 8.2 MB against 114 MB, memory at rest 18 MB against 51 MB, reading Codex logs 131 ms against 939 ms. BloodBar is lower in every bar.">
 
-Measured on the same Mac with the same sample data and local server. These results are for **BloodBar 0.9.0** and **CodexBar 0.88.3**, before the new widget, Linux desktop and plugin host. They are not measurements of the development builds.
+Measured on the same Mac with the same sample data and local server. These results are for **BloodBar 0.9.0** and **CodexBar 0.88.3**, before the new widget, Linux desktop and plugin host. They do not measure BloodBar 0.10.0.
 
 | | BloodBar | CodexBar | |
 | --- | ---: | ---: | ---: |
@@ -145,7 +145,7 @@ Nous and abliteration.ai.
 
 ## Install
 
-**Which build?** Version 0.9.0 requires macOS 15+ on Apple silicon. The new builds target macOS 14.4+ on Apple silicon and Intel, and Linux on arm64 and x86_64. Check the [release files](https://github.com/edlsh/bloodbar/releases/latest) for your architecture. If it's not there yet, use the build instructions below or the [Linux guide](docs/LINUX.md).
+Download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
@@ -159,7 +159,7 @@ If an item is locked, click **Allow Keychain Access…** in the menu, and macOS 
 <details>
 <summary><strong>Update</strong></summary>
 
-On builds with **Settings → General → Automatic updates**, choose **Off** (default), **Check daily** or **Install when idle**. The last option waits for the menu to be idle for ten minutes and for Settings, sign-in and permission prompts to close.
+In **Settings → General → Automatic updates**, choose **Off** (default), **Check daily** or **Install when idle**. The last option waits for the menu to be idle for ten minutes and for Settings, sign-in and permission prompts to close.
 
 In 0.6.0 and later, choose **Check for Updates…** in the menu or **Settings → General → Check**.
 The private repository requires [GitHub CLI](https://cli.github.com/) in `/opt/homebrew/bin` or `/usr/local/bin`,

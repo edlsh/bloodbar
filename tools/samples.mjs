@@ -37,7 +37,7 @@ const reports = [
   report("litellm", { cost: { used: 1284.31, limit: 0, currency: "USD", period: "Personal spend" }, costUsage: costs([["claude-opus-5-6", 21], ["gemini-4-neon", 11], ["gpt-6.3-astra", 8], ["claude-sonnet-5-6", 4], ["gemini-helium", 2], ["gemma-4-26b", 0.4]], 1), identity: { email: "ada@work.example", loginMethod: "api" } }),
   report("cloudflare", {
     cost: { used: 64.2, limit: 0, currency: "USD", period: "Credits", balance: 64.2 }, costUsage: costs([["claude-opus-5-6", 5], ["gpt-6.3-astra", 3.2], ["gemini-4-neon", 1.4], ["kimi-k3", 0.5]], 1),
-    extraWindows: [{ id: "cap-1", title: "Daily team cap", window: { usedPercent: 46, windowMinutes: 1440, resetsAt: Math.ceil(now / DAY) * DAY, resetDescription: "$9.20 of $20.00" }, usageKnown: true }], identity: { loginMethod: "All gateways" },
+    extraWindows: [{ id: "cap-1", title: "Daily team cap", window: { usedPercent: 46, windowMinutes: 1440, resetsAt: now + 0.1 * DAY, resetDescription: "$9.20 of $20.00" }, usageKnown: true }], identity: { loginMethod: "All gateways" },
   }),
 ];
 // As account_mark in src/app/history.blood.

@@ -1,0 +1,30 @@
+# BloodBar for Linux
+
+The CLI and providers are compiled from the same Blood source as the Mac app. The desktop is a GTK 3 window with a tray menu on systems with an AppIndicator host. If the panel has no tray, the window works on its own. The desktop uses the CLI to ask up to six providers at once. It shows quotas, resets, spending and alerts, and can turn providers on and off, save keys and add accounts.
+
+## Install on Ubuntu 24.04
+
+Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd64. Check it with `sha256sum -c BloodBar-<version>-linux-<arch>.tar.gz.sha256` in the directory containing both downloads. Extract the archive and run `bash BloodBar/install.sh`. This copies the program under your XDG data folder, creates a desktop launcher and links `~/.local/bin/bloodbar`. Add that directory to your PATH.
+
+```sh
+sudo apt install curl ca-certificates libsecret-1-0 sqlite3
+# For the desktop:
+sudo apt install python3-gi gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
+bloodbar menu
+```
+
+Use **Settings** to pick a provider. For a terminal-only install:
+
+```sh
+bloodbar providers --json
+bloodbar enable --provider openrouter
+bloodbar usage --provider openrouter
+```
+
+Use a provider's own CLI login or a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
+
+The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
+
+## Build
+
+Use Blood 0.0.25 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.

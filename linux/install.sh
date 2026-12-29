@@ -1,0 +1,43 @@
+#!/bin/bash
+# Install the unpacked tarball for this user, without privileges.
+set -euo pipefail
+cd "$(dirname "$0")"
+data=${XDG_DATA_HOME:-}
+[[ $data = /* ]] || data=$HOME/.local/share
+dir=$data/bloodbar
+bin=$HOME/.local/bin
+mkdir -p "$dir" "$bin" "$data/applications"
+if [[ -e "$bin/bloodbar" || -L "$bin/bloodbar" ]]; then
+    [[ -L "$bin/bloodbar" && $(readlink "$bin/bloodbar") == "$dir/bloodbar" ]] || {
+        echo "Another bloodbar already exists at $bin/bloodbar" >&2
+        exit 1
+    }
+fi
+install -m 755 bloodbar "$dir/bloodbar.new"
+install -m 644 desktop.py icon.png "$dir/"
+mkdir -p "$dir/icons"
+install -m 644 icons/*.svg "$dir/icons/"
+mv -f "$dir/bloodbar.new" "$dir/bloodbar"
+ln -sfn "$dir/bloodbar" "$bin/bloodbar"
+python3 -I - "$dir" "$data/applications/sh.edl.bloodbar.desktop" <<'PY'
+import pathlib, sys
+root, desktop = sys.argv[1:]
+if any(ord(c) < 32 for c in root):
+    raise SystemExit("Invalid desktop path")
+# Exec has both desktop value escapes and quoting. Percent introduces field codes.
+exe = root.replace('\\', '\\\\')
+for c in '"$`':
+    exe = exe.replace(c, '\\' + c)
+exe = exe.replace('%', '%%').replace('\\', '\\\\')
+icon = root.replace('\\', '\\\\')
+pathlib.Path(desktop).write_text(f"""[Desktop Entry]
+Type=Application
+Name=BloodBar
+Comment=AI usage, spending and reset times
+Exec="{exe}/bloodbar" menu
+Icon={icon}/icon.png
+Terminal=false
+Categories=Utility;
+""")
+PY
+echo "Installed $bin/bloodbar. Use bloodbar menu for the desktop app."

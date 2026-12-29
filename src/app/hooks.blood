@@ -173,13 +173,13 @@ pub struct HookState {
     confirmed: Map<str, Option<Trouble>> = Map.new()
 }
 priv struct Attempt { rule: HookRule, event: Event }
-priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>) -> Vec<Attempt> {
+priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>, now: f64) -> Vec<Attempt> {
     let out: Vec<Attempt> = []
     if !rules.enabled { return out }
     for r in fresh {
         let old: Option<Report> = .None
         for b in before { if b.provider == r.provider { old = .Some(b.clone()); break } }
-        if old is .Some(b) { if b.at >= r.at { continue } }
+        if old is .Some(b) { if b.asked() == r.asked() || b.outdates(r, now) { continue } }
         // A failed fetch is not a change in service health. Keep the last
         // confirmed observation across missed checks, without retaining reports.
         let baseline = old.clone() ?? Report { provider: r.provider.clone(), at: 0.0 }
@@ -252,7 +252,7 @@ priv fn deliver(folder: str) -> u8 needs { LocalAgents, std.sys.Process, std.sys
 
 pub fn run_menu_hooks(mut state: HookState, mut running: Vec<RunningHook>, folder: str, before: Vec<Report>, fresh: Vec<Report>) needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let rules = hook_rules(folder) ?? return
-    for a in state.attempts(rules.0, before, fresh) {
+    for a in state.attempts(rules.0, before, fresh, now_ms()) {
         if running.len() >= 32 { return }
         if supervised(a, folder, rules.1) is .Some(job) { running.push_linear(move job) }
     }
@@ -305,14 +305,14 @@ priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, js
         stop_jobs(move jobs)
         let rules = hook_rules(at.folder) ?? return 1
         if !rules.0.enabled { return 1 }
-        for a in state.attempts(rules.0, before, reports) {
+        for a in state.attempts(rules.0, before, reports, now_ms()) {
             // A previous delivery might have taken minutes. Re-check approval before the next one.
             let current = hook_rules(at.folder) ?? return 1
             if !current.0.enabled || current.1 != rules.1 { return 1 }
             let result = invoke(a)
             say(if json { std.json.encode(result) } else { "${result.id}  ${result.event}  ${result.provider}  ${if result.success { "ok" } else { "failed" }}" })
         }
-        for r in reports { if r.kind.is_empty() { merge(mut before, [r.clone()]) } }
+        for r in reports { if r.kind.is_empty() { merge(mut before, [r.clone()], now_ms()) } }
         std.sys.Clock.sleep(std.time.seconds(interval.to_i64()))
     }
 }
@@ -392,10 +392,27 @@ test "a confirmed outage survives a failed quota reading in hooks watch" {
     let failed = Report { provider: "codex", at: 2000.0, kind: "transport", statusKnown: true, trouble: .Some(Trouble { level: "major", words: "Unavailable" }) }
     let back = good.clone()
     back.at = 3000.0
-    assert state.attempts(rules, [good.clone()], [failed]).is_empty()
-    assert state.attempts(rules, [good.clone()], [back.clone()]).len() == 1
+    assert state.attempts(rules, [good.clone()], [failed], 2000000.0).is_empty()
+    assert state.attempts(rules, [good.clone()], [back.clone()], 2000000.0).len() == 1
     back.at = 4000.0
-    assert state.attempts(rules, [good], [back]).is_empty()
+    assert state.attempts(rules, [good], [back], 2000000.0).is_empty()
+}
+
+test "hooks go on after the clock was ahead, and a late report still sends nothing" {
+    let rules = HookList { enabled: true, events: [HookRule { id: "new", enabled: true, event: "usage_updated", executable: "/bin/true" }] }
+    let now: f64 = 1000000.0
+    let ahead: f64 = 8200000.0
+    let good = Report { provider: "codex", at: ahead, usage: .Some(Snapshot {}) }
+    let failed = Report { provider: "codex", at: 1.0, tried: .Some(ahead), usage: .Some(Snapshot {}), kind: "transport", error: "x" }
+    let out = Report { provider: "codex", at: ahead, kind: "authentication-expired", error: "x" }
+    let new = Report { provider: "codex", at: now, usage: .Some(Snapshot {}) }
+    let late = new.clone()
+    late.at = now - 1000.0
+    for saved in [good, failed, out] {
+        let state = HookState {}
+        assert state.attempts(rules, [new.clone()], [late.clone()], now).is_empty()
+        assert state.attempts(rules, [saved.clone()], [new.clone()], now).len() == 1
+    }
 }
 
 test "threshold hooks match extra quotas by ID through reorder and ignore unknown and mirrored windows" {
@@ -425,19 +442,19 @@ test "real hook transitions are separate by account, consume throttle on attempt
     }
     let before = Report { provider: "codex", at: 1000000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 85.0, resetsAt: .Some(1100000.0) }) }) }
     let after = Report { provider: "codex", at: 1010000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 100.0, resetsAt: .Some(1100000.0) }) }) }
-    assert state.attempts(list, [], [before.clone()]).len() == 1
-    let crossing = state.attempts(list, [before.clone()], [after.clone()])
+    assert state.attempts(list, [], [before.clone()], 2000000.0).len() == 1
+    let crossing = state.attempts(list, [before.clone()], [after.clone()], 2000000.0)
     assert crossing.len() == 2 && crossing[0].event.name == "quota_low" && crossing[1].event.name == "quota_reached"
     let repeat = after.clone()
     repeat.at += 1000.0
-    assert state.attempts(list, [after.clone()], [repeat.clone()]).is_empty()
+    assert state.attempts(list, [after.clone()], [repeat.clone()], 2000000.0).is_empty()
     repeat.provider = "codex@Work"
-    assert state.attempts(list, [after.clone()], [repeat]).len() == 1
+    assert state.attempts(list, [after.clone()], [repeat], 2000000.0).len() == 1
     let reset = Report { provider: "codex", at: 1100001.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0, resetsAt: .Some(2100000.0) }) }) }
-    let back = state.attempts(list, [after.clone()], [reset.clone()])
+    let back = state.attempts(list, [after.clone()], [reset.clone()], 2000000.0)
     assert back.len() == 1 && back[0].event.name == "quota_reset"
     let failed = Report { provider: "codex", at: 1200000.0, error: "private provider response", kind: "permission-denied" }
-    let failure = state.attempts(list, [after], [failed])
+    let failure = state.attempts(list, [after], [failed], 2000000.0)
     assert failure.len() == 1 && failure[0].event.status == "auth_required"
     let message = failure[0].event.message()
     assert !std.text.join(message.fields, ",").contains("private") && !std.text.join(message.env, ",").contains("private")
@@ -445,13 +462,13 @@ test "real hook transitions are separate by account, consume throttle on attempt
     let outage = reset.clone()
     outage.at += 500.0
     outage.trouble = .Some(Trouble { level: "major", words: "Outage" })
-    let result = state.attempts(list, [reset.clone()], [outage.clone()])
+    let result = state.attempts(list, [reset.clone()], [outage.clone()], 2000000.0)
     assert result.len() == 1 && result[0].event.name == "provider_unavailable"
     let unknown = reset.clone()
     unknown.statusKnown = false
     unknown.at += 5000.0
-    assert state.attempts(list, [outage.clone()], [unknown.clone()]).is_empty()
+    assert state.attempts(list, [outage.clone()], [unknown.clone()], 2000000.0).is_empty()
     reset.at += 601000.0
-    let healthy = state.attempts(list, [unknown], [reset])
+    let healthy = state.attempts(list, [unknown], [reset], 2000000.0)
     assert healthy.len() == 2 && healthy[0].event.name == "usage_updated" && healthy[1].event.name == "provider_recovered"
 }

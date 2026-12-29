@@ -5,9 +5,20 @@ cd "$(dirname "$0")/.."
 bb=${1:-build/bb}
 case "$bb" in /*) ;; *) bb="$PWD/$bb";; esac
 test -x "$bb"
-temp=$(mktemp -d)
+temp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$temp"' EXIT
-export HOME="$temp/home" BLOODBAR_HOME="$temp/desk"
+# BloodBar also looks for programs in the usual folders. Whatever goes wrong here, none that is installed on this Mac may start.
+real=$(cd "$(dirname "$bb")" && pwd -P)/$(basename "$bb")
+cat > "$temp/rules" <<END
+(version 1)
+(allow default)
+(deny process-exec (subpath "/Applications") (subpath "/opt") (subpath "/usr/local") (subpath "$(cd "$HOME" && pwd -P)"))
+(allow process-exec (subpath "$temp") (literal "$real"))
+END
+printf '#!/bin/sh\nexec /usr/bin/sandbox-exec -f "%s" "%s" "$@"\n' "$temp/rules" "$real" > "$temp/bloodbar"
+chmod 700 "$temp/bloodbar"
+bb="$temp/bloodbar"
+export HOME="$temp/home" BLOODBAR_HOME="$temp/desk" SHELL=/nothing
 mkdir -p "$HOME" "$temp/bin"
 # No account, a whole provider list, or no item must never start a Keychain dialog.
 for scope in '' all 'claude,factory' factory; do

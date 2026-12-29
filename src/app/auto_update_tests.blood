@@ -7,10 +7,10 @@ test "a waiting update is checked again just before it replaces the app, and onl
     for off in [UPDATES_OFF, "", "always"] { assert p.step(off, true, 9.0 * day) is .Wait }
     // A date in the future must not stop the checks for good.
     assert first_plan(AutoState { at: 9.0 * day }, day).step(UPDATES_CHECK, true, 2.0 * day) is .Stage
-    p.staged(AUTO_READY, day)
+    p.staged(AUTO_READY, false, day)
     assert p.step(UPDATES_INSTALL, false, day) is .Wait && p.step(UPDATES_INSTALL, true, day + 59000.0) is .Finish
     assert p.step(UPDATES_INSTALL, false, 2.0 * day) is .Wait && p.step(UPDATES_INSTALL, true, 2.0 * day) is .Stage
-    p.staged(AUTO_READY, 2.0 * day)
+    p.staged(AUTO_READY, false, 2.0 * day)
     p.put_off(AUTO_BUSY, 2.0 * day)
     assert p.step(UPDATES_INSTALL, true, 2.0 * day + QUIET - 1.0) is .Wait && p.step(UPDATES_INSTALL, true, 2.0 * day + QUIET) is .Stage
     // One that was rolled back waits for a day.
@@ -25,7 +25,7 @@ test "an automatic update never replaces the app while the settings window is op
         let at = Place { home: t.path().clone(), folder: t.path().clone() }
         match std.sys.Fs.try_lock_path("${at.folder}/settings.lock")? {
             .Some(window) => {
-                assert finish_update(at, "$INSTALLED_APP/Contents/MacOS/BloodBar", UPDATES_INSTALL, std.sys.Process.pid()) == AUTO_BUSY
+                assert finish_update(at, "$INSTALLED_APP/Contents/MacOS/BloodBar", UPDATES_INSTALL, std.sys.Process.pid(), false) == AUTO_BUSY
                 std.sys.Fs.Lock.release(move window)
             }
             .None => assert false
@@ -58,25 +58,121 @@ test "an update is prepared once, checked again later, and deleted when it is no
         // Someone else's folder in the file is not deleted.
         std.sys.Fs.make_dir_all("${at.home}/mine")?
         std.sys.write_text("${at.folder}/automatic-update.json", "{\"folder\":\"${at.home}/mine\",\"ready\":true,\"version\":\"9999.0.0\"}")?
-        assert stage_update(at, program, UPDATES_OFF) == AUTO_NOTHING && !std.sys.Fs.exists("$res/asked")?
-        assert stage_update(at, program, UPDATES_CHECK) == AUTO_NOTHING
+        assert stage_update(at, program, UPDATES_OFF, false) == AUTO_NOTHING && !std.sys.Fs.exists("$res/asked")?
+        assert stage_update(at, program, UPDATES_CHECK, false) == AUTO_NOTHING
         assert std.sys.Fs.exists("${at.home}/mine")? && load_auto(at.folder).newer() == "9999.0.0"
         assert steps_asked(res) == "check\n"
-        assert stage_update(at, program, UPDATES_INSTALL) == AUTO_READY
+        assert stage_update(at, program, UPDATES_INSTALL, false) == AUTO_READY
         let k = load_auto(at.folder)
         assert k.ready && std.sys.Fs.exists("${k.folder}/BloodBar.app")?
-        assert stage_update(at, program, UPDATES_INSTALL) == AUTO_READY && load_auto(at.folder).folder == k.folder
+        assert stage_update(at, program, UPDATES_INSTALL, false) == AUTO_READY && load_auto(at.folder).folder == k.folder
         assert steps_asked(res) == "check\ncheck\ndownload\nverify\ncheck\nrecheck\n"
-        assert stage_update(at, program, UPDATES_CHECK) == AUTO_NOTHING && !std.sys.Fs.exists(k.folder)?
+        assert stage_update(at, program, UPDATES_CHECK, false) == AUTO_NOTHING && !std.sys.Fs.exists(k.folder)?
         // Turned off while one waits.
-        assert stage_update(at, program, UPDATES_INSTALL) == AUTO_READY
+        assert stage_update(at, program, UPDATES_INSTALL, false) == AUTO_READY
         let left = load_auto(at.folder).folder
         forget_update(at.folder)
         assert !std.sys.Fs.exists(left)? && !load_auto(at.folder).ready
         // One that needs a newer macOS is not downloaded every day.
         std.sys.write_text("$res/verdict", "$NEEDS_MACOS")?
         std.sys.write_text("$res/asked", "")?
-        for _ in 0..2 { assert stage_update(at, program, UPDATES_INSTALL) != AUTO_READY }
+        for _ in 0..2 { assert stage_update(at, program, UPDATES_INSTALL, false) != AUTO_READY }
         assert steps_asked(res) == "check\ndownload\nverify\ncheck\n" && load_auto(at.folder).folder == ""
+        // A person may still ask for it, also when automatic updates are off, and then hears why it did not work.
+        assert update_note(load_auto(at.folder), AutoPlan { next: 0.0 }, UPDATES_INSTALL, false).kind == ""
+        assert stage_update(at, program, UPDATES_OFF, true) == 1
+        assert update_note(load_auto(at.folder), AutoPlan { next: 0.0 }, UPDATES_OFF, false).kind == NOTE_FAILED
+        std.sys.write_text("$res/verdict", "0")?
+        assert stage_update(at, program, UPDATES_OFF, true) == AUTO_READY && load_auto(at.folder).level() == 1.0
+        clear_stage(mut load_auto(at.folder))
+    }
+}
+
+test "a click installs without waiting, waits while something is open, and is not forgotten" {
+    let p = AutoPlan { next: 9.0 * DAY }
+    assert p.step(UPDATES_OFF, true, 1000.0) is .Wait
+    p.ask(1000.0)
+    assert p.step(UPDATES_OFF, false, 1000.0) is .Stage && update_note(AutoState {}, p, UPDATES_OFF, false).kind == NOTE_WORKING
+    // A copy that ran already did not know about the click.
+    p.staged(AUTO_NOTHING, false, 2000.0)
+    assert p.asked && p.step(UPDATES_CHECK, false, 2000.0) is .Stage
+    p.staged(AUTO_READY, true, 3000.0)
+    assert p.step(UPDATES_CHECK, true, 3000.0) is .Finish
+    // Settings is open.
+    p.hold(4000.0)
+    assert p.step(UPDATES_CHECK, true, 4000.0) is .Wait && update_note(AutoState {}, p, UPDATES_CHECK, false).kind == NOTE_WAITING
+    assert p.step(UPDATES_CHECK, true, 4000.0 + RETRY) is .Finish
+    // It opened just before the exchange. What waited for long is verified again.
+    p.put_off(AUTO_BUSY, 8000.0)
+    assert p.asked && p.blocked && p.step(UPDATES_CHECK, true, 70000.0) is .Stage
+    // It failed: that is over, and the next try is the usual one.
+    p.staged(AUTO_READY, true, 71000.0)
+    p.put_off(1, 72000.0)
+    assert !p.asked && !p.blocked && p.step(UPDATES_OFF, true, 9.0 * DAY) is .Wait
+    // Also when the copy ended without a word.
+    assert update_note(AutoState { version: "9999.0.0" }, p, UPDATES_OFF, false).kind == NOTE_FAILED
+    p.ask(73000.0)
+    assert update_note(AutoState { version: "9999.0.0" }, p, UPDATES_OFF, false).kind == NOTE_WORKING
+}
+
+test "without a saved choice updates install when idle, and a saved choice stays" {
+    for (text, mode) in [("{}", UPDATES_INSTALL), ("{\"updates\":\"off\"}", UPDATES_OFF), ("{\"updates\":\"check\"}", UPDATES_CHECK), ("{\"updates\":\"install\"}", UPDATES_INSTALL)] {
+        assert (std.json.decode<Settings>(text)?).updates == mode
+    }
+    // A choice of a later version, or a typing error, counts as off.
+    let odd = std.json.decode<Settings>("{\"updates\":\"weekly\"}")?
+    assert first_plan(AutoState {}, 0.0).step(odd.updates, true, 9.0 * DAY) is .Wait
+    assert update_note(AutoState { version: "9999.0.0" }, AutoPlan { next: 0.0 }, odd.updates, false).kind == ""
+}
+
+test "only the app in Applications looks for updates by itself" {
+    let own = "/Applications/BloodBar.app/Contents/MacOS/BloodBar"
+    assert updates_itself(own, "")
+    assert !updates_itself(own, "/tmp/bloodbar-sample")
+    for other in ["", "/Users/ada/code/bloodbar/build/BloodBar.app/Contents/MacOS/BloodBar", "/Users/ada/.local/bin/bloodbar", "/usr/local/bin/bloodbar", "/Applications/BloodBar.app/Contents/MacOS/preview"] { assert !updates_itself(other, "") }
+}
+
+test "the menu speaks up about checks only when they used to work and failed for three days" {
+    let k = AutoState { at: 9.0 * DAY, failing: 1.0 * DAY, problem: "Install GitHub CLI" }
+    let p = AutoPlan { next: 0.0 }
+    // Never set up: only Settings says so.
+    assert update_note(k, p, UPDATES_INSTALL, false).kind == "" && known_update(k).phase is .Idle
+    k.worked = 0.5 * DAY
+    assert update_note(k, p, UPDATES_INSTALL, false).kind == NOTE_OVERDUE && known_update(k).phase is .Failed
+    assert update_note(k, p, UPDATES_OFF, false).kind == ""
+    k.at = 3.9 * DAY
+    assert update_note(k, p, UPDATES_INSTALL, false).kind == ""
+}
+
+test "a click that ends without a word still has a reason in Settings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        for (kept, reason) in [("", "The update did not finish. Your installed app hasn’t changed."), (",\"failed\":true,\"problem\":\"The download failed.\"", "The download failed.")] {
+            std.sys.write_text("${t.path()}/automatic-update.json", "{\"version\":\"9999.0.0\"$kept}")?
+            note_broken(t.path())
+            let u = known_update(load_auto(t.path()))
+            assert u.phase is .Failed && u.caption(0.0) == ("Update to 9999.0.0 failed", reason.clone(), "Try Again")
+        }
+    }
+}
+
+test "a new version says once that it was installed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        let file = "${t.path()}/automatic-update.json"
+        // A new install, and an update from a version that did not write this down, say nothing.
+        assert !load_auto(t.path()).updated()
+        std.sys.write_text(file, "{\"seen\":\"0.0.1\",\"worked\":5}")?
+        let k = load_auto(t.path())
+        assert k.updated() && update_note(k, AutoPlan { next: 0.0 }, UPDATES_OFF, k.updated()).words() == "Updated to $VERSION"
+        assert note_seen(t.path()) && !load_auto(t.path()).updated() && load_auto(t.path()).worked == 5.0
+        // Settings found out that the checks work again.
+        std.sys.write_text(file, "{\"seen\":\"$VERSION\",\"worked\":5,\"at\":999999999,\"failing\":6,\"problem\":\"x\"}")?
+        assert load_auto(t.path()).overdue()
+        note_checked(t.path(), Update { phase: .Offered, version: "9999.0.0" }, 7.0)
+        let fixed_now = load_auto(t.path())
+        assert !fixed_now.overdue() && fixed_now.newer() == "9999.0.0" && fixed_now.problem == ""
     }
 }

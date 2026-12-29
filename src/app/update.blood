@@ -1,10 +1,15 @@
 namespace bloodbar
 
-// The update belongs to Settings, never the resident menu. A private directory on the
+// One update, step by step, for Settings and for the short-lived copies of auto_update.blood. A private directory on the
 // startup disk holds one candidate. Separate, cancellable children do the slow work.
 // update.sh ends with this when the release needs a newer macOS.
 pub const NEEDS_MACOS: u8 = 24
+// And with this when Apple's Command Line Tools are missing.
+pub const NEEDS_TOOLS: u8 = 26
 pub const INSTALLED_APP: str = "/Applications/BloodBar.app"
+/// What the menu opens Settings with: a check at once, or the reason why an update failed.
+pub const UPDATES_PANE: str = "updates"
+pub const UPDATE_FAILED: str = "update-failed"
 @derive(Copy)
 pub enum UpdatePhase { Idle, Checking, Current, Offered, Downloading, Verifying, Ready, Installing, Restarting, Failed }
 @derive(std.Json)
@@ -25,6 +30,12 @@ pub struct Update {
     swapped: bool = false
     // The exact menu waiting for an unattended restart. Zero for a manual update.
     parent: u32 = 0
+    // A person chose Update, so every step follows the one before, up to the restart.
+    go: bool = false
+    // When an automatic check last got an answer.
+    checked: f64 = 0.0
+    // How full the drop is drawn. It rises smoothly to `level`.
+    shown: f64 = 0.0
 }
 pub fn release_number(s: str) -> Option<u64> {
     if !has(r"^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$", s) { return .None }
@@ -63,18 +74,48 @@ pub fn Update.offer(mut u: Update, manifest: str, current: str) {
 pub fn Update.busy(u: Update) -> bool {
     match u.phase { .Checking | .Downloading | .Verifying | .Installing | .Restarting => true, _ => false }
 }
-pub fn Update.caption(u: Update) -> (str, str, str) {
+/// What Settings starts with, from what the automatic checks know.
+pub fn known_update(k: AutoState) -> Update {
+    let version = k.newer()
+    if k.failed && !version.is_empty() { return Update { phase: .Failed, version, problem: k.problem.clone(), go: true } }
+    if k.overdue() { return Update { phase: .Failed, problem: k.problem.clone() } }
+    Update { version, checked: k.worked }
+}
+priv fn Update.found(u: Update) -> bool { u.phase is .Offered || (u.phase is .Idle && !u.version.is_empty()) }
+/// The title, what is said below it, and the word on the button.
+pub fn Update.caption(u: Update, now: f64) -> (str, str, str) {
+    if u.found() { return ("BloodBar ${u.version} is available", "You have $VERSION.", "Update") }
+    let working = if u.version.is_empty() { "Updating…" } else { "Updating to ${u.version}…" }
     match u.phase {
-        .Idle => ("BloodBar $VERSION", "Software update", "Check")
-        .Checking => ("Checking for updates…", "GitHub Releases", "Cancel")
-        .Current => ("BloodBar $VERSION", "You’re up to date.", "Check")
-        .Offered => ("BloodBar ${u.version}", "New version available", "Update")
-        .Downloading => ("Downloading", "", "Cancel")
-        .Verifying => ("Checking update…", "", "")
-        .Ready => ("Update ready", "Restart BloodBar to finish.", "Restart")
-        .Installing | .Restarting => ("Restarting BloodBar…", "", "")
-        .Failed => ("Couldn’t update", u.problem.clone(), if u.swapped { "" } else { "Retry" })
+        .Idle | .Offered => ("BloodBar $VERSION", if u.checked > 0.0 { "Up to date. Checked ${age(now - u.checked)}." } else { "Not checked yet." }, "Check Now")
+        .Current => ("BloodBar $VERSION", "Up to date.", "Check Now")
+        .Checking => if u.go { (working, "Looking for the newest version", "Cancel") } else { ("Checking for updates…", "", "Cancel") }
+        .Downloading => (working, "Downloading, ${fixed(least(u.received.to_f64(), u.size.to_f64()) / 1000000.0, 1)} of ${fixed(u.size.to_f64() / 1000000.0, 1)} MB", "Cancel")
+        .Verifying => (working, "Checking the download", "Cancel")
+        .Ready => (working, "Restarts when your sign-in or typing is finished", "Cancel")
+        .Installing | .Restarting => (working, "Restarting BloodBar", "Cancel")
+        .Failed => (if u.version.is_empty() { "Couldn’t check for updates" } else { "Update to ${u.version} failed" }, u.problem.clone(), "Try Again")
     }
+}
+/// Whether the button does something now.
+pub fn Update.open(u: Update) -> bool { !u.swapped && !(u.phase is .Verifying || u.phase is .Installing || u.phase is .Restarting) }
+/// How much of the download is there, from 0 to 1. Nothing when there is no update to show.
+pub fn Update.level(u: Update) -> Option<f64> {
+    if u.found() { return .Some(1.0) }
+    match u.phase {
+        .Idle | .Offered | .Current | .Failed => .None
+        .Checking => if u.go { .Some(0.0) } else { .None }
+        .Downloading => .Some(if u.size == 0 { 0.0 } else { clamp(u.received.to_f64() / u.size.to_f64(), 0.0, 1.0) })
+        _ => .Some(1.0)
+    }
+}
+/// How full the drop is drawn.
+pub fn Update.drop(u: Update) -> Option<f64> { if u.found() { .Some(1.0) } else if u.level().is_some() { .Some(u.shown) } else { .None } }
+/// Brings a drawn level closer to the real one. It never falls, passes the real one or moves when that stands still.
+pub fn rise(shown: f64, real: f64, ms: f64, still: bool) -> f64 {
+    if real <= shown { return shown }
+    let next = shown + (real - shown) * (1.0 - std.f64.exp(-most(0.0, ms) / 180.0))
+    if still || real - next < 0.004 { real } else { next }
 }
 pub fn Update.discard(mut u: Update) needs { std.sys.Fs } {
     if !u.folder.is_empty() && !u.swapped {
@@ -102,12 +143,27 @@ pub fn Update.begin(mut u: Update, now: f64) needs { Machine } {
             u.discard()
             let dir = "/private/tmp/bloodbar-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
             if (try std.sys.Fs.create_dir_mode(dir, 448)).is_err() { u.fail_with("Couldn’t make a private download folder."); return }
-            u = Update { phase: .Checking, folder: dir, since: now }
+            u = Update { phase: .Checking, folder: dir, since: now, go: u.go, version: if u.go { u.version.clone() } else { "" } }
         }
-        .Offered => { u.phase = .Downloading; u.since = now }
+        .Offered => { u.phase = .Downloading; u.since = now; u.shown = 0.0 }
         .Ready => { u.phase = .Installing; u.since = now }
         _ => ()
     }
+}
+/// What the button does, except Cancel.
+pub fn Update.press(mut u: Update, now: f64) needs { Machine } {
+    // After a failure it goes as far as before.
+    if !(u.phase is .Failed) { u.go = u.found() }
+    u.begin(now)
+}
+/// Only looks for a newer version.
+pub fn Update.look(mut u: Update, now: f64) needs { Machine } { if u.phase is .Idle || u.phase is .Current || u.phase is .Failed { u.go = false; u.begin(now) } }
+/// Takes the next step when a person chose Update. `clear`: nothing is open that the restart would cut off.
+pub fn Update.follow(mut u: Update, clear: bool, now: f64) needs { Machine } { if u.go && (u.phase is .Offered || (u.phase is .Ready && clear)) { u.begin(now) } }
+/// Cancel. The version that was found stays known.
+pub fn Update.cancel(mut u: Update, k: AutoState) needs { std.sys.Fs } {
+    u.discard()
+    u = Update { version: if u.version.is_empty() { k.newer() } else { u.version.clone() }, checked: k.worked }
 }
 pub fn Update.command(u: Update, program: str, home: str) -> Option<std.sys.Command> {
     let suffix = "/MacOS/BloodBar"
@@ -144,7 +200,7 @@ pub fn Update.finished(mut u: Update, code: u8, program: str, now: f64, home: st
     if code != 0 {
         u.fail_with(match u.phase {
             .Checking => if code == 20 { "Install GitHub CLI (gh) to check private releases." } else { "Check your connection and gh auth login for github.com." }
-            .Downloading if code == 26 => "Install Apple’s Command Line Tools first: xcode-select --install"
+            .Downloading if code == NEEDS_TOOLS => "Install Apple’s Command Line Tools first: xcode-select --install"
             .Downloading => "The download failed. Check GitHub access and try again."
             .Verifying if code == NEEDS_MACOS => "This version needs a newer macOS."
             _ => "Verification failed. Your installed app hasn’t changed."

@@ -7,6 +7,7 @@ worker="$app/Contents/Resources/update.sh"
 version=$(node tools/version.mjs)
 python3 tools/release_test.py
 python3 -I tools/check-restart.py
+python3 -I tools/check-install.py
 # A sign-in through the app or through the command's link holds an update back.
 for name in "$app/Contents/MacOS/BloodBar login codex" 'bloodbar allow'; do
     (exec -a "$name" sleep 20) & busy=$!
@@ -17,6 +18,12 @@ for name in "$app/Contents/MacOS/BloodBar login codex" 'bloodbar allow'; do
 done
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
+# A build outside Applications never looks for updates by itself, also with the settings of a new install.
+for click in '' '--with click'; do
+    # shellcheck disable=SC2086
+    code=0; env -i HOME="$temp" PATH=/usr/bin:/bin "$app/Contents/MacOS/BloodBar" update stage $click || code=$?
+    [[ $code == 3 && ! -e $temp/.config/bloodbar/automatic-update.json ]] || { echo "A development build looked for updates: $code" >&2; exit 1; }
+done
 cd "$temp"
 ditto -c -k --keepParent "$app" update.zip
 hash=$(shasum -a 256 update.zip | cut -d' ' -f1)

@@ -6,6 +6,8 @@ namespace preview
 //   preview REPORTS.json tabs              exercise tab switches in a hidden native menu
 //   preview REPORTS.json soak ROUNDS SECONDS  draws every page that often, then waits, to look at its memory
 //   preview REPORTS.json menu PAGE X Y      opens the real menu there until the process ends
+//   preview REPORTS.json rise SECONDS [X,Y]   an invented download while a menu is open: the drop has to follow it. In a window
+//                                          behind the wallpaper, or with X,Y in the real menu there, which then closes
 // Page 0 shows the menu bar icons, five times as large.
 // The icons come from Contents/Resources/icons of the app bundle it runs in.
 
@@ -85,6 +87,8 @@ priv fn tabs(cls: bloodbar.Obj, now: f64) -> bool needs { bloodbar.Cocoa, bloodb
     let s = bloodbar.Settings { providers: ["factory", "factory@Org", "claude"], accounts: ["factory@Org"] }
     let reports: Vec<bloodbar.Report> = [bloodbar.Report { provider: "claude", at: now, approvals: ["claude-code"], error: "locked" }]
     let deck = bloodbar.menu_deck(bloodbar.menu_pages(s), reports, [], now, s, false)
+    // After a failure the list has both: why it failed, and the update.
+    deck.update = bloodbar.UpdateNote { kind: bloodbar.NOTE_FAILED, version: "9999.0.0" }
     let menu = bloodbar.preview_menu(cls, deck, 1, s)
     defer bloodbar.Cocoa.release(menu)
     let v = Shot.menu_view(bloodbar.Canvas.item_at(menu, 0)) ?? return false
@@ -100,6 +104,12 @@ priv fn tabs(cls: bloodbar.Obj, now: f64) -> bool needs { bloodbar.Cocoa, bloodb
     for act in [bloodbar.DO_REFRESH, bloodbar.DO_WEB, bloodbar.DO_PANE] { if !icon_works(menu, v, deck, act) { return false } }
     if !click(v, deck, { z => z.page == 4 }) || !icon_works(menu, v, deck, bloodbar.DO_ACCESS) { return false }
     if !click(v, deck, { z => z.page == 1 }) || !icon_works(menu, v, deck, bloodbar.DO_ACCESS) || !icon_works(menu, v, deck, bloodbar.DO_SETTINGS) { return false }
+    for (kind, act) in [(bloodbar.NOTE_FOUND, bloodbar.DO_UPDATE), (bloodbar.NOTE_FAILED, bloodbar.DO_TROUBLE)] {
+        let news = deck.clone()
+        news.update = bloodbar.UpdateNote { kind: kind.clone(), version: "9999.0.0" }
+        bloodbar.show_view(v, news, bloodbar.menu_state(v))
+        if !icon_works(menu, v, news, act) { return false }
+    }
     let chosen = bloodbar.menu_state(v).selected
     chosen.contains("factory@Org") && !chosen.contains("factory")
 }
@@ -117,7 +127,65 @@ priv fn icon_works(menu: bloodbar.Obj, v: bloodbar.Obj, deck: bloodbar.Deck, act
     false
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+priv fn spot_of(s: str) -> Option<bloodbar.Spot> {
+    let p = s.split(",")
+    if p.len() != 2 { return .None }
+    .Some(bloodbar.Spot { x: std.num.parse_f64(p[0]) ?? return .None, y: std.num.parse_f64(p[1]) ?? return .None })
+}
+// Grows a file as a download does, from another process, because an open menu stops this one's loop.
+priv fn rise(cls: bloodbar.Obj, base: bloodbar.Deck, settings: bloodbar.Settings, seconds: u64, at: Option<bloodbar.Spot>) -> u8 needs { bloodbar.Cocoa, bloodbar.Canvas, Shot, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let stage = "/private/tmp/bloodbar-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let _ = try std.sys.Fs.make_dir_all(stage)
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let _ = try std.sys.write_text("$stage/automatic-update.json", "{\"version\":\"9999.0.0\",\"folder\":\"$stage\",\"size\":2000000}")
+    let deck = base.clone()
+    deck.update = bloodbar.UpdateNote { kind: bloodbar.NOTE_WORKING, level: 0.0 }
+    let menu = bloodbar.preview_menu(cls, deck, 1, settings)
+    defer bloodbar.Cocoa.release(menu)
+    let v = Shot.menu_view(bloodbar.Canvas.item_at(menu, 0)) ?? return 1
+    let timer = bloodbar.start_rising(v, stage)
+    defer bloodbar.stop_rising(timer)
+    let app = bloodbar.Cocoa.shared(bloodbar.Cocoa.application())
+    let grow = std.sys.command("/bin/sh")
+    grow.args = ["-c", "for i in $$(seq 20); do head -c 100000 /dev/zero >> \"$stage/update.zip\"; sleep $$1; done", "sh", "${seconds.to_f64() / 25.0}"]
+    let job = (try std.sys.spawn_io(grow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok() ?? return 1
+    defer std.sys.IoChild.abort(move job)
+    let levels: Vec<f64> = [0.0]
+    if at is .Some(spot) {
+        // Closes it from the mode in which it is open.
+        let end = bloodbar.Canvas.timer(bloodbar.Canvas.timer_class(), seconds.to_f64(), menu, bloodbar.Cocoa.selector(c"cancelTracking"), .None, false)
+        bloodbar.Canvas.add_timer(bloodbar.Canvas.main_loop(bloodbar.Canvas.loop_class()), end, bloodbar.ns("NSEventTrackingRunLoopMode"))
+        let _ = Shot.pop_up(menu, .None, spot, .None)
+        levels.push(bloodbar.drop_level(v))
+    } else {
+        // The mode of an open menu, without a menu. The view moves to a window that shows nothing.
+        let shown = bloodbar.menu_view(cls, deck)
+        bloodbar.show_view(shown, deck, bloodbar.View {})
+        let other = bloodbar.start_rising(shown, stage)
+        defer bloodbar.stop_rising(other)
+        let w = Shot.window(bloodbar.Cocoa.alloc(Shot.window_class()), bloodbar.Rect { x: 200.0, y: 200.0, width: 340.0, height: 800.0 }, 0, 2, false)
+        Shot.add(Shot.content(w), shown)
+        let _ = bloodbar.plain_colors(app, 99)
+        Shot.level(w, -2147483630)
+        Shot.ghost(w, true)
+        Shot.front(w)
+        let end = std.sys.Clock.now() + seconds * 1000000000
+        while std.sys.Clock.now() < end {
+            let inner = bloodbar.Cocoa.pool()
+            defer bloodbar.Cocoa.drain(inner)
+            let _ = bloodbar.Cocoa.next(app, 0, bloodbar.Cocoa.after(bloodbar.Cocoa.date(), 0.02), bloodbar.ns("NSEventTrackingRunLoopMode"), true)
+            Shot.display(w)
+            let level = bloodbar.drop_level(shown)
+            if level != levels[levels.len() - 1] { levels.push(level) }
+        }
+    }
+    let steady = true
+    for i in 1..levels.len() { if levels[i] < levels[i - 1] { steady = false } }
+    std.sys.Stdio.eprintln("${levels.len() - 1} levels of the drop, the last one ${levels[levels.len() - 1]}")
+    if steady && levels[levels.len() - 1] == 1.0 && (at.is_some() || levels.len() > 40) { 0 } else { 6 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let args = std.os.args()
     if args.len() < 2 { return 2 }
     let .Ok(reports) = try std.json.decode<Vec<bloodbar.Report>>(std.sys.Fs.read_text(args[0]) ?? "") else { std.sys.Stdio.eprintln("unreadable reports"); return 1 }
@@ -139,9 +207,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         if args[1] == "tabs" { return if tabs(cls, now) { 0 } else { 1 } }
         let scenes = provide { bloodbar.Ruler.System } { bloodbar.menu_scenes(ids, reports, past, now, settings, false) }
         // VIEW: what was clicked, such as {"list":1} for the open list of accounts.
-        if std.sys.Env.var("VIEW") is .Some(x) {
-            let view = std.json.decode<bloodbar.View>(x) ?? return 1
-            for i in 0..scenes.len() { view.page = i + 1; scenes[i] = provide { bloodbar.Ruler.System } { bloodbar.menu_deck(ids, reports, past, now, settings, false).scene(view) } }
+        // UPDATE: what the bottom line says about an update, such as {"kind":"working","level":0.6}.
+        let view_text = std.sys.Env.var("VIEW")
+        let update_text = std.sys.Env.var("UPDATE")
+        if view_text.is_some() || update_text.is_some() {
+            let view = std.json.decode<bloodbar.View>(view_text ?? "{}") ?? return 1
+            let deck = bloodbar.menu_deck(ids, reports, past, now, settings, false)
+            deck.update = std.json.decode<bloodbar.UpdateNote>(update_text ?? "{}") ?? return 1
+            for i in 0..scenes.len() { view.page = i + 1; scenes[i] = provide { bloodbar.Ruler.System } { deck.scene(view) } }
         }
         if args[1] == "soak" {
             for i in 0..page {
@@ -186,6 +259,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             std.sys.Clock.sleep(std.time.seconds(std.num.parse_i64(args.get_cloned(5) ?? "") ?? 0))
             return 0
         }
+        if args[1] == "rise" { return rise(cls, bloodbar.menu_deck(ids, reports, past, now, settings, false), settings, page, spot_of(args.get_cloned(3) ?? "")) }
         if args[1] == "menu" {
             let menu = bloodbar.preview_menu(cls, bloodbar.menu_deck(ids, reports, past, now, settings, false), page, settings)
             return if Shot.pop_up(menu, .None, bloodbar.Spot { x: std.num.parse_f64(args.get_cloned(3) ?? "") ?? 0.0, y: std.num.parse_f64(args.get_cloned(4) ?? "") ?? 0.0 }, .None) { 0 } else { 3 }

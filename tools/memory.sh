@@ -16,3 +16,11 @@ fi
 peak=$(awk '/peak memory/{print int($1 / 1048576)}' "$log")
 echo "300 moves: $peak MB at most"
 [ "$peak" -gt 0 ] && [ "$peak" -lt 45 ]
+# The drop of an update fills while the menu is open: about a hundred drawings in five seconds.
+if ! /usr/bin/time -l "$app/MacOS/preview" tools/samples.json rise 5 >"$log" 2>&1; then
+    tail -30 "$log" >&2
+    exit 1
+fi
+peak=$(awk '/peak memory/{print int($1 / 1048576)}' "$log")
+echo "A download in an open menu: $peak MB at most"
+[ "$peak" -gt 0 ] && [ "$peak" -lt 45 ]

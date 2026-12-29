@@ -7,6 +7,7 @@ git diff --exit-code -- src/app/wiring_data.blood src/app/looks_data.blood src/p
 blood check
 blood lint
 blood test
+tools/widget.sh test
 tools/package.sh
 build/Preview.app/Contents/MacOS/preview tools/samples.json tabs
 tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar

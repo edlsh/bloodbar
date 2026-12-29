@@ -34,14 +34,16 @@ The choice is **Settings → General → Automatic updates**. In `config.json` i
 | Check daily | `check` | The menu tells you about a new version. You install it with a click |
 | Off | `off` | BloodBar looks only when you click **Check Now** |
 
-Without a saved choice it is **Install when idle**. A saved choice stays, and an unknown word counts as **Off**. Versions up
-to 0.10.0 saved `off` together with any other setting, so an older `config.json` can say `off` without you having chosen it.
+Without a saved choice it is **Install when idle**. A saved choice stays, also after **Reset all settings**, and an unknown
+word counts as **Off**. When the settings file cannot be read, a reset turns updates off. Versions up to 0.10.0 saved `off`
+together with any other setting, so an older `config.json` can say `off` without you having chosen it.
 
 Only `/Applications/BloodBar.app` looks for updates by itself. Development builds, previews, the command line, Linux and an
 app that runs with `BLOODBAR_HOME` do not.
 
 The checks need GitHub CLI signed in, and Apple's Command Line Tools for the verification. They pause in Low Power Mode
-and when the Mac is hot. A failed one is tried again after six hours, and Settings shows why it failed.
+and when the Mac is hot. A failed one is tried again after six hours, and Settings shows why it failed. An account that may not
+change Applications gets that reason before anything is downloaded.
 
 ## What the menu says
 
@@ -54,10 +56,12 @@ The bottom line of the menu stays as it is until there is something to say.
 | **Update waiting** | You clicked, but Settings, a sign-in or a Keychain request is open. BloodBar installs once it is closed |
 | **Updated to X** | Shown until you have opened the menu once |
 | **Update failed** | Opens Settings with the reason and **Try Again** |
-| **Update check failed** | Checks that used to work have failed for three days |
+| **Update check failed** | Checks that used to work have failed for three days, at least three in a row |
 
 A Mac on which the checks never worked, for example without GitHub CLI, shows that only in Settings. **More** has the same
 commands. **Check for Updates…** opens Settings, because a click closes the menu.
+
+If something else replaced the app after your click, the top of the menu asks you to quit BloodBar and open it again.
 
 ## When it is installed
 
@@ -72,7 +76,8 @@ A quiet moment means all of this:
 Otherwise the update waits and is verified again before the next try. A click skips only the ten minutes. The digest,
 Developer ID team, bundle, version, processor and notarization checks are the ones of the manual update. The two apps change
 places in one step. If the new one does not start, the old one returns and BloodBar does not try that version by itself
-again. After a success the old app is in the Trash. Settings and Keychain items are not touched.
+again, wherever you started the update. After a success the old app is in the Trash. Settings and Keychain items are not
+touched.
 
 In Settings, one click on **Update** does the same. It waits with the restart while you type or sign in there.
 

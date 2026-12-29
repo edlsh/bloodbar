@@ -39,7 +39,7 @@ here=$$(dirname "$$0")
 echo "$$1" >> "$$here/asked"
 case "$$1" in
     check) cp "$$here/manifest" manifest.json ;;
-    download) printf 123456789 > update.zip ;;
+    download) [ ! -e "$$here/locked" ] || exit 27; printf 123456789 > update.zip ;;
     verify) mkdir BloodBar.app; exit $$(cat "$$here/verdict") ;;
 esac
 """
@@ -138,6 +138,9 @@ test "the menu speaks up about checks only when they used to work and failed for
     // Never set up: only Settings says so.
     assert update_note(k, p, UPDATES_INSTALL, false).kind == "" && known_update(k).phase is .Idle
     k.worked = 0.5 * DAY
+    // One failure before a long sleep and one after it are not three days of failures.
+    for (misses, kind) in [(1u64, ""), (2, "")] { k.misses = misses; assert update_note(k, p, UPDATES_INSTALL, false).kind == kind && known_update(k).phase is .Idle }
+    k.misses = 3
     assert update_note(k, p, UPDATES_INSTALL, false).kind == NOTE_OVERDUE && known_update(k).phase is .Failed
     assert update_note(k, p, UPDATES_OFF, false).kind == ""
     k.at = 3.9 * DAY
@@ -169,10 +172,82 @@ test "a new version says once that it was installed" {
         assert k.updated() && update_note(k, AutoPlan { next: 0.0 }, UPDATES_OFF, k.updated()).words() == "Updated to $VERSION"
         assert note_seen(t.path()) && !load_auto(t.path()).updated() && load_auto(t.path()).worked == 5.0
         // Settings found out that the checks work again.
-        std.sys.write_text(file, "{\"seen\":\"$VERSION\",\"worked\":5,\"at\":999999999,\"failing\":6,\"problem\":\"x\"}")?
+        std.sys.write_text(file, "{\"seen\":\"$VERSION\",\"worked\":5,\"at\":999999999,\"failing\":6,\"misses\":3,\"problem\":\"x\"}")?
         assert load_auto(t.path()).overdue()
         note_checked(t.path(), Update { phase: .Offered, version: "9999.0.0" }, 7.0)
         let fixed_now = load_auto(t.path())
         assert !fixed_now.overdue() && fixed_now.newer() == "9999.0.0" && fixed_now.problem == ""
+    }
+}
+
+priv fn stand_in(home: str) -> (Place, str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res = "$home/Test.app/Contents/Resources"
+    std.sys.Fs.make_dir_all(res)?
+    std.sys.write_text("$res/update.sh", STAND_IN)?
+    std.sys.write_text("$res/verdict", "0")?
+    std.sys.write_text("$res/manifest", SAMPLE_ASSET.replace("1.10.0", "9999.0.0"))?
+    (Place { home: home.clone(), folder: home.clone() }, "$home/Test.app/Contents/MacOS/BloodBar", res)
+}
+test "without write access to Applications nothing is downloaded, and the reason is there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        let (at, program, res) = stand_in(t.path())?
+        std.sys.write_text("$res/locked", "")?
+        let p = AutoPlan { next: 0.0 }
+        assert stage_update(at, program, UPDATES_INSTALL, false) != AUTO_READY
+        let k = load_auto(at.folder)
+        // Nobody asked for it, so the menu only offers it. Settings has the reason.
+        assert !k.ready && k.folder.is_empty() && k.problem == NO_ACCESS && update_note(k, p, UPDATES_INSTALL, false).kind == NOTE_FOUND
+        assert stage_update(at, program, UPDATES_INSTALL, true) != AUTO_READY
+        let u = known_update(load_auto(at.folder))
+        assert update_note(load_auto(at.folder), p, UPDATES_INSTALL, false).kind == NOTE_FAILED && u.caption(0.0).1 == NO_ACCESS
+        assert !steps_asked(res).contains("verify")
+    }
+}
+
+test "failed checks are counted until one gets an answer, and one that was cut off leaves no folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        let (at, program, res) = stand_in(t.path())?
+        let left = "/private/tmp/bloodbar-1-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(left)?
+        std.sys.write_text("${at.folder}/automatic-update.json", "{\"looking\":\"$left\"}")?
+        std.sys.Fs.remove("$res/manifest")?
+        for n in 1..4 {
+            assert stage_update(at, program, UPDATES_CHECK, false) == 1
+            assert load_auto(at.folder).misses == n && load_auto(at.folder).looking.is_empty()
+        }
+        assert !std.sys.Fs.exists(left)?
+        std.sys.write_text("$res/manifest", SAMPLE_ASSET.replace("1.10.0", "9999.0.0"))?
+        assert stage_update(at, program, UPDATES_CHECK, false) == AUTO_NOTHING && load_auto(at.folder).misses == 0
+    }
+}
+
+test "a click that finds another BloodBar in Applications says so, and any other end does not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("auto")?
+        defer t.close_quiet()
+        let app = "${t.path()}/BloodBar.app"
+        std.sys.Fs.make_dir_all("$app/Contents")?
+        for (there, replaced) in [("9999.0.0", true), (VERSION, false), ("", false)] {
+            std.sys.write_text("$app/Contents/Info.plist", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>$there</string></dict></plist>")?
+            // The copy that was started is the other version already, so it finds nothing newer.
+            for code in [AUTO_NOTHING, 1u8] {
+                let p = AutoPlan { next: 0.0 }
+                p.ask(1000.0)
+                p.staged(code, true, 2000.0)
+                p.look_around(true, app)
+                assert p.replaced == replaced && !p.asked
+                if replaced { assert !p.broke && update_note(AutoState { version: "9999.0.0", failed: true }, p, UPDATES_INSTALL, false).kind == "" }
+                p.ask(3000.0)
+                assert !p.replaced
+            }
+        }
+        // Nobody asked, or it still goes on.
+        let quiet = AutoPlan { next: 0.0 }
+        quiet.look_around(false, app)
+        assert !quiet.replaced && !other_version("${t.path()}/None.app")
     }
 }

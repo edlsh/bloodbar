@@ -8,6 +8,7 @@ namespace preview
 //   preview REPORTS.json menu PAGE X Y      opens the real menu there until the process ends
 //   preview REPORTS.json rise SECONDS [X,Y]   an invented download while a menu is open: the drop has to follow it. In a window
 //                                          behind the wallpaper, or with X,Y in the real menu there, which then closes
+//   preview REPORTS.json fail SECONDS      the same download, which fails halfway: the menu has to say so and stop its timer
 // Page 0 shows the menu bar icons, five times as large.
 // The icons come from Contents/Resources/icons of the app bundle it runs in.
 
@@ -23,6 +24,7 @@ pub extern service Shot {
     @objc("setLevel:") fn level(w: bloodbar.Obj, n: i64)
     @objc("setIgnoresMouseEvents:") fn ghost(w: bloodbar.Obj, on: bool)
     @objc("displayIfNeeded") fn display(w: bloodbar.Obj)
+    @objc("isValid") fn runs(timer: bloodbar.Obj) -> bool
     @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(menu: bloodbar.Obj, item: Option<bloodbar.Obj>, move at: bloodbar.Spot, v: Option<bloodbar.Obj>) -> bool
     @objc_class("NSAppearance") fn appearance_class() -> bloodbar.Obj
     @objc("appearanceNamed:") fn appearance(cls: bloodbar.Obj, name: bloodbar.Obj) -> bloodbar.Obj
@@ -133,7 +135,7 @@ priv fn spot_of(s: str) -> Option<bloodbar.Spot> {
     .Some(bloodbar.Spot { x: std.num.parse_f64(p[0]) ?? return .None, y: std.num.parse_f64(p[1]) ?? return .None })
 }
 // Grows a file as a download does, from another process, because an open menu stops this one's loop.
-priv fn rise(cls: bloodbar.Obj, base: bloodbar.Deck, settings: bloodbar.Settings, seconds: u64, at: Option<bloodbar.Spot>) -> u8 needs { bloodbar.Cocoa, bloodbar.Canvas, Shot, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn rise(cls: bloodbar.Obj, base: bloodbar.Deck, settings: bloodbar.Settings, seconds: u64, at: Option<bloodbar.Spot>, fails: bool) -> u8 needs { bloodbar.Cocoa, bloodbar.Canvas, Shot, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let stage = "/private/tmp/bloodbar-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     let _ = try std.sys.Fs.make_dir_all(stage)
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
@@ -147,7 +149,8 @@ priv fn rise(cls: bloodbar.Obj, base: bloodbar.Deck, settings: bloodbar.Settings
     defer bloodbar.stop_rising(timer)
     let app = bloodbar.Cocoa.shared(bloodbar.Cocoa.application())
     let grow = std.sys.command("/bin/sh")
-    grow.args = ["-c", "for i in $$(seq 20); do head -c 100000 /dev/zero >> \"$stage/update.zip\"; sleep $$1; done", "sh", "${seconds.to_f64() / 25.0}"]
+    let result = if fails { "{\"version\":\"9999.0.0\",\"at\":5,\"failed\":true,\"problem\":\"The download failed.\"}" } else { "" }
+    grow.args = ["-c", "for i in $$(seq $$2); do head -c 100000 /dev/zero >> \"$stage/update.zip\"; sleep $$1; done; [ -z \"$$3\" ] || { printf %s \"$$3\" > \"$stage/new\"; mv \"$stage/new\" \"$stage/automatic-update.json\"; }", "sh", "${seconds.to_f64() / 25.0}", if fails { "10" } else { "20" }, result]
     let job = (try std.sys.spawn_io(grow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok() ?? return 1
     defer std.sys.IoChild.abort(move job)
     let levels: Vec<f64> = [0.0]
@@ -171,13 +174,21 @@ priv fn rise(cls: bloodbar.Obj, base: bloodbar.Deck, settings: bloodbar.Settings
         Shot.front(w)
         // Until the drop is full. A busy machine writes the file more slowly than asked.
         let end = std.sys.Clock.now() + (seconds * 4 + 10) * 1000000000
-        while std.sys.Clock.now() < end && levels[levels.len() - 1] < 1.0 {
+        while std.sys.Clock.now() < end && levels[levels.len() - 1] < 1.0 && levels[levels.len() - 1] >= 0.0 {
             let inner = bloodbar.Cocoa.pool()
             defer bloodbar.Cocoa.drain(inner)
             let _ = bloodbar.Cocoa.next(app, 0, bloodbar.Cocoa.after(bloodbar.Cocoa.date(), 0.02), bloodbar.ns("NSEventTrackingRunLoopMode"), true)
             Shot.display(w)
             let level = bloodbar.drop_level(shown)
             if level != levels[levels.len() - 1] { levels.push(level) }
+        }
+        if fails {
+            // There is no drop any more, the timer has ended, and a click leads to the reason.
+            let last = levels[levels.len() - 1]
+            deck.update = bloodbar.UpdateNote { kind: bloodbar.NOTE_FAILED }
+            let clicked = icon_works(menu, v, deck, bloodbar.DO_TROUBLE)
+            std.sys.Stdio.eprintln("a failed download: drop $last after ${levels.len() - 1} levels, timer runs: ${Shot.runs(other)}, click works: $clicked")
+            return if last == -1.0 && levels.len() > 5 && levels[levels.len() - 2] < 0.6 && !Shot.runs(other) && clicked { 0 } else { 6 }
         }
     }
     let steady = true
@@ -264,7 +275,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             std.sys.Clock.sleep(std.time.seconds(std.num.parse_i64(args.get_cloned(5) ?? "") ?? 0))
             return 0
         }
-        if args[1] == "rise" { return rise(cls, bloodbar.menu_deck(ids, reports, past, now, settings, false), settings, page, spot_of(args.get_cloned(3) ?? "")) }
+        if args[1] == "rise" { return rise(cls, bloodbar.menu_deck(ids, reports, past, now, settings, false), settings, page, spot_of(args.get_cloned(3) ?? ""), false) }
+        if args[1] == "fail" { return rise(cls, bloodbar.menu_deck(ids, reports, past, now, settings, false), settings, page, .None, true) }
         if args[1] == "menu" {
             let menu = bloodbar.preview_menu(cls, bloodbar.menu_deck(ids, reports, past, now, settings, false), page, settings)
             return if Shot.pop_up(menu, .None, bloodbar.Spot { x: std.num.parse_f64(args.get_cloned(3) ?? "") ?? 0.0, y: std.num.parse_f64(args.get_cloned(4) ?? "") ?? 0.0 }, .None) { 0 } else { 3 }

@@ -663,6 +663,45 @@ priv fn claude_cloud(j: J, now: f64) -> Option<Section> {
 }
 // Claude does not say when the monthly limit starts again. The first of the next month, UTC, is CodexBar's guess too.
 priv fn next_month(now: f64) -> f64 { let c = civil(now); if c.month == 12 { utc(c.year + 1, 1, 1) } else { utc(c.year, c.month + 1, 1) } }
+
+/// Whose sign-in a token is, as Anthropic last said. `mark` is a hash of the token, `at` when BloodBar asked. Without an answer
+/// `who` stays empty.
+@derive(std.Json)
+priv struct ClaudeOwner { mark: str = "", at: f64 = 0.0, who: str = "", email: str = "" }
+priv const CLAUDE_OWNER: str = "claude.account"
+priv const CLAUDE_OWNER_PAUSE: f64 = 21600000.0
+// What is known about this very token, and nothing about an earlier one: that can have been another person's.
+priv fn claude_known(token: str) -> ClaudeOwner needs { Net } {
+    let mark = codex_print(token)
+    let old = std.json.decode<ClaudeOwner>(Memory.recall(CLAUDE_OWNER)) ?? ClaudeOwner {}
+    if old.mark == mark { old } else { ClaudeOwner { mark } }
+}
+// One answer counts for as long as the token does. After a failure BloodBar asks again every six hours, or when the user checks by
+// hand. The figures never wait long for it and never depend on it.
+priv fn claude_owner(ctx: Ctx, token: str) -> ClaudeOwner needs { Net } {
+    let old = claude_known(token)
+    let age = ctx.now - old.at
+    if !old.who.is_empty() || (old.at > 0.0 && age >= 0.0 && age < CLAUDE_OWNER_PAUSE && ctx.setting("BY_HAND").is_empty()) { return old }
+    let new = ClaudeOwner { mark: old.mark.clone(), at: ctx.now }
+    if ctx.extra(ask("https://api.anthropic.com/api/oauth/profile").within(3).with("Authorization", "Bearer $token").with("Content-Type", "application/json")) is .Some(r) { if r.doc() is .Some(d) {
+        let j = J.of(d)
+        let account = j.get("account").get("uuid").text() ?? ""
+        let group = j.get("organization").get("uuid").text() ?? ""
+        // One person can have limits in several organizations.
+        if is_uuid(account) { new.who = if is_uuid(group) { "${account.lower()}/${group.lower()}" } else { account.lower() } }
+        let email = j.get("account").either("email", "email_address").text() ?? ""
+        if !new.who.is_empty() && email.contains("@") && !has(r"[\s|]", email) { new.email = first_chars(email, 254) }
+    } }
+    Memory.keep(CLAUDE_OWNER, std.json.encode(new))
+    new
+}
+priv fn ClaudeOwner.name(o: ClaudeOwner, mut s: Snapshot) {
+    if o.who.is_empty() { return }
+    let i = s.identity.clone() ?? Identity {}
+    i.accountID = .Some(o.who.clone())
+    i.email = some(o.email)
+    s.identity = .Some(i)
+}
 /// Sent when the installed version is not known. Anthropic may leave out saved resets for an old one.
 pub const CLAUDE_CODE: str = "2.1.0"
 priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Failure } {
@@ -724,8 +763,10 @@ priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Fail
         }
     }
     if !windows && (out.cost.is_none() || (cap ?? 1.0) <= 0.0) { fail garbled("Claude returned no session data.") }
+    claude_owner(ctx, token).name(mut out)
     out
 }
+priv fn claude_token(text: str) -> str { let .Ok(d) = try std.json.Doc.parse(text) else { return "" }; trim(J.of(d).get("claudeAiOauth").get("accessToken").str() ?? "") }
 /// What Claude Code last told BloodBar through its status line.
 pub fn claude_line(text: str) -> Snapshot fails { Failure } {
     let d = read(text, missing("Waiting for Claude Code's status line. Set it to `bloodbar claude-statusline`."))?
@@ -755,9 +796,19 @@ pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     }
     let first = missing(if ctx.setting("KEYCHAIN_LOCKED").is_empty() { "Claude Code is not signed in. Run `claude` in a terminal." } else { "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code." })
     if !text.is_empty() {
-        match try claude_oauth(ctx, text) { .Ok(s) => return s, .Err(f) => { first = f } }
+        match try claude_oauth(ctx, text) {
+            .Ok(s) => return s
+            .Err(f) => {
+                // Claude Code gets a new token every few hours. If only the figures are missing, it is still worth asking whose it is.
+                let token = claude_token(text)
+                let whose = if f.kind == "rate-limited" || f.kind == "provider-unavailable" { claude_owner(ctx, token) } else { claude_known(token) }
+                // The last figures may stay if they are this person's or name nobody; see same_owner.
+                first = Failure { owner: if whose.who.is_empty() { " " } else { "${whose.who}| " }, ..f }
+            }
+        }
     }
     if mode == "oauth" || line.is_empty() { fail first }
+    // It does not say whose figures these are: a session that began before another sign-in still writes it.
     match try claude_line(line) { .Ok(s) => s, .Err(_) => fail first }
 }
 

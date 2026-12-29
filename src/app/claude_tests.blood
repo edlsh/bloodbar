@@ -132,3 +132,116 @@ test "Claude is asked in the name of the installed version, and of 2.1.0 when it
         }
     }
 }
+test "Claude's email is asked for once for each sign-in, and never shown for another one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let ada = ("$ADA/$FIRM", "ada@x.test")
+        let nobody = ("", "")
+        let gone = CaseReply { matches: "/api/oauth/profile", error: "no answer" }
+        let one = ClaudeTry { ends: 1000.0 * 3600000.0, replies: [claude_usage(""), claude_profile(ADA, "ada@x.test")] }
+        for hours in [0.0f64, 0.1, 30.0] { assert who_of(one.at(f, hours)) == ada && claude_sent(f, "/profile") == (if hours == 0.0 { 1 } else { 0 }) }
+        assert claude_sent(f, "GET https://api.anthropic.com/api/oauth/") == 1
+        // Another sign-in shows nobody until its own answer arrives. A failure counts for six hours, unless the user asks.
+        let two = ClaudeTry { token: "invented-token-2", ends: one.ends, replies: [claude_usage(""), gone] }
+        let checks: Vec<(f64, u64)> = [(31.0, 1), (31.1, 0), (36.9, 0), (37.0, 1)]
+        for (hours, asks) in checks { assert who_of(two.at(f, hours)) == nobody && claude_sent(f, "/profile") == asks }
+        two.replies = [claude_usage(""), claude_profile(BEN, "ben@x.test")]
+        assert who_of(two.at(f, 38.0)) == nobody && claude_sent(f, "/profile") == 0
+        two.hand = true
+        assert who_of(two.at(f, 38.0)) == ("$BEN/$FIRM", "ben@x.test") && claude_sent(f, "/profile Bearer invented-token-2") == 1
+        // Answers that do not say who it is, and odd emails.
+        let odd: Vec<(str, (str, str))> = [
+            ("{}", nobody.clone()), ("[]", nobody.clone()), ("{\"account\":{\"email\":\"ada@x.test\"}}", nobody.clone()), ("{\"account\":{\"uuid\":\"$ADA\",\"email_address\":\"ada@x.test\"}}", (ADA.clone(), "ada@x.test"))
+            ("{\"account\":{\"uuid\":\"$ADA\",\"email\":\"a b@x.test\"}}", (ADA.clone(), "")), ("{\"account\":{\"uuid\":\"$ADA\",\"email\":5}}", (ADA.clone(), ""))
+        ]
+        for (body, who) in odd {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            assert who_of(ClaudeTry { replies: [claude_usage(""), CaseReply { matches: "/profile", body: body.clone() }] }.at(f, 0.0)) == who
+        }
+        // No request at all for a sign-in that has ended, and no token in what BloodBar keeps.
+        assert ClaudeTry { ends: -1000.0, replies: one.replies }.at(f, 0.0).is_err() && claude_sent(f, "http") == 0
+        assert !std.sys.Fs.read_text("$f/state.json")?.contains("invented")
+    }
+}
+priv fn claude_report(r: Result<Snapshot, Failure>, minutes: f64) -> Report {
+    let out = Report { provider: "claude", at: CLAUDE_NOW + minutes * 60000.0 }
+    match r { .Ok(s) => { out.usage = .Some(s.clone()) }, .Err(f) => { out.kind = f.kind.clone(); out.error = f.message.clone(); out.owner = f.owner.clone() } }
+    out
+}
+test "after a failure Claude's last figures stay for the same person only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let busy = CaseReply { matches: "/api/oauth/usage", status: 529, body: "Overloaded" }
+        let limit = CaseReply { matches: "/api/oauth/usage", status: 429, body: "{}" }
+        let ada = claude_profile(ADA, "ada@x.test")
+        let ben = claude_profile(BEN, "ben@x.test")
+        let gone = CaseReply { matches: "/api/oauth/profile", error: "no answer" }
+        // The next token, whether it has ended, the answers, and whether Ada's figures stay.
+        let cases: Vec<(str, bool, Vec<CaseReply>, bool)> = [
+            ("invented-token", false, [busy.clone()], true), ("invented-token", true, [], true), ("invented-token", false, [limit.clone()], true)
+            // Claude Code renewed the token, or somebody else signed in.
+            ("invented-next", false, [busy.clone(), ada.clone()], true), ("invented-next", false, [limit.clone(), ada.clone()], true), ("invented-next", false, [busy.clone(), ben.clone()], false)
+            ("invented-next", false, [limit, ben], false), ("invented-next", false, [busy, gone], false), ("invented-next", true, [], false)
+        ]
+        for (token, over, replies, stays) in cases {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let list: Vec<Report> = [claude_report(ClaudeTry { replies: [claude_usage(""), ada.clone()] }.at(f, 0.0), 0.0)]
+            let next = ClaudeTry { token: token.clone(), ends: if over { -1.0 } else { 7200000.0 }, replies: replies.clone() }.at(f, 0.1)
+            assert next.is_err()
+            merge(mut list, [claude_report(next, 6.0)], CLAUDE_NOW + 600000.0)
+            assert list[0].usage.is_some() == stays && !list[0].error.is_empty()
+        }
+        // Figures from before BloodBar knew names stay too, as after an update.
+        let old: Vec<Report> = [Report { provider: "claude", at: CLAUDE_NOW - 60000.0, usage: .Some(Snapshot { identity: login("Claude Max") }) }]
+        merge(mut old, [claude_report(ClaudeTry { ends: -1.0 }.at(f, 0.0), 0.0)], CLAUDE_NOW)
+        assert old[0].usage.is_some()
+        // The status line names nobody, whoever is signed in now.
+        let line = ClaudeTry { ends: -1.0, line: "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20}}}" }.at(f, 0.0)
+        assert line.is_ok() && who_of(line) == ("", "")
+    }
+}
+test "Claude's charts go on under the first account that is recognized" {
+    let day = 86400000.0
+    let named = claude_page(ADA, "ada@x.test", 5.0)
+    let bare = claude_page("", "", 0.0)
+    let all: Vec<Track> = []
+    note_reports(mut all, [bare.clone()])
+    claim_charts(mut all, [named.clone()], Settings {})
+    note_reports(mut all, [named.clone()])
+    assert all.len() == 1 && tracks_of(all, named)[0].samples.len() == 2
+    // The status line names nobody. With one known account its figures go on there.
+    let line = claude_page("", "", 10.0)
+    claim_charts(mut all, [line.clone()], Settings {})
+    note_reports(mut all, [line.clone()])
+    assert all.len() == 1 && tracks_of(all, line)[0].samples.len() == 3
+    // Another person has charts of their own, and from then on nobody can tell whose the nameless ones are.
+    let other = claude_page(BEN, "ben@x.test", 15.0)
+    claim_charts(mut all, [other.clone()], Settings {})
+    note_reports(mut all, [other.clone()])
+    assert all.len() == 2 && tracks_of(all, other)[0].samples.len() == 1 && tracks_of(all, named)[0].samples.len() == 3
+    note_reports(mut all, [claude_page("", "", 20.0)])
+    assert all.len() == 3 && tracks_of(all, named)[0].samples.len() == 3 && tracks_of(all, other)[0].samples.len() == 1
+    // A change of the person is no news, and the same person in two entries is noticed.
+    let full = named.clone()
+    if full.usage is .Some(u) { let x = u.clone(); x.primary = .Some(Limit { usedPercent: 100.0, windowMinutes: .Some(300.0), resetsAt: .Some(CLAUDE_NOW + day) }); full.usage = .Some(x) }
+    assert session_news([full.clone()], [other.clone()], ["claude"], CLAUDE_NOW + 960000.0).is_empty()
+    assert session_news([full], [claude_page(ADA, "ada@x.test", 15.0)], ["claude"], CLAUDE_NOW + 960000.0).len() == 1
+    let again = named.clone()
+    again.provider = "claude@Work"
+    assert twin_of(again, [named.clone(), again.clone()]) == "Claude" && twin_of(again, [other, again.clone()]).is_empty()
+    // The email shows in the menu, and hidden output has neither it nor the ID.
+    let text = ""
+    for s in provide { Ruler.Even } { menu_scenes(["claude"], [named.clone()], [], CLAUDE_NOW, Settings {}, false) } { for i in s.items { if i.shape is .Words { text: x, .. } { text.push("$x|") } } }
+    assert text.contains("ada@x.test")
+    for sight in [Sight.Hidden, .Redacted] { let x = std.json.encode(hide_report(named, sight)); assert !x.contains("ada@") && !x.contains(ADA) }
+}
+priv fn claude_page(person: str, email: str, minutes: f64) -> Report {
+    Report { provider: "claude", at: CLAUDE_NOW + minutes * 60000.0, usage: .Some(Snapshot {
+        primary: .Some(Limit { usedPercent: 12.0 + minutes, windowMinutes: .Some(300.0), resetsAt: .Some(CLAUDE_NOW + 3600000.0) })
+        identity: .Some(Identity { email: some(email), accountID: some(person), loginMethod: .Some("Claude Max") })
+    }) }
+}

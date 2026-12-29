@@ -1,0 +1,457 @@
+namespace bloodbar
+
+// The opt-in is bound to the exact rule file, not a flag supplied by that file.
+// A replacement, even one with the same command name, requires re-approval.
+@derive(std.Json)
+priv struct HookRule {
+    id: str, enabled: bool = false, event: str, provider: str = "", threshold: f64 = 0.9
+    executable: str, arguments: Vec<str> = [], timeoutSeconds: f64 = 10.0
+}
+@derive(std.Json)
+priv struct HookRules { events: Vec<HookRule> = [] }
+@derive(std.Json)
+priv struct HookList { enabled: bool = false, events: Vec<HookRule> = [] }
+
+priv fn hook_event(name: str) -> bool {
+    match name {
+        "usage_updated" | "quota_low" | "quota_reached" | "quota_reset" | "provider_unavailable" | "provider_recovered" | "refresh_failed" => true
+        _ => false
+    }
+}
+priv fn valid_rules(config: HookRules) -> bool {
+    if config.events.len() > 32 { return false }
+    let seen: Vec<str> = []
+    for r in config.events {
+        if !hook_event(r.event) || r.id.is_empty() || r.id.len() > 128 || seen.contains(r.id) { return false }
+        seen.push(r.id.clone())
+        if !r.executable.starts_with("/") || r.executable.len() > 4096 || r.arguments.len() > 32 { return false }
+        if !(r.timeoutSeconds >= 0.1 && r.timeoutSeconds <= 300.0 && r.threshold > 0.0 && r.threshold <= 1.0) { return false }
+        let size = r.executable.len()
+        for a in r.arguments { if a.len() > 4096 || a.contains("\u{0}") { return false }; size += a.len() }
+        if size > 32768 || r.executable.contains("\u{0}") { return false }
+    }
+    true
+}
+
+pub fn owner_file(path: str) -> bool needs { LocalAgents } {
+    provide { std.mem.Arena } { LocalAgents.owned(std.ffi.CStr.from_str(path) ?? return false) }
+}
+priv fn hook_rules(folder: str) -> Option<(HookList, str)> needs { LocalAgents, std.sys.Fs } {
+    let path = "$folder/hooks.json"
+    if !owner_file(path) { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? return .None
+    let config = std.json.decode_bytes<HookRules>(data.view_of()) ?? return .None
+    if !valid_rules(config) { return .None }
+    let hash = std.enc.hex_str(std.crypto.sha256(data.view_of()))
+    let approval = "$folder/hooks.enabled"
+    let enabled = false
+    if owner_file(approval) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(approval, 64)) is .Ok(b) { enabled = (b.to_str() ?? "") == hash }
+    }
+    .Some((HookList { enabled, events: config.events }, hash))
+}
+
+@derive(std.Json)
+priv struct Event {
+    name: str, provider: str, at: f64, lane: str = "", status: str = ""
+    first: Option<Limit> = .None, second: Option<Limit> = .None
+}
+
+// The same allowlist is used for stdin and the child environment. No raw reports,
+// email addresses, provider errors, tokens, command lines or account names.
+priv struct Message { fields: Vec<str> = [], env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"] }
+priv fn Message.field(mut m: Message, key: str, variable: str, value: str, number: bool) {
+    if value.is_empty() { return }
+    m.fields.push("${std.json.encode(key)}:${if number { value.clone() } else { std.json.encode(value) }}")
+    m.env.push("BLOODBAR_$variable=$value")
+    m.env.push("CODEXBAR_$variable=$value")
+}
+priv fn Event.message(e: Event) -> Message {
+    let m = Message {}
+    m.field("event", "EVENT", e.name, false)
+    m.field("provider", "PROVIDER", kind_of(e.provider), false)
+    m.field("timestamp", "TIMESTAMP", iso(e.at), false)
+    m.field("window", "WINDOW", e.lane, false)
+    m.field("status", "STATUS", e.status, false)
+    if e.first is .Some(a) {
+        m.field("usagePercent", "USAGE_PERCENT", std.json.encode(clamp(a.usedPercent / 100.0, 0.0, 1.0)), true)
+        if a.windowMinutes is .Some(n) { m.field("windowMinutes", "WINDOW_MINUTES", std.json.encode(n), true) }
+        if a.resetsAt is .Some(t) { m.field("resetAt", "RESET_AT", iso(t), false) }
+    }
+    if e.second is .Some(b) {
+        m.field("secondaryUsagePercent", "SECONDARY_USAGE_PERCENT", std.json.encode(clamp(b.usedPercent / 100.0, 0.0, 1.0)), true)
+        if b.windowMinutes is .Some(n) { m.field("secondaryWindowMinutes", "SECONDARY_WINDOW_MINUTES", std.json.encode(n), true) }
+        if b.resetsAt is .Some(t) { m.field("secondaryResetAt", "SECONDARY_RESET_AT", iso(t), false) }
+    }
+    m
+}
+priv fn outage_level(r: Report) -> str {
+    if r.trouble is .Some(t) { if t.level == "minor" || t.level == "major" || t.level == "critical" { return t.level.clone() } }
+    ""
+}
+priv fn hook_failure(r: Report) -> str {
+    match r.kind {
+        "missing-credential" | "permission-denied" | "authentication-expired" => "auth_required"
+        "transport" | "network-failure" => "network_error"
+        "timeout" => "timeout"
+        "rate-limited" => "rate_limited"
+        _ => "error"
+    }
+}
+priv fn HookRule.matches(rule: HookRule, id: str) -> bool {
+    rule.enabled && (rule.provider.is_empty() || rule.provider == id || rule.provider == kind_of(id))
+}
+priv fn same_quota(a: Limit, b: Limit) -> bool {
+    a.usedPercent == b.usedPercent && a.windowMinutes == b.windowMinutes && a.resetsAt == b.resetsAt
+}
+priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event> {
+    if !rule.matches(r.provider) { return [] }
+    let e = Event { name: rule.event.clone(), provider: r.provider.clone(), at: r.at }
+    if e.name == "refresh_failed" {
+        if r.kind.is_empty() && r.usage.is_some() { return [] }
+        e.status = hook_failure(r)
+        return [e]
+    }
+    if e.name == "provider_unavailable" || e.name == "provider_recovered" {
+        let b = old.clone() ?? return []
+        if !r.statusKnown || !b.statusKnown { return [] }
+        e.status = outage_level(r)
+        if e.name == "provider_unavailable" && !e.status.is_empty() && outage_level(b).is_empty() { return [e] }
+        if e.name == "provider_recovered" && e.status.is_empty() && !outage_level(b).is_empty() { e.status = "normal"; return [e] }
+        return []
+    }
+    if !r.kind.is_empty() { return [] }
+    let u = r.usage.clone() ?? return []
+    if e.name == "usage_updated" { e.first = u.primary; e.second = u.secondary; return [e] }
+    let b = old.clone() ?? return []
+    let a = b.usage ?? return []
+    let before: Vec<Option<Limit>> = [a.primary, a.secondary, a.tertiary]
+    let after: Vec<Option<Limit>> = [u.primary, u.secondary, u.tertiary]
+    let extras: Vec<str> = []
+    for extra in u.extraWindows {
+        if !extra.usageKnown || extra.id.is_empty() || extras.contains(extra.id) { continue }
+        for previous in a.extraWindows {
+            if !previous.usageKnown || previous.id != extra.id { continue }
+            let mirrored = false
+            for j in 0..3 {
+                if before[j] is .Some(l) { if after[j] is .Some(r) {
+                    if same_quota(l, previous.window) && same_quota(r, extra.window) { mirrored = true }
+                } }
+            }
+            if !mirrored {
+                extras.push(extra.id.clone())
+                before.push(.Some(previous.window.clone()))
+                after.push(.Some(extra.window.clone()))
+            }
+            break
+        }
+    }
+    let out: Vec<Event> = []
+    for i in 0..after.len() {
+        let x = before[i].clone() ?? continue
+        let y = after[i].clone() ?? continue
+        if x.windowMinutes != y.windowMinutes || (i < 3 && x.title != y.title) { continue }
+        let low = rule.threshold * 100.0
+        let reset = if x.resetsAt is .Some(t) { t <= r.at && (y.resetsAt ?? 0.0) > t } else { false }
+        let fire = match e.name {
+            "quota_low" => x.usedPercent < low && y.usedPercent >= low
+            "quota_reached" => i == 0 && x.usedPercent < 100.0 && y.usedPercent >= 100.0
+            "quota_reset" => reset || (x.usedPercent >= 100.0 && y.usedPercent < 100.0)
+            _ => false
+        }
+        if fire {
+            e.first = .Some(y.clone())
+            e.lane = if i == 0 { "session" } else if i == 1 { "weekly" } else if i == 2 { "tertiary" } else { "extra" }
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub struct HookState {
+    last: Map<str, f64> = Map.new()
+    confirmed: Map<str, Option<Trouble>> = Map.new()
+}
+priv struct Attempt { rule: HookRule, event: Event }
+priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>) -> Vec<Attempt> {
+    let out: Vec<Attempt> = []
+    if !rules.enabled { return out }
+    for r in fresh {
+        let old: Option<Report> = .None
+        for b in before { if b.provider == r.provider { old = .Some(b.clone()); break } }
+        if old is .Some(b) { if b.at >= r.at { continue } }
+        // A failed fetch is not a change in service health. Keep the last
+        // confirmed observation across missed checks, without retaining reports.
+        let baseline = old.clone() ?? Report { provider: r.provider.clone(), at: 0.0 }
+        if state.confirmed.lookup(r.provider) is .Some(level) {
+            baseline.statusKnown = true
+            baseline.trouble = level.clone()
+        } else if baseline.statusKnown {
+            state.confirmed.insert(r.provider.clone(), baseline.trouble.clone())
+        }
+        if r.statusKnown { state.confirmed.insert(r.provider.clone(), r.trouble.clone()) }
+        for rule in rules.events {
+            for e in candidates(rule, .Some(baseline.clone()), r) {
+                if e.name == "usage_updated" || e.name == "refresh_failed" || e.name == "provider_unavailable" {
+                    let key = "${e.provider}/${e.name}/${rule.id}"
+                    if state.last.lookup(key) is .Some(t) { if r.at >= t && r.at - t < 600000.0 { continue } }
+                    state.last.insert(key, r.at)
+                }
+                out.push(Attempt { rule: rule.clone(), event: e.clone() })
+            }
+        }
+    }
+    out
+}
+
+pub linear struct RunningHook { child: std.sys.IoChild, deadline: u64 }
+priv fn start_hook(a: Attempt) -> Option<RunningHook> needs { std.sys.Process, std.sys.Clock } {
+    let m = a.event.message()
+    let data = "{${std.text.join(m.fields, ",")}}\n"
+    if data.len() > 4096 { return .None }
+    let command = std.sys.command(a.rule.executable)
+    command.args = a.rule.arguments.clone()
+    command.env = .Some(m.env)
+    command.cwd = "/"
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let .Ok(c) = try std.sys.spawn_io(command, opts) else { return .None }
+    if (try c.write_all(std.bytes.of_str(data).view_of())).is_err() { std.sys.IoChild.abort(move c); return .None }
+    c.close_stdin()
+    .Some(RunningHook { child: move c, deadline: std.sys.Clock.now() + (a.rule.timeoutSeconds * 1e9).to_u64() })
+}
+// AppKit stops pumping the main loop while a menu is tracking. A worker must
+// enforce the hook's timeout even if no further click or refresh ever occurs.
+// It accepts only a rule ID and an observation, never an executable or environment.
+@derive(std.Json)
+priv struct Delivery { id: str, digest: str, event: Event }
+priv fn supervised(a: Attempt, folder: str, digest: str) -> Option<RunningHook> needs { std.sys.Process, std.sys.Clock } {
+    let data = std.json.encode(Delivery { id: a.rule.id.clone(), digest: digest.clone(), event: a.event.clone() })
+    if data.len() > 4096 { return .None }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? return .None)
+    cmd.args = ["hooks", "deliver"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODBAR_HOME=$folder"])
+    cmd.cwd = "/"
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let .Ok(c) = try std.sys.spawn_io(cmd, opts) else { return .None }
+    if (try c.write_all(std.bytes.of_str(data).view_of())).is_err() { std.sys.IoChild.abort(move c); return .None }
+    c.close_stdin()
+    .Some(RunningHook { child: move c, deadline: std.sys.Clock.now() + ((a.rule.timeoutSeconds + 5.0) * 1e9).to_u64() })
+}
+priv fn deliver(folder: str) -> u8 needs { LocalAgents, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(4096) ?? return 1
+    let d = std.json.decode_bytes<Delivery>(bytes.view_of()) ?? return 1
+    let (list, hash) = hook_rules(folder) ?? return 1
+    if !list.enabled || d.digest != hash || !has("^[a-z0-9-]{1,64}$", kind_of(d.event.provider)) { return 1 }
+    for rule in list.events {
+        if rule.id == d.id && rule.event == d.event.name && rule.matches(d.event.provider) {
+            return if invoke(Attempt { rule: rule.clone(), event: d.event.clone() }).success { 0 } else { 1 }
+        }
+    }
+    1
+}
+
+pub fn run_menu_hooks(mut state: HookState, mut running: Vec<RunningHook>, folder: str, before: Vec<Report>, fresh: Vec<Report>) needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rules = hook_rules(folder) ?? return
+    for a in state.attempts(rules.0, before, fresh) {
+        if running.len() >= 32 { return }
+        if supervised(a, folder, rules.1) is .Some(job) { running.push_linear(move job) }
+    }
+}
+pub fn stop_hook(move job: RunningHook) needs { std.sys.Process } { let RunningHook { child, .. } = move job; std.sys.IoChild.abort(move child) }
+pub fn check_hooks(move running: Vec<RunningHook>) -> Vec<RunningHook> needs { std.sys.Clock, std.sys.Process } {
+    let pending = Vec.new_linear<RunningHook>()
+    running.drain_with { move h =>
+        if std.sys.Clock.now() < h.deadline && (try h.child.try_wait()) is .Ok(.None) { pending.push_linear(move h) }
+        else { stop_hook(move h) }
+    }
+    move pending
+}
+
+@derive(std.Json)
+priv struct HookResult { id: str, provider: str, event: str, success: bool }
+priv fn invoke(a: Attempt) -> HookResult needs { std.sys.Clock, std.sys.Process } {
+    let ok = false
+    if start_hook(a) is .Some(job) {
+        if (try job.child.wait_within((a.rule.timeoutSeconds * 1e9).to_u64())) is .Ok(.Some(.Code(0))) { ok = true }
+        stop_hook(move job)
+    }
+    HookResult { id: a.rule.id.clone(), provider: kind_of(a.event.provider), event: a.event.name.clone(), success: ok }
+}
+priv fn hook_sample(name: str, id: str, now: f64) -> Event {
+    let e = Event { name: name.clone(), provider: id.clone(), at: now }
+    if name == "refresh_failed" { e.status = "network_error" }
+    else if name == "provider_unavailable" { e.status = "major" }
+    else if name == "provider_recovered" { e.status = "normal" }
+    else {
+        e.lane = "session"
+        e.first = .Some(Limit { usedPercent: if name == "quota_reset" { 0.0 } else if name == "quota_reached" { 100.0 } else { 95.0 }, windowMinutes: .Some(300.0), resetsAt: .Some(now + 60000.0) })
+    }
+    e
+}
+priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, json: bool) -> u8 needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let state = HookState {}
+    let before: Vec<Report> = []
+    loop {
+        if !(hook_rules(at.folder) ?? return 1).0.enabled { return 1 }
+        let s = load_settings(at.folder) ?? return 1
+        let ids = if picked.is_empty() { s.providers.clone() } else { picked.clone() }
+        for id in ids { if !is_known(id, s) { std.sys.Stdio.eprintln("Unknown provider."); return 64 } }
+        let jobs = Vec.new_linear<Job>()
+        let reports: Vec<Report> = []
+        while ids.len() > 0 || jobs.len() > 0 {
+            jobs = step_jobs(move jobs, mut ids, mut reports, program, at, now_ms())
+            if jobs.len() > 0 { std.sys.Clock.sleep(std.time.millis(40)) }
+        }
+        stop_jobs(move jobs)
+        let rules = hook_rules(at.folder) ?? return 1
+        if !rules.0.enabled { return 1 }
+        for a in state.attempts(rules.0, before, reports) {
+            // A previous delivery might have taken minutes. Re-check approval before the next one.
+            let current = hook_rules(at.folder) ?? return 1
+            if !current.0.enabled || current.1 != rules.1 { return 1 }
+            let result = invoke(a)
+            say(if json { std.json.encode(result) } else { "${result.id}  ${result.event}  ${result.provider}  ${if result.success { "ok" } else { "failed" }}" })
+        }
+        for r in reports { if r.kind.is_empty() { merge(mut before, [r.clone()]) } }
+        std.sys.Clock.sleep(std.time.seconds(interval.to_i64()))
+    }
+}
+
+pub fn hooks_command(args: Vec<str>) -> u8 needs { LocalAgents, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let folder = settings_folder(home, std.sys.Env.var("BLOODBAR_HOME") ?? "")
+    let verb = args.get_cloned(1) ?? "list"
+    let event = if verb == "test" { args.get_cloned(2) ?? "" } else { "" }
+    let i: u64 = if verb == "test" { 3 } else if args.len() < 2 { 1 } else { 2 }
+    let ids: Vec<str> = []
+    let interval: u64 = 300
+    let json = false
+    while i < args.len() {
+        match args[i] {
+            "--json" | "--json-only" | "--pretty" => json = true
+            "--format" => { i += 1; let fmt = args.get_cloned(i) ?? return 64; if fmt != "json" && fmt != "text" { return 64 }; json = fmt == "json" }
+            "--interval" if verb == "watch" => { i += 1; interval = std.num.parse_u64(args.get_cloned(i) ?? "") ?? return 64; if interval < 60 || interval > 86400 { return 64 } }
+            "--provider" if verb == "watch" || verb == "test" => {
+                i += 1
+                let id = args.get_cloned(i) ?? return 64
+                let add: Vec<str> = if id == "both" { ["codex", "claude"] } else if id == "all" { provider_ids() } else { [id.clone()] }
+                for name in add { if !ids.contains(name) { ids.push(name.clone()) } }
+            }
+            _ => return 64
+        }
+        i += 1
+    }
+    if folder.is_empty() { return 1 }
+    if verb == "deliver" && args.len() == 2 { return deliver(folder) }
+    let approved = "$folder/hooks.enabled"
+    if verb == "disable" {
+        if std.sys.Fs.exists(approved) ?? true { if (try std.sys.Fs.remove(approved)).is_err() { return 1 } }
+        return 0
+    }
+    let (list, hash) = hook_rules(folder) ?? {
+        if verb == "list" && !(std.sys.Fs.exists("$folder/hooks.json") ?? true) { say(if json { std.json.encode(HookList {}) } else { "No hooks configured." }); return 0 }
+        std.sys.Stdio.eprintln("Expected a valid, user-owned hooks.json in the BloodBar settings folder.")
+        return 1
+    }
+    if verb == "enable" { return if (try write_private(approved, hash)).is_ok() { 0 } else { 1 } }
+    if verb == "list" {
+        if json { say(if args.contains("--pretty") { std.json.encode_pretty(list) } else { std.json.encode(list) }) }
+        else {
+            say(if list.enabled { "Hooks enabled" } else { "Hooks disabled" })
+            for r in list.events { say("${r.id}  ${r.event}  ${r.provider}  ${if r.enabled { "on" } else { "off" }}") }
+        }
+        return 0
+    }
+    if !list.enabled { std.sys.Stdio.eprintln("Hooks are disabled or changed. Check hooks.json and run bloodbar hooks enable."); return 1 }
+    if verb == "watch" {
+        let at = Place { home, folder }
+        for (name, value) in std.sys.Env.vars() { at.env.push("$name=$value") }
+        return watch_hooks(at, std.sys.Process.self_path() ?? return 1, ids, interval, json)
+    }
+    if verb != "test" || !hook_event(event) || ids.len() != 1 || wiring(ids[0]).is_none() { return 64 }
+    let results: Vec<HookResult> = []
+    let sample = hook_sample(event, ids[0], now_ms())
+    for r in list.events { if r.event == event && r.matches(ids[0]) {
+        let success = false
+        if supervised(Attempt { event: sample.clone(), rule: r.clone() }, folder, hash) is .Some(job) {
+            let RunningHook { child, .. } = move job
+            success = (try std.sys.IoChild.close_exit(move child)) is .Ok(.Code(0))
+        }
+        results.push(HookResult { id: r.id.clone(), event: event.clone(), provider: kind_of(ids[0]), success })
+    } }
+    if json { say(if args.contains("--pretty") { std.json.encode_pretty(results) } else { std.json.encode(results) }) }
+    else { for r in results { say("${r.id}: ${if r.success { "ok" } else { "failed" }}") } }
+    if results.len() == 0 || (results.any { r => !r.success }) { 1 } else { 0 }
+}
+test "a confirmed outage survives a failed quota reading in hooks watch" {
+    let state = HookState {}
+    let rules = HookList { enabled: true, events: [
+        HookRule { id: "recovery", enabled: true, event: "provider_recovered", executable: "/bin/true" }
+    ] }
+    let good = Report { provider: "codex", at: 1000.0, usage: .Some(Snapshot {}), statusKnown: true }
+    let failed = Report { provider: "codex", at: 2000.0, kind: "transport", statusKnown: true, trouble: .Some(Trouble { level: "major", words: "Unavailable" }) }
+    let back = good.clone()
+    back.at = 3000.0
+    assert state.attempts(rules, [good.clone()], [failed]).is_empty()
+    assert state.attempts(rules, [good.clone()], [back.clone()]).len() == 1
+    back.at = 4000.0
+    assert state.attempts(rules, [good], [back]).is_empty()
+}
+
+test "threshold hooks match extra quotas by ID through reorder and ignore unknown and mirrored windows" {
+    let x = Limit { usedPercent: 40.0 }
+    let y = Limit { usedPercent: 95.0 }
+    let low = Extra { id: "cap-main", title: "Main", window: x }
+    let high = Extra { id: "cap-main", title: "Main", window: y }
+    let other = Extra { id: "cap-secondary", title: "Other", window: Limit { usedPercent: 20.0 } }
+    let a = Report { provider: "cloudflare", at: 1.0, usage: .Some(Snapshot { extraWindows: [low.clone(), other.clone()] }) }
+    let b = Report { provider: "cloudflare", at: 2.0, usage: .Some(Snapshot { extraWindows: [other.clone(), high.clone()] }) }
+    let rule = HookRule { id: "cap", enabled: true, event: "quota_low", executable: "/bin/true" }
+    assert candidates(rule, .Some(a.clone()), b).len() == 1
+    high.usageKnown = false
+    b.usage = .Some(Snapshot { extraWindows: [high.clone()] })
+    assert candidates(rule, .Some(a.clone()), b).is_empty()
+    high.usageKnown = true
+    a.usage = .Some(Snapshot { primary: .Some(low.window.clone()), extraWindows: [low] })
+    b.usage = .Some(Snapshot { primary: .Some(high.window.clone()), extraWindows: [high] })
+    assert candidates(rule, .Some(a), b).len() == 1
+}
+
+test "real hook transitions are separate by account, consume throttle on attempt, and never include raw failures" {
+    let state = HookState {}
+    let list = HookList { enabled: true }
+    for name in ["quota_low", "quota_reached", "quota_reset", "usage_updated", "refresh_failed", "provider_unavailable", "provider_recovered"] {
+        list.events.push(HookRule { enabled: true, id: name.clone(), event: name.clone(), executable: "/usr/bin/true" })
+    }
+    let before = Report { provider: "codex", at: 1000000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 85.0, resetsAt: .Some(1100000.0) }) }) }
+    let after = Report { provider: "codex", at: 1010000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 100.0, resetsAt: .Some(1100000.0) }) }) }
+    assert state.attempts(list, [], [before.clone()]).len() == 1
+    let crossing = state.attempts(list, [before.clone()], [after.clone()])
+    assert crossing.len() == 2 && crossing[0].event.name == "quota_low" && crossing[1].event.name == "quota_reached"
+    let repeat = after.clone()
+    repeat.at += 1000.0
+    assert state.attempts(list, [after.clone()], [repeat.clone()]).is_empty()
+    repeat.provider = "codex@Work"
+    assert state.attempts(list, [after.clone()], [repeat]).len() == 1
+    let reset = Report { provider: "codex", at: 1100001.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0, resetsAt: .Some(2100000.0) }) }) }
+    let back = state.attempts(list, [after.clone()], [reset.clone()])
+    assert back.len() == 1 && back[0].event.name == "quota_reset"
+    let failed = Report { provider: "codex", at: 1200000.0, error: "private provider response", kind: "permission-denied" }
+    let failure = state.attempts(list, [after], [failed])
+    assert failure.len() == 1 && failure[0].event.status == "auth_required"
+    let message = failure[0].event.message()
+    assert !std.text.join(message.fields, ",").contains("private") && !std.text.join(message.env, ",").contains("private")
+    reset.statusKnown = true
+    let outage = reset.clone()
+    outage.at += 500.0
+    outage.trouble = .Some(Trouble { level: "major", words: "Outage" })
+    let result = state.attempts(list, [reset.clone()], [outage.clone()])
+    assert result.len() == 1 && result[0].event.name == "provider_unavailable"
+    let unknown = reset.clone()
+    unknown.statusKnown = false
+    unknown.at += 5000.0
+    assert state.attempts(list, [outage.clone()], [unknown.clone()]).is_empty()
+    reset.at += 601000.0
+    let healthy = state.attempts(list, [unknown], [reset])
+    assert healthy.len() == 2 && healthy[0].event.name == "usage_updated" && healthy[1].event.name == "provider_recovered"
+}

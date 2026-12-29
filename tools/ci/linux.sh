@@ -12,8 +12,11 @@ mkdir -p "$out/BloodBar" build
 app="$out/BloodBar"
 export BLOOD_CPU=generic
 blood build -o "$app/bloodbar"
+python3 -I tools/check-agents.py "$app/bloodbar"
 cp linux/{desktop.py,install.sh} assets/icon.png THIRD_PARTY.md "$app/"
 cp -R assets/icons "$app/"
+bash tools/plugins.sh "$app/plugins"
+python3 -I tools/check-plugins.py "$app/bloodbar"
 version=$(node tools/version.mjs)
 test "$("$app/bloodbar" --version)" = "BloodBar $version"
 home="$out/home with % and spaces"

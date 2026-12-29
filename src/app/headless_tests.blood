@@ -125,6 +125,11 @@ priv fn fetch_local(port: u16, path: str, token: str) -> str needs { std.sys.Net
     }
     ""
 }
+/// The clock is set back by two hours as soon as this file is there.
+layer std.sys.Clock.SetBack(mark: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns - (if std.sys.Fs.exists(mark) ?? false { 7200000000000 } else { 0 }) } }
+    ..
+}
 // The only test that uses signals, because they reach the whole process.
 test "the server asks each provider once, survives a hanging one, keeps its token to itself and stops on a signal" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -184,5 +189,35 @@ test "the server asks each provider once, survives a hanging one, keeps its toke
         // The one-shot commands ask the same way.
         let .Some(reports) = collect_reports(program, at, ["claude", "codex"], .All, 500.0) else { assert false; return }
         assert reports[0].provider == "claude" && reports[0].error == "No answer in time." && reports[1].usage.is_some()
+
+        // The clock is set back while a request waits. Codex answers then, and Exa's check breaks down after a second.
+        // After too many checks the program stops the server, so that this test ends in any case.
+        std.sys.write_text(program, "#!/bin/sh\nfor id; do :; done\necho \"$$id\" >> starts\n[ $$(/usr/bin/wc -l < starts) -gt 8 ] && /bin/mkdir stop 2>/dev/null && kill $$PPID\n/usr/bin/touch back\n[ \"$$id\" = exa ] && exec /bin/sleep 1\nprintf '{\"provider\":\"%s\",\"at\":1,\"usage\":{\"primary\":{\"usedPercent\":5}}}\\n' \"$$id\"\n".replace("starts", "'$folder/starts'").replace("touch back", "touch '$folder/back'").replace("mkdir stop", "mkdir '$folder/stop'"))?
+        assert save_settings(folder, Settings { providers: ["codex", "exa"] })
+        o.limit_seconds = 0
+        o.keep_seconds = 0
+        for path in ["/usage", "/usage?refresh=1"] {
+            for name in ["starts", "back"] { let _ = try std.sys.Fs.remove("$folder/$name") }
+            let answer = ""
+            scope {
+                let client = fork {
+                    let text = fetch_local(port, path, TOKEN)
+                    if !text.is_empty() { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) }
+                    text
+                }
+                let _ = provide { std.sys.Clock.SetBack("$folder/back") } { serve_board(program, at, o) }
+                answer = std.tasks.Task.join_ok(move client)
+            }
+            let asked = std.sys.Fs.read_text("$folder/starts")?.lines().filter { x => x == "codex" }
+            assert asked.len() <= 2
+            assert answer.starts_with("HTTP/1.1 200")
+            let found = std.json.decode<Vec<Report>>(answer[(answer.find("\r\n\r\n")?) + 4..answer.len()])?
+            assert found[0].usage.is_some() && found[1].kind == "transport"
+            // The time when Exa's check began, on the clock as it is now. Its program made the mark then.
+            assert found[1].at < std.sys.Fs.stat("$folder/back")?.modified.ns.to_f64() / 1000000.0 - 7200000.0 + 700.0
+        }
+        let before = now_ms()
+        let .Some(broken) = collect_reports(program, at, ["exa"], .All, 0.0) else { assert false; return }
+        assert broken[0].kind == "transport" && broken[0].at < before + 700.0
     }
 }

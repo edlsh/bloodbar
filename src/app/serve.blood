@@ -158,8 +158,8 @@ priv fn answer_of(view: ServeView, ids: Vec<str>, reports: Vec<Report>, s: Setti
 /// An answer of a provider that is kept.
 pub struct Kept { id: str, want: AskFor, started: f64, ended: f64, report: Report }
 /// Whether it answers a request from `since`. What was asked after the request came in is always new enough, however long
-/// the provider took. Nothing that a clock which was ahead gave a time still to come.
-pub fn Kept.serves(k: Kept, since: f64, now: f64, keep_ms: f64) -> bool { (k.started >= since && k.started <= now + AHEAD) || (k.ended <= now && now - k.ended < keep_ms) }
+/// the provider took.
+pub fn Kept.serves(k: Kept, since: f64, now: f64, keep_ms: f64) -> bool { k.started >= since || (k.ended <= now && now - k.ended < keep_ms) }
 
 @derive(Copy, Eq)
 priv enum Stage { Hearing, Waiting, Telling, Gone }
@@ -185,9 +185,15 @@ priv fn Guest.tell(mut g: Guest, r: ServeReply, now: f64) {
 priv fn Hall.settings(mut h: Hall, folder: str, now: f64) -> Option<Settings> needs { std.sys.Fs } {
     let s = load_settings(folder) ?? return .None
     let mark = std.json.encode(s)
-    if h.changed > now + AHEAD { h.changed = now }
     if mark != h.mark { h.kept = []; h.queue = []; h.mark = mark; h.changed = now; h.enabled = s.providers.clone() }
     .Some(s)
+}
+// The clock was set back by so many milliseconds. What began before moves with it, so that all of it keeps its order and its limits.
+priv fn Hall.set_back(mut h: Hall, mut guests: Vec<Guest>, mut errands: Vec<Errand>, by: f64) {
+    h.changed -= by
+    for i in 0..h.kept.len() { h.kept[i].started -= by; h.kept[i].ended -= by }
+    for i in 0..guests.len() { guests[i].since -= by }
+    for i in 0..errands.len() { errands[i].since -= by }
 }
 priv fn hear_guest(mut g: Guest, mut h: Hall, folder: str, o: ServeOptions, now: f64) needs { std.sys.Net, std.sys.Fs } {
     match try std.sys.Net.recv_upto(g.fd, mut g.text, 8192) {
@@ -216,7 +222,7 @@ priv fn wait_guest(mut g: Guest, mut h: Hall, busy: Vec<(str, AskFor)>, folder: 
         let had = false
         for k in h.kept {
             if had || k.id != id || k.want != g.want || k.started < h.changed { continue }
-            let use = if g.force { k.serves(g.since - 5000.0, now, 0.0) } else { k.serves(g.since, now, o.keep_seconds.to_f64() * 1000.0) }
+            let use = if g.force { k.started >= g.since - 5000.0 } else { k.serves(g.since, now, o.keep_seconds.to_f64() * 1000.0) }
             if use { found.push(k.report.clone()); had = true }
         }
         if had { continue }
@@ -265,6 +271,7 @@ pub fn serve_board(program: str, given: Place, o: ServeOptions) -> u8 needs { Ho
     let guests = Vec.new_linear<Guest>()
     let errands = Vec.new_linear<Errand>()
     let events: Vec<std.sys.PollEvent> = []
+    let last = now_ms()
     loop {
         let waiting = false
         for i in 0..guests.len() { if guests[i].stage == .Waiting { waiting = true } }
@@ -273,6 +280,8 @@ pub fn serve_board(program: str, given: Place, o: ServeOptions) -> u8 needs { Ho
         let _ = try std.sys.Poll.wait(mut poll, mut events, nap)
         if (std.sys.Signals.try_recv(watch) ?? .None).is_some() { break }
         let now = now_ms()
+        if now < last { h.set_back(mut guests, mut errands, last - now) }
+        last = now
 
         for e in events {
             if e.token.raw != LISTEN { continue }
@@ -337,18 +346,17 @@ pub fn serve_board(program: str, given: Place, o: ServeOptions) -> u8 needs { Ho
     0
 }
 
-test "a server asks again after the clock was ahead" {
+test "what a server keeps gets older as usual after the clock was set back" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("bloodbar hall")?
-        defer t.close_quiet()
-        assert save_settings(t.path(), Settings { providers: ["codex"] })
-        let now: f64 = 1000000.0
-        let ahead: f64 = 8200000.0
-        let k = Kept { id: "codex", want: .All, started: ahead, ended: ahead, report: Report { provider: "codex", at: ahead } }
-        let h = Hall {}
-        for clock in [ahead, now] { let _ = h.settings(t.path(), clock) }
-        // The old answer does not serve, and new ones do not count as older than the settings.
-        assert !k.serves(now, now, 60000.0)
-        assert h.changed == now
+        let h = Hall { changed: 8000000.0, kept: [Kept { id: "codex", want: .All, started: 8199000.0, ended: 8200000.0, report: Report { provider: "codex", at: 8199000.0 } }] }
+        let guests = Vec.new_linear<Guest>()
+        let errands = Vec.new_linear<Errand>()
+        h.set_back(mut guests, mut errands, 7200000.0)
+        guests.drain_with { move g => let Guest { fd, .. } = move g; std.sys.Net.close_quiet(move fd) }
+        errands.drain_with { move j => let Errand { child, .. } = move j; std.sys.IoChild.abort(move child) }
+        let k = h.kept[0].clone()
+        assert k.serves(1059000.0, 1059000.0, 60000.0) && !k.serves(1061000.0, 1061000.0, 60000.0)
+        // New answers do not count as older than the settings, and those of earlier settings still do.
+        assert h.changed == 800000.0
     }
 }

@@ -1,5 +1,7 @@
 Public provider names, IDs, and source labels are from [CodexBar v0.88.2](https://github.com/steipete/CodexBar/tree/e2604c5d9eb741f8655f73e89c423dc85e4cb0d7). Its docs and source also inform the protocol adapters. No original executable is needed.
 
+The optional local plugin host uses [quickjs-emscripten](https://github.com/justjake/quickjs-emscripten) and QuickJS (MIT). The packaged host includes each runtime's license under `plugins/node_modules`. Versions and integrity hashes are pinned in [plugins/package-lock.json](plugins/package-lock.json).
+
 MIT License
 
 Copyright (c) 2026 Peter Steinberger

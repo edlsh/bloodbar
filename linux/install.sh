@@ -17,6 +17,7 @@ install -m 755 bloodbar "$dir/bloodbar.new"
 install -m 644 desktop.py icon.png "$dir/"
 mkdir -p "$dir/icons"
 install -m 644 icons/*.svg "$dir/icons/"
+cp -R plugins "$dir/"
 mv -f "$dir/bloodbar.new" "$dir/bloodbar"
 ln -sfn "$dir/bloodbar" "$bin/bloodbar"
 python3 -I - "$dir" "$data/applications/sh.edl.bloodbar.desktop" <<'PY'

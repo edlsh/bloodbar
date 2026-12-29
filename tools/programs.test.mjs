@@ -1,5 +1,6 @@
 // A test that starts a program installed on the computer uses the real sign-in of whoever runs the tests. This finds the few direct ways
-// to one that it knows, line by line. It is no proof: a call through another function, or written differently, goes unnoticed.
+// to one that it knows, line by line. It is no proof: a call through another function, or written differently, goes unnoticed. The
+// protection is tools/test.sh, which not everyone uses.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";

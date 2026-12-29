@@ -336,7 +336,7 @@ bloodbar help
 ## Development
 
 ```sh
-blood test && blood lint
+tools/test.sh && blood lint
 ```
 
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): the layout, how ports are compared with CodexBar, how to add a provider, and

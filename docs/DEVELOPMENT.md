@@ -1,12 +1,22 @@
 # Developing BloodBar
 
 ```sh
-blood test && blood lint
+tools/test.sh && blood lint
 tools/install.sh          # builds, replaces /Applications/BloodBar.app and starts it; the old one goes to the Trash
 ```
 
-One test creates a unique "BloodBar tests" service in the login Keychain, exercises migration and updates with
-invented keys, then removes the test items. Denial and prompt counts use a fake Keychain. No real approval is needed. To try the app without touching your settings:
+`tools/test.sh` takes the arguments of `blood test` and runs it in a macOS sandbox. A test that finds an installed Codex or Claude
+Code would start it with your real sign-in, and plain `blood test` does not prevent that. In the sandbox only the system's programs,
+the compiler and the tests' own files can start. Your home folder (except this project and Blood's cache), your Keychain, the apps,
+`/opt`, `/usr/local` and every other computer are out of reach. The script first tries this with a harmless stand-in and stops if
+anything gets through. It cannot run inside another sandbox. macOS lets no sandbox start `ps`, so that one program runs outside.
+
+Linux has no such sandbox here, so `tools/test.sh` refuses to run there, and plain `blood test` is unprotected. The Linux checks do not run
+these tests: `tools/ci/linux.sh` builds the program and tries it in home folders of its own.
+
+One test saves invented keys in the Keychain, changes and removes them. `tools/test.sh` gives it a Keychain of its own; plain
+`blood test` uses your login Keychain, under a unique "BloodBar tests" service. Denial and prompt counts use a fake Keychain. No real
+approval is needed. To try the app without touching your settings:
 
 ```sh
 node tools/samples.mjs /tmp/bloodbar-sample
@@ -47,8 +57,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `swift tools/icon.swift` | Makes `assets/BloodBar.icns` from `assets/icon.png`. |
 | `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. The chart comes from `docs/benchmarks.json`. |
 | `python3 -I tools/bench/run.py BLOODBAR.app CODEXBAR.app` | Compares size, memory, processor time and speed with CodexBar on invented data. Takes about 35 minutes; its output is `docs/benchmarks.json`. |
+| `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
-| `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. Such a program would use the real sign-in. It misses every other way, so it is a reminder and no proof. |
+| `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |

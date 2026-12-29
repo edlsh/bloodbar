@@ -168,22 +168,28 @@ priv fn codex_ask(l: CodexLogin, url: str, seconds: u64) -> Ask {
     let a = ask(url).within(seconds).with("Authorization", "Bearer ${l.access}").with("User-Agent", "BloodBar")
     if l.account.is_empty() { a } else { a.with("ChatGPT-Account-Id", l.account) }
 }
-priv const CODEX_SPACE: str = "codex.workspace"
 // The name that BloodBar last saw for this workspace.
-priv fn codex_known_space(id: str) -> str needs { Net } {
-    let kept = Memory.recall(CODEX_SPACE).split("|")
-    if kept.len() == 3 && kept[1] == id { kept[2].clone() } else { "" }
+priv fn codex_known_space(id: str) -> str needs { Net } { (kept_spaces().find(id) ?? CodexSpace { id: "" }).name }
+// The workspaces of the sign-in `l`. They seldom change, so one request a day is enough, also when it brings no answer; then the
+// last list stays. BloodBar asks sooner when the user checks by hand, or when it is not `sure` that the chosen workspace is there.
+priv fn codex_spaces(ctx: Ctx, l: CodexLogin, base: str, want: str, sure: bool) -> CodexSpaces needs { Net } {
+    let mark = std.enc.hex_32(std.crypto.sha256("${if l.email.is_empty() { l.access } else { l.email.lower() }}|${l.account.lower()}|$base"))[0..16].clone()
+    let s = kept_spaces()
+    if s.mark != mark { s = CodexSpaces { mark } }
+    let age = ctx.now - s.at
+    let pause = if want.is_empty() || (sure && s.find(want).is_some()) { DAY } else { 900000.0 }
+    if !base.contains("/backend-api") || (s.at == ctx.now) || (age >= 0.0 && age < pause && ctx.setting("BY_HAND").is_empty()) { return s }
+    if ctx.extra(codex_ask(l, "$base/accounts", 4)) is .Some(r) { if r.doc() is .Some(d) { s.take(J.of(d), want, ctx.now) } }
+    s.at = ctx.now
+    Memory.keep(SPACES_KEY, std.json.encode(s))
+    s
 }
-// The name of the workspace that the sign-in is for; "" for a personal one. Names seldom change, so one request a day is enough,
-// also when it brings no answer. Then the last known name stays.
-priv fn codex_space(ctx: Ctx, l: CodexLogin, base: str, id: str) -> str needs { Net } {
-    let kept = Memory.recall(CODEX_SPACE).split("|")
-    let age = ctx.now - to_number(kept[0])
-    if kept.len() == 3 && kept[1] == id && age >= 0.0 && age < DAY { return kept[2].clone() }
-    let name = codex_known_space(id)
-    if ctx.extra(codex_ask(l, "$base/accounts", 4)) is .Some(r) { if r.doc() is .Some(d) { for x in J.of(d).get("items").list() { if (x.get("id").text() ?? "").lower() == id { name = first_chars(trim((x.get("name").str() ?? "").replace("|", "/").replace("\n", " ")), 80) } } } }
-    Memory.keep(CODEX_SPACE, "${fixed(ctx.now, 0)}|$id|$name")
-    name
+// Why the chosen workspace gives no figures. BloodBar never shows those of another one instead.
+priv fn CodexSpaces.absent(s: CodexSpaces, want: str) -> Failure {
+    let name = if s.lost is .Some(x) { if x.id == want && !x.name.is_empty() { " “${x.name}”" } else { "" } } else { "" }
+    if s.read > 0.0 && s.read == s.at && s.find(want).is_none() { denied("This sign-in no longer has the chosen workspace$name. Choose another one in BloodBar's Settings.") }
+    else if s.find(want).is_none() { offline("BloodBar could not find out whether this sign-in has the chosen workspace.") }
+    else { denied("Codex answered for another workspace than the chosen one.") }
 }
 priv fn codex_usage(ctx: Ctx, l: CodexLogin, base: str) -> Reply needs { Net } fails { Failure } {
     let r = ctx.send(codex_ask(l, "$base${if base.contains("/backend-api") { "/wham/usage" } else { "/api/codex/usage" }}", 30)) catch { f => fail offline("Network error: ${f.message}") }
@@ -204,10 +210,17 @@ priv fn codex_windows(l: CodexLogin, j: J) -> Snapshot {
     out.identity = .Some(Identity { email: some(l.email), accountID: some(space), loginMethod: some(codex_plan(if plan.is_empty() { l.plan } else { plan })) })
     out
 }
-priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
+priv fn codex_oauth(ctx: Ctx, own: CodexLogin) -> Snapshot needs { Net } fails { Failure } {
     let base = codex_base(ctx)?
     let bad = garbled("Invalid response from Codex usage API.")
-    let r = codex_usage(ctx, l, base)?
+    // The list of workspaces is the sign-in's own. Everything else is asked for the chosen one.
+    let want = ctx.setting(WORKSPACE).lower()
+    let l = own.clone()
+    if !want.is_empty() { l.account = want.clone() }
+    let r = codex_usage(ctx, l, base) catch { f => {
+        if !want.is_empty() && !brief_trouble(f.kind) { let s = codex_spaces(ctx, own, base, want, false); if s.read == s.at && s.read > 0.0 && s.find(want).is_none() { fail s.absent(want) } }
+        fail f
+    } }
     let sudden = false
     if r.doc() is .Some(d) { sudden = codex_sudden(ctx, codex_windows(l, J.of(d))) }
     if sudden { if (try codex_usage(ctx, l, base)) is .Ok(again) { if again.doc() is .Some(d) { if J.of(d).is_obj() { r = again.clone() } } } }
@@ -220,7 +233,13 @@ priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { F
     let account = j.named("account_id", "accountId")
     let who = out.identity.clone() ?? Identity {}
     let space = who.accountID.clone() ?? ""
-    if !space.is_empty() && base.contains("/backend-api") { who.organization = some(codex_space(ctx, l, base, space)); out.identity = .Some(who) }
+    if !space.is_empty() {
+        let spaces = codex_spaces(ctx, own, base, want, account.lower() == want)
+        // A personal account can have the person's ID in the answer, so only another workspace's counts against it.
+        if !want.is_empty() && account.lower() != want && (is_uuid(account) || spaces.find(want).is_none()) { fail spaces.absent(want) }
+        who.organization = some((spaces.find(space) ?? CodexSpace { id: "" }).name)
+        out.identity = .Some(who)
+    }
     let credits = j.get("credits")
     let cap = j.either("individual_limit", "individualLimit")
     if !cap.is_obj() { cap = limits.either("individual_limit", "individualLimit") }
@@ -243,7 +262,7 @@ priv fn codex_oauth(ctx: Ctx, l: CodexLogin) -> Snapshot needs { Net } fails { F
     if !codex_personal(if plan.is_empty() { l.plan } else { plan }) && (out.cost ?? Cost { used: 0.0 }).limit <= 0.0 && (ctx.wants_extra() || out.bare()) {
         let month = CodexMonth {}
         if spends && base.contains("/backend-api") && is_name(space, 200) && (account.is_empty() || same) { month = codex_used(ctx, l, base, space, mark) }
-        if month.got <= 0.0 && credits.is_obj() && !credits.get("unlimited").is_true() && ((out.cost ?? Cost { used: 0.0 }).balance ?? 0.0) <= 0.0 { month = codex_told(ctx, l, space, mark) }
+        if month.got <= 0.0 && credits.is_obj() && !credits.get("unlimited").is_true() && ((out.cost ?? Cost { used: 0.0 }).balance ?? 0.0) <= 0.0 { month = codex_told(ctx, own, space, mark) }
         month.show(mut out, ctx.now)
     }
     if ctx.extra(codex_ask(l, "$base/wham/rate-limit-reset-credits", 4).with("OpenAI-Beta", "codex-1").with("originator", "Codex Desktop")) is .Some(c) { if c.doc() is .Some(cd) {
@@ -267,7 +286,7 @@ priv fn codex_used(ctx: Ctx, l: CodexLogin, base: str, space: str, mark: str) ->
 }
 // A limit that only the installed Codex knows. It must be signed in to the same workspace with the same email.
 priv fn codex_told(ctx: Ctx, l: CodexLogin, space: str, mark: str) -> CodexMonth needs { Net } {
-    if ctx.setting("SOURCE_MODE") != "auto" || l.email.is_empty() || space.is_empty() { return CodexMonth {} }
+    if ctx.setting("SOURCE_MODE") != "auto" || l.email.is_empty() || space.is_empty() || (!l.account.is_empty() && l.account.lower() != space) { return CodexMonth {} }
     let (old, again) = codex_kept(ctx, "codex.limit", mark, 1800000.0)
     if !again { return old }
     // Written down before Codex starts, so that a check that breaks down does not start it again and again.
@@ -353,28 +372,46 @@ priv fn codex_listed(all: J, credits: J) -> Option<Cost> {
     .Some(first.2.clone())
 }
 pub fn codex(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
-    let s = codex_figures(ctx)?
+    let s = codex_figures(ctx) catch { f => fail Failure { owner: codex_owner(ctx), ..f } }
     codex_settle(ctx, mut s)
+    s
+}
+// Whose figures are missing after a failure: the chosen workspace, or else the one of the sign-in. The empty second part lets
+// earlier figures stay that do not say whose they are.
+priv fn codex_owner(ctx: Ctx) -> str needs { Net } {
+    let want = ctx.setting(WORKSPACE).lower()
+    if !want.is_empty() { return want }
+    if (try codex_login(Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576))) is .Ok(l) { if !l.account.is_empty() { return "${l.account.lower()}|" } }
+    ""
+}
+// The command line tool knows only the workspace that it is signed in to.
+priv fn codex_tool(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let s = codex_cli(ctx)?
+    let want = ctx.setting(WORKSPACE).lower()
+    if !want.is_empty() && (s.identity ?? Identity {}).accountID != .Some(want) { fail denied("The Codex command line tool is not signed in to the chosen workspace. Choose OAuth sign-in as the source, or another workspace.") }
     s
 }
 priv fn codex_figures(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
-    if mode == "cli" { return codex_cli(ctx)? }
+    let want = ctx.setting(WORKSPACE).lower()
+    if mode == "cli" { return codex_tool(ctx)? }
     let text = Tool.read("${ctx.setting("CODEX_HOME")}/auth.json", 1048576)
     let first = missing("Codex auth.json not found. Run `codex login` to sign in.")
+    // Whether the command line tool would answer for another workspace than the chosen one.
+    let other = false
     if !text.is_empty() {
         match try codex_login(text) {
             .Err(f) => { first = f }
-            .Ok(l) => if l.stale(ctx.now) { first = expired("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") } else {
+            .Ok(l) => { other = !want.is_empty() && l.account.lower() != want; if l.stale(ctx.now) { first = expired("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") } else {
                 match try codex_oauth(ctx, l) {
                     .Ok(s) => return s
                     .Err(f) => { if f.kind != "authentication-expired" { fail f }; first = f }
                 }
-            }
+            } }
         }
     }
-    if mode == "oauth" { fail first }
-    match try codex_cli(ctx) { .Ok(s) => s, .Err(_) => fail first }
+    if mode == "oauth" || other { fail first }
+    match try codex_tool(ctx) { .Ok(s) => s, .Err(_) => fail first }
 }
 
 // --- Claude ---

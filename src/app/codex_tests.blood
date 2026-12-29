@@ -138,7 +138,7 @@ test "Codex names the workspace of the sign-in, and asks for the name once a day
         let spaces = CaseReply { matches: "/backend-api/accounts", body: CODEX_SPACES.clone() }
         let odd = CaseReply { matches: "/backend-api/accounts", body: "{}" }
         let gone = CaseReply { matches: "/backend-api/accounts", error: "no answer" }
-        let shift = "Night / Shift"
+        let shift = "Night | Shift"
         // Hours since the first check, the answer about names, the name that shows, and whether BloodBar asked for it. Without an
         // answer the figures still come, the last known name stays, and it is not asked for again before the next day.
         let checks: Vec<(f64, CaseReply, str, bool)> = [
@@ -182,13 +182,23 @@ test "two workspaces of one email are two accounts, and their names tell them ap
     assert pages[0].contains("Team  ·  a@x.test") && pages[1].contains("Team  ·  Night Shift  ·  a@x.test")
     for p in pages { assert !p.contains("The same account") }
 }
-test "Codex's history goes on when its workspace becomes known" {
+test "Codex's history goes on when its workspace becomes known, and never under a chosen one" {
     let all: Vec<Track> = []
+    // As 0.11.1 filed it, by the email alone.
     note_reports(mut all, [codex_report("codex", "a@x.test", .None, .None)])
+    let chosen = Settings {}
+    chosen.values.insert(secret_name("codex", WORKSPACE), "acc-2")
+    let other = codex_report("codex", "a@x.test", .Some("acc-2"), .Some("Day Shift"))
+    other.at += 300000.0
+    claim_charts(mut all, [other.clone()], chosen)
+    note_reports(mut all, [other.clone()])
+    assert all.len() == 2 && tracks_of(all, other)[0].samples.len() == 1
+    // Back at the workspace of the sign-in the old chart goes on, and the other one keeps its own.
     let later = codex_report("codex", "a@x.test", .Some("acc-1"), .Some("Night Shift"))
     later.at += 600000.0
+    claim_charts(mut all, [later.clone()], Settings {})
     note_reports(mut all, [later.clone()])
-    assert all.len() == 1 && tracks_of(all, later).len() == 1
+    assert all.len() == 2 && tracks_of(all, later).len() == 1 && tracks_of(all, later)[0].samples.len() == 2 && tracks_of(all, other)[0].samples.len() == 1
 }
 test "the Codex command line tells workspaces apart by its own file" {
     provide { std.sys.Host } {
@@ -546,3 +556,152 @@ test "the second answer about a sudden drop counts, a check by hand shows it at 
         assert !std.sys.Fs.read_text("$f/state.json")?.contains("x.test")
     }
 }
+
+/// Codex's server with two workspaces, each with its own figures. `has` are those that the sign-in still has. It writes down which
+/// workspace each request is for. For one that it does not have, it does what `lost` says.
+layer Http.Spaces(folder: str, has: Vec<str>, lost: str): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        let space = ""
+        for h in a.headers { if h.name == "ChatGPT-Account-Id" { space = h.value.clone() } }
+        let old = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+        let _ = try std.sys.write_text("$folder/sent.txt", "$old$space ${a.url}\n")
+        if a.url.ends_with("/accounts") {
+            if lost == "silent" { fail offline("no answer") }
+            let all: Vec<str> = []
+            for x in has { all.push("{\"id\":\"$x\",\"name\":${if x == TEAM { "null" } else { "\"Night Club\"" }}}") }
+            return Reply { status: 200, body: "{\"items\":[${std.text.join(all, ",")}]}" }
+        }
+        if !a.url.ends_with("/wham/usage") { return Reply { status: 404, body: "{}" } }
+        let said = space.clone()
+        if !has.contains(space) { if lost == "refuse" { return Reply { status: 404, body: "{}" } }; said = if lost == "other" { TEAM } else { "" } }
+        Reply { status: 200, body: "{\"account_id\":\"$said\",\"plan_type\":\"team\",\"rate_limit\":{\"primary_window\":{\"used_percent\":${if said == CLUB { "70" } else { "12" }},\"limit_window_seconds\":18000,\"reset_at\":1798471815}}}" }
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { [] }
+}
+priv fn spaces_asked(folder: str, mode: str, want: str, has: Vec<str>, lost: str, minutes: f64) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let _ = try std.sys.write_text("$folder/started.txt", "")
+    let files: Vec<CaseHeader> = [CaseHeader { name: "/codex/auth.json", value: codex_signed("a@x.test", TEAM) }]
+    let settings = set_of([("SOURCE_MODE", mode.clone()), ("CODEX_HOME", "/codex"), (WORKSPACE, want.clone())])
+    provide { Http.Spaces(folder, has, lost), Tool.Counted(folder, files, codex_says("a@x.test", TEAM, "")), Memory.File(folder, "") } { try run_provider("codex", CODEX_NOW + minutes * 60000.0, "UTC", settings, []) }
+}
+priv fn sent_lines(folder: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/sent.txt") ?? "").lines().filter { x => !x.is_empty() } }
+test "every Codex request is for the chosen workspace, and a workspace that is gone never turns into another one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let both: Vec<str> = [TEAM.clone(), CLUB.clone()]
+        let one: Vec<str> = [TEAM.clone()]
+        let choices: Vec<(str, f64, str)> = [("", 12.0, ""), (TEAM.clone(), 12.0, ""), (CLUB.clone(), 70.0, "Night Club"), (CLUB.upper(), 70.0, "Night Club")]
+        for (want, used, name) in choices {
+            let s = spaces_asked(f, "auto", want, both, "", 0.0)?
+            let who = s.identity.clone() ?? Identity {}
+            let mine = if want.is_empty() { TEAM.clone() } else { want.lower() }
+            assert used_of(s).0 == used && (who.accountID ?? "") == mine && (who.organization ?? "") == name
+            // Only the list of workspaces is asked for with the sign-in's own.
+            for line in sent_lines(f) { assert line.starts_with(if line.ends_with("/accounts") { TEAM } else { mine }) }
+        }
+        // The service refuses, answers for another workspace, or does not say for which.
+        let times: Vec<(f64, bool)> = [(20.0, true), (22.0, false), (36.0, true)]
+        for lost in ["refuse", "other", "quiet"] {
+            for mode in ["auto", "oauth"] {
+                let _ = try std.sys.Fs.remove("$f/state.json")
+                assert spaces_asked(f, mode, CLUB, both, "", 0.0).is_ok()
+                // The list is up to 15 minutes old when the answer does not name the workspace.
+                for (minutes, asks) in times {
+                    let .Err(e) = spaces_asked(f, mode, CLUB, one, lost, minutes) else { assert false; return }
+                    assert e.kind == "permission-denied" && e.message.contains("no longer has the chosen workspace “Night Club”") && e.owner == CLUB
+                    let listed = false
+                    for line in sent_lines(f) { if line.ends_with("/accounts") { listed = true } }
+                    assert listed == asks && starts(f) == 0
+                }
+            }
+        }
+        // Without a list nobody can tell, so there are no figures either. The last ones of this workspace may stay.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let .Err(e) = spaces_asked(f, "auto", CLUB, one, "silent", 0.0) else { assert false; return }
+        assert brief_trouble(e.kind) && e.owner == CLUB && starts(f) == 0
+        // The command line tool answers for its own workspace only.
+        assert spaces_asked(f, "cli", TEAM, both, "", 0.0).is_ok() && spaces_asked(f, "cli", "", both, "", 0.0).is_ok()
+        let .Err(no) = spaces_asked(f, "cli", CLUB, both, "", 0.0) else { assert false; return }
+        assert no.kind == "permission-denied" && no.message.contains("not signed in to the chosen workspace")
+    }
+}
+test "the workspace is picked from the list, kept for each account, and still named when it is gone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let place = Place { home: f.clone(), folder: f.clone() }
+        assert save_settings(f, Settings { providers: ["codex", "codex@Work"], accounts: ["codex@Work"] })
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(place, "/test/BloodBar", "codex", CODEX_NOW)
+            let key = "pick/codex/$WORKSPACE"
+            let line = line_of(desk_page(d, CODEX_NOW), key) ?? DeskLine { title: "" }
+            assert line.control is .Choice { options, now } && options.len() == 1 && now.is_empty() && line.note.contains("after the next check")
+            assert spaces_asked(f, "auto", "", [TEAM.clone(), CLUB.clone()], "", 0.0).is_ok()
+            look_up(mut d)
+            line = line_of(desk_page(d, CODEX_NOW), key) ?? DeskLine { title: "" }
+            assert line.control is .Choice { options, now } && options == [("", "Automatic"), (TEAM.clone(), "Personal"), (CLUB.clone(), "Night Club")] && now.is_empty()
+            let want = wanted(key, false, CLUB) ?? return
+            let _ = perform(mut d, want, "")
+            let saved = load_settings(f) ?? return
+            assert chosen_space("codex", saved) == CLUB && chosen_space("codex@Work", saved).is_empty()
+            // The other account has a list of its own.
+            let _ = perform(mut d, .Pane { key: "codex@Work" }, "")
+            line = line_of(desk_page(d, CODEX_NOW), "pick/codex@Work/$WORKSPACE") ?? DeskLine { title: "" }
+            assert line.control is .Choice { options, now } && options.len() == 1 && now.is_empty()
+            assert spaces_asked(f, "auto", CLUB, [TEAM.clone()], "refuse", 20.0).is_err()
+            let _ = perform(mut d, .Pane { key: "codex" }, "")
+            line = line_of(desk_page(d, CODEX_NOW), key) ?? DeskLine { title: "" }
+            assert line.control is .Choice { options, now } && now == CLUB && options[options.len() - 1].1 == "Night Club (not in this sign-in)"
+        }
+        // The command line takes the name or the ID, and nothing that is not in the list.
+        let list = CodexSpaces { list: [CodexSpace { id: TEAM.clone() }, CodexSpace { id: CLUB.clone(), name: "Night Club" }] }
+        assert list.pick("night club") is .Ok(a) && a == CLUB && list.pick(TEAM.upper()) is .Ok(b) && b == TEAM && list.pick("personal") is .Ok(c) && c == TEAM
+        assert list.pick("Day Club") is .Err(why) && why.contains("Night Club") && CodexSpaces {}.pick("x") is .Err(first) && first.contains("Check its usage first")
+    }
+}
+priv fn space_report(space: str, used: f64, minutes: f64) -> Report {
+    let r = codex_report("codex", "a@x.test", .Some(space.clone()), .None)
+    r.at += minutes * 60000.0
+    if r.usage is .Some(u) { let s = u.clone(); s.primary = .Some(Limit { usedPercent: used, windowMinutes: .Some(300.0), resetsAt: .Some(CODEX_NOW + 14400000.0) }); r.usage = .Some(s) }
+    r
+}
+test "figures of another workspace never show, and a change of workspace is no news" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let s = Settings { providers: ["codex"] }
+        s.values.insert(secret_name("codex", WORKSPACE), CLUB.clone())
+        // A check that began before the choice arrives after it.
+        std.sys.write_text("$f/reports.json", "[${std.json.encode(space_report(TEAM, 100.0, 0.0))}]")?
+        assert save_settings(f, s)
+        assert (publish_reports(f, [space_report(TEAM, 100.0, 1.0)]) ?? [space_report(TEAM, 1.0, 1.0)]).is_empty()
+        let now: Vec<Report> = [space_report(TEAM, 100.0, 1.0)]
+        let past: Vec<Track> = []
+        forget_strangers(mut now, mut past, s)
+        assert now.is_empty()
+        assert (publish_reports(f, [space_report(CLUB, 5.0, 2.0)]) ?? []).len() == 1
+        // Trouble keeps the figures of the same workspace only. Older ones do not say whose they are.
+        let trouble = trouble_of(TEAM)
+        let owners: Vec<(str, str, bool)> = [(TEAM.clone(), "$TEAM|", true), (CLUB.clone(), "$TEAM|", false), (CLUB.clone(), CLUB.clone(), true), (TEAM.clone(), CLUB.clone(), false), ("", "$TEAM|", true), ("", CLUB.clone(), false)]
+        for (old, owner, stays) in owners {
+            let list: Vec<Report> = [space_report(old, 5.0, 0.0)]
+            if old.is_empty() { if list[0].usage is .Some(u) { let x = u.clone(); x.identity = .Some(Identity { email: .Some("a@x.test") }); list[0].usage = .Some(x) } }
+            trouble.owner = owner.clone()
+            merge(mut list, [trouble.clone()], CODEX_NOW + 600000.0)
+            assert list[0].usage.is_some() == stays
+        }
+        // Used up in one workspace and open in the other: neither a notice nor an event.
+        let on: Vec<str> = ["codex"]
+        assert session_news([space_report(TEAM, 100.0, 0.0)], [space_report(CLUB, 5.0, 1.0)], on, CODEX_NOW + 60000.0).is_empty()
+        assert session_news([space_report(TEAM, 100.0, 0.0)], [space_report(TEAM, 5.0, 1.0)], on, CODEX_NOW + 60000.0).len() == 1
+        let rule = HookRule { id: "x", event: "quota_reset", executable: "/bin/true", enabled: true }
+        assert candidates(rule, .Some(space_report(TEAM, 100.0, 0.0)), space_report(CLUB, 5.0, 1.0)).is_empty()
+        assert candidates(rule, .Some(space_report(TEAM, 100.0, 0.0)), space_report(TEAM, 5.0, 1.0)).len() == 1
+    }
+}
+priv fn trouble_of(owner: str) -> Report { Report { provider: "codex", at: CODEX_NOW + 300000.0, kind: "transport", error: "x", owner: owner.clone() } }

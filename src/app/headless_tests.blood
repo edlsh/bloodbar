@@ -1,0 +1,188 @@
+namespace bloodbar
+
+priv const BOARD_NOW: f64 = 1798468215000.0
+priv fn board_reports() -> Vec<Report> {
+    [
+        Report { provider: "codex", at: BOARD_NOW, source: "oauth", usage: .Some(Snapshot {
+            primary: .Some(Limit { usedPercent: 80.0, windowMinutes: .Some(300.0), resetsAt: .Some(BOARD_NOW + 7200000.0) })
+            secondary: .Some(Limit { usedPercent: 25.0, windowMinutes: .Some(10080.0), resetsAt: .Some(BOARD_NOW + 172800000.0) })
+            identity: .Some(Identity { email: .Some("ada@example.com"), loginMethod: .Some("Pro") })
+            details: [Section { title: .Some("Team of ada@example.com"), rows: [Row { label: "Owner", value: "ada@example.com" }] }]
+        }) }
+        Report { provider: "factory@Client Zed", at: BOARD_NOW, kind: "authentication-expired", error: "Factory (Client Zed): ada@example.com is signed out" }
+    ]
+}
+priv fn board_settings() -> Settings { Settings { providers: ["codex", "factory@Client Zed"], accounts: ["factory@Client Zed"] } }
+priv fn board_text(sight: Sight, all: bool) -> str { std.json.encode(board(board_settings(), board_settings().providers, board_reports(), BoardOptions { sight, all_accounts: all, refresh_seconds: 60 }, BOARD_NOW)) }
+
+test "emails lose the part that names a person, wherever they stand" {
+    assert redact_emails("Signed in as ada.l+x@example.com.") == "Signed in as redacted@example.com."
+    assert redact_emails("Pro·ada@a.io·<bob@b.io>") == "Pro·redacted@a.io·<redacted@b.io>"
+    assert redact_emails("\"ada l\"@example.com, @team, 5 @ 3") == "redacted@example.com, @team, 5 @ 3"
+}
+test "a snapshot names people and accounts only to those who may see them" {
+    let full = board_text(.Full, false)
+    assert full.contains("ada@example.com") && full.contains("Client Zed")
+    for sight in [Sight.Redacted, Sight.Hidden] { for all in [false, true] {
+        let text = board_text(sight, all)
+        assert !text.contains("ada@") && !text.contains("Client Zed")
+        assert text.contains("\"usedPercent\":80")
+        assert text.contains("redacted@example.com") == (sight == .Redacted)
+        let raw = std.json.encode(board_reports().map { r => hide_report(r, sight) })
+        assert !raw.contains("ada@") && !raw.contains("Client Zed")
+    } }
+}
+test "a snapshot keeps the dashboard-v1 contract" {
+    let text = board_text(.Full, false)
+    assert text.starts_with("{\"schemaVersion\":1,\"generatedAt\":\"")
+    assert text.contains("\"staleAfterSeconds\":180") && text.contains("\"codexBarVersion\":null")
+    assert text.contains("{\"kind\":\"session\",\"label\":\"Session\",\"usedPercent\":80.0,\"remainingPercent\":20.0,\"resetAt\":\"")
+    // A provider that failed stays in the list and has no quotas.
+    let b = board(board_settings(), board_settings().providers, board_reports(), BoardOptions { sight: .Full }, BOARD_NOW)
+    assert b.providers.len() == 2 && b.providers[1].windows.is_empty() && b.providers[1].error.is_some()
+    assert b.providers[0].display.sortKey < b.providers[1].display.sortKey
+}
+
+test "cards never get wider than the terminal" {
+    for width in [20u64, 38, 60, 80, 81, 132, 200] { for brief in [false, true] {
+        let text = cards_text(board_reports(), false, brief, Screen { width: width }, BOARD_NOW)
+        // The table needs 34 cells.
+        if !brief || width >= 34 { for line in text.split("\n") { assert cells(line) <= width } }
+        assert text.contains("20%") && text.contains("Failed:") && !text.contains("\x1b")
+    } }
+}
+test "text from a service cannot control the terminal" {
+    let r = board_reports()[0].clone()
+    r.usage = .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0, title: .Some("a\x1b]0;x\x07b\u{202e}c") }), identity: .Some(Identity { email: .Some("\x1b[2Jx"), loginMethod: .Some("p\nq") }) })
+    for brief in [false, true] {
+        let text = cards_text([r.clone()], false, brief, Screen {}, BOARD_NOW)
+        assert !text.contains("\x1b") && !text.contains("\x07") && !text.contains("\u{202e}")
+    }
+}
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
+priv fn guarded() -> ServeOptions { ServeOptions { digest: feed_digest(TOKEN) } }
+priv fn gate_status(head: str, o: ServeOptions) -> u64 { match serve_gate(head, o) { .Closed { reply } => reply.status, .Open { .. } => 0 } }
+test "only the token opens what the server knows" {
+    let o = guarded()
+    let rest = "Host: 127.0.0.1:8080"
+    for path in ["/dashboard/v1/snapshot", "/dashboard/v1/snapshot?detail=shell", "/usage", "/cost", "/accounts", "/nothing"] {
+        assert gate_status("GET $path HTTP/1.1\r\n$rest\r\nAuthorization: Bearer $TOKEN", o) == 0
+        for bad in ["", "\r\nAuthorization: Bearer ${TOKEN}x", "\r\nAuthorization: Bearer ", "\r\nAuthorization: Basic $TOKEN"] { assert gate_status("GET $path HTTP/1.1\r\n$rest$bad", o) == 401 }
+    }
+    let key = "Authorization: Bearer $TOKEN"
+    // No token was set: nothing opens.
+    assert gate_status("GET /usage HTTP/1.1\r\n$rest\r\n$key", ServeOptions { digest: "" }) == 401
+    // Another site that points its name here, and a page of another site.
+    assert gate_status("GET /usage HTTP/1.1\r\nHost: evil.example\r\n$key", o) == 403
+    assert gate_status("GET /usage HTTP/1.1\r\n$rest\r\nOrigin: http://evil.example\r\n$key", o) == 403
+    assert gate_status("GET /usage HTTP/1.1\r\n$rest\r\nOrigin: http://127.0.0.1:8080\r\n$key", o) == 0
+    assert gate_status("POST /usage HTTP/1.1\r\n$rest\r\n$key", o) == 405
+    assert gate_status("GET /usage HTTP/1.1\r\n$rest\r\n$rest\r\n$key", o) == 400
+    assert gate_status("GET /usage HTTP/1.1\r\n$rest\r\n$key\r\n$key", o) == 400
+    assert gate_status("GET /usage HTTP/1.1\r\n$rest\r\nOrigin: null\r\nOrigin: http://127.0.0.1:8080\r\n$key", o) == 400
+}
+test "the server starts only when it is safe" {
+    assert serve_problem(guarded(), TOKEN) == ""
+    assert serve_problem(guarded(), "") != "" && serve_problem(guarded(), "short") != ""
+    let open = guarded()
+    open.host = "0.0.0.0"
+    assert serve_problem(open, TOKEN) != ""
+    open.allow_plain = true
+    assert serve_problem(open, TOKEN) == ""
+}
+priv fn routed(q: str) -> str { match serve_route(q, board_settings(), ServeOptions { digest: "" }, BOARD_NOW) { .Now { reply } => "${reply.status}", .Ask { ids, .. } => std.text.join(ids, ",") } }
+test "a provider that is off cannot be asked through the server" {
+    let no_cost = guarded()
+    no_cost.want = .Quota
+    let .Now(reply) = serve_route("/cost?provider=codex", board_settings(), no_cost, BOARD_NOW) else { assert false; return }
+    assert reply.status == 403
+    assert routed("/usage?provider=claude") == "400"
+    assert routed("/usage?provider=codex") == "codex"
+    assert routed("/dashboard/v1/snapshot?provider=${public_id("factory@Client Zed", .Redacted)}") == "factory@Client Zed"
+    assert routed("/usage?provider=codex&provider=claude") == "400"
+    assert routed("/cost") == "codex"
+    assert routed("/nothing") == "404"
+}
+test "an answer is kept for its time, and a slow one still serves the request that asked for it" {
+    let k = Kept { id: "codex", want: .All, started: 1000.0, ended: 9000.0, report: board_reports()[0].clone() }
+    assert k.serves(1000.0, 9000.0, 0.0)
+    assert !k.serves(2000.0, 9000.0, 0.0)
+    assert k.serves(20000.0, 20000.0, 60000.0) && !k.serves(90000.0, 90000.0, 60000.0)
+}
+
+// Asks a server on this computer and returns the whole answer.
+priv fn fetch_local(port: u16, path: str, token: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..200 {
+        let .Ok(fd) = try std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None) else { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let ask = std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $token\r\n\r\n")
+        // So short that one send always takes all of it.
+        if (try std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(move ask), 0)).is_err() { return "" }
+        let text = std.bytes.Bytes.new()
+        loop { let n = std.sys.Net.recv_upto(fd, mut text, 65536) ?? 0; if n == 0 { break } }
+        return text.to_str() ?? ""
+    }
+    ""
+}
+// The only test that uses signals, because they reach the whole process.
+test "the server asks each provider once, survives a hanging one, keeps its token to itself and stops on a signal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar serve")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings { providers: ["codex", "claude"] })
+        // Stands in for BloodBar: notes every start and what it can see of the token. Claude never answers.
+        let program = "$folder/copy"
+        std.sys.write_text(program, "#!/bin/sh\nfor id; do :; done\necho \"$$id [$$$SERVE_TOKEN]\" >> '$folder/starts'\ncase \"$$id\" in claude) exec /bin/sleep 60;; grok|factory|cursor|litellm|zai) while [ ! -f '$folder/released' ]; do /bin/sleep .05; done; touch '$folder/done-'\"$$id\";; esac\nprintf '{\"provider\":\"%s\",\"at\":1,\"usage\":{\"primary\":{\"usedPercent\":5}}}\\n' \"$$id\"\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", program.clone()]
+        let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+        let at = Place { home: folder.clone(), folder: folder.clone(), env: ["PATH=/usr/bin:/bin", "$SERVE_TOKEN=$TOKEN"] }
+        let spare = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(spare) ?? 0
+        std.sys.Net.close_quiet(move spare)
+        let o = guarded()
+        o.port = port
+        o.limit_seconds = 1
+        scope {
+            let client = fork {
+                let first = fetch_local(port, "/dashboard/v1/snapshot", TOKEN)
+                let again = fetch_local(port, "/usage?provider=codex", TOKEN)
+                let denied = fetch_local(port, "/usage", "wrong")
+                let page = fetch_local(port, "/", "")
+                // Fill all six slots. When the request times out, the seventh must not start.
+                let _ = save_settings(folder, Settings { providers: ["claude", "grok", "factory", "cursor", "litellm", "zai", "exa"] })
+                let _ = fetch_local(port, "/usage", TOKEN)
+                let _ = save_settings(folder, Settings { providers: [] })
+                let _ = try std.sys.write_text("$folder/released", "")
+                // Wait for all five workers to finish, then make the server cross
+                // another poll cycle without consulting the settings for a new query.
+                let until = std.sys.Clock.now() + 5000000000
+                while std.sys.Clock.now() < until {
+                    let _ = fetch_local(port, "/health", "wrong")
+                    let files = std.sys.Fs.list(folder) ?? break
+                    let done = files.filter { f => f.name.starts_with("done-") }
+                    if done.len() == 5 { break }
+                }
+                let _ = fetch_local(port, "/health", "wrong")
+                if !first.is_empty() { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) }
+                [first, again, denied, page]
+            }
+            let code = serve_board(program, at, o)
+            let said = std.tasks.Task.join_ok(move client)
+            assert code == 0
+            assert said[0].starts_with("HTTP/1.1 200") && said[0].contains("\"usedPercent\":5") && said[0].contains("No answer in time.")
+            assert said[1].starts_with("HTTP/1.1 200") && said[1].contains("\"provider\":\"codex\"")
+            assert said[2].starts_with("HTTP/1.1 401") && !said[2].contains("codex")
+            assert said[3].starts_with("HTTP/1.1 200") && !said[3].contains("codex")
+        }
+        let starts = std.sys.Fs.read_text("$folder/starts")?
+        assert std.sys.Fs.exists("$folder/done-factory")?
+        let lines = starts.split("\n").filter { x => !x.is_empty() }
+        assert lines.len() == 7 && lines.contains("codex []") && lines.contains("claude []") && !lines.contains("exa []")
+        // The one-shot commands ask the same way.
+        let .Some(reports) = collect_reports(program, at, ["claude", "codex"], .All, 500.0) else { assert false; return }
+        assert reports[0].provider == "claude" && reports[0].error == "No answer in time." && reports[1].usage.is_some()
+    }
+}

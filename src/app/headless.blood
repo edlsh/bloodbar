@@ -1,0 +1,96 @@
+namespace bloodbar
+
+// `cards`, `dashboard` and `serve` for any program with a command line. Needs only std.sys, so it runs without macOS.
+// They read settings and ask providers. They change no settings and no sign-ins, and never open a Keychain prompt.
+
+/// The flags of the three commands as the user typed them; "" means not given.
+pub struct HeadlessFlags {
+    provider: str = ""
+    identity: str = ""
+    no_cost: bool = false
+    all_accounts: bool = false
+    // cards
+    brief: bool = false
+    no_color: bool = false
+    // dashboard
+    pretty: bool = false
+    timeout: str = ""
+    output: str = ""
+    // serve
+    host: str = ""
+    port: str = ""
+    refresh_interval: str = ""
+    request_timeout: str = ""
+    allow_plain_http: bool = false
+}
+pub fn is_headless(command: str) -> bool { command == "cards" || command == "dashboard" || command == "serve" }
+
+/// A whole number from 0 to `most`, or `usual` when the flag was not given.
+priv fn whole(text: str, usual: u64, highest: u64) -> Option<u64> {
+    if text.is_empty() { return .Some(usual) }
+    if !has("^[0-9]{1,9}$", text) { return .None }
+    let n = to_number(text).to_u64()
+    if n > highest { .None } else { .Some(n) }
+}
+priv fn no(reason: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(reason); 1 }
+/// The providers a command asks: those that are on, or the ones that were named. Nothing when one is not known.
+priv fn chosen(given: str, s: Settings) -> Option<Vec<str>> {
+    if given.is_empty() || given == "all" { return .Some(s.providers.clone()) }
+    let out: Vec<str> = []
+    for x in given.split(",") { if !is_known(x, s) { return .None }; if !out.contains(x) { out.push(x.clone()) } }
+    .Some(out)
+}
+// The width of the terminal, whatever happens to standard output.
+priv fn terminal_width(at: Place) -> u64 needs { std.sys.Fs, std.sys.Tty } {
+    let given = whole(at.var("COLUMNS"), 0, 10000) ?? 0
+    if given > 0 { return given }
+    let .Ok(fd) = try std.sys.Fs.open("/dev/tty", .Read) else { return 80 }
+    let size = try std.sys.Tty.winsize(fd)
+    let _ = try std.sys.Fs.close(move fd)
+    if size is .Ok(x) { if x.cols > 0 { return x.cols.to_u64() } }
+    80
+}
+priv fn cards_command(program: str, at: Place, ids: Vec<str>, s: Settings, f: HeadlessFlags) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let color = !f.no_color && tty && at.var("NO_COLOR").is_empty() && at.var("TERM") != "dumb"
+    let .Some(reports) = collect_reports(program, at, ids, if f.no_cost { .Quota } else { .All }, 0.0) else { return 130 }
+    let screen = Screen { width: if tty || !at.var("COLUMNS").is_empty() { terminal_width(at) } else { 80 }, color, rich: color && rich_terminal(at) }
+    if (try std.sys.Stdio.write_out("${cards_text(reports, s.showUsed, f.brief, screen, now_ms())}\n")).is_err() { return 1 }
+    for r in reports { if r.usage.is_none() || !r.error.is_empty() { return 3 } }
+    0
+}
+priv fn dashboard_command(program: str, at: Place, ids: Vec<str>, s: Settings, f: HeadlessFlags) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let limit = whole(f.timeout, 30, 86400) ?? return no("--timeout takes 0 to 86400 seconds; 0 means no limit.")
+    let sight = sight_named(if !f.identity.is_empty() { f.identity.clone() } else if f.all_accounts { "none" } else { "full" }) ?? return no(IDENTITIES)
+    let .Some(reports) = collect_reports(program, at, ids, if f.no_cost { .Quota } else { .All }, limit.to_f64() * 1000.0) else { return 130 }
+    let b = board(s, ids, reports, BoardOptions { sight, all_accounts: f.all_accounts }, now_ms())
+    let text = "${if f.pretty { std.json.encode_pretty(b) } else { std.json.encode(b) }}\n"
+    if f.output.is_empty() { return if (try std.sys.Stdio.write_out(text)).is_ok() { 0 } else { 1 } }
+    if (try write_private(f.output, std.bytes.of_str(text).view_of())).is_err() { return no("Could not write ${f.output}. Its folder must exist.") }
+    0
+}
+priv const IDENTITIES: str = "--identity takes full, redacted or none."
+priv fn serve_command(program: str, at: Place, f: HeadlessFlags) -> u8 needs { Housing } {
+    let port = whole(f.port, 8080, 65535) ?? return no("--port takes 0 to 65535; 0 picks a free one.")
+    let keep = whole(f.refresh_interval, 60, 86400) ?? return no("--refresh-interval takes 0 to 86400 seconds; 0 asks the providers for every request.")
+    let limit = whole(f.request_timeout, 30, 86400) ?? return no("--request-timeout takes 0 to 86400 seconds; 0 means no limit.")
+    let sight = sight_named(if !f.identity.is_empty() { f.identity.clone() } else if f.all_accounts { "none" } else { "redacted" }) ?? return no(IDENTITIES)
+    let token = trim(at.var(SERVE_TOKEN))
+    let o = ServeOptions {
+        digest: feed_digest(token), host: if f.host.is_empty() { "127.0.0.1" } else { f.host.clone() }, port: port.to_u16(), allow_plain: f.allow_plain_http
+        keep_seconds: keep, limit_seconds: limit, sight, all_accounts: f.all_accounts, want: if f.no_cost { .Quota } else { .All }
+    }
+    let problem = serve_problem(o, token)
+    if !problem.is_empty() { return no(problem) }
+    serve_board(program, at, o)
+}
+/// Runs one of the three commands and returns its exit code. `program` is this program: it is started again for each provider
+/// with the arguments of `copy_args`. `at.env` holds the environment.
+pub fn headless_command(command: str, program: str, at: Place, s: Settings, f: HeadlessFlags) -> u8 needs { Housing, std.sys.Tty } {
+    if command == "serve" {
+        if !f.provider.is_empty() { return no("serve shows the providers that are on. Add ?provider=ID to a request for one of them.") }
+        return serve_command(program, at, f)
+    }
+    let ids = chosen(f.provider, s) ?? return no("Unknown provider. Run bloodbar providers.")
+    if command == "cards" { cards_command(program, at, ids, s, f) } else { dashboard_command(program, at, ids, s, f) }
+}

@@ -1,0 +1,75 @@
+namespace bloodbar
+
+// Asks providers without a menu, for `cards`, `dashboard` and `serve`. Like the menu, each question runs in a short-lived copy
+// of this program that can never show a Keychain prompt, so a provider that hangs or breaks down costs only its own row.
+
+/// The variable with the token of `bloodbar serve`.
+pub const SERVE_TOKEN: str = "BLOODBAR_DASHBOARD_TOKEN"
+/// The same place without the server's token, which no provider's program has any use for.
+pub fn headless_place(at: Place) -> Place {
+    let out = at.clone()
+    out.env.retain { e => !e.starts_with("$SERVE_TOKEN=") }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum AskFor { All, Quota, Costs }
+/// What a copy is started with. Every program that serves these commands must understand these arguments.
+pub fn copy_args(id: str, want: AskFor) -> Vec<str> {
+    match want {
+        .All => ["usage", "--lines", "--provider", id.clone()]
+        .Quota => ["usage", "--lines", "--no-cost", "--provider", id.clone()]
+        .Costs => ["cost", "--lines", "--provider", id.clone()]
+    }
+}
+pub fn start_copy_for(program: str, at: Place, id: str, want: AskFor) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = copy_args(id, want)
+    cmd.env = .Some(headless_place(at).env)
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+pub fn timed_out(id: str, now: f64) -> Report { Report { provider: id.clone(), at: now, kind: "transport", error: "No answer in time." } }
+
+/// Asks these providers, a few at a time, and returns one report for each in the same order. A limit of 0 means none.
+/// Nothing when the user stopped the program; its copies are then gone too.
+pub fn collect_reports(program: str, at: Place, ids: Vec<str>, want: AskFor, limit_ms: f64) -> Option<Vec<Report>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    // The copies are in groups of their own, so the terminal's Ctrl-C does not reach them.
+    let watch = (try std.sys.Signals.open([.Int, .Term, .Hup])).ok()
+    let since = std.sys.Clock.now()
+    let queue = ids.clone()
+    let jobs = Vec.new_linear<Job>()
+    let found: Vec<Report> = []
+    let stopped = false
+    while jobs.len() > 0 || !queue.is_empty() {
+        let now = now_ms()
+        if watch is .Some(w) { if (std.sys.Signals.try_recv(w) ?? .None).is_some() { stopped = true; break } }
+        if limit_ms > 0.0 && (std.sys.Clock.now() - since).to_f64() / 1000000.0 >= limit_ms { break }
+        let before = found.len()
+        let open = Vec.new_linear<Job>()
+        jobs.drain_with { move j =>
+            let heard = hear(mut j.child, mut j.text, j.since, now)
+            if heard is .More { open.push_linear(move j) } else {
+                let Job { child, id, text, .. } = move j
+                let _ = finish_copy(move child, heard)
+                for r in take_reports(text.view_of(), id, now) { found.push(r.clone()) }
+            }
+        }
+        while open.len() < AT_ONCE && !queue.is_empty() {
+            let id = queue[0].clone()
+            queue = queue.slice(1, queue.len())
+            if start_copy_for(program, at, id, want) is .Some(c) { open.push_linear(Job { child: move c, id, since: now, text: std.bytes.Bytes.new() }) } else { found.push(unfinished(id, now)) }
+        }
+        jobs = move open
+        if jobs.len() > 0 && found.len() == before { std.sys.Clock.sleep(std.time.millis(15)) }
+    }
+    stop_jobs(move jobs)
+    match move watch { .Some(w) => { let _ = try std.sys.Signals.close(move w) }, .None => () }
+    if stopped { return .None }
+    let out: Vec<Report> = []
+    for id in ids {
+        let one = timed_out(id, now_ms())
+        for r in found { if r.provider == id { one = r.clone() } }
+        out.push(one)
+    }
+    .Some(out)
+}

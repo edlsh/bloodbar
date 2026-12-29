@@ -41,8 +41,6 @@ pub extern service Shot {
     @objc("colorUsingColorSpaceName:") fn as_gray(color: bloodbar.Obj, space: bloodbar.Obj) -> Option<bloodbar.Obj>
     @objc("whiteComponent") fn white(color: bloodbar.Obj) -> f64
     @objc("isVisible") fn seen(w: bloodbar.Obj) -> bool
-    @objc_class("NSRunningApplication") fn running_class() -> bloodbar.Obj
-    @objc("currentApplication") fn this_app(cls: bloodbar.Obj) -> bloodbar.Obj
     @c_symbol("bloodbar_preview_ready") fn ready_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>
     @c_symbol("bloodbar_preview_front") fn front_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>
     @c_symbol("bloodbar_preview_asks") fn asks_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bool) -> ()>
@@ -53,6 +51,10 @@ pub extern service Shot {
     fn hear_event(cls: bloodbar.Obj, sel: bloodbar.Obj, imp: std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bloodbar.Obj) -> ()>, types: std.ffi.CStr) -> Option<bloodbar.Obj> = "class_replaceMethod"
     @objc("type") fn kind_of(event: bloodbar.Obj) -> u64
     @objc("subtype") fn what_of(event: bloodbar.Obj) -> i16
+    @objc("data1") fn step_of(event: bloodbar.Obj) -> i64
+    @objc("postEvent:atStart:") fn queue(app: bloodbar.Obj, event: bloodbar.Obj, first: bool)
+    @objc("userInfo") fn info_of(timer: bloodbar.Obj) -> Option<bloodbar.Obj>
+    @c_symbol("bloodbar_preview_step") fn step_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, Option<bloodbar.Obj>) -> ()>
     fn hear_show(cls: bloodbar.Obj, sel: bloodbar.Obj, imp: std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, Option<bloodbar.Obj>) -> ()>, types: std.ffi.CStr) -> Option<bloodbar.Obj> = "class_replaceMethod"
 }
 /// Says what it would do.
@@ -294,9 +296,44 @@ pub fn says_ready(_me: bloodbar.Obj, _cmd: bloodbar.Obj) -> bool { provide { blo
 pub fn says_front(_me: bloodbar.Obj, _cmd: bloodbar.Obj) -> bool { provide { bloodbar.Cocoa, bloodbar.Canvas } { got(FRONT) == 1 } }
 @c_fn("bloodbar_preview_asks")
 pub fn hears_ask(_me: bloodbar.Obj, _cmd: bloodbar.Obj, _yes: bool) { provide { bloodbar.Cocoa, bloodbar.Canvas } { put(ASKS, got(ASKS) + 1) } }
+// What can happen while the loop waits for events.
+// Any event, such as a mouse move.
+priv const STIRS: u64 = 1
+// macOS puts the app in front, or another app.
+priv const COMES: u64 = 2
+priv const GOES: u64 = 3
+// The event from macOS that says the app is active now, or not any more.
+priv const WAKES: u64 = 4
+priv const SLEEPS: u64 = 5
+// The app is busy for a while. Then mouse moves are waiting, and behind them one of the events above.
+priv const LATE_WAKES: u64 = 6
+priv const LATE_GOES: u64 = 7
+// A second start.
+priv const CALLED: u64 = 8
+priv const FOLDER: std.ffi.CStr = c"previewFolder"
+priv fn queue_step(what: u64) needs { bloodbar.DeskKit, Shot } {
+    // NSEventTypeApplicationDefined. It stays in this process.
+    if bloodbar.Kit.event(bloodbar.Kit.event_class(), 15, bloodbar.Spot { x: 0.0, y: 0.0 }, 0, 0.0, 0, .None, 0, what.to_i64(), 0) is .Some(event) { Shot.queue(bloodbar.Cocoa.shared(bloodbar.Cocoa.application()), event, false) }
+}
+@c_fn("bloodbar_preview_step")
+pub fn step(_me: bloodbar.Obj, _cmd: bloodbar.Obj, timer: Option<bloodbar.Obj>) {
+    provide { bloodbar.Cocoa, bloodbar.Canvas, bloodbar.Kit, Shot, std.sys.Host } {
+        let what = bloodbar.Canvas.number_value(Shot.info_of(timer ?? return) ?? return)
+        if what == COMES { put(FRONT, 1); queue_step(STIRS) }
+        else if what == GOES { put(FRONT, 0); queue_step(STIRS) }
+        else if what == LATE_WAKES || what == LATE_GOES { std.sys.Clock.sleep(std.time.millis(350)); for _i in 0..3 { queue_step(STIRS) }; queue_step(if what == LATE_WAKES { WAKES } else { GOES }) }
+        else if what == CALLED { if bloodbar.Canvas.attached(bloodbar.Cocoa.shared(bloodbar.Cocoa.application()), bloodbar.Cocoa.selector(FOLDER)) is .Some(folder) { bloodbar.summon(bloodbar.Place { home: "", folder: bloodbar.text_of(folder) }, "") } }
+        else { queue_step(what) }
+    }
+}
 @c_fn("bloodbar_preview_told")
 pub fn hears_event(_me: bloodbar.Obj, _cmd: bloodbar.Obj, event: bloodbar.Obj) {
     provide { bloodbar.Cocoa, bloodbar.Canvas, Shot } {
+        if Shot.kind_of(event) == 15 {
+            let what = Shot.step_of(event).to_u64()
+            if what == WAKES { put(READY, 1) } else if what == SLEEPS { put(READY, 0) } else if what == GOES { put(FRONT, 0) }
+            return
+        }
         if Shot.kind_of(event) != 13 || Shot.what_of(event) != 1 { return }
         put(TOLD, got(TOLD) + 1)
         if got(TOLD) == got(HELPS) { put(READY, 1) }
@@ -304,15 +341,22 @@ pub fn hears_event(_me: bloodbar.Obj, _cmd: bloodbar.Obj, event: bloodbar.Obj) {
 }
 @c_fn("bloodbar_preview_shows")
 pub fn hears_show(_me: bloodbar.Obj, _cmd: bloodbar.Obj, _sender: Option<bloodbar.Obj>) {}
-/// How often the real loop asks macOS to activate the app and gives itself the lost event, and whether it is awake after
-/// two seconds that begin in this state.
-priv fn two_seconds(mut v: bloodbar.DeskView, mut d: bloodbar.Desk, front: bool, ready: bool, helps: u64) -> (u64, u64, bool) needs { bloodbar.DeskKit, bloodbar.DeskWork } {
+/// Runs the real loop for some milliseconds. It begins in this state, and the steps come at their time while it waits.
+/// Returns how often it asked macOS to activate the app and gave itself the lost event, and whether it is awake then.
+priv fn play(mut v: bloodbar.DeskView, mut d: bloodbar.Desk, stepper: bloodbar.Obj, front: bool, ready: bool, helps: u64, steps: Vec<(u64, u64)>, long: u64) -> (u64, u64, bool) needs { bloodbar.DeskKit, bloodbar.DeskWork } {
     put(ASKS, 0)
     put(TOLD, 0)
     put(HELPS, helps)
     put(FRONT, if front { 1 } else { 0 })
     put(READY, if ready { 1 } else { 0 })
-    bloodbar.desk_loop(mut v, mut d, true, std.sys.Clock.wall().ns.to_f64() / 1000000.0 + 2000.0)
+    let all = steps.clone()
+    // An idle loop notices the end only with an event.
+    all.push((long + 20, STIRS))
+    for (at, what) in all {
+        let timer = bloodbar.Canvas.timer(bloodbar.Canvas.timer_class(), at.to_f64() / 1000.0, stepper, bloodbar.Cocoa.selector(c"previewStep:"), .Some(bloodbar.Canvas.number(bloodbar.Canvas.number_class(), what)), false)
+        bloodbar.Canvas.add_timer(bloodbar.Canvas.main_loop(bloodbar.Canvas.loop_class()), timer, bloodbar.ns("kCFRunLoopDefaultMode"))
+    }
+    bloodbar.desk_loop(mut v, mut d, true, std.sys.Clock.wall().ns.to_f64() / 1000000.0 + long.to_f64())
     (got(ASKS), got(TOLD), got(READY) == 1)
 }
 priv fn wakes(mut v: bloodbar.DeskView, at: bloodbar.Place, now: f64) needs { bloodbar.DeskKit, bloodbar.DeskWork, Shot, std.sys.Stdio } {
@@ -321,23 +365,43 @@ priv fn wakes(mut v: bloodbar.DeskView, at: bloodbar.Place, now: f64) needs { bl
     let app = Shot.class_of(v.app)
     let window = Shot.class_of(v.window)
     let _ = Shot.answer(app, bloodbar.Cocoa.selector(c"isActive"), Shot.ready_fn(), c"B@:")
-    let _ = Shot.answer(window, bloodbar.Cocoa.selector(c"isKeyWindow"), Shot.ready_fn(), c"B@:")
-    let _ = Shot.answer(Shot.class_of(Shot.this_app(Shot.running_class())), bloodbar.Cocoa.selector(c"isActive"), Shot.front_fn(), c"B@:")
+    let _ = Shot.answer(Shot.class_of(bloodbar.Kit.this_app(bloodbar.Kit.running_class())), bloodbar.Cocoa.selector(c"isActive"), Shot.front_fn(), c"B@:")
     let _ = Shot.hear_ask(app, bloodbar.Cocoa.selector(c"activateIgnoringOtherApps:"), Shot.asks_fn(), c"v@:B")
     let _ = Shot.hear_event(app, bloodbar.Cocoa.selector(c"sendEvent:"), Shot.told_fn(), c"v@:@")
     for name in [c"makeKeyAndOrderFront:", c"orderFrontRegardless"] { let _ = Shot.hear_show(window, bloodbar.Cocoa.selector(name), Shot.shows_fn(), c"v@:@") }
-    let (asks, told, awake) = two_seconds(mut v, mut d, true, false, 1)
-    say("a window that is in front but asleep wakes by itself ($asks, $told)", awake && asks == 0 && told == 1)
-    let (asks, told, awake) = two_seconds(mut v, mut d, true, false, 0)
-    say("it tries three times and then stops ($asks, $told)", !awake && asks == 0 && told == 3)
-    let (asks, told, _) = two_seconds(mut v, mut d, false, false, 1)
-    say("it does nothing while another app is in front ($asks, $told)", asks == 0 && told == 0)
-    let (asks, told, _) = two_seconds(mut v, mut d, true, true, 1)
-    say("a window that works is left alone ($asks, $told)", asks == 0 && told == 0)
+    let steps = bloodbar.Cocoa.subclass(bloodbar.Kit.object_class(), c"BloodBarPreviewSteps", 0) ?? return say("steps can be made", false)
+    if !bloodbar.Kit.told(steps, bloodbar.Cocoa.selector(c"previewStep:"), Shot.step_fn(), c"v@:@") { return say("steps can be made", false) }
+    bloodbar.Cocoa.register(steps)
+    let stepper = bloodbar.Cocoa.new_obj(steps)
+    bloodbar.Canvas.attach(v.app, bloodbar.Cocoa.selector(FOLDER), .Some(bloodbar.ns(at.folder)), 1)
     bloodbar.listen(v, at)
-    bloodbar.summon(at, "")
-    let (asks, told, awake) = two_seconds(mut v, mut d, true, false, 1)
-    say("a window that is called back wakes too ($asks, $told)", awake && asks == 1 && told == 1)
+
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 1, [], 2000)
+    say("a window that is in front but asleep wakes by itself ($asks, $told)", awake && asks == 0 && told == 1)
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 0, [], 2000)
+    say("it tries three times and then stops ($asks, $told)", !awake && asks == 0 && told == 3)
+    let (asks, told, _) = play(mut v, mut d, stepper, false, false, 1, [], 1000)
+    say("it does nothing while another app is in front ($asks, $told)", asks == 0 && told == 0)
+    let (asks, told, _) = play(mut v, mut d, stepper, true, true, 1, [], 1000)
+    say("a window that works is left alone ($asks, $told)", asks == 0 && told == 0)
+    // From here on the state changes while the loop is idle. It looks more often in its first two seconds.
+    let (asks, told, awake) = play(mut v, mut d, stepper, false, false, 1, [(2700, COMES), (2740, STIRS), (2780, STIRS), (2820, WAKES)], 3300)
+    say("coming back, it waits for the event from macOS ($asks, $told)", awake && asks == 0 && told == 0)
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, true, 1, [(600, SLEEPS), (640, STIRS), (680, STIRS), (720, GOES)], 1200)
+    say("going to another app does not wake it ($asks, $told)", !awake && asks == 0 && told == 0)
+    let (asks, told, awake) = play(mut v, mut d, stepper, false, false, 1, [(2700, COMES)], 3400)
+    say("coming back without the event, it wakes by itself ($asks, $told)", awake && asks == 0 && told == 1)
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 1, [(20, STIRS), (200, LATE_WAKES)], 800)
+    say("an event from macOS that is only late is enough ($asks, $told)", awake && asks == 0 && told == 0)
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 1, [(20, STIRS), (200, LATE_GOES)], 800)
+    say("a user who is just leaving is not called back ($asks, $told)", !awake && asks == 0 && told == 0)
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 4, [(1700, GOES), (1900, COMES)], 2800)
+    say("it tries again after the user was in another app ($asks, $told)", awake && asks == 0 && told == 4)
+    // An idle loop hears the call only when its pause of two seconds ends.
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 4, [(1700, CALLED)], 4300)
+    say("it tries again when it is called back ($asks, $told)", awake && asks == 1 && told == 4)
+    let (asks, told, awake) = play(mut v, mut d, stepper, true, false, 0, [(1700, CALLED), (1760, STIRS), (1790, STIRS), (1820, WAKES)], 2300)
+    say("called back, it first waits for the event from macOS ($asks, $told)", awake && asks == 1 && told <= 3)
     say("still never on the screen", !Shot.seen(v.window))
 }
 

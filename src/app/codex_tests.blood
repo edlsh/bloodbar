@@ -1,0 +1,62 @@
+namespace bloodbar
+
+// Codex with an invented sign-in. Every request is written down, so a test sees which server would get the token.
+
+// Monday, 28 December 2026, 14:30:15 UTC.
+priv const CODEX_NOW: f64 = 1798468215000.0
+priv const CODEX_USAGE: str = "{\"account_id\":\"acc-1\",\"plan_type\":\"pro\",\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000,\"reset_at\":1798471815}}}"
+
+/// Answers like `Http.Script` and keeps the address of each request that carries the token.
+layer Http.Traced(folder: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        for h in a.headers { if h.value.contains("invented-token") {
+            let old = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+            let _ = try std.sys.write_text("$folder/sent.txt", "$old${a.url}\n")
+        } }
+        scripted(a, replies, "")
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(.Ok(scripted(a, replies, ""))) }; out }
+}
+/// Asks Codex with this config.toml. Gives the answer and the servers that got the token.
+priv fn codex_case(folder: str, config: str, replies: Vec<CaseReply>) -> (Result<Snapshot, Failure>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let login = "{\"tokens\":{\"access_token\":\"invented-token\",\"account_id\":\"acc-1\"},\"last_refresh\":\"2026-12-28T13:30:15Z\"}"
+    let files: Vec<CaseHeader> = [CaseHeader { name: "/codex/auth.json", value: login }, CaseHeader { name: "/codex/config.toml", value: config.clone() }]
+    let settings: Vec<Setting> = [Setting { name: "SOURCE_MODE", value: "oauth" }, Setting { name: "CODEX_HOME", value: "/codex" }]
+    let r = provide { Http.Traced(folder, replies), Tool.Fixed(files, []), Memory.Fixed([]) } { try run_provider("codex", CODEX_NOW, "UTC", settings, []) }
+    let servers: Vec<str> = []
+    for line in (std.sys.Fs.read_text("$folder/sent.txt") ?? "").split("\n") { let host = host_of(line); if !host.is_empty() && !servers.contains(host) { servers.push(host) } }
+    (r, servers)
+}
+
+test "the Codex sign-in goes to the address for the whole config file, never to one from a table" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar codex")?
+        defer t.close_quiet()
+        let answers: Vec<CaseReply> = [CaseReply { matches: "/wham/usage", body: CODEX_USAGE.clone() }]
+        let own = "https://own.example/backend-api"
+        let other = "https://other.example/backend-api"
+        let cases: Vec<(str, str)> = [
+            ("", "chatgpt.com")
+            ("[profiles.spare]\nchatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("  [ profiles . \"spare\" ] # chosen by hand\n  chatgpt_base_url = '$other'\n", "chatgpt.com")
+            ("[[servers]]\nchatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("profiles.spare.chatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("profiles = { spare = { chatgpt_base_url = \"$other\" } }\n", "chatgpt.com")
+            ("# chatgpt_base_url = \"$other\"\n", "chatgpt.com")
+            ("notes = \"\"\"\nchatgpt_base_url = \"$other\"\n\"\"\"\n", "chatgpt.com")
+            ("notes = '''\n[not.a.table]\n'''\nchatgpt_base_url = \"$own\" # mine\n", "own.example")
+            ("model = \"x\"\nchatgpt_base_url = \"$own/\"\n\n[profiles.spare]\nchatgpt_base_url = \"$other\"\n", "own.example")
+            ("\"chatgpt_base_url\" = '$own'\n", "own.example")
+            ("chatgpt_base_url = \"https://own.example/backend-api#part\"\n", "own.example")
+            // Codex does not start with such a file, so nothing in it can be trusted.
+            ("chatgpt_base_url = \"$other\"\nmodel = \n", "chatgpt.com")
+            ("chatgpt_base_url = [\"$other\"]\n", "chatgpt.com")
+        ]
+        for c in cases {
+            let (r, servers) = codex_case(t.path(), c.0, answers)
+            assert servers == [c.1.clone()]
+            assert r.is_ok()
+        }
+    }
+}

@@ -17,10 +17,17 @@ An ad-hoc build from `tools/package.sh` is for local development only. Never pub
 ## Deployment to a Mac
 
 Use `tools/deploy.sh` from a trusted checkout, or the signed app's **Check for Updates…** command.
-Both use the matching private GitHub release asset and its digest, not a fresh build of the current branch.
-A machine needs access via GitHub CLI, command line tools (for stapler) and write access to Applications.
+Both use the matching GitHub release asset and its digest, not a fresh build of the current branch.
+A machine needs command line tools (for stapler) and write access to Applications, but no GitHub account.
 The first switch from ad-hoc to Developer ID signing may require fresh Keychain authorization.
 GitHub never gets remote control of a user's Mac.
+
+## Homebrew
+
+After a release is published, the job **Update the Homebrew tap** writes `Casks/bloodbar.rb` in
+[edlsh/homebrew-tap](https://github.com/edlsh/homebrew-tap) with [tools/ci/tap.sh](../tools/ci/tap.sh). That push starts the
+tap's own test, which installs BloodBar on clean Apple silicon and Intel Macs. If the job fails, the release itself is fine:
+rerun only that job. It never goes back to an older version.
 
 ## Provisioning and rotation
 
@@ -37,6 +44,7 @@ Configure these **environment secrets** from your configured secrets manager. Ba
 | APPLE_SIGNING_KEY_BASE64 | Matching traditional RSA PEM key, then base64 |
 | APPLE_NOTARY_KEY_BASE64 | App Store Connect team API key (.p8), then base64 |
 | APPLE_KEY_ID, APPLE_ISSUER_ID | That key’s ID and team issuer ID |
+| TAP_DEPLOY_KEY | Private half of an SSH deploy key with write access to the tap only |
 
 Use a dedicated key with the Developer role. The runner imports the certificate into a temporary keychain and
 removes it after signing. No credential goes into the release. Test rotations with a new patch version.

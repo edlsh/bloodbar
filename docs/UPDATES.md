@@ -2,27 +2,20 @@
 
 ## Install with Homebrew
 
-The repository is private, so sign in to GitHub first:
-
 ```sh
-brew install gh
-gh auth login
-tools/homebrew.sh
+brew install --cask edlsh/tap/bloodbar
 ```
 
-This installs the signed app in Applications and the `bloodbar` command. The script writes a cask from the latest
-release's own SHA-256 digests into a local tap on this Mac and trusts only that cask. GitHub CLI downloads the file.
-No token goes into the cask, an address or an argument. Homebrew cleans its environment, so a sign-in that exists only
-in `GH_TOKEN` does not work here.
+This installs the signed app in Applications and the `bloodbar` command. The full name makes Homebrew trust only this
+cask, not everything in the [tap](https://github.com/edlsh/homebrew-tap).
 
-If the same signed release is already in Applications, Homebrew takes it over without replacing it. An older app has to
-be updated in Settings first.
+If BloodBar is already in Applications, add `--adopt` and Homebrew takes it over. Update it first, so that it is the same version.
 
-The generated local tap is a snapshot, not an update source. BloodBar updates itself, as described below, or from its menu. Homebrew leaves it alone on a plain `brew upgrade` and `brew list` can show an older version. `brew upgrade --greedy` and `brew uninstall` close BloodBar without
-asking, also its Settings window. `brew uninstall --zap` deletes your BloodBar settings too.
+BloodBar updates itself, as described below. A plain `brew upgrade` updates it too when the app is older than the cask, and
+leaves it alone when it is not. `brew upgrade` and `brew uninstall` close BloodBar without asking, also its Settings window.
+`brew uninstall --zap` deletes your BloodBar settings too.
 
-To share the cask through a private tap, commit the output of `tools/homebrew.sh cask` there as `Casks/bloodbar.rb` for
-each release. Then `brew tap` with that repository's SSH address, `brew trust --cask` and `brew install --cask` work.
+Each release writes the cask with its own SHA-256 digests. See [Release BloodBar](RELEASING.md#homebrew).
 
 ## Automatic updates
 
@@ -41,9 +34,10 @@ together with any other setting, so an older `config.json` can say `off` without
 Only `/Applications/BloodBar.app` looks for updates by itself. Development builds, previews, the command line, Linux and an
 app that runs with `BLOODBAR_HOME` do not.
 
-The checks need GitHub CLI signed in, and Apple's Command Line Tools for the verification. They pause in Low Power Mode
-and when the Mac is hot. A failed one is tried again after six hours, and Settings shows why it failed. An account that may not
-change Applications gets that reason before anything is downloaded.
+The checks need no GitHub account. They ask GitHub without a sign-in, which it allows 60 times an hour per network address.
+The verification needs Apple's Command Line Tools. Checks pause in Low Power Mode and when the Mac is hot. A failed one is
+tried again after six hours, and Settings shows why it failed. An account that may not change Applications gets that reason
+before anything is downloaded.
 
 ## What the menu says
 
@@ -58,7 +52,7 @@ The bottom line of the menu stays as it is until there is something to say.
 | **Update failed** | Opens Settings with the reason and **Try Again** |
 | **Update check failed** | Checks that used to work have failed for three days, at least three in a row |
 
-A Mac on which the checks never worked, for example without GitHub CLI, shows that only in Settings. **More** has the same
+A Mac on which the checks never worked, for example behind a firewall, shows that only in Settings. **More** has the same
 commands. **Check for Updates…** opens Settings, because a click closes the menu.
 
 If something else replaced the app after your click, the top of the menu asks you to quit BloodBar and open it again.
@@ -97,5 +91,5 @@ use the Mac's own processor, also under Rosetta. To verify the other file on a b
 tools/verify-app.sh path/to/BloodBar.app VERSION x86_64
 ```
 
-An update is refused when its `LSMinimumSystemVersion` is newer than this macOS. The cask asks for macOS 14.4 when the
-release has both files, and for macOS 15 on Apple silicon when it has only the first.
+An update is refused when its `LSMinimumSystemVersion` is newer than this macOS. A cask can only ask for a
+major version, so Homebrew also installs on macOS 14.0 to 14.3, where macOS then refuses to open the app.

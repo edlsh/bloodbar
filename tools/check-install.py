@@ -1,4 +1,5 @@
 """Replace, refuse and roll back an app with the updater's own code, in a copy whose app is not in Applications."""
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -112,13 +113,11 @@ def check_access(here):
     work = here / "work"
     app.mkdir(parents=True)
     work.mkdir()
-    gh = here / "gh"
-    gh.write_text(f'#!/bin/sh\ntouch "{here}/asked-github"\nexit 9\n')
-    gh.chmod(0o755)
-    text = (root / "tools/update.sh").read_text().replace(APP, str(app))
-    for name in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]:
-        text = text.replace(name, str(gh))
-    assert APP not in text and "/bin/gh" not in text.replace(str(gh), "")
+    curl = here / "curl"
+    curl.write_text(f'#!/bin/sh\ntouch "{here}/asked-github"\nexit 9\n')
+    curl.chmod(0o755)
+    text = (root / "tools/update.sh").read_text().replace(APP, str(app)).replace("/usr/bin/curl", str(curl))
+    assert APP not in text and text.count(str(curl)) == 1
     worker = here / "worker.sh"
     worker.write_text(text)
     # An account that is no administrator, an app that belongs to someone else, and the usual case.
@@ -126,12 +125,18 @@ def check_access(here):
         apps.chmod(folder)
         app.chmod(bundle)
         try:
-            code = subprocess.run(["/bin/bash", str(worker), "download", "1"], cwd=work, capture_output=True).returncode
+            code = subprocess.run(["/bin/bash", str(worker), "download", "1.2.3"], cwd=work, capture_output=True).returncode
         finally:
             apps.chmod(0o755)
             app.chmod(0o755)
         asked = (here / "asked-github").exists()
         assert (code != 27) == allowed and asked == (allowed and code != 26), (oct(folder), oct(bundle), code, asked)
+    # What GitHub answers, or 000 without a connection. The app has other words for "too many requests".
+    for status, expected in [("200", 0), ("403", 20), ("429", 20), ("404", 21), ("000", 21)]:
+        curl.write_text(f'#!/bin/sh\nprintf {status}\n[ {status} = 200 ] || exit 22\nprintf "{{}}" > release.json\n')
+        code = subprocess.run(["/bin/bash", str(worker), "check"], cwd=work, capture_output=True).returncode
+        assert code == expected, (status, code)
+    assert json.loads((work / "manifest.json").read_text())["release"] == {}
 
 
 with tempfile.TemporaryDirectory(prefix="bb-install-") as t:
@@ -150,8 +155,8 @@ with tempfile.TemporaryDirectory(prefix="bb-install-") as t:
         # Never run a copy that could still reach the app in use.
         assert APP not in path.read_text()
     (copy / "src/app/install_check_tests.blood").write_text(TEST.replace("/HERE", str(here)))
-    (here / "manifest").write_text('{"arch":"arm64","tag":"v9999.0.0","draft":false,"preview":false,"assets":[{"name":"BloodBar-9999.0.0-macos-arm64.zip",'
-                                   '"id":781,"size":9,"digest":"sha256:' + "ab" * 32 + '"}]}')
+    (here / "manifest").write_text('{"arch":"arm64","release":{"tag_name":"v9999.0.0","draft":false,"prerelease":false,"assets":[{"name":"BloodBar-9999.0.0-macos-arm64.zip",'
+                                   '"id":781,"size":9,"digest":"sha256:' + "ab" * 32 + '"}]}}')
     check_access(here)
     # One after the other: both replace the same app.
     for name in ["installing an update", "installing an update from Settings"]:

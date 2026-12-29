@@ -146,7 +146,15 @@ Nous and abliteration.ai.
 
 ## Install
 
-Download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
+On a Mac with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask edlsh/tap/bloodbar
+```
+
+This installs the app and the `bloodbar` command. Then open BloodBar from Applications.
+
+Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
@@ -154,8 +162,6 @@ Download the [latest release](https://github.com/edlsh/bloodbar/releases/latest)
 
 If an item is locked, click **Allow Keychain Access…** in the menu, and macOS asks you. For the `bloodbar` command, open
 **Settings → Advanced** and link it.
-
-**Homebrew.** From a checkout, run `tools/homebrew.sh` with GitHub CLI signed in. It creates a local cask for the latest signed release. Use the [in-app updater](docs/UPDATES.md) for later versions.
 
 <details>
 <summary><strong>Update</strong></summary>
@@ -165,13 +171,15 @@ BloodBar updates itself in a quiet moment: after ten minutes without the menu, a
 In **Settings → General → Automatic updates** you can choose **Check daily** or **Off** instead of **Install when idle**. A choice that you saved earlier stays. Only the app in Applications updates itself.
 
 To look yourself, choose **Check for Updates…** in the menu or **Settings → General → Check Now**.
-The private repository requires [GitHub CLI](https://cli.github.com/) in `/opt/homebrew/bin` or `/usr/local/bin`,
-signed in with `gh auth login` and permission to read this repository. One click on **Update** downloads, verifies and restarts.
+One click on **Update** downloads, verifies and restarts. It needs Apple's Command Line Tools (`xcode-select --install`), but no
+GitHub account. Versions up to 0.11.0 also need [GitHub CLI](https://cli.github.com/), signed in, to update themselves.
 You can cancel during the download. BloodBar is replaced only when the download matches GitHub’s SHA-256,
 the app is signed by BloodBar’s Apple team, and macOS accepts its notarization. The updater only replaces
 `/Applications/BloodBar.app`. Closing Settings before the restart discards the download.
 
-You can also run `tools/deploy.sh` in a checkout, with GitHub CLI signed in and the macOS command line tools installed. It
+With Homebrew, `brew upgrade` works too. See [Homebrew and automatic updates](docs/UPDATES.md).
+
+You can also run `tools/deploy.sh` in a checkout, with the macOS command line tools installed. It
 downloads and verifies the latest stable release, refuses downgrades, and moves the previous app to the Trash only after the
 new one starts.
 

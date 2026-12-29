@@ -10,8 +10,8 @@ export default {
     oracle: (s, t) => ({ config: '{"id":"codex"}', env: [{ name: "CODEX_HOME", value: "$HOME/codex" }], files: t.files.map((f) => ({ ...f, name: f.name.slice(1) })) }),
     // Without the main limits CodexBar also drops the extra ones.
     accept: /rate_limit( = |\.\w+ = )|no CODEX_HOME/,
-    // Reset credits and workspace balances arrive on cards of their own.
-    tidy: (s) => { noAgent(s); s.seen = (s.seen ?? []).filter((r) => r.url.endsWith("/usage")); if (s.out?.snapshot?.identity?.loginMethod) s.out.snapshot.identity.loginMethod = s.out.snapshot.identity.loginMethod.toLowerCase().replace(/[^a-z0-9]/g, "") || undefined; if (s.out?.snapshot) { delete s.out.snapshot.cost; delete s.out.snapshot.details; } },
+    // Reset credits and workspace balances arrive on cards of their own, and the port keeps the workspace's ID.
+    tidy: (s) => { noAgent(s); s.seen = (s.seen ?? []).filter((r) => r.url.endsWith("/usage")); if (s.out?.snapshot?.identity?.loginMethod) s.out.snapshot.identity.loginMethod = s.out.snapshot.identity.loginMethod.toLowerCase().replace(/[^a-z0-9]/g, "") || undefined; if (s.out?.snapshot) { delete s.out.snapshot.cost; delete s.out.snapshot.details; if (s.out.snapshot.identity) delete s.out.snapshot.identity.accountID; } },
     cases: (now) => {
       const login = (more) => ({ name: "/codex/auth.json", value: JSON.stringify({ tokens: { access_token: jwt({ exp: Math.floor(now / 1000) + 86400 }), refresh_token: "r", id_token: jwt({ email: "a@example.com", "https://api.openai.com/auth": { chatgpt_plan_type: "pro" } }), account_id: "acc-1" }, last_refresh: at(now, -60), ...more }) });
       const w = (used, seconds, minutes) => ({ used_percent: used, limit_window_seconds: seconds, reset_at: Math.floor(now / 1000) + minutes * 60 });

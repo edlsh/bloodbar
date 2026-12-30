@@ -21,6 +21,15 @@ pub struct ServeOptions {
     from_app: bool = false
     // It ends when standard input does.
     leashed: bool = false
+    // See BoardOptions.
+    veiled: bool = false
+}
+/// The options for one request. The web page follows "Hide personal information", whatever the server was told to show. A script with
+/// the token gets what the server was told.
+pub fn ServeOptions.seen_by(o: ServeOptions, page: bool, s: Settings) -> ServeOptions {
+    let out = o.clone()
+    if page && s.hidePersonal { out.veiled = true; if out.sight == .Full { out.sight = .Redacted } }
+    out
 }
 /// An IPv4 address to listen on, or nothing.
 pub fn bind_address(host: str) -> Option<std.sys.Ipv4Addr> {
@@ -94,7 +103,7 @@ pub fn serve_gate(head: str, o: ServeOptions) -> Gate {
 
 @derive(Copy, Eq)
 pub enum ServeView { Board, Usage, Cost }
-pub enum ServeRoute { Now { reply: ServeReply }, Ask { ids: Vec<str>, want: AskFor, view: ServeView } }
+pub enum ServeRoute { Now { reply: ServeReply }, Ask { ids: Vec<str>, want: AskFor, view: ServeView, page: bool } }
 
 @derive(std.Json)
 priv struct AccountEntry { id: str, provider: str, source: str = "bloodbar", label: str, active: bool }
@@ -116,7 +125,7 @@ priv fn account_list(s: Settings, sight: Sight) -> AccountList {
     AccountList { accounts: out }
 }
 /// What to do for a request that the gate let through.
-pub fn serve_route(target: str, s: Settings, o: ServeOptions, now: f64) -> ServeRoute {
+pub fn serve_route(target: str, s: Settings, given: ServeOptions, now: f64) -> ServeRoute {
     let cut = target.find("?") ?? target.len()
     let path = target[0..cut].clone()
     let asked: Map<str, str> = Map.new()
@@ -131,6 +140,8 @@ pub fn serve_route(target: str, s: Settings, o: ServeOptions, now: f64) -> Serve
             asked.insert(name, value)
         }
     }
+    let page = asked.lookup("page") == .Some("1")
+    let o = given.seen_by(page, s)
     if path == "/accounts" { return .Now { reply: ServeReply { status: 200, body: std.json.encode(account_list(s, o.sight)) } } }
     if path.starts_with("/accounts/") {
         let id = ""
@@ -150,18 +161,20 @@ pub fn serve_route(target: str, s: Settings, o: ServeOptions, now: f64) -> Serve
     if view == .Cost {
         if o.want == .Quota { return .Now { reply: trouble_reply(403, "cost scanning is disabled") } }
         ids = ids.filter { x => kind_of(x) == "codex" || kind_of(x) == "claude" }
-        return .Ask { ids, want: .Costs, view }
+        return .Ask { ids, want: .Costs, view, page }
     }
     if view == .Board {
         let detail = asked.lookup("detail") ?? "full"
         if detail == "shell" { return .Now { reply: ServeReply { status: 200, body: std.json.encode(shell_board(s, ids, o.board(), now)) } } }
         if detail != "full" { return .Now { reply: trouble_reply(400, "detail is full or shell") } }
     }
-    .Ask { ids, want: o.want, view }
+    .Ask { ids, want: o.want, view, page }
 }
-priv fn ServeOptions.board(o: ServeOptions) -> BoardOptions { BoardOptions { sight: o.sight, all_accounts: o.all_accounts, refresh_seconds: o.keep_seconds } }
-priv fn answer_of(view: ServeView, ids: Vec<str>, reports: Vec<Report>, s: Settings, o: ServeOptions, now: f64) -> ServeReply {
-    let body = if view == .Board { std.json.encode(board(s, ids, reports, o.board(), now)) } else { std.json.encode(reports.map { r => hide_report(with_switchers(r, s), o.sight) }) }
+priv fn ServeOptions.board(o: ServeOptions) -> BoardOptions { BoardOptions { sight: o.sight, all_accounts: o.all_accounts, refresh_seconds: o.keep_seconds, veiled: o.veiled } }
+pub fn answer_of(view: ServeView, ids: Vec<str>, reports: Vec<Report>, s: Settings, o: ServeOptions, folder: str, now: f64) -> ServeReply needs { std.sys.Fs, std.sys.Clock } {
+    let b = o.board()
+    if b.nameless() { b.numbers = quota_numbers(folder, s, reports) }
+    let body = if view == .Board { std.json.encode(board(s, ids, reports, b, now)) } else { std.json.encode(reports.map { r => b.hide(with_switchers(r, s)) }) }
     ServeReply { status: 200, body }
 }
 
@@ -173,7 +186,7 @@ pub fn Kept.serves(k: Kept, since: f64, now: f64, keep_ms: f64) -> bool { k.star
 
 @derive(Copy, Eq)
 priv enum Stage { Hearing, Waiting, Telling, Gone }
-priv linear struct Guest { fd: std.os.Fd, since: f64, stage: Stage = .Hearing, text: std.bytes.Bytes, sent: u64 = 0, force: bool = false, ids: Vec<str> = [], want: AskFor = .All, view: ServeView = .Board, digest: str = "" }
+priv linear struct Guest { fd: std.os.Fd, since: f64, stage: Stage = .Hearing, text: std.bytes.Bytes, sent: u64 = 0, force: bool = false, ids: Vec<str> = [], want: AskFor = .All, view: ServeView = .Board, page: bool = false, digest: str = "" }
 priv linear struct Errand { child: std.sys.IoChild, id: str, want: AskFor, since: f64, text: std.bytes.Bytes }
 priv struct Hall { enabled: Vec<str> = [], kept: Vec<Kept> = [], queue: Vec<(str, AskFor)> = [], mark: str = "", changed: f64 = 0.0 }
 priv const MOST_GUESTS: u64 = 32
@@ -222,11 +235,11 @@ priv fn hear_guest(mut g: Guest, mut h: Hall, folder: str, given: ServeOptions, 
     if target_parts.len() == 2 { g.force = target_parts[1].split("&").contains("refresh=1") }
     match serve_route(target, s, o, now) {
         .Now { reply } => g.tell(reply, now)
-        .Ask { ids, want, view } => { g.ids = ids.clone(); g.want = want; g.view = view; g.since = now; g.digest = o.digest.clone(); g.stage = .Waiting }
+        .Ask { ids, want, view, page } => { g.ids = ids.clone(); g.want = want; g.view = view; g.page = page; g.since = now; g.digest = o.digest.clone(); g.stage = .Waiting }
     }
 }
 // Answers a waiting guest as soon as every provider in the question has answered, and queues those that were not asked yet.
-priv fn wait_guest(mut g: Guest, mut h: Hall, busy: Vec<(str, AskFor)>, folder: str, o: ServeOptions, now: f64) needs { std.sys.Fs } {
+priv fn wait_guest(mut g: Guest, mut h: Hall, busy: Vec<(str, AskFor)>, folder: str, o: ServeOptions, now: f64) needs { std.sys.Fs, std.sys.Clock } {
     g.ids.retain { id => h.enabled.contains(id) }
     let late = o.limit_seconds > 0 && now - g.since > o.limit_seconds.to_f64() * 1000.0
     let found: Vec<Report> = []
@@ -255,7 +268,7 @@ priv fn wait_guest(mut g: Guest, mut h: Hall, busy: Vec<(str, AskFor)>, folder: 
     // Whoever asked with a key that no longer counts gets nothing.
     let .Some(fresh) = o.current(folder) else { g.stage = .Gone; return }
     if fresh.digest != g.digest { g.stage = .Gone; return }
-    g.tell(answer_of(g.view, g.ids, found, s, fresh, now), now)
+    g.tell(answer_of(g.view, g.ids, found, s, fresh.seen_by(g.page, s), folder, now), now)
 }
 priv fn tell_guest(mut g: Guest, now: f64) needs { std.sys.Net } {
     match try std.sys.Net.send_from(g.fd, g.text, g.sent) {

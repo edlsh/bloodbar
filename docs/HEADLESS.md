@@ -110,6 +110,14 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 and models, but also of teams and computers. Use `none` when others must not see them. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
 replace the name of an added account, also in its ID; that ID works in `?provider=`.
 
+People name some quotas themselves, such as a spend cap of Cloudflare, a budget of Copilot or Bifrost, or a service behind LLM Proxy. With
+`none` they are called "Budget 1" or the like, and their ID (`kind` in the snapshot, `id` in `/usage`) is `quota-1`. **So these IDs differ from
+those with `redacted` or `full`.** A quota keeps its number: `quota-numbers.json` in the settings folder has the list. Without that file the
+numbers start again. IDs without a chosen name, such as `session` and `weekly`, are the same in every view.
+
+The page adds `page=1` to its requests. While **Hide personal information** is on in the app's settings, those answers never have names of
+people, teams, projects or quotas, whatever `--identity` says. Other requests with the token get what the server was told to show.
+
 ### Not the same as CodexBar
 
 Without `--all-accounts`, an added account has a row of its own. `cost.daily` and the counts of requests without a price are

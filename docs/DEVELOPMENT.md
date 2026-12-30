@@ -52,7 +52,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
-  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap.
+  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+- `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
+  line there. `wall` has the clock times.
 
 ## Tools
 
@@ -75,6 +77,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
 | `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 
@@ -104,6 +107,13 @@ The Codex and Claude cards add up the session logs that both tools keep on this 
 <https://models.dev/api.json>, fetched at most once a day; without it, built-in prices apply. After the first scan only new
 lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens. An added account's costs come
 from the logs in its own sign-in folder.
+
+The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
+quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
+and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
+loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+`cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
+forgets everything; show `CLEAR_COSTS_NOTE` first.
 
 ## The quota feed
 

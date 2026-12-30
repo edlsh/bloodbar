@@ -1,0 +1,76 @@
+namespace bloodbar
+
+// The cache of BloodBar up to 0.11, "costs-<source>.bin", which knew days and models only. It is read, never written, so that such a
+// version still finds it. Its sums stay in view until the logs were read again, and those of compressed Codex logs move over.
+
+priv const COST_OLD: str = "bloodbar costs 1"
+priv const COST_OLD_BANDS: [f64; 5] = [128000.0, 200000.0, 256000.0, 272000.0, 512000.0]
+
+priv fn cost_old_row(mut c: CostIn) -> CostRow {
+    let day = c.i()
+    if day < 0 || day > 10000000 { c.bad = true; return CostRow {} }
+    let x = CostRow { model: c.place(), marks: COST_DAILY }
+    let k = c.byte()
+    let band = ((k >> 3) & 7).to_u64()
+    if band > 5 { c.bad = true; return CostRow {} }
+    x.band = cost_band(if band == 0 { 0.0 } else { COST_OLD_BANDS[band - 1] + 1.0 })
+    x.speed = k >> 6
+    x.slot = day * COST_SLOTS
+    x.input = c.n()
+    x.cached = c.n()
+    x.written = c.n()
+    x.hour = c.n()
+    x.output = c.n()
+    x.reasoning = c.n()
+    x.requests = c.n()
+    x
+}
+/// The old sums of these folders, by day only: Claude's in `total`, Codex' in the logs. The days are those of the time zone then.
+priv fn cost_old(folder: str, source: str, provider: str, roots: Vec<str>) -> Option<CostBook> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/costs-$source.bin", COST_ROOM) else { return .None }
+    let c = CostIn { b: raw.into_vec() }
+    let len = c.b.len()
+    if len < 32 || cost_number(c.b.view_of(), len - 8) != std.hash.xxh64(c.b.view_of()[0..len - 8], 1) || c.s() != COST_OLD { return .None }
+    let sign = c.s()
+    if !sign.starts_with("$provider|") || !sign.ends_with("|${std.text.join(roots, "|")}") { return .None }
+    let b = CostBook { source: source.clone(), sessions: [CostSession { id: "" }] }
+    let _ = c.i()
+    b.partial = c.flag()
+    b.lost = c.u()
+    for _ in 0..c.size() { let n = c.s(); b.models.push(if provider == "codex" { codex_model(n) } else { CostName { whose: provider.clone(), name: n, by: provider.clone() } }) }
+    for _ in 0..c.size() { b.total.push(cost_old_row(mut c)); if c.bad { return .None } }
+    for _ in 0..c.size() {
+        let f = CostLog { name: c.s(), size: c.u(), time: c.i(), inode: c.h() }
+        let _ = c.u()
+        let _ = c.h()
+        f.done = c.flag()
+        f.session = c.s()
+        f.mates = c.u()
+        f.wait = c.s()
+        f.kin = c.s()
+        f.kin_size = c.u()
+        for _ in 0..c.size() { f.rows.push(cost_old_row(mut c)); if c.bad { return .None } }
+        let _ = c.raw()
+        f.sessions.push(CostSession { id: if f.session.is_empty() { cost_log_name(f.name) } else { f.session.clone() } })
+        b.logs.push(f)
+        if c.bad { return .None }
+    }
+    let known = b.models.len()
+    if c.bad || b.total.any({ x => x.model.to_u64() >= known }) || b.logs.any({ f => f.rows.any({ x => x.model.to_u64() >= known }) }) { return .None }
+    .Some(b)
+}
+/// For each day the list with more tokens. While the logs are read again, a day then never shows less than before.
+priv fn cost_higher(now: Vec<CostDay>, old: Vec<CostDay>) -> Vec<CostDay> {
+    let sums: Map<str, f64> = Map.new()
+    for d in now { sums.insert(d.day.clone(), (sums.lookup(d.day) ?? 0.0) + d.tokens()) }
+    let before: Map<str, f64> = Map.new()
+    for d in old { before.insert(d.day.clone(), (before.lookup(d.day) ?? 0.0) + d.tokens()) }
+    let out = now.filter { d => (sums.lookup(d.day) ?? 0.0) >= (before.lookup(d.day) ?? 0.0) }
+    for d in old { if (before.lookup(d.day) ?? 0.0) > (sums.lookup(d.day) ?? 0.0) { out.push(d.clone()) } }
+    out.sort_by { a, b =>
+        let x = a.cost ?? -1.0
+        let y = b.cost ?? -1.0
+        if a.day != b.day { a.day.cmp(b.day) } else if x > y { .Less } else if x < y { .Greater } else { a.model.cmp(b.model) }
+    }
+    out
+}

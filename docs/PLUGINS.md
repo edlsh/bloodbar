@@ -44,7 +44,7 @@ bloodbar plugins show acme-usage --background   # asked at every refresh, too
 bloodbar plugins hide acme-usage
 ```
 
-An approved plugin gets a tile and a page like a provider. Its page says "Plugin" and its ID, because a plugin can call itself anything, and its own error messages begin with "The plugin says:". If a check fails, the last figures stay with the reason. The menu has room for 16 plugins. Two run at a time, apart from the providers, so a slow one delays nobody. One that takes too long is asked less often in the background, down to once an hour, until it answers again.
+An approved plugin gets a tile and a page like a provider. Its page says "Plugin" and its ID, and its tile and the list of who spent say "Plugin", because a plugin can call itself anything, and its own error messages begin with "The plugin says:". If a check fails, the last figures stay with the reason. The menu has room for 16 plugins. Two run at a time, apart from the providers, so a slow one delays nobody. One that takes too long is asked less often in the background, down to once an hour, until it answers again.
 
 Dollar costs in `costUsage` count in the spending overview. If BloodBar already reads the same service, its costs count twice there. A day after today counts as today when it is tomorrow, and not at all when it is later. An entry with `cost: null` has no known price. Very long answers keep the eight models that cost the most and add up the others as "Other".
 
@@ -92,7 +92,7 @@ The key named in `auth` is attached by the host, and the plugin never sees it: `
 - **Memory:** `ctx.cache` lasts for one run. `ctx.storage` keeps values between runs and needs the capability `persistent-storage`: at most 64 values, 16 KiB each and 64 KiB together, in `plugin-storage/ID.json`. They are not encrypted. BloodBar does not store a key of 8 or more characters as it is, but it cannot recognize a shorter one or one that the plugin rewrote.
 - **Failures:** `ctx.fail`. Its message is shown. For any other error you see only that the plugin stopped.
 
-The answer can have `primary` through `tertiary`, `extraWindows`, `cost`, `costUsage`, `identity`, `subscriptionRenewsAt`, `subscriptionExpiresAt`, `dataConfidence` and `details` with progress, severity and charts, as in [CodexBar's format](https://github.com/steipete/CodexBar/blob/v0.88.3/docs/plugins.md#snapshot-result). `iconProvider` and `menuBarItems` are ignored.
+The answer can have `primary` through `tertiary`, `extraWindows`, `cost`, `costUsage`, `identity`, `subscriptionRenewsAt`, `subscriptionExpiresAt`, `dataConfidence` and `details` with progress, severity and charts, as in [CodexBar's format](https://github.com/steipete/CodexBar/blob/v0.88.3/docs/plugins.md#snapshot-result). `iconProvider` and `menuBarItems` are ignored. An answer with an amount, a count, a chart value or a sum of costs above 2 × 10¹⁹ is refused, because the menu could not draw it.
 
 ## Boundaries
 

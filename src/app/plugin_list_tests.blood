@@ -337,3 +337,154 @@ test "an update stops the plugins that run, and they are asked again if BloodBar
     }
     assert rest_beside(0, 25.0) == 25.0 && rest_beside(1, 25.0) == 0.5 && rest_beside(1, 0.1) == 0.1
 }
+
+// The way of an answer from the plugin's host to the menu.
+priv fn arrived(u: Snapshot) -> Option<Report> {
+    let r = as_answered(Report { provider: acme().key(), at: PLUG_NOW, source: "plugin", usage: .Some(u.clone()) }, "2026-12-30")
+    if r.usage.is_some() { .Some(r) } else { .None }
+}
+priv fn costs_of(cost: f64, n: u64) -> History {
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30" }
+    for i in 0..n { h.entries.push(Entry { date: if i % 2 == 0 { "2026-12-30" } else { "2026-12-29" }, model: .Some("model-$i"), cost, requests: 1.0, inputTokens: 5.0 }) }
+    h
+}
+priv fn bars_of(kind: str, a: f64, b: f64) -> Vec<Section> { [Section { title: .Some("Use"), chart: .Some(Chart { kind: kind.clone(), unit: .Some("USD"), points: [Point { label: "a", value: a }, Point { label: "b", value: b }] }) }] }
+priv fn placed(b: Box) -> bool {
+    for v in [b.x, b.y, b.w, b.h] { if !std.f64.is_finite(v) || std.f64.abs(v) > 100000.0 { return false } }
+    b.w >= 0.0 && b.h >= 0.0
+}
+// Every place and size of a drawing is a number that macOS takes, and no text leaves the page.
+priv fn drawable(s: Scene) -> bool {
+    for i in s.items {
+        let ok = match i.shape {
+            .Fill { at, .. } => placed(at)
+            .Words { at, text, .. } => placed(at) && at.x >= 0.0 && at.x + at.w <= s.width + 0.5 && !text.contains("nfinity") && !text.contains("NaN")
+            .Icon { at, .. } => placed(at)
+            .Ring { at, .. } => placed(at)
+            .Drop { at, .. } => placed(at)
+            .Path { points, .. } => !points.any({ v => !std.f64.is_finite(v) || std.f64.abs(v) > 100000.0 })
+        }
+        if !ok { return false }
+    }
+    !s.zones.any({ z => !placed(z.at) })
+}
+
+priv fn limited_by(l: Limit) -> Snapshot { Snapshot { primary: .Some(l.clone()) } }
+test "a number that the menu cannot draw is refused, and the largest one allowed is drawn everywhere" {
+    let most_n = FIGURE_MOST
+    let refused: Vec<Snapshot> = [
+        Snapshot { costUsage: .Some(costs_of(1e308, 1)) }
+        // Each of these is allowed, and their sum is not.
+        Snapshot { costUsage: .Some(costs_of(most_n * 0.6, 2)) }
+        Snapshot { costUsage: .Some(costs_of(std.f64.NAN, 1)) }
+        Snapshot { costUsage: .Some(History { entries: [Entry { date: "2026-12-30", inputTokens: 1e308 }], ..costs_of(1.0, 0) }) }
+        Snapshot { costUsage: .Some(History { entries: [Entry { date: "2026-12-30", reasoningTokens: .Some(1e308) }], ..costs_of(1.0, 0) }) }
+        Snapshot { costUsage: .Some(History { entries: [Entry { date: "2026-12-30", unpricedRequestCount: .Some(std.u64.MAX) }], ..costs_of(1.0, 0) }) }
+        Snapshot { details: bars_of("bars", 1e308, 1e308) }
+        Snapshot { details: bars_of("line", 1e308, -1e308) }
+        Snapshot { cost: .Some(Cost { used: 1e308 }) }
+        Snapshot { cost: .Some(Cost { used: 1.0, balance: .Some(-1e308) }) }
+        limited_by(Limit { usedPercent: 1.0, quotaLimit: .Some(1e308) })
+        limited_by(Limit { usedPercent: std.f64.INFINITY })
+    ]
+    for h in [costs_of(1e308, 2), costs_of(most_n * 0.6, 2)] { assert fitting(Snapshot { costUsage: .Some(h.clone()) }).is_none() }
+    for i in 0..refused.len() { if (try finish(refused[i], true)).is_ok() { dbg(i); assert false } }
+    // What a service can send for "no limit" is nothing to refuse: the largest integer, and a percentage of a tiny quota.
+    let none = 9223372036854775807.0
+    let endless = finish(limited_by(Limit { usedPercent: 1e300, quotaLimit: .Some(none), quotaUsed: .Some(none) }), true)?
+    assert (endless.primary ?? return assert false).usedPercent == most_n
+    assert finish(Snapshot { cost: .Some(Cost { used: 0.0, limit: 18446744073709551615.0 }) }, false)?.cost.is_some()
+
+    let s = with_acme()
+    s.barText = true
+    s.barParts = ["percent", "balance", "name"]
+    let codex = acme_dated("codex", "2026-12-30", 100.0)
+    let cases: Vec<Snapshot> = [
+        Snapshot { costUsage: .Some(costs_of(most_n / 4.0, 4)) }
+        Snapshot { costUsage: .Some(costs_of(most_n, 1)) }
+        Snapshot { details: bars_of("bars", most_n, most_n) }
+        Snapshot { details: bars_of("line", most_n, -most_n) }
+        Snapshot { primary: .Some(Limit { usedPercent: 1e300, windowMinutes: .Some(300.0), resetsAt: .Some(PLUG_NOW + 3600000.0) }), cost: .Some(Cost { used: most_n, limit: most_n, balance: .Some(-most_n) }) }
+    ]
+    for i in 0..cases.len() {
+        let r = arrived(cases[i]) ?? return assert false
+        assert r.usage.is_some()
+        let past: Vec<Track> = []
+        note_reports(mut past, [r.clone()])
+        let deck = menu_deck(menu_pages(s), [codex.clone(), r.clone()], past, PLUG_NOW, s, false)
+        for page in 1..5 { for panel in [false, true] {
+            let one = provide { Ruler.Even } { deck.scene(View { page, panel, more: true }) }
+            if !drawable(one) { dbg((i, page, panel)); assert false }
+        } }
+        assert !bar_face(.Some(r), s, acme().key(), PLUG_NOW).text.contains("nfinity")
+    }
+}
+@target(os: "macos")
+test "macOS draws the largest numbers of a plugin" {
+    provide { std.sys.Host, Cocoa, Canvas } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let s = with_acme()
+        let drawn: u64 = 0
+        for u in [Snapshot { costUsage: .Some(costs_of(FIGURE_MOST / 4.0, 4)) }, Snapshot { details: bars_of("bars", FIGURE_MOST, FIGURE_MOST) }, Snapshot { details: bars_of("line", FIGURE_MOST, -FIGURE_MOST) }] {
+            let deck = menu_deck(menu_pages(s), [arrived(u) ?? return assert false], [], PLUG_NOW, s, false)
+            for page in [1u64, 4] { for panel in [false, true] {
+                let one = provide { Ruler.System } { deck.scene(View { page, panel }) }
+                for z in 0..one.zones.len() + 1 { Cocoa.release(scene_picture(one, z) ?? return assert false); drawn += 1 }
+            } }
+        }
+        assert drawn > 12
+    }
+}
+
+test "a long name leaves the mark of a plugin its place, on its page, its tiles and the spending" {
+    let wide = std.text.join(Vec.filled(40, "W"), "")
+    for name in ["Acme", "Claude: your sign-in ended, see Terminal", wide] {
+        for other in [false, true] {
+            let s = with_acme()
+            s.plugins[0].name = menu_name(name)
+            // Without a provider the page has no tiles, so its header names it.
+            if !other { s.providers = [] }
+            let r = acme_report(2.5)
+            let pages = menu_pages(s)
+            let page = provide { Ruler.Even } { menu_deck(pages, [r.clone()], [], PLUG_NOW, s, false).scene(View { page: pages.len() }) }
+            let seen = false
+            for i in page.items { if i.shape is .Words { at, text, .. } { if text.starts_with("Plugin acme-usage") {
+                seen = at.w >= provide { Ruler.Even } { Ruler.width("Plugin acme-usage", 11.0, REGULAR) } && at.x + at.w <= CARD
+            } } }
+            assert seen
+            if !other { continue }
+            // Its tile with figures between two others, its small one without, and the list of who spent.
+            for has in [true, false] {
+                let reports: Vec<Report> = if has { [Report { provider: "codex", ..r.clone() }, Report { provider: "claude", ..r.clone() }, r.clone()] } else { [] }
+                let all = provide { Ruler.Even } { menu_deck(pages, reports, [], PLUG_NOW, s, false).scene(View { page: 1 }) }
+                assert texts_of(all).split("|").contains("Plugin") && all.spoken.contains(", plugin") && drawable(all)
+            }
+            let spent = provide { Ruler.Even } { spending_scene(Settings { providers: shown_ids(s), plugins: s.plugins.clone() }, [r]) } ?? return assert false
+            assert texts_of(spent).contains("|Plugin · ${s.plugins[0].name}|") && drawable(spent)
+        }
+    }
+    let long = with_acme()
+    long.providers = []
+    long.plugins[0].id = std.text.join(Vec.filled(64, "a"), "")
+    let page = provide { Ruler.Even } { menu_deck(menu_pages(long), [], [], PLUG_NOW, long, false).scene(View { page: 1 }) }
+    for i in page.items { if i.shape is .Words { at, text, .. } { if text == "Acme Usage" { assert at.w >= 60.0 } } }
+}
+
+test "accents of a plugin's texts do not pile up, and every text of its charts is cut" {
+    let pile = std.text.join(Vec.filled(30, "\u{0301}"), "")
+    assert foreign("a${pile}b", 40) == "a\u{0301}\u{0301}b" && foreign("${pile}a", 40) == "\u{0301}\u{0301}a"
+    assert foreign("one\u{0085}two\u{009b}three", 40) == "one two three"
+    // What is cut stays the same when it is cut again, or a name would never pass as a valid one.
+    let gap = "${std.text.join(Vec.filled(39, "x"), "")} y"
+    assert foreign(foreign(gap, 40), 40) == foreign(gap, 40) && valid_shown(ShownPlugin { name: menu_name(gap), ..acme() })
+    // Vietnamese and Thai need two, and an emoji keeps its parts.
+    for text in ["e\u{0302}\u{0301}", "\u{0e01}\u{0e34}\u{0e48}", "\u{1f469}\u{200d}\u{1f4bb}", "Zoë"] { assert foreign(text, 40) == text }
+    let long = "a$pile\n${std.text.join(Vec.filled(119, "x"), "")}"
+    let u = Snapshot { details: [Section { chart: .Some(Chart { title: .Some(long.clone()), unit: .Some(long.clone()), points: [Point { label: long.clone(), value: 1.0 }] }) }] }
+    let done = tame(u, "2026-12-30")
+    let c = done.details[0].chart.clone() ?? return assert false
+    let texts: Vec<str> = [c.title.clone() ?? "", c.unit.clone() ?? "", c.points[0].label.clone()]
+    for text in texts { assert text.starts_with("a\u{0301}\u{0301} x") && text.len() < 130 }
+    assert texts[1].len() < 30 && texts[2].len() < 70 && c.points[0].value == 1.0
+}

@@ -9,6 +9,8 @@ cd "$(dirname "$0")/.."
 real() { [ -n "$1" ] && (cd "$1" && pwd -P); }
 repo=$(pwd -P)
 home=$(real "$HOME")
+# HOME can name another folder. macOS still saves preferences in the home folder of the account, and the real files are there.
+account=$(real "$(/usr/bin/python3 -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')")
 # The version that package.blood names, because Blood would look for it in the home folder.
 version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)
 compiler="$HOME/.blood/toolchains/v$version"
@@ -38,6 +40,11 @@ places() { for x in "$@"; do printf ' (subpath "%s")' "$x"; done; }
 # Reading a path takes a look at each folder above it.
 above() { for x in "$@"; do while x=$(dirname "$x"); [ "$x" != / ]; do printf ' (literal "%s")' "$x"; done; done; }
 ours=("$repo" "$cache")
+# Services of macOS that save or do something for a program, outside of its sandbox: preferences (also window positions), recent documents,
+# the list of known apps, notices, login items, windows to reopen, downloads in the background, the newer Keychain, and messages to other
+# programs. Each is the beginning of a name. The clipboard is not here, because a test may use one of its own. See tools/clipboard.mjs.
+services=(cfprefsd. coreservices.sharedfilelistd. lsd.modifydb usernotifications. usernoted. backgroundtaskmanagement xpc.smd
+    appkit.restoration_storage window_proxies nsurlsessiond securityd.xpc distributed_notifications)
 # The compiler can be in a folder with other programs, so only its own files count. $1 is that folder.
 rules() { cat <<END
 (version 1)
@@ -53,7 +60,7 @@ rules() { cat <<END
 (allow signal (target same-sandbox))
 
 ; The Keychain is a file in the home folder, which each program reads itself.
-(deny file-read* file-write*$(places "$home" /Applications /opt /usr/local))
+(deny file-read* file-write*$(places "$home" "$account" /Applications /opt /usr/local))
 (allow file-read*$(places "${ours[@]}" "$around" "$temp" "$1/std-store" "$1/share") (literal "$1/blood") (literal "$1/blood-dev") (literal "$(dirname "$cache")"))
 (allow file-read-metadata$(above "${ours[@]}" "$1/blood" "$chosen" "$around" "$temp"))
 (allow file-write*$(places "$cache" "$temp"))
@@ -61,6 +68,9 @@ rules() { cat <<END
 ; Neither another computer nor a program that already runs and listens on a file.
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*") (subpath "$temp"))
+
+(deny user-preference-write)
+(deny mach-lookup$(printf ' (global-name-prefix "com.apple.%s")' "${services[@]}"))
 END
 }
 rules "$compiler" > "$temp/rules"
@@ -99,9 +109,9 @@ for way in "/bin/ps -p $$" /usr/bin/open "/usr/bin/osascript -e 1" "/bin/launchc
     inside $way >/dev/null 2>&1 || code=$?
     [ "$code" = 71 ] || leak "a program that works outside of the sandbox starts with: $way"
 done
-folders=("$home" /Applications /opt /usr/local)
+folders=("$home" "$account" /Applications /opt /usr/local)
 # Elsewhere the rules do not hide what is next to the compiler.
-case "$compiler" in "$home"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
+case "$compiler" in "$home"/* | "$account"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
 for folder in "${folders[@]}"; do
     if inside /bin/ls "$folder" >/dev/null 2>&1; then leak "$folder can be read"; fi
 done
@@ -121,8 +131,28 @@ for address, wanted in (("192.0.2.1", errno.EPERM), ("127.0.0.1", errno.ECONNREF
     if s.connect_ex((address, 9)) != wanted:
         sys.exit(1)
 END
+# Only looks for the services. 1100 means that the sandbox refused, also when this macOS has no such service.
+inside /usr/bin/python3 -I - "${services[@]}" cfprefsd.daemon cfprefsd.agent <<'END' || leak "a service that saves something outside of the sandbox can be reached"
+import ctypes, sys
+system = ctypes.CDLL(None)
+port = ctypes.c_uint.in_dll(system, "bootstrap_port")
+for name in sys.argv[1:]:
+    if system.bootstrap_look_up(port, f"com.apple.{name}".encode(), ctypes.byref(ctypes.c_uint())) != 1100:
+        sys.exit(f"com.apple.{name}")
+END
+# The names could change with macOS, so this tries to save a preference. It would be in the real home folder, whatever HOME says.
+invented="invented.bloodbar-tests.$(basename "$temp")"
+inside /usr/bin/defaults write "$invented" probe invented >/dev/null 2>&1 || true
+if clean /usr/bin/defaults read "$invented" >/dev/null 2>&1; then
+    clean /usr/bin/defaults delete "$invented" || true
+    rm -f "$account/Library/Preferences/$invented.plist"
+    leak "a preference can be saved"
+fi
+# The user's clipboard is behind the same service as a test's own, so only the source can tell.
+command -v node >/dev/null || { echo "Node is not installed. It checks that no test can reach your clipboard. No test ran." >&2; exit 1; }
+node tools/clipboard.mjs || exit 1
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
-echo "Installed programs, the home folder with its Keychain and other computers are out of the tests' reach."
+echo "Installed programs, the home folder with its Keychain and preferences, and other computers are out of the tests' reach."
 
 # Runs the tests and stops what they left running: a detached program would go on after its folder is gone. All of it is in this sandbox,
 # which lets no signal out, so whatever takes one from here was started by these tests.

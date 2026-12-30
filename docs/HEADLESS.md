@@ -59,6 +59,16 @@ line. The server compares SHA-256 digests, never logs the token, and does not pa
 | `--request-timeout SECONDS` | How long a request waits, 30 by default. 0 means no limit. |
 | `--identity`, `--all-accounts`, `--no-cost` | As for `dashboard`, but `redacted` by default. |
 
+### From the Mac app
+
+Settings › Advanced › Web Dashboard runs the same server while BloodBar is in the menu bar. It is off until you turn it on.
+
+- BloodBar makes the access key and keeps it in your login Keychain. `config.json` has only its SHA-256 digest. **Copy Key** puts the
+  key on the clipboard, marked so that clipboard managers can leave it out. After **New Key**, the old one stops working at once.
+- It listens on `127.0.0.1:8080`. Another address needs **Allow unencrypted access** too, and a new address asks again.
+- Emails and account names are hidden by default. The choice counts for the page and for every script with the key.
+- A change of the key, the names or the switch counts from the next request on. A new address or port needs a few seconds.
+
 | Route | Token | Answer |
 | --- | --- | --- |
 | `GET /` | no | The page. It asks for the token and holds no data itself. |
@@ -127,5 +137,5 @@ cost --lines --provider ID
 ```
 
 The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
-`serve.blood` is the server, `serve_page.blood` its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
+`serve.blood` is the server, `web.blood` runs it for the Mac app, `serve_page.blood` is its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
 the snapshot.

@@ -211,7 +211,7 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
     for i in 0..after.len() {
         let x = before[i].clone() ?? continue
         let y = after[i].clone() ?? continue
-        if x.windowMinutes != y.windowMinutes || (i < 3 && x.title != y.title) { continue }
+        if !same_length(x.windowMinutes ?? 0.0, y.windowMinutes ?? 0.0) || (i < 3 && x.title != y.title) { continue }
         let fire = rule.turned(x, y, r.at) && match e.name {
             "quota_low" => y.usedPercent > x.usedPercent
             "quota_reached" => i == 0 && y.usedPercent > x.usedPercent
@@ -260,17 +260,18 @@ priv fn HookRule.told(rule: HookRule, own: Option<Limit>, before: Option<Limit>,
     let o = own.clone() ?? return own.clone()
     let x = before.clone() ?? return own.clone()
     let y = after.clone() ?? return own.clone()
-    let alike = o.windowMinutes == y.windowMinutes && x.windowMinutes == y.windowMinutes && o.title == y.title && x.title == y.title
+    let alike = same_length(o.windowMinutes ?? 0.0, y.windowMinutes ?? 0.0) && same_length(x.windowMinutes ?? 0.0, y.windowMinutes ?? 0.0) && o.title == y.title && x.title == y.title
     if alike && rule.turned(x, y, at) { .Some(y) } else { .Some(o) }
 }
 pub struct Attempt { rule: HookRule, event: Event }
 pub fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>, now: f64) -> Vec<Attempt> {
     let out: Vec<Attempt> = []
     if !rules.enabled { return out }
-    for r in fresh {
+    for heard in fresh {
+        let r = heard.clone()
         let old: Option<Report> = .None
         for b in before { if b.provider == r.provider { old = .Some(b.clone()); break } }
-        if old is .Some(b) { if b.asked() == r.asked() || b.outdates(r, now) { continue } }
+        if old is .Some(b) { if b.asked() == r.asked() || b.outdates(r, now) { continue }; r = heard.next_to(b, now) }
         // A failed fetch is not a change in service health. Keep the last
         // confirmed observation across missed checks, without retaining reports.
         let baseline = old.clone() ?? Report { provider: r.provider.clone(), at: 0.0 }
@@ -423,6 +424,7 @@ pub fn hooks_off(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
 priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, json: bool) -> u8 needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let state = HookState {}
     let before: Vec<Report> = []
+    let book = LogBook {}
     loop {
         if !(hook_rules(at.folder) ?? return 1).0.enabled { return 1 }
         let s = load_settings(at.folder) ?? return 1
@@ -445,6 +447,7 @@ priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, js
             say(if json { std.json.encode(result) } else { "${result.id}  ${result.event}  ${result.provider}  ${result.line()}" })
         }
         for r in reports { if r.kind.is_empty() { merge(mut before, [r.clone()], now_ms()) } }
+        book.add(at.folder, s, reports)
         std.sys.Clock.sleep(std.time.seconds(interval.to_i64()))
     }
 }
@@ -571,6 +574,18 @@ test "threshold hooks match extra quotas by ID through reorder and ignore unknow
     a.usage = .Some(Snapshot { primary: .Some(low.window.clone()), extraWindows: [low] })
     b.usage = .Some(Snapshot { primary: .Some(high.window.clone()), extraWindows: [high] })
     assert candidates(rule, .Some(a), b).len() == 1
+}
+
+test "figures that only stand in for newer ones start no hook but that of the failure" {
+    let list = HookList { enabled: true }
+    for name in ["quota_low", "quota_reached", "quota_reset", "usage_updated", "refresh_failed"] { list.events.push(HookRule { enabled: true, id: name.clone(), event: name.clone(), executable: "/usr/bin/true" }) }
+    let lane = Limit { usedPercent: 100.0, windowMinutes: .Some(300.0), resetsAt: .Some(20000000.0) }
+    let old = Report { provider: "antigravity", at: 9000000.0, usage: .Some(Snapshot { primary: .Some(lane.clone()) }) }
+    for (seen, names) in [(5000000.0f64, "refresh_failed"), (9500000.0, "quota_reset usage_updated")] {
+        let state = HookState {}
+        let r = Report { provider: "antigravity", at: 10000000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 40.0, ..lane.clone() }), seenAt: .Some(seen), setback: .Some(Setback { kind: "api-failure", message: "x" }) }) }
+        assert std.text.join(state.attempts(list, [old.clone()], [r], 10000000.0).map { a => a.event.name.clone() }, " ") == names
+    }
 }
 
 test "real hook transitions are separate by account, consume throttle on attempt, and never include raw failures" {

@@ -45,7 +45,7 @@ function state(data) {
 
 // What is wrong with a provider or its figures, or nothing.
 function standing(row, now) {
-    if (!row.old) return row.note;
+    if (!row.old && !row.kept) return row.note;
     var seen = new Date(row.seen || row.at), today = new Date(now);
     var time = [seen.getHours(), seen.getMinutes()].map(function(n) { return (n < 10 ? "0" : "") + n; }).join(":");
     var day = seen.toDateString() === today.toDateString() ? "" : seen.toDateString().split(" ").slice(1, 3).join(" ") + " ";

@@ -58,7 +58,7 @@ extension Placed {
 }
 
 // Whether two pictures are the same, but for the time of the check and the points of a course. See WidgetData.looksLike.
-private extension QuotaEntry.State {
+extension QuotaEntry.State {
     func looksLike(_ other: Self) -> Bool {
         switch (self, other) {
         case (.figures(let a), .figures(let b)): a.looksLike(b)

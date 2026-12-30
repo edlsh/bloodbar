@@ -109,14 +109,21 @@ company set for you.
 percentages you choose, for sessions and weeks and for each provider. Other notices tell you when Codex or Claude won't last until
 the reset, when a quota has started again, when Codex's week or a saved limit reset is about to end unused, and when a sign-in has
 ended or worked. Warnings can also show as a large message on the screen. Turn on what you want in **Settings → General →
-Notifications**. An outage that a service reports shows in the menu, under its name.
+Notifications**.
+
+**Outages.** An outage that a service reports shows in the menu, under its name, with the time of the service's last update. For
+Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trouble.
+
+**Only the figures you want.** Each provider's page in Settings has a switch for every quota, amount and list in the menu.
+
+**Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
 organizations, in the menu, in the desktop widget, in notices and under Usage in Settings. Accounts get numbers, and errors are
-shortened. Not covered: the command line, the web page (it has its own setting), the Linux window, the quota feed, and what you
-typed in Settings.
+shortened. Not covered: the command line, the web page (it has its own setting), the Linux window, and what you typed in
+Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.

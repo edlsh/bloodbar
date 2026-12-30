@@ -78,8 +78,11 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times.
+- `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
+  to a sign-in, the credits page and the changelogs.
 
 ## Tools
 
@@ -152,7 +155,9 @@ combined spending leaves out what Pi used through it, up to the last day of that
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which
-BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it.
+BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it, or its number while **Hide personal information**
+is on. The ID then has a part of a SHA-256 in place of the name. It is worked out from the name, so somebody who has the ID can find
+a simple name, such as "Work", by trying.
 
 ## Memory
 

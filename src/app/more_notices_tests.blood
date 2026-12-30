@@ -108,23 +108,65 @@ test "a saved limit reset is told again one day and one hour before" {
 test "a sign-in that has ended is told once until it works again" {
     let s = telling(TELL_SIGN_IN)
     let good = notice_figures("codex", AT, window_of(90.0, 300.0, AT + WARN_HOUR), window_of(90.0, 10080.0, AT + DAY_MS))
-    let ended = Report { provider: "codex", at: AT, kind: "authentication-expired", error: "Sign in again." }
+    let ended = Report { provider: "codex", at: AT + 300000.0, kind: "authentication-expired", error: "Sign in again." }
     let log = NoticeLog {}
+    let again = Report { at: AT + 600000.0, ..ended.clone() }
     assert notices_told(mut log, [good.clone()], ended, s) == ["Codex needs you to sign in"]
-    assert notices_told(mut log, [ended.clone()], ended, s).is_empty()
+    assert notices_told(mut log, [ended.clone()], again, s).is_empty()
     // A network problem in between does not end it, good figures do.
-    assert notices_told(mut log, [ended.clone()], Report { provider: "codex", at: AT, kind: "transport", error: "offline" }, s).is_empty()
-    assert notices_told(mut log, [ended.clone()], ended, s).is_empty()
+    let offline_once = Report { provider: "codex", at: AT + 600000.0, kind: "transport", error: "offline" }
+    assert notices_told(mut log, [ended.clone()], offline_once, s).is_empty()
+    assert notices_told(mut log, [offline_once.clone()], Report { at: AT + 900000.0, ..ended.clone() }, s).is_empty()
     assert notices_told(mut log, [ended.clone()], good, s).is_empty() && notices_told(mut log, [good.clone()], ended, s).len() == 1
     // One that is missing was there only if it brought figures. A locked one is still there.
-    let missing_one = Report { provider: "codex", at: AT, kind: "missing-credential", error: "Sign in." }
+    let missing_one = Report { provider: "codex", at: AT + 300000.0, kind: "missing-credential", error: "Sign in." }
     assert notices_told(mut NoticeLog {}, [], missing_one, s).is_empty() && notices_told(mut NoticeLog {}, [good.clone()], missing_one, s).len() == 1
     missing_one.approvals = ["saved"]
     assert notices_told(mut NoticeLog {}, [good], missing_one, s).is_empty()
-    // Claude Code and Grok renew theirs at the next use.
-    for (id, words) in [("claude", CLAUDE_LAPSED), ("grok", GROK_LAPSED)] {
-        assert notices_told(mut NoticeLog {}, [], Report { provider: id.clone(), at: AT, kind: "authentication-expired", error: words.clone() }, s).is_empty()
-        assert notices_told(mut NoticeLog {}, [], Report { provider: id.clone(), at: AT, kind: "authentication-expired", error: "Refused." }, s).len() == 1
+    // It was over before this check, or an older BloodBar said so about one that its tool renews.
+    assert notices_told(mut NoticeLog {}, [ended.clone()], again, s).is_empty() && notices_told(mut NoticeLog {}, [ended.clone()], ended, s).is_empty()
+    assert notices_told(mut NoticeLog {}, [Report { remedy: "use", ..ended.clone() }], again, s).len() == 1
+    // That holds also after a check without an answer.
+    let quiet = NoticeLog {}
+    assert notices_told(mut quiet, [ended.clone()], again, s).is_empty() && notices_told(mut quiet, [offline_once], Report { at: AT + 900000.0, ..ended.clone() }, s).is_empty()
+}
+priv fn codex_ending(ends: f64) -> str { "{\"tokens\":{\"access_token\":\"${src_token("{\"exp\":${fixed(ends / 1000.0, 0)}}")}\",\"refresh_token\":\"r\"}}" }
+priv fn claude_ending(ends: f64) -> str { "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"expiresAt\":${fixed(ends, 0)},\"scopes\":[\"user:profile\"]}}" }
+// One check of `id` as the app makes it, with this file in its home and this answer to every program and request.
+priv fn checked_sign_in(folder: str, id: str, file: CaseHeader, tools: Vec<CaseHeader>, replies: Vec<CaseReply>) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
+    let s = Settings { providers: [id.clone()], accounts: if id.contains("@") { [id.clone()] } else { [] } }
+    let at = account_place(Place { home: folder.clone(), folder: "$folder/data", env: ["SHELL=/nothing"] }, id, s)
+    provide { Http.Sourced(folder, replies), Keys.Fixed(Map.new()), Tool.Fixed([CaseHeader { name: "${at.home}/${file.name}", value: file.value.clone() }], tools), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, s, at, "", false, mut k) }
+}
+test "a sign-in that its tool renews by itself, or that would change nothing, is never told as ended" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sign-ins")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let old = now - DAY_MS
+        let zen = "{\"id\":\"opencode-go\",\"text\":1,\"value\":\"{\\\"type\\\":\\\"oauth\\\",\\\"access\\\":\\\"a\\\",\\\"expires\\\":${fixed(old, 0)}}\"}"
+        // The provider, its file, a program's answer, the status of every request, and whether that is told.
+        let cases: Vec<(str, str, str, str, u64, bool)> = [
+            ("codex", ".codex/auth.json", codex_ending(old), "", 0, false)
+            ("codex", ".codex/auth.json", codex_ending(now + DAY_MS), "", 401, true)
+            ("claude", ".claude/.credentials.json", claude_ending(old), "", 0, false)
+            ("claude", ".claude/.credentials.json", claude_ending(now + DAY_MS), "", 401, true)
+            ("gemini", ".gemini/oauth_creds.json", "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expiry_date\":${fixed(old, 0)}}", "", 0, false)
+            ("gemini", ".gemini/oauth_creds.json", "{\"access_token\":\"a\",\"expiry_date\":${fixed(old, 0)}}", "", 0, true)
+            ("grok", ".grok/auth.json", "{\"https://auth.x.ai::a\":{\"key\":\"a\",\"auth_mode\":\"oidc\",\"expires_at\":\"2024-01-01T00:00:00Z\"}}", "", 0, false)
+            ("kimi", ".kimi-code/credentials/kimi-code.json", "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_at\":${fixed(old / 1000.0, 0)}}", "", 0, false)
+            ("opencodego", "none", "", zen, 0, false)
+            ("vertexai", ".config/gcloud/application_default_credentials.json", "{\"client_id\":\"a\",\"client_secret\":\"b\",\"refresh_token\":\"c\"}", "", 0, false)
+        ]
+        for (kind, name, text, out, status, told) in cases { for id in [kind.clone(), "$kind@Work"] {
+            let tools: Vec<CaseHeader> = if out.is_empty() { [] } else { [CaseHeader { name: "sqlite3", value: out.clone() }] }
+            let r = checked_sign_in(f, id, CaseHeader { name: name.clone(), value: text.clone() }, tools, if status == 0 { [] } else { [src_answer("", status, "{}")] })
+            let good = Report { provider: id.clone(), at: r.at - 300000.0, usage: .Some(Snapshot {}) }
+            let s = Settings { providers: [id.clone()], moreNotices: [TELL_SIGN_IN.clone()] }
+            assert r.usage.is_none() && r.kind == (if kind == "vertexai" { "missing-credential" } else { "authentication-expired" })
+            assert (notices_told(mut NoticeLog {}, [good], r, s).len() == 1) == told
+        } }
     }
 }
 test "a sign-in from Settings that worked is told" {
@@ -172,7 +214,7 @@ test "the other notices reach the menu, and a restart does not repeat them" {
         s.noticeSound = false
         let first = news(t.path(), [], ended, s, AT)
         assert titles(first) == ["Codex needs you to sign in"] && !first[0].sound
-        assert news(t.path(), ended, ended, s, AT).is_empty()
+        assert news(t.path(), [], ended, s, AT).is_empty()
         s.moreNotices = []
         assert news(t.path(), [], ended, s, AT).is_empty()
     }

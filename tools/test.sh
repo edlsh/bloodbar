@@ -61,6 +61,8 @@ END
 }
 rules "$compiler" > "$temp/rules"
 environment=(PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen")
+# A busy computer can need more than Blood's own limit for one test.
+[ -z "${BLOOD_TEST_TIMEOUT_MS:-}" ] || environment+=(BLOOD_TEST_TIMEOUT_MS="$BLOOD_TEST_TIMEOUT_MS")
 clean() { env -i "${environment[@]}" "$@"; }
 inside() { clean /usr/bin/sandbox-exec -f "$temp/rules" "$@"; }
 

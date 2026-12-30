@@ -18,6 +18,9 @@ After the tests, also after a failure or Ctrl-C, the script stops the programs t
 run whose tests passed fails then. It never touches a program of another run or of yours. A stand-in that waits for its test must still
 end by itself, soon after the test's folder is gone, because plain `blood test` has no such clean-up.
 
+On a busy computer a test can need more time than Blood allows. The script passes on `BLOOD_TEST_TIMEOUT_MS`, the limit for one test in
+milliseconds.
+
 Linux has no such sandbox here, so `tools/test.sh` refuses to run there, and plain `blood test` is unprotected. The Linux checks do not run
 these tests: `tools/ci/linux.sh` builds the program and tries it in home folders of its own.
 

@@ -103,6 +103,20 @@ test("of two runs at once, each stops only its own programs", mac, async () => {
   assert.ok(r.code === 1 && r.said.includes(mark) && !r.said.includes(`  ${second.pid} `) && !alive(pid), r.said);
 });
 
+test("the time limit for one test can be set from outside", mac, async () => {
+  const before = process.env.BLOOD_TEST_TIMEOUT_MS;
+  const long = "while std.sys.Clock.now() < until {}";
+  try {
+    process.env.BLOOD_TEST_TIMEOUT_MS = "1500";
+    const short = await run("exit 0", long);
+    assert.ok(short.code !== 0 && !/passed=1/.test(short.said), short.said);
+    process.env.BLOOD_TEST_TIMEOUT_MS = "60000";
+    assert.equal((await run("exit 0", long)).code, 0);
+  } finally {
+    if (before === undefined) delete process.env.BLOOD_TEST_TIMEOUT_MS; else process.env.BLOOD_TEST_TIMEOUT_MS = before;
+  }
+});
+
 test("a program that ends by itself is no reason to fail, and another program is left alone", mac, async () => {
   // Its command has a line that looks like a process number. 0 would mean the group of whoever sends the signal.
   const mine = spawn(process.execPath, ["-e", "setTimeout(() => {}, 25000);\n0 ;"], { stdio: "ignore" });

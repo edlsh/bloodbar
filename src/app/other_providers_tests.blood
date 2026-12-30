@@ -1,0 +1,368 @@
+namespace bloodbar
+
+// Smaller providers, with invented keys and answers. No network, no Keychain, no program.
+
+// Monday, 28 December 2026, 14:30:15 UTC.
+priv const OTHER_NOW: f64 = 1798468215000.0
+priv const OVERSEAS: str = "https://api.moonshot.ai"
+priv const MAINLAND: str = "https://api.moonshot.cn"
+
+priv fn other_answer(folder: str, a: Ask, replies: Vec<CaseReply>) -> Reply needs { std.sys.Fs } fails { Failure } {
+    let who = ""
+    for h in a.headers { if h.name.lower() == "authorization" || h.name.lower() == "x-api-key" || h.name.lower() == "cookie" { who.push(" ${h.value}") } }
+    let old = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+    let _ = try std.sys.write_text("$folder/sent.txt", "$old${a.url}$who\n")
+    for r in replies {
+        if !a.url.contains(r.matches) { continue }
+        let headers: Vec<Header> = []
+        for h in r.headers { headers.push(header(h.name.lower(), h.value)) }
+        return Reply { status: r.status, headers, body: r.body.clone(), url: a.url.clone() }
+    }
+    Reply { status: 404, headers: [], body: "{}", url: a.url.clone() }
+}
+/// Answers by a part of the address, with headers, and keeps each address and the key or cookie that went there.
+layer Http.Kept(folder: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { other_answer(folder, a, replies)? }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(try other_answer(folder, a, replies)) }; out }
+}
+// What was sent since the last look.
+priv fn other_sent(folder: str) -> str needs { std.sys.Fs } {
+    let out = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    out
+}
+priv fn other_report(id: str, s: Settings, at: Place, key: str, replies: Vec<CaseReply>) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, Crypt } {
+    let items: Map<str, Secret> = Map.new()
+    if !key.is_empty() { items.insert(KEYCHAIN_SERVICE.clone(), .Found(key.clone())) }
+    provide { Http.Kept(at.folder, replies), Keys.Fixed(items), Tool.Fixed([], []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, s, at, "", false, mut k) }
+}
+priv fn other_run(id: str, folder: str, set: Vec<(str, str)>, cookies: Vec<str>, tools: Vec<CaseHeader>, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let sessions: Vec<Session> = []
+    for c in cookies { sessions.push(Session { id: "s${sessions.len()}", header: c.clone() }) }
+    provide { Http.Kept(folder, replies), Tool.Fixed([], tools), Memory.Fixed([]) } { try run_provider(id, OTHER_NOW, "UTC", set_of(set), sessions) }
+}
+priv fn other_kind(r: Result<Snapshot, Failure>) -> str { match r { .Ok(_) => "ok", .Err(f) => f.kind.clone() } }
+priv fn other_folder() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.r#test.TempDir.with_prefix("bloodbar others")? }
+
+priv fn balance_of() -> CaseReply { reply_to("/v1/users/me/balance", "{\"code\":0,\"scode\":\"0x0\",\"status\":true,\"data\":{\"available_balance\":12.5,\"cash_balance\":12.5,\"voucher_balance\":0}}") }
+priv fn region_pick(to: str) -> Want fails { NotFound } { desk_need(wanted("pick/moonshot/BASE_URL", false, to))? }
+test "a saved Moonshot key goes only to the region it was saved for" {
+    provide { std.sys.Host, Crypt } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone() }
+        // A key from an earlier version, which did not keep the region.
+        assert save_settings(f, Settings { providers: ["moonshot"] })
+        assert other_report("moonshot", desk_need(load_settings(f))?, at, "k-one", [balance_of()]).usage.is_some()
+        assert other_sent(f) == "$OVERSEAS/v1/users/me/balance Bearer k-one\n"
+        let desk = provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } { first_desk(at, "/x/BloodBar", "moonshot", OTHER_NOW) }
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } { let _ = perform(mut desk, region_pick(MAINLAND)?, "") }
+        let r = other_report("moonshot", desk_need(load_settings(f))?, at, "k-one", [balance_of()])
+        assert other_sent(f).is_empty() && r.usage.is_none() && r.error.contains("api.moonshot.ai") && !r.error.contains("k-one")
+        // It works again after going back, and a new key belongs to the region that is chosen then.
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } { let _ = perform(mut desk, region_pick(OVERSEAS)?, "") }
+        assert other_report("moonshot", desk_need(load_settings(f))?, at, "k-one", [balance_of()]).usage.is_some()
+        assert other_sent(f).starts_with(OVERSEAS)
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let _ = perform(mut desk, region_pick(MAINLAND)?, "")
+            let _ = perform(mut desk, desk_need(wanted("keep/moonshot/MOONSHOT_API_KEY", false, ""))?, "k-two")
+        }
+        assert other_report("moonshot", desk_need(load_settings(f))?, at, "k-two", [balance_of()]).usage.is_some()
+        assert other_sent(f) == "$MAINLAND/v1/users/me/balance Bearer k-two\n"
+        // A reset leaves the key in the Keychain, and with it its region.
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } { let _ = perform(mut desk, .Reset, "") }
+        assert other_report("moonshot", desk_need(load_settings(f))?, at, "k-two", [balance_of()]).error.contains("api.moonshot.cn") && other_sent(f).is_empty()
+    }
+}
+test "the menu and the command line keep the region of a Moonshot key too" {
+    provide { std.sys.Host, Crypt } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone() }
+        let w = desk_need(wiring("moonshot"))?
+        for by_menu in [true, false] {
+            let s = Settings { providers: ["moonshot"] }
+            s.values.insert("moonshot/BASE_URL", MAINLAND.clone())
+            assert save_settings(f, s)
+            if by_menu {
+                let state = State { settings: Settings {} }
+                assert settle(mut state, .Ask { id: "moonshot", name: "MOONSHOT_API_KEY" }, Asked { stored: true }, at)
+                s = desk_need(load_settings(f))?
+            } else { let _ = key_changed(mut s, w, at, Options { command: "key", verb: "set" }) }
+            assert other_report("moonshot", s, at, "k", [balance_of()]).usage.is_some() && other_sent(f).starts_with(MAINLAND)
+            // However the region changes later, also in the file.
+            s.values.insert("moonshot/BASE_URL", OVERSEAS.clone())
+            assert other_report("moonshot", s, at, "k", [balance_of()]).usage.is_none() && other_sent(f).is_empty()
+        }
+    }
+}
+test "a Moonshot key in the environment belongs to the region that is named there" {
+    provide { std.sys.Host, Crypt } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // The environment, the choice in Settings, and where the key may go.
+        let cases: Vec<(Vec<str>, str, str)> = [
+            (["MOONSHOT_API_KEY=e"], "", OVERSEAS.clone()), (["MOONSHOT_API_KEY=e"], MAINLAND.clone(), ""), (["MOONSHOT_API_KEY=e", "MOONSHOT_REGION=china"], "", MAINLAND.clone())
+            (["MOONSHOT_API_KEY=e", "MOONSHOT_REGION=china"], OVERSEAS.clone(), ""), (["MOONSHOT_KEY=e", "MOONSHOT_REGION=China"], MAINLAND.clone(), MAINLAND.clone())
+        ]
+        for (env, choice, place) in cases {
+            let at = Place { home: f.clone(), folder: f.clone(), env: env.clone() }
+            let s = Settings { providers: ["moonshot"] }
+            if !choice.is_empty() { s.values.insert("moonshot/BASE_URL", choice.clone()) }
+            let r = other_report("moonshot", s, at, "", [balance_of()])
+            let sent = other_sent(f)
+            assert r.usage.is_some() == !place.is_empty() && (if place.is_empty() { sent.is_empty() } else { sent == "$place/v1/users/me/balance Bearer e\n" })
+        }
+        // With a saved key for the other region, the one that fits is used.
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["MOONSHOT_API_KEY=e", "MOONSHOT_REGION=china"] }
+        let s = Settings { providers: ["moonshot"] }
+        s.values.insert("moonshot/BASE_URL", MAINLAND.clone())
+        s.values.insert("moonshot/KEY_REGION", OVERSEAS.clone())
+        assert other_report("moonshot", s, at, "saved", [balance_of()]).usage.is_some() && other_sent(f) == "$MAINLAND/v1/users/me/balance Bearer e\n"
+    }
+}
+test "an old Moonshot key does not follow the environment to another region" {
+    provide { std.sys.Host, Crypt } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["MOONSHOT_REGION=china"] }
+        let r = other_report("moonshot", Settings { providers: ["moonshot"] }, at, "k-one", [balance_of()])
+        assert other_sent(f).is_empty() && r.error.contains("Save it again")
+    }
+}
+test "bloodbar set keeps a Moonshot key with its region" {
+    provide { std.sys.Host, Crypt, Security } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone() }
+        assert save_settings(f, Settings { providers: ["moonshot"] })
+        let o = options(["set", "--provider", "moonshot", "--name", "BASE_URL", "--value", MAINLAND.clone()]) ?? Options {}
+        assert change_settings(at, o) == 0
+        let r = other_report("moonshot", desk_need(load_settings(f))?, at, "k-one", [balance_of()])
+        assert other_sent(f).is_empty() && r.error.contains("api.moonshot.ai")
+    }
+}
+test "after damaged settings a Moonshot key waits until it is saved again" {
+    provide { std.sys.Host, Crypt } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone() }
+        std.sys.write_text("$f/config.json", "{ \"values\": {\"moonshot/BASE_URL\": \"$MAINLAND\", ")?
+        let _ = reset_settings(f)
+        let s = desk_need(load_settings(f))?
+        let r = other_report("moonshot", s, at, "k", [balance_of()])
+        assert other_sent(f).is_empty() && r.error.contains("Save it again")
+        bind_key(mut s, "moonshot", "MOONSHOT_API_KEY", at)
+        assert other_report("moonshot", s, at, "k", [balance_of()]).usage.is_some() && other_sent(f).starts_with(OVERSEAS)
+    }
+}
+
+test "SiliconFlow's browser source never stands in for the international address" {
+    provide { std.sys.Host, Crypt } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone() }
+        let s = Settings { providers: ["siliconflow"] }
+        s.modes.insert("siliconflow", "web")
+        s.values.insert("siliconflow/SILICONFLOW_BASE_URL", "https://api.siliconflow.com")
+        let r = other_report("siliconflow", s, at, "session=invented", [reply_to("siliconflow", "{}")])
+        assert r.usage.is_none() && r.error.contains("cloud.siliconflow.cn") && other_sent(f).is_empty()
+        // The key still works there, and the browser source does for China.
+        s.modes.insert("siliconflow", "api")
+        let _ = other_report("siliconflow", s, at, "k", [])
+        assert other_sent(f).starts_with("https://api.siliconflow.com/")
+        s.modes.insert("siliconflow", "web")
+        s.values.insert("siliconflow/SILICONFLOW_BASE_URL", "https://api.siliconflow.cn")
+        let _ = other_report("siliconflow", s, at, "session=invented", [])
+        assert other_sent(f).starts_with("https://cloud.siliconflow.cn/")
+    }
+}
+
+test "Manus's login page counts as an ended session" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let good = reply_to("GetAvailableCredits", "{\"totalCredits\":120}")
+        let typed = CaseReply { matches: "GetAvailableCredits", body: "Sign in", headers: [CaseHeader { name: "Content-Type", value: "text/html; charset=utf-8" }] }
+        for page in [typed, reply_to("GetAvailableCredits", "\n <!DOCTYPE html><p>Sign in"), reply_to("GetAvailableCredits", "<html lang=en>")] {
+            assert other_kind(other_run("manus", f, [], ["session_id=one"], [], [page.clone()])) == "authentication-expired"
+            let _ = other_sent(f)
+            // The next session is tried too.
+            let _ = other_run("manus", f, [("SESSION_TOKEN", "three")], ["session_id=one", "session_id=two"], [], [page.clone()])
+            assert other_sent(f).split("\n").len() == 4
+        }
+        assert other_kind(other_run("manus", f, [], ["session_id=one"], [], [good])) == "ok"
+        assert other_kind(other_run("manus", f, [], ["session_id=one"], [], [reply_to("GetAvailableCredits", "nonsense")])) == "parse-failure"
+    }
+}
+test "a busy or broken LongCat, Manus or ZenMux keeps the last figures" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for id in ["longcat", "manus", "zenmux"] {
+            let set: Vec<(str, str)> = if id == "zenmux" { [("ZENMUX_MANAGEMENT_API_KEY", "k")] } else { [] }
+            for (status, brief) in [(429u64, true), (500, true), (503, true), (404, false)] {
+                let kind = other_kind(other_run(id, f, set, ["session_id=one"], [], [CaseReply { matches: "https://", status, body: "{}" }]))
+                assert brief_trouble(kind) == brief
+                let all: Vec<Report> = [Report { provider: id.clone(), at: OTHER_NOW, usage: .Some(Snapshot { primary: limit(40.0) }) }]
+                merge(mut all, [Report { provider: id.clone(), at: OTHER_NOW + 60000.0, kind, error: "Later" }], OTHER_NOW + 60000.0)
+                assert all[0].usage.is_some() == brief && all[0].error == "Later"
+            }
+        }
+    }
+}
+
+priv const SUB_SET: Vec<(str, str)> = [("SUB2API_API_KEY", "k"), ("SUB2API_BASE_URL", "https://sub.example")]
+priv fn sub_answer(f: str, body: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { Failure } { other_run("sub2api", f, SUB_SET.clone(), [], [], [reply_to("/v1/usage", body)])? }
+test "sub2api may leave a date blank" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let u = sub_answer(t.path(), "{\"subscription\":{\"daily_usage_usd\":1,\"daily_limit_usd\":10,\"expires_at\":\"\"},\"rate_limits\":[{\"window\":\"5h\",\"limit\":10,\"used\":5,\"remaining\":5,\"reset_at\":\"  \"}],\"expires_at\":\"\"}")?
+        assert (desk_need(u.primary)?).usedPercent == 10.0 && u.subscriptionExpiresAt.is_none() && u.extraWindows.len() == 1 && u.extraWindows[0].window.resetsAt.is_none()
+        assert (try sub_answer(t.path(), "{\"expires_at\":\"soon\"}")).is_err()
+    }
+}
+test "a sub2api rate limit of 0 is no limit" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let u = sub_answer(t.path(), "{\"balance\":1,\"rate_limits\":[{\"window\":\"5h\",\"limit\":0,\"used\":2,\"remaining\":0},{\"window\":\"7d\",\"limit\":10,\"used\":2,\"remaining\":8}]}")?
+        assert u.extraWindows.len() == 1 && u.extraWindows[0].title == "7 day limit" && u.extraWindows[0].window.usedPercent == 20.0
+        // A broken entry is named by its place in the answer.
+        match try sub_answer(t.path(), "{\"rate_limits\":[{\"window\":\"5h\",\"limit\":0,\"used\":2,\"remaining\":0},{\"window\":\"7d\",\"limit\":\"x\"}]}") { .Ok(_) => { assert false }, .Err(e) => { assert e.message.contains("rate_limits[1].limit") } }
+    }
+}
+test "what is owed to sub2api has its sign before the currency" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        assert row_of(sub_answer(t.path(), "{\"balance\":-5}")?, "Balance") == "-$$5.00"
+        assert row_of(sub_answer(t.path(), "{\"balance\":1234.5}")?, "Balance") == "$$1,234.50" && row_of(sub_answer(t.path(), "{\"balance\":-5,\"unit\":\"CNY\"}")?, "Balance") == "-5.00 CNY"
+    }
+}
+
+priv const MISTRAL_BUDGET: str = "{\"api_budget\":{\"usage_percentage\":25,\"initial_budget\":20,\"currency\":\"eur\",\"reset_at\":\"2027-01-01T00:00:00Z\"}}"
+test "Mistral uses the saved key when the browser sign-in does not work" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let key: Vec<(str, str)> = [("MISTRAL_API_KEY", "k-mistral")]
+        let page = "ory_session_x=1; csrftoken=c"
+        let budget = reply_to("api.mistral.ai/v1/billing/budget", MISTRAL_BUDGET)
+        let down_page = CaseReply { matches: "admin.mistral.ai", status: 503, body: "" }
+        // No sign-in, a refused one, and a billing page that is down.
+        let tries: Vec<(Vec<str>, CaseReply)> = [([], budget.clone()), ([page.clone()], CaseReply { matches: "admin.mistral.ai", status: 401, body: "" }), ([page.clone()], down_page.clone())]
+        for (cookies, first) in tries {
+            let u = other_run("mistral", f, key, cookies, [], [first.clone(), budget.clone()])?
+            assert (desk_need(u.primary.clone())?).usedPercent == 25.0
+            let sent = other_sent(f)
+            assert sent.contains("api.mistral.ai/v1/billing/budget k-mistral\n")
+            for line in sent.split("\n") { assert line.contains("api.mistral.ai/") == line.contains("k-mistral") }
+        }
+        // A chosen source stays the only one, and without a key nothing else is asked.
+        let web = key.clone()
+        web.push(("SOURCE_MODE", "web"))
+        assert other_kind(other_run("mistral", f, web, [page.clone()], [], [down_page.clone(), budget.clone()])) == "provider-unavailable" && !other_sent(f).contains("api.mistral.ai")
+        assert other_kind(other_run("mistral", f, [], [], [], [budget.clone()])) == "missing-credential" && other_sent(f).is_empty()
+        // Which trouble the user hears about.
+        let refused_key = CaseReply { matches: "api.mistral.ai", status: 401, body: "" }
+        let lost_key = CaseReply { matches: "api.mistral.ai", status: 404, body: "" }
+        assert other_kind(other_run("mistral", f, key, [page.clone()], [], [down_page.clone(), refused_key])) == "authentication-expired"
+        assert other_kind(other_run("mistral", f, key, [page.clone()], [], [down_page, lost_key.clone()])) == "provider-unavailable"
+        assert other_kind(other_run("mistral", f, key, [], [], [lost_key])) == "api-failure"
+    }
+}
+
+priv fn kiro_says(usage: str) -> Vec<CaseHeader> {
+    [CaseHeader { name: "kiro-cli whoami", value: "Logged in with Google\nEmail: ada@example.com" }, CaseHeader { name: "/usage", value: usage.clone() }]
+}
+test "a Kiro organization's credit pool shows what was used and when it starts again" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        for used in ["0.22", "0"] {
+            let u = other_run("kiro", t.path(), [("HOME", "/nonexistent")], [], kiro_says("Estimated Usage | resets on 2027-02-01 | KIRO CREDIT POOLING\n\x1b[1mCredits\x1b[0m ($used used)\nYour plan is managed by your organization's administrator."), [])?
+            // No total, so no bar and no invented rest.
+            assert u.primary.is_none() && row_of(u, "Plan") == "Kiro Credit Pooling" && row_of(u, "Credits used") == used
+            assert row_of(u, "Credits left").is_empty() && row_of(u, "Credits total").is_empty()
+            for x in u.details[0].rows { if x.label == "Credits used" { assert x.secondaryValue == .Some("Resets Feb 1") } }
+        }
+        assert other_kind(other_run("kiro", t.path(), [("HOME", "/nonexistent")], [], kiro_says("something else"), [])) == "parse-failure"
+    }
+}
+test "Kiro's plan shows where a plan belongs, not the way of signing in" {
+    let r = Report { provider: "kiro", at: OTHER_NOW, usage: .Some(Snapshot {
+        primary: limit(40.0), identity: .Some(Identity { email: .Some("ada@example.com"), loginMethod: .Some("Google") }), details: [section("Usage", [row("Plan", "Kiro Pro"), row("Credits left", "30")])]
+    }) }
+    let w = desk_need(wiring("kiro"))?
+    let text = std.text.join(lines_for(r, w, OTHER_NOW, false).main, "\n")
+    assert text.contains("Kiro Pro") && !text.contains("Google")
+    let menu = provide { Ruler.Even } { shown_words(menu_scenes(["kiro"], [r.clone()], [], OTHER_NOW, Settings { providers: ["kiro"] }, false)[0], 0) }
+    assert menu.contains("Kiro Pro  ·  ada@example.com") && !menu.contains("Google")
+    let d = Desk { settings: Settings { providers: ["kiro"] }, at: Place { home: "/nonexistent", folder: "/nonexistent" }, program: "", reports: [r] }
+    let seen = ""
+    for l in usage_lines(d, w, OTHER_NOW) { if l.title == "Plan" { if l.control is .Value { text } { seen = text.clone() } } }
+    assert seen == "Kiro Pro"
+}
+
+priv fn kimi_part(ratio: str, reset: str) -> str { "{\"used_ratio\":$ratio,\"reset_time\":\"$reset\"}" }
+priv fn kimi_answer(month: str) -> CaseReply {
+    reply_to("/usages", "{\"usages\":{\"limit_5h\":${kimi_part("0.1", "2026-12-28T16:30:15Z")},\"limit_7d\":${kimi_part("0.2", "2026-12-31T14:30:15Z")},\"limit_month_total\":$month}}")
+}
+test "a used-up month leaves nothing of Kimi Code's shorter limits" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let w = desk_need(wiring("kimi"))?
+        let set: Vec<(str, str)> = [("KIMI_CODE_API_KEY", "k"), ("SOURCE_MODE", "api"), ("HOME", "/nonexistent")]
+        let full = other_run("kimi", t.path(), set, [], [], [kimi_answer("{\"used_ratio\":1,\"reset_time\":\"2027-01-07T14:30:15Z\"}")])?
+        // What the service said stays as it is.
+        assert (desk_need(full.primary.clone())?).usedPercent == 20.0 && (desk_need(full.secondary.clone())?).usedPercent == 10.0
+        let r = Report { provider: "kimi", at: OTHER_NOW, usage: .Some(full.clone()) }
+        assert headline(r, OTHER_NOW, false) == "0%" && figure(r, OTHER_NOW, false) == "0% left" && meter_level(.Some(r.clone()), OTHER_NOW, false) == .Some(0.0)
+        for slot in main_windows("kimi", full, OTHER_NOW).slice(0, 2) {
+            let x = desk_need(slot.clone())?
+            assert x.usedPercent == 100.0 && x.resetDescription == .Some("Blocked by monthly limit") && x.resetsAt == .Some(OTHER_NOW + 10.0 * DAY)
+        }
+        for q in quotas(w, full, OTHER_NOW) { assert q.blocked && q.late }
+        let card = provide { Ruler.Even } { shown_words(menu_scenes(["kimi"], [r.clone()], [], OTHER_NOW, Settings { providers: ["kimi"] }, false)[0], 0) }
+        assert card.split("Blocked by monthly limit").len() == 3
+        // The month itself is not blocked by anything else.
+        assert extra_windows("kimi", full, OTHER_NOW)[0].window.resetDescription.is_none()
+        // The weekly limit of the web figures is one of the shorter ones.
+        full.extraWindows.push(Extra { id: "kimi-code-7d", title: "Code 7-day", window: Limit { usedPercent: 25.0, windowMinutes: .Some(10080.0) } })
+        assert extra_windows("kimi", full, OTHER_NOW)[1].window.usedPercent == 100.0
+        // Each place that lists the windows after the main ones.
+        let web = Report { provider: "kimi", at: OTHER_NOW, usage: .Some(full.clone()) }
+        let s = Settings { providers: ["kimi"] }
+        let d = Desk { settings: s.clone(), at: Place { home: "/nonexistent", folder: "/nonexistent" }, program: "", reports: [web.clone()] }
+        let bars: u64 = 0
+        for l in usage_lines(d, w, OTHER_NOW) { if l.control is .Meter { text, .. } { assert text == "0% left"; bars += 1 } }
+        assert bars == 4
+        assert std.text.join(lines_for(web, w, OTHER_NOW, false).main, "\n").split("0% left").len() == 5
+        assert cards_text([web.clone()], false, false, Screen {}, OTHER_NOW).split("Blocked by monthly limit").len() == 4
+        let drawn = provide { Ruler.Even } { shown_words(menu_scenes(["kimi"], [web.clone()], [], OTHER_NOW, s, false)[0], 0) }
+        assert drawn.split("Blocked by monthly limit").len() == 4
+        let deck = provide { Ruler.Even } { shown_words(menu_scenes(["kimi", "exa"], [web.clone()], [], OTHER_NOW, Settings { providers: ["kimi", "exa"] }, true)[0], 0) }
+        assert deck.contains("0%") && !deck.contains("75%") && !deck.contains("80%") && !deck.contains("90%")
+        assert widget_data(s, [web], OTHER_NOW).items[0].figure == "0%"
+        // Something left, a month that has started again, or one that nobody knows does not block.
+        for month in ["{\"used_ratio\":0.999,\"reset_time\":\"2027-01-07T14:30:15Z\"}", "{\"used_ratio\":1,\"reset_time\":\"2026-12-28T14:30:00Z\"}", "{}"] {
+            let u = other_run("kimi", t.path(), set, [], [], [kimi_answer(month)])?
+            assert (desk_need(main_windows("kimi", u, OTHER_NOW)[0].clone())?).usedPercent == 20.0 && !quotas(w, u, OTHER_NOW)[0].blocked
+        }
+        // Another provider's window with such a name means nothing.
+        assert (desk_need(main_windows("exa", full, OTHER_NOW)[0].clone())?).usedPercent == 20.0
+    }
+}

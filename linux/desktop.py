@@ -214,9 +214,10 @@ class Desktop(Gtk.Application):
         self.icons = Path(GLib.get_user_runtime_dir()) / "bloodbar-tray"
         self.drawn = []
         self.choices_revision = 0
-        self.loading = False
-        # What to do after the load that is running: None, "draw" or "ask".
-        self.queued = None
+        # Whether a check runs, whether another one is wanted after it, and whether what is known is being read.
+        self.loading = self.queued = self.reading = False
+        # Grows with each saved setting and each check that ended. What was read before that may be out of date.
+        self.news = 0
         self.asked = self.due = 0
         self.by_hand = False
         self.focus_id = ""
@@ -350,52 +351,65 @@ class Desktop(Gtk.Application):
         self.load(True)
 
     def load(self, live):
-        """Draws what is known. Only a live load asks the providers."""
-        if self.loading:
-            if live or not self.queued:
-                self.queued = "ask" if live else "draw"
+        """Draws what is known, also beside a check that is running. Only a live load asks the providers."""
+        if live and self.loading:
+            self.queued = True
             return
-        self.loading = True
-        self.reload.set_sensitive(False)
+        if not live and self.reading:
+            self.news += 1
+            return
         if live:
+            self.loading = True
+            self.reload.set_sensitive(False)
             self.status.set_text("Refreshing…")
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
+            self.unplan()
+        else:
+            self.reading = True
+        began = self.news
 
         def done(ok, frame):
-            self.loading = False
-            self.reload.set_sensitive(True)
             works = bool(ok and frame)
+            # Otherwise this can still have the names that the user hides meanwhile, or figures from before a check.
+            current = began == self.news
+            if live:
+                self.loading = False
+                self.reload.set_sensitive(True)
+                self.asked = clock()
+                self.news += 1
+            else:
+                self.reading = False
             # Reading what is known already does not make up for a check that failed.
             if live or not works:
                 self.failed = not works
-            if live:
-                self.asked = clock()
-            if works:
+            if works and current:
                 self.frame = frame
             for row in self.frame["rows"] if self.failed and self.frame else []:
                 row["kept"] = row["old"] or bool(row["oldAt"])
                 if row["oldAt"] and row["oldAt"] / 1000 <= time.time():
                     row.update(old=True, summary="–")
             # Before anything is drawn, so that a mistake there cannot end the checks. A redraw in between does not put off the next one.
-            self.due = self.asked + (frame["seconds"] if works else 300)
-            self.plan()
+            if not self.loading:
+                self.due = self.asked + (frame["seconds"] if works else 300)
+                self.plan()
             for title, body in frame["notices"] if works else []:
                 notice = Gio.Notification.new(title)
                 notice.set_body(body)
                 self.send_notification(None, notice)
             try:
-                if self.frame:
+                if self.frame and (current or not works):
                     self.draw_frame()
-                if self.failed:
+                if self.loading:
+                    self.status.set_text("Refreshing…")
+                elif self.failed:
                     self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
-                if works:
+                if works and current:
                     self.serve_feed(frame["feed"])
             finally:
-                queued, self.queued = self.queued, None
-                if queued:
-                    self.load(queued == "ask")
+                if not current:
+                    self.load(False)
+                if live and self.queued:
+                    self.queued = False
+                    self.load(True)
 
         how = "fresh" if self.by_hand else "refresh"
         self.by_hand &= not live
@@ -409,7 +423,13 @@ class Desktop(Gtk.Application):
         """In how many seconds each of the figures will be too old to look like new ones."""
         return [row["oldAt"] / 1000 - time.time() for row in self.frame["rows"] if row["oldAt"] and not row["old"]] if self.frame else []
 
+    def unplan(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+
     def plan(self):
+        self.unplan()
         # A timer stands still while the computer sleeps, so none is long.
         self.timer = GLib.timeout_add_seconds(max(1, int(min(60, self.due - clock(), *self.ages())) + 1), self.tick)
 
@@ -738,7 +758,11 @@ class Desktop(Gtk.Application):
             self.problem = "" if ok else "Not saved. " + (why or "Check the configuration with bloodbar providers.")
             self.settings(page)
             if ok:
-                self.load(ask)
+                # At once, because someone who hides the names may be about to share the screen.
+                self.news += 1
+                self.load(False)
+                if ask:
+                    self.load(True)
         self.run_cli(["desktop-change", "--json", "--name", key, "--value", text], done)
 
     def general(self, detail, lines):

@@ -32,6 +32,8 @@ standin = scratch / "bloodbar"
 signed = scratch / "signed"
 # While this file exists, every check fails, and with "all" in it also reading what is known.
 broken = scratch / "broken"
+# While this one exists, a check does not end. With "late" in it, the check has its figures already and only its answer is late.
+slow = scratch / "slow"
 # While this one exists, this build cannot save keys.
 keyless = scratch / "keyless"
 standin.write_text(f"""#!/bin/bash
@@ -40,7 +42,15 @@ if [[ $1 = desktop-setup && -e '{keyless}' ]]; then
     '{root}/bloodbar' desktop-setup | jq '.providers |= map(.keys = [] | .keyless = "No keys in this build.")'; exit
 fi
 [[ $1 != desktop-data || $(cat '{broken}' 2>/dev/null) != all ]] || exit 1
-if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1; fi
+if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then
+    echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1
+    if [[ $(cat '{slow}' 2>/dev/null) = late ]]; then
+        answer=$('{root}/bloodbar' "$@"); touch '{slow}.has'
+        while [[ -e '{slow}' ]]; do sleep .02; done
+        printf '%s\\n' "$answer"; exit
+    fi
+    while [[ -e '{slow}' ]]; do sleep .02; done
+fi
 exec '{root}/bloodbar' "$@"
 """)
 standin.chmod(standin.stat().st_mode | stat.S_IXUSR)
@@ -443,6 +453,48 @@ def checks():
         assert shown("Claude (Work)") != on and shown("Claude (Account 2)") == on
         desktop.TERMINALS = known
         (settings / "config.json").write_text(before)
+    # Names go at once, also while a check is running, and an answer from before that does not bring them back.
+    for late in (True, False):
+        slow.write_text("late" if late else "")
+        asked.write_text("")
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        app.refresh()
+        until("a check that does not end", lambda: asked.read_text().split() == ["refresh"] and (not late or Path(f"{slow}.has").exists()))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("hidden names beside the check", lambda: "(hidden)" in json.dumps(app.frame) and shown("Leaves out emails"))
+        assert app.loading and "redacted@" not in json.dumps(app.frame)
+        app.present_usage()
+        until("the window without names", lambda: shown("Seat of (hidden)"))
+        assert shown("Refreshing…") and not shown("redacted@")
+        busy = json.loads(script("window", "figures")[1])
+        assert busy["busy"] and "(hidden)" in json.dumps(busy) and "redacted@" not in json.dumps(busy)
+        frames, draw = [], app.draw_frame
+
+        def note():
+            frames.append(json.dumps(app.frame))
+            draw()
+        app.draw_frame = note
+        slow.unlink()
+        until("the end of the check", settled)
+        del app.draw_frame
+        assert frames and not [x for x in frames if "redacted@" in x] and not shown("Refreshing…")
+        assert asked.read_text().split() == ["refresh"] and app.timer
+        Path(f"{slow}.has").unlink(missing_ok=True)
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("names again", lambda: settled() and not saved()["hidePersonal"] and "redacted@" in json.dumps(app.frame))
+    # Another check that was asked for meanwhile still comes, once.
+    slow.touch()
+    asked.write_text("")
+    app.refresh()
+    app.refresh()
+    app.load(False)
+    until("a drawing beside the check", lambda: app.loading and not app.reading)
+    app.refresh()
+    slow.unlink()
+    until("both checks", lambda: settled() and len(asked.read_text().split()) == 2)
     del claude["usage"]["primary"]["title"]
     (settings / "reports.json").write_text(json.dumps(reports))
 
@@ -453,7 +505,7 @@ def checks():
         raise RuntimeError("drawing failed on purpose")
     app.draw_frame, app.send_notification = fail, lambda _, notice: told.append(notice)
     app.run_cli = lambda args, finish, data=None: finish(True, {**app.frame, "notices": [["Title", "Words"]]})
-    app.timer = None
+    app.unplan()
     try:
         app.refresh()
     except RuntimeError:
@@ -468,7 +520,7 @@ def checks():
     GLib.source_remove(app.timer)
     app.frame["rows"][0].update(old=False, oldAt=time.time() * 1000 - 1)
     app.tick()
-    assert app.loading
+    assert app.reading and not app.loading
     until("another drawing", lambda: settled() and app.frame["rows"][0]["oldAt"] > time.time() * 1000)
     assert not asked.read_text()
     GLib.source_remove(app.timer)

@@ -1,0 +1,161 @@
+namespace bloodbar
+
+// When the menu asks which provider. The loop in menu.blood runs this at every turn; nothing here needs AppKit, so tests reach it.
+
+/// How far a clock was set back since the last look, or 0. Times that were noted before are then too late by as much.
+pub fn went_back(mut last: f64, now: f64) -> f64 {
+    let by = last - now
+    last = now
+    if by > AHEAD { by } else { 0.0 }
+}
+
+// Services need a moment to start a window again.
+priv const AFTER_RESET: f64 = 30000.0
+/// The provider with a window that starts again before the next regular check, and when to ask it. Once per reset.
+pub fn next_reset(reports: Vec<Report>, ids: Vec<str>, due: f64) -> Option<(str, f64)> {
+    let best: Option<(str, f64)> = .None
+    for r in reports {
+        if !ids.contains(r.provider) { continue }
+        let u = r.usage ?? continue
+        let all: Vec<Limit> = []
+        for w in [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()] { if w is .Some(l) { all.push(l.clone()) } }
+        for e in u.extraWindows { if e.usageKnown { all.push(e.window.clone()) } }
+        for l in all {
+            let end = (l.resetsAt ?? continue) + AFTER_RESET
+            if r.asked() >= end { continue }
+            // Not more than once a minute, and not before a service that limits requests allows it.
+            let at = most(end, most(r.asked() + 60000.0, (r.retry ?? 0.0) + 5000.0))
+            if at >= due { continue }
+            if best is .Some(b) { if b.1 <= at { continue } }
+            best = .Some((r.provider.clone(), at))
+        }
+    }
+    best
+}
+
+/// The first check can come before the network is there. The providers that it did not reach are asked again, four times at most.
+pub struct StartTries { over: bool = false, tries: u64 = 0, next: f64 = std.f64.INFINITY, failed: Vec<str> = [] }
+priv const START_PAUSES: [f64; 4] = [15000.0, 45000.0, 120000.0, 300000.0]
+pub fn StartTries.heard(mut t: StartTries, fresh: Vec<Report>) {
+    if t.over { return }
+    for r in fresh {
+        t.failed.retain { id => id != r.provider }
+        if r.usage.is_none() && (r.kind == "transport" || r.kind == "network-failure") { t.failed.push(r.provider.clone()) }
+    }
+}
+/// After a round of checks has ended.
+priv fn plan_start(mut t: StartTries, now: f64) {
+    if t.over { return }
+    if t.failed.is_empty() || t.tries >= START_PAUSES.len() { t.over = true; t.next = std.f64.INFINITY; return }
+    t.next = now + START_PAUSES[t.tries]
+    t.tries += 1
+}
+
+/// What the loop remembers about its checks.
+pub struct Rounds {
+    // The providers that still have to be asked in this round, and whether the user asked for the round.
+    queue: Vec<str> = []
+    by_hand: bool = false
+    // Whether the user wants the next full round, and the one provider that the user wants asked.
+    wished: bool = false
+    only: str = ""
+    // When the next full round is due, when the last one began, and when the menu was last open.
+    due: f64 = 0.0
+    asked: f64 = 0.0
+    opened: f64
+    start: StartTries = StartTries {}
+}
+/// A click that needs no window. False when it is something else.
+pub fn Rounds.press(mut r: Rounds, mut swap: SwapWork, mut state: State, act: Act, at: Place, now: f64) -> bool needs { Machine } {
+    match act {
+        .Refresh => { state.note = ""; r.wished = true; r.due = 0.0; true }
+        .Only(id) => { state.note = ""; r.only = id.clone(); true }
+        .Swap(wish) => { swap.click(mut state, wish, at, now); true }
+        _ => false
+    }
+}
+/// After the settings changed. `again` means that the providers can answer something else now.
+pub fn Rounds.replan(mut r: Rounds, s: Settings, again: bool, now: f64) needs { Power } {
+    r.due = if again { 0.0 } else if s.manual { std.f64.INFINITY } else { sooner(r.due, r.asked, s, r.opened, now) }
+}
+/// After the menu was open.
+pub fn Rounds.used(mut r: Rounds, s: Settings, now: f64) needs { Power } {
+    r.opened = now
+    r.due = sooner(r.due, r.asked, s, now, now)
+}
+/// After the clock was set back. All the times are from the wrong one.
+pub fn Rounds.shift(mut r: Rounds, by: f64) {
+    r.opened -= by
+    r.asked -= by
+    r.due -= by
+    r.start.next -= by
+}
+// The provider that is asked alone before the next round. Not while the user wants no automatic checks. Resets wait while power is saved.
+priv fn next_alone(r: Rounds, state: State, now: f64) -> Option<(str, f64)> needs { Power } {
+    if state.settings.manual { return .None }
+    let ids = state.settings.providers
+    let a = next_retry(state.reports, ids, now, r.due)
+    let b: Option<(str, f64)> = if slowed(state.settings) { .None } else { next_reset(state.reports, ids, r.due) }
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if y.1 < x.1 { b } else { a }
+}
+/// When something is to be asked next.
+pub fn Rounds.wake(r: Rounds, state: State, now: f64) -> f64 needs { Power } {
+    let at = least(r.due, r.start.next)
+    if next_alone(r, state, now) is .Some(x) { least(at, x.1) } else { at }
+}
+priv fn begin_round(mut r: Rounds, mut state: State, now: f64) -> bool needs { Power } {
+    let ids = state.settings.providers.clone()
+    if ids.is_empty() { return false }
+    if now >= r.due {
+        r.queue = ids
+        r.by_hand = r.wished
+        r.wished = false
+        r.only = ""
+        r.asked = now
+        r.due = now + refresh_pause(state.settings, r.opened, now)
+        state.busy = true
+        return true
+    }
+    if !r.only.is_empty() {
+        let id = r.only.clone()
+        r.only = ""
+        if !ids.contains(id) { return false }
+        r.queue = [id]
+        r.by_hand = true
+        state.busy = true
+        return true
+    }
+    if now >= r.start.next {
+        r.start.next = std.f64.INFINITY
+        r.queue = r.start.failed.filter { id => ids.contains(id) }
+        r.by_hand = false
+        return false
+    }
+    if next_alone(r, state, now) is .Some(x) { if x.1 <= now {
+        r.queue = [x.0.clone()]
+        r.by_hand = false
+        for i in 0..state.reports.len() { if state.reports[i].provider == x.0 { state.reports[i].retry = .None } }
+    } }
+    false
+}
+/// One turn of the loop: takes in what claude-swap did and fills the queue when nobody is being asked. `state` can be drawn then.
+/// True when it looks different.
+pub fn Rounds.next(mut r: Rounds, mut swap: SwapWork, mut state: State, folder: str, jobs: u64, now: f64) -> bool needs { Power, Machine } {
+    let new = swap.step(mut state, folder, now)
+    if swap.follow(mut r.queue, jobs) { r.by_hand = false }
+    if jobs == 0 && r.queue.is_empty() { if begin_round(mut r, mut state, now) { new = true } }
+    swap.tell(mut state, now)
+    new
+}
+/// After the answers of this turn. True when a round has just ended.
+pub fn Rounds.ended(mut r: Rounds, mut state: State, jobs: u64, now: f64) -> bool {
+    if jobs > 0 || !r.queue.is_empty() { return false }
+    if r.asked > 0.0 && !r.start.over && r.start.next == std.f64.INFINITY { plan_start(mut r.start, now) }
+    if !state.busy { return false }
+    state.busy = false
+    true
+}
+/// Whether nothing is at work that a restart of BloodBar would cut off. `others` counts what the loop runs itself.
+pub fn Rounds.rests(r: Rounds, swap: SwapWork, others: u64) -> bool { swap.rests(others + r.queue.len()) }

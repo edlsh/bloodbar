@@ -1,0 +1,144 @@
+namespace bloodbar
+
+priv const MIN: f64 = 60000.0
+priv fn checked(id: str, at: f64, end: f64) -> Report { Report { provider: id.clone(), at, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 40.0, windowMinutes: .Some(300.0), resetsAt: .Some(end) }) }) } }
+priv fn unreached(id: str, at: f64) -> Report { Report { provider: id.clone(), at, kind: "network-failure", error: "offline" } }
+priv fn some_state(s: Settings, reports: Vec<Report>) -> State { State { settings: s.clone(), reports: reports.clone() } }
+// One turn of the loop in which nobody is being asked. Returns who is asked then, and ends that at once.
+priv fn turn(mut r: Rounds, mut state: State, now: f64) -> Vec<str> needs { Power, Machine } {
+    let swap = SwapWork { since: now, child: Vec.new_linear<std.sys.IoChild>() }
+    let _ = r.next(mut swap, mut state, "/nowhere", 0, now)
+    SwapWork.leave(move swap)
+    let asked = r.queue.clone()
+    r.queue = []
+    asked
+}
+
+test "only by hand asks at the start and then only after a click" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        let s = Settings { providers: ["codex", "claude"], manual: true }
+        // A reset and a service that allows another question are both due.
+        let limited_one = Report { provider: "claude", at: AT, kind: "rate-limited", error: "Wait", retry: .Some(AT + MIN) }
+        let state = some_state(s, [checked("codex", AT, AT + 5.0 * MIN), limited_one])
+        let r = Rounds { opened: AT }
+        assert turn(mut r, mut state, AT) == ["codex", "claude"] && r.ended(mut state, 0, AT)
+        for hours in [1.0f64, 30.0, 300.0] { assert turn(mut r, mut state, AT + hours * 60.0 * MIN).is_empty() }
+        // Using the menu brings nothing forward either.
+        r.used(s, AT + MIN)
+        assert turn(mut r, mut state, AT + 90.0 * MIN).is_empty() && r.wake(state, AT) == std.f64.INFINITY
+        let swap = SwapWork { since: AT, child: Vec.new_linear<std.sys.IoChild>() }
+        let pressed = r.press(mut swap, mut state, .Refresh, Place { home: "", folder: "" }, AT + 91.0 * MIN)
+        SwapWork.leave(move swap)
+        assert pressed && turn(mut r, mut state, AT + 91.0 * MIN) == ["codex", "claude"] && r.by_hand
+        assert turn(mut r, mut state, AT + 900.0 * MIN).is_empty()
+        // Back to automatic checks.
+        s.manual = false
+        state.settings = s.clone()
+        r.replan(s, false, AT + 901.0 * MIN)
+        assert turn(mut r, mut state, AT + 901.0 * MIN).len() == 2 && !r.by_hand
+    }
+}
+test "only by hand is a setting of its own and leaves a valid interval" {
+    let s = Settings { refreshSeconds: 900, adaptive: false }
+    let .Some(.Edit(c)) = wanted("every", false, "hand") else { return assert false }
+    assert apply_change(mut s, c).is_empty() && s.manual && s.refreshSeconds == 900 && valid_settings(s)
+    let line = desk_need(line_of(desk_page(Desk { settings: s.clone(), at: Place { home: "/x", folder: "/x" } }, DESK_NOW), "every"))?
+    assert (if line.control is .Choice { now, .. } { now == "hand" } else { false }) && line.note.contains("only when you choose Refresh")
+    for (choice, adaptive) in [("0", true), ("300", false)] {
+        s.manual = true
+        let .Some(.Edit(back)) = wanted("every", false, choice) else { return assert false }
+        assert apply_change(mut s, back).is_empty() && !s.manual && s.adaptive == adaptive
+    }
+    // The Linux window has no timer then.
+    assert std.json.encode(desktop_frame(Settings { manual: true }, [], AT)).contains("\"seconds\":0") && std.json.encode(desktop_frame(Settings {}, [], AT)).contains("\"seconds\":300")
+}
+test "the button of an open provider asks only that one" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        let state = some_state(Settings { providers: ["codex", "claude"] }, [])
+        let r = Rounds { opened: AT, due: AT + 10.0 * MIN, asked: AT }
+        let swap = SwapWork { since: AT, child: Vec.new_linear<std.sys.IoChild>() }
+        let pressed = r.press(mut swap, mut state, .Only { id: "claude" }, Place { home: "", folder: "" }, AT + MIN)
+        let other = r.press(mut swap, mut state, .Quit, Place { home: "", folder: "" }, AT + MIN)
+        SwapWork.leave(move swap)
+        assert pressed && !other && turn(mut r, mut state, AT + MIN) == ["claude"] && r.by_hand && state.busy
+        // The regular round stays where it was.
+        assert r.due == AT + 10.0 * MIN && r.ended(mut state, 0, AT + MIN) && !state.busy
+        r.only = "gemini"
+        assert turn(mut r, mut state, AT + 2.0 * MIN).is_empty()
+    }
+    // The icon names what it does, and the Overview asks everybody.
+    let deck = menu_deck([OVERVIEW.clone(), "claude"], [], [], AT, Settings { providers: ["claude"] }, false)
+    for (page, words) in [(1u64, "Refresh"), (2, "Refresh Claude")] {
+        let texts: Vec<str> = []
+        for i in (provide { Ruler.Even } { deck.scene(View { page }) }).items { if i.shape is .Words { text, .. } { texts.push(text.clone()) } }
+        assert texts.contains(words) && texts.contains("Refresh") == (page == 1)
+    }
+}
+test "a provider is asked once, right after a reset" {
+    let due = AT + 30.0 * MIN
+    let end = AT + 10.0 * MIN
+    assert next_reset([checked("codex", AT, end)], ["codex"], due) == .Some(("codex", end + 30000.0))
+    // Not when the regular check comes first, for one that is off, or when it was already asked after the reset.
+    assert next_reset([checked("codex", AT, end)], ["codex"], end).is_none() && next_reset([checked("codex", AT, end)], ["claude"], due).is_none()
+    assert next_reset([checked("codex", end + 31000.0, end)], ["codex"], due).is_none()
+    let failed = checked("codex", AT, end)
+    failed.tried = .Some(end + 31000.0)
+    assert next_reset([failed], ["codex"], due).is_none()
+    // A service that limits requests is not asked earlier than it allows.
+    let wait = checked("codex", AT, end)
+    wait.retry = .Some(end + 5.0 * MIN)
+    assert next_reset([wait], ["codex"], due) == .Some(("codex", end + 5.0 * MIN + 5000.0))
+    provide { std.sys.Host } {
+        for (saving, asked) in [(false, 1u64), (true, 0)] { provide { Power.Fixed(saving) } {
+            let state = some_state(Settings { providers: ["claude", "codex"] }, [checked("codex", AT, end)])
+            let r = Rounds { opened: AT, due, asked: AT }
+            assert turn(mut r, mut state, end).is_empty() && turn(mut r, mut state, end + 30000.0).len() == asked
+            assert (r.wake(state, AT) == end + 30000.0) == !saving
+        } }
+    }
+}
+test "a network that is missing at the start is tried again soon, four times" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        let state = some_state(Settings { providers: ["codex", "claude"], adaptive: false, refreshSeconds: 3600 }, [])
+        let r = Rounds { opened: AT }
+        let now = AT
+        assert turn(mut r, mut state, now).len() == 2
+        r.start.heard([unreached("codex", now), checked("claude", now, AT + 900.0 * MIN)])
+        assert r.ended(mut state, 0, now)
+        for pause in [15.0f64, 45.0, 120.0, 300.0] {
+            assert turn(mut r, mut state, now + pause * 1000.0 - 1.0).is_empty()
+            now += pause * 1000.0
+            assert turn(mut r, mut state, now) == ["codex"] && !r.by_hand
+            r.start.heard([unreached("codex", now)])
+            let _ = r.ended(mut state, 0, now)
+        }
+        assert turn(mut r, mut state, now + 40.0 * MIN).is_empty() && r.start.over
+        // Once it was reached, a later trouble waits for the regular check.
+        let good_start = Rounds { opened: AT }
+        assert turn(mut good_start, mut state, AT).len() == 2
+        good_start.start.heard([checked("codex", AT, AT + 900.0 * MIN)])
+        let _ = good_start.ended(mut state, 0, AT)
+        good_start.start.heard([unreached("codex", AT + MIN)])
+        let _ = good_start.ended(mut state, 0, AT + MIN)
+        assert turn(mut good_start, mut state, AT + 5.0 * MIN).is_empty()
+        // A sign-in that is missing is no network problem.
+        let signed_out = StartTries {}
+        signed_out.heard([Report { provider: "codex", at: AT, kind: "missing-credential", error: "Sign in." }])
+        assert signed_out.failed.is_empty()
+    }
+}
+test "after the clock was set back, the next check is not hours away" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        let ahead = 300.0 * MIN
+        let state = some_state(Settings { providers: ["codex"], adaptive: false, refreshSeconds: 300 }, [])
+        let r = Rounds { opened: AT + ahead }
+        let clock = AT + ahead
+        assert turn(mut r, mut state, AT + ahead).len() == 1 && went_back(mut clock, AT + ahead + MIN) == 0.0
+        let by = went_back(mut clock, AT + 2.0 * MIN)
+        assert by == ahead - MIN && clock == AT + 2.0 * MIN
+        r.shift(by)
+        assert r.due == AT + 6.0 * MIN && turn(mut r, mut state, AT + 5.0 * MIN).is_empty() && turn(mut r, mut state, AT + 6.0 * MIN).len() == 1
+        // Small corrections change nothing.
+        assert went_back(mut clock, AT + 2.0 * MIN - 1000.0) == 0.0
+    }
+}

@@ -185,7 +185,10 @@ class Desktop(Gtk.Application):
                 self.recheck = False
                 self.refresh()
             else:
-                self.timer = GLib.timeout_add_seconds(frame["seconds"] if ok and frame else 300, self.tick)
+                # 0 means only by hand, also after a refresh that failed.
+                seconds = frame["seconds"] if ok and frame else 300 if not self.frame or self.frame["seconds"] else 0
+                if seconds:
+                    self.timer = GLib.timeout_add_seconds(seconds, self.tick)
 
         how = "fresh" if self.by_hand else "refresh"
         self.by_hand &= not live

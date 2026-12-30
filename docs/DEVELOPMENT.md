@@ -104,6 +104,13 @@ The Codex and Claude cards add up the session logs that both tools keep on this 
 lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens. An added account's costs come
 from the logs in its own sign-in folder.
 
+The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
+quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
+and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
+loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+`cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
+forgets everything; show `CLEAR_COSTS_NOTE` first.
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

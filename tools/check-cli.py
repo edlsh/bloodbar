@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HANGS = 40
@@ -91,6 +93,32 @@ def check(cli, home):
     assert [r["provider"] for r in json.loads(run("cost", "--provider", "both", "--json"))] == ["codex", "claude"]
     assert "one provider at a time" in run("enable", "--provider", "both", expected=1)
     assert (folder / "config.json").read_bytes() == before, "a flag for one call changed the settings"
+
+    # Both cost reports ask for the price list through the proxy. The sandbox lets nothing out but to this one, which refuses.
+    asked = []
+    with socket.create_server(("127.0.0.1", 0)) as proxy:
+        def refuse():
+            while True:
+                try:
+                    client, _ = proxy.accept()
+                except OSError:
+                    return
+                with client:
+                    asked.append(client.recv(4096).decode("latin1").split("\r\n")[0])
+                    client.sendall(b"HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n")
+        threading.Thread(target=refuse, daemon=True).start()
+        port = proxy.getsockname()[1]
+        closed = rules.read_text()
+        rules.write_text(f'{closed}(allow network-outbound (remote ip "localhost:{port}"))\n')
+        env["https_proxy"] = f"http://127.0.0.1:{port}"
+        for report in ([], ["--days", "7"], ["--period", "month-to-date", "--json"]):
+            # The list is asked for at most every 15 minutes.
+            (folder / "prices.tried").unlink(missing_ok=True)
+            asked.clear()
+            run("cost", *report)
+            assert asked == ["CONNECT models.dev:443 HTTP/1.1"], (report, asked)
+        del env["https_proxy"]
+        rules.write_text(closed)
     (folder / "hooks.json").write_text(json.dumps({"events": [
         {"id": x, "enabled": True, "event": "usage_updated", "provider": x, "executable": "/usr/bin/true"} for x in ("factory", "zai")]}))
     (folder / "hooks.json").chmod(0o600)

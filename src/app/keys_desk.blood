@@ -1,0 +1,160 @@
+namespace bloodbar
+
+// The Keyboard page of the settings window, and how it listens for new keys. shortcuts.blood has the rules.
+
+pub struct KeyDesk {
+    // The action that waits for its new keys, or "".
+    listens: str = ""
+    // Keys that this window took away. The menu may still hold them for a moment, and it is no other app.
+    freed: Vec<Chord> = []
+    // The shortcuts that do not work at the moment, and why.
+    lost: Vec<(str, str)> = []
+    // A mouse click was given to the window since the last loop turn.
+    clicked: bool = false
+}
+@derive(Copy)
+pub enum KeyWish { Listen, None, Usual }
+/// What the buttons mean, such as "keys-listen/open".
+pub fn key_wanted(key: str) -> Option<Want> {
+    let p = key.split("/")
+    let id = p.get_cloned(1) ?? return .None
+    if !KEY_ACTIONS.to_vec().contains(id) { return .None }
+    .Some(.Rekey { id, wish: match p[0] { "keys-listen" => .Listen, "keys-none" => .None, "keys-usual" => .Usual, _ => return .None } })
+}
+priv fn key_place(id: str) -> str { "keys/$id" }
+/// Stops recording, and lets the menu have its shortcuts back.
+pub fn stop_listening(mut d: Desk) needs { std.sys.Fs } {
+    if d.keys.listens.is_empty() { return }
+    d.keys.listens = ""
+    unmark_recording(d.at.folder)
+}
+priv fn begin_listening(mut d: Desk, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if d.keys.listens == id { return }
+    if !d.keys.listens.is_empty() { unmark_recording(d.at.folder) }
+    d.keys.listens = id.clone()
+    let _ = mark_recording(d.at.folder)
+}
+/// A recording stops when the window is not in front, not key, or a text field has the keyboard.
+priv fn stop_if_away(mut d: Desk, active: bool, key_window: bool, editing: bool) -> bool needs { std.sys.Fs } {
+    if d.keys.listens.is_empty() || (active && key_window && !editing) { return false }
+    stop_listening(mut d)
+    true
+}
+/// A click was given to the window. What it did is known after the loop took its action.
+pub fn click_recorded(mut d: Desk) { d.keys.clicked = true }
+/// After the loop handled what the click queued: a click elsewhere ends recording. A recording button did its own work.
+pub fn after_clicks(mut d: Desk, rekeyed: bool) -> bool needs { std.sys.Fs } {
+    if !d.keys.clicked { return false }
+    d.keys.clicked = false
+    if rekeyed || d.keys.listens.is_empty() { return false }
+    stop_listening(mut d)
+    true
+}
+priv fn change_keys(mut d: Desk, id: str, to: KeyChoice) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = d.refused.remove(key_place(id))
+    let old = shortcuts_of(d.settings).of(id)
+    let trial = d.settings.clone()
+    let problem = set_shortcut(mut trial, id, to)
+    if !problem.is_empty() { d.refused.insert(key_place(id), ("", problem)); return }
+    stop_listening(mut d)
+    if edit(mut d, .Shortcut { id: id.clone(), to: match to { .Keys(c) => .Keys { chord: c.clone() }, .None => .None, .Usual => .Usual } }) { if everywhere(id) { if old is .Some(c) { d.keys.freed.push(c) } } }
+}
+pub fn wish_keys(mut d: Desk, id: str, wish: KeyWish) needs { Hands, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match wish {
+        .Listen => {
+            if d.keys.listens == id { stop_listening(mut d) } else { begin_listening(mut d, id) }
+            let _ = d.refused.remove(key_place(id))
+        }
+        .None => change_keys(mut d, id, .None)
+        .Usual => change_keys(mut d, id, .Usual)
+    }
+    let _ = look_keys(mut d)
+}
+/// A key that went down while the page listens. Escape stops, Delete takes the keys away. Keys that cannot be used say why, and the page
+/// goes on listening.
+pub fn hear_key(mut d: Desk, k: KeyPress) needs { Hands, std.sys.Fs, std.sys.Clock } {
+    let id = d.keys.listens.clone()
+    if id.is_empty() || k.again { return }
+    if k.mods == 0 && k.code == ESCAPE_KEY { let _ = d.refused.remove(key_place(id)); stop_listening(mut d); return }
+    // Tab goes on to the next field, and ends recording.
+    if k.code == TAB_KEY { let _ = d.refused.remove(key_place(id)); stop_listening(mut d); return }
+    if k.mods == 0 && (k.code == 51 || k.code == 117) { change_keys(mut d, id, .None); let _ = look_keys(mut d); return }
+    let c = Chord { code: k.code, mods: k.mods, key: k.key.clone(), cmd: k.cmd.clone() }
+    if everywhere(id) && chord_problem(id, c).is_empty() && shortcuts_of(d.settings).action(c.code, c.mods).is_empty() {
+        let u = Hands.key_use(c, true)
+        if u == .Other && d.keys.freed.any({ x => x.same(c.code, c.mods) }) { u = .Free }
+        let problem = use_problem(c, u)
+        if !problem.is_empty() { d.refused.insert(key_place(id), ("", problem)); return }
+    }
+    change_keys(mut d, id, .Keys { chord: c })
+    let _ = look_keys(mut d)
+}
+/// Finds the shortcuts that do not work any more. True when that changed.
+pub fn look_keys(mut d: Desk) -> bool needs { Hands, std.sys.Fs, std.sys.Clock } {
+    let lost: Vec<(str, str)> = []
+    let keys = shortcuts_of(d.settings)
+    for id in [OPEN_KEYS, ICON_KEYS] {
+        let c = keys.of(id) ?? continue
+        let u: KeyUse = if Hands.key_use(c, false) == .System { .System } else if were_refused(d.at.folder, id, c) { .Other } else { .Free }
+        if u != .Free { lost.push((id.clone(), use_problem(c, u))) }
+    }
+    let changed = lost != d.keys.lost
+    d.keys.lost = lost
+    changed
+}
+/// Keeps a key that goes down for the page. False for every other event, which belongs to the window.
+pub fn hear_event(mut d: Desk, event: Obj) -> bool needs { Cocoa, KeyEvents, Hands, std.sys.Fs, std.sys.Clock } {
+    let k = key_press(event) ?? return false
+    if k.down {
+        // Tab goes on to the next field, so it reaches the window.
+        let pass = k.code == TAB_KEY && !d.keys.listens.is_empty()
+        hear_key(mut d, k)
+        return !pass
+    }
+    false
+}
+/// Waits like `pump` while the page listens. True when a key came or a click was marked.
+pub fn pump_keys(mut d: Desk, app: Obj, seconds: f64) -> bool needs { Cocoa, KeyEvents, Hands, std.sys.Fs, std.sys.Clock } {
+    let heard = false
+    if Cocoa.next(app, std.u64.MAX, Cocoa.after(Cocoa.date(), seconds), ns("kCFRunLoopDefaultMode"), true) is .Some(event) {
+        let kind = KeyEvents.kind(event)
+        heard = hear_event(mut d, event)
+        if !heard { Cocoa.send(app, event) }
+        // The loop decides after it handles what the click queued.
+        if kind == 1 || kind == 3 || kind == 25 { click_recorded(mut d); heard = true }
+    }
+    // Tab stopped recording and went on to the window; the button has to change.
+    if d.keys.listens.is_empty() { heard = true }
+    Cocoa.update(app)
+    heard
+}
+
+priv fn key_line(d: Desk, id: str, note: str) -> DeskLine {
+    let title = action_title(id)
+    let now = shortcuts_of(d.settings).of(id)
+    let listens = d.keys.listens == id
+    let own = own_keys(d.settings, id)
+    let said = if now is .Some(c) { c.said() } else { "no keys" }
+    let list: Vec<Press> = [
+        Press { key: "keys-listen/$id", title: if listens { "Press the Keys…" } else if now is .Some(c) { c.shown() } else { "Record Keys…" }, spoken: if listens { "$title: press the keys, or Escape to stop" } else { "$title: $said. Record other keys" } }
+        Press { key: "keys-none/$id", title: "Remove", spoken: "Remove the keys of $title", enabled: now.is_some() }
+    ]
+    if usual_chord(id) is .Some(c) { list.push(Press { key: "keys-usual/$id", title: "Use ${c.shown()}", spoken: "Use ${c.said()} for $title", enabled: own }) }
+    let problem = if d.refused.lookup(key_place(id)) is .Some(x) { x.1.clone() } else { "" }
+    if problem.is_empty() { for x in d.keys.lost { if x.0 == id { problem = x.1.clone() } } }
+    // The usual keys give way to the user's own.
+    if problem.is_empty() && !own && now.is_none() { if usual_chord(id) is .Some(c) { problem = "${c.shown()} is now “${action_title(shortcuts_of(d.settings).action(c.code, c.mods))}”." } }
+    DeskLine { key: "keys/$id", title, note: if listens { "Escape stops, Delete removes the keys." } else { note.clone() }, problem, problem_ink: .Orange, control: .Buttons { list, busy: false } }
+}
+pub fn keyboard_page(d: Desk) -> DeskPage {
+    let tiles: Vec<DeskLine> = []
+    for n in 1..=9 { tiles.push(key_line(d, "$n", "")) }
+    DeskPage { title: "Keyboard", groups: [
+        DeskGroup { title: "In any app", lines: [
+            key_line(d, OPEN_KEYS, "The same keys close it again.")
+            key_line(d, ICON_KEYS, if d.settings.separateIcons { "Does nothing while each provider has its own icon." } else if !turns_icon(d.settings) { "Does nothing while the icon shows the closest limit, the app in front or several providers." } else { "The menu stays closed. After the last provider comes the first one again." })
+        ], foot: "BloodBar learns only of the keys that you choose here. macOS asks for no permission." }
+        DeskGroup { title: "While the menu is open", lines: [key_line(d, PREVIOUS_KEYS, ""), key_line(d, NEXT_KEYS, "")], foot: "They also stop at the Overview. On an entry with a submenu, ← and → open and close that one." }
+        DeskGroup { title: "Open a provider", lines: tiles, foot: "The number is the tile’s place in the menu, from left to right and from top to bottom." }
+    ] }
+}

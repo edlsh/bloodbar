@@ -1,0 +1,95 @@
+namespace bloodbar
+
+// Stand-ins for the tools, in invented folders. Nothing that is installed on this computer is looked for or started.
+
+priv const VERSION_NOW: f64 = 1798468215000.0
+priv fn version_place(f: str) -> Place { Place { home: "$f/home", folder: "$f/data", env: ["HOME=$f/home", "SHELL=/nothing"] } }
+priv fn version_tool_file(path: str, does: str) needs { std.sys.Fs } fails { std.sys.IoError } { let _ = try std.sys.Fs.remove(path); program_file(path, "#!/bin/sh\necho \"$$*\" >> \"$$0.asked\"\n$does\n")? }
+priv fn version_asked(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$path.asked") ?? "").lines().filter({ x => x == "--version" }).len() }
+
+test "the version is found in what each tool says" {
+    for (text, version) in [("codex-cli 0.98.0\n", "0.98.0"), ("0.31.2\n", "0.31.2"), ("kimi, version 1.9.0", "1.9.0"), ("grok 0.1.210 (8b63e9068c)", "0.1.210"), ("kiro-cli 1.23.1", "1.23.1"), ("vibe 2.1.0", "2.1.0"), ("v1.2", "1.2"), ("\n\ntool 3.0.0-beta.2\n", "3.0.0-beta.2")] { assert said_version(text) == version }
+    // Neither an address nor a text around it, and only the first line counts.
+    for text in ["", "command not found", "127.0.0.1", "Update from ada@example.com", "Welcome\ncodex 1.2.3", "1.2.3.4"] { assert said_version(text) == "" }
+}
+test "a tool is asked once until its file changes, and never more often than once an hour without an answer" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar version")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = version_place(f)
+        std.sys.Fs.make_dir_all(at.folder)?
+        let codex = "$f/bin/codex"
+        assert version_in(at, "codex", ["$f/bin"], [], .No, VERSION_NOW) == ""
+        version_tool_file(codex, "echo codex-cli 0.98.0")?
+        for _ in 0..3 { assert version_in(at, "codex", ["$f/bin"], [], .No, VERSION_NOW) == "0.98.0" }
+        assert version_asked(codex) == 1
+        // An update.
+        version_tool_file(codex, "echo codex-cli 0.100.0")?
+        assert version_in(at, "codex", ["$f/bin"], [], .No, VERSION_NOW) == "0.100.0" && version_asked(codex) == 2
+        // Some answer on the error output, and what a tool says when it fails is no version.
+        version_tool_file("$f/bin/grok", "echo 'grok 0.1.210 (8b63)' >&2")?
+        assert version_in(at, "grok", ["$f/bin"], [], .No, VERSION_NOW) == "0.1.210"
+        version_tool_file("$f/bin/vibe", "echo vibe 2.1.0; exit 1")?
+        for (later, asked) in [(0.0f64, 1u64), (3599000.0, 1), (3600000.0, 2), (3600000.0 + 1000.0, 2)] { assert version_in(at, "vibe", ["$f/bin"], [], .No, VERSION_NOW + later) == "" && version_asked("$f/bin/vibe") == asked }
+    }
+}
+test "Claude Code tells its version by its files, also an old one, and is never started" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar version")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = version_place(f)
+        version_tool_file("$f/claude/versions/1.9.0", "echo 9.9.9")?
+        std.sys.Fs.make_dir_all("$f/bin")?
+        std.sys.Fs.symlink("$f/claude/versions/1.9.0", "$f/bin/claude")?
+        assert version_in(at, "claude", ["$f/bin"], [], .No, VERSION_NOW) == "1.9.0"
+        version_tool_file("$f/other/claude", "echo 9.9.9")?
+        assert version_in(at, "claude", ["$f/other"], [], .No, VERSION_NOW) == ""
+        assert version_asked("$f/bin/claude") == 0 && version_asked("$f/claude/versions/1.9.0") == 0 && version_asked("$f/other/claude") == 0
+    }
+}
+test "only the page of a provider that is on asks, once for each visit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar version")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Stands in for BloodBar.
+        program_file("$f/BloodBar", "#!/bin/sh\necho \"$$*\" >> \"$f/asked\"\ncase \"$$3\" in codex) echo 0.98.0;; esac\n")?
+        let d = Desk { settings: Settings { providers: ["codex", "gemini", "exa"] }, at: version_place(f), program: "$f/BloodBar", pane: "general" }
+        assert set_mode(mut d.settings, desk_need(wiring("gemini"))?, "web")
+        let w = version_work()
+        let quiet = true
+        // General, a provider that is off, one without a tool, and Gemini on the web.
+        for pane in ["general", "grok", "exa", "gemini"] { d.pane = pane.clone(); quiet = quiet && !w.step(mut d, VERSION_NOW) && w.child.len() == 0 }
+        d.pane = "codex"
+        let news: u64 = 0
+        for _ in 0..3 {
+            if w.step(mut d, VERSION_NOW) { news += 1 }
+            if (try w.child.pop_linear()) is .Ok(c) { let _ = try c.wait_within(10000000000); w.child.push_linear(move c) }
+        }
+        for _ in 0..3 { if w.step(mut d, VERSION_NOW) { news += 1 } }
+        let line = line_of(desk_page(d, VERSION_NOW), "version")
+        // Another account of it is the same page, and an answer that is still open does not go to the next one.
+        d.pane = "codex@Atelier"
+        let same = !w.step(mut d, VERSION_NOW) && w.child.len() == 0
+        VersionWork.leave(move w)
+        assert quiet && news == 1 && same
+        let shown = desk_need(line)?
+        assert shown.title == "Version of codex" && shown.control is .Value { text } && text == "0.98.0"
+        assert std.sys.Fs.read_text("$f/asked")? == "tool-version --provider codex\n"
+        // Nothing to say, no line.
+        d.versions = Map.new()
+        d.pane = "codex"
+        assert line_of(desk_page(d, VERSION_NOW), "version").is_none()
+    }
+}
+test "a provider that is off starts nothing, also when the command asks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar version")?
+        defer t.close_quiet()
+        for (on, kind) in [("codex", "grok"), ("codex", "exa"), ("codex", "nothing"), ("codex", "")] { assert tool_version(version_place(t.path()), Settings { providers: [on.clone()] }, kind) == "" }
+        assert !(std.sys.Fs.exists("${t.path()}/data")?)
+        assert version_tool("claude@Work", Settings {}).is_empty() && version_tool("mistral", Settings {}) == "vibe" && version_tool("kiro", Settings {}) == "kiro-cli"
+    }
+}

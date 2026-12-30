@@ -284,6 +284,10 @@ identities, BloodBar flags the duplicate. An added account can get another name 
 shown: its ID, keys, folder and history stay. Close the account’s sign-in windows before removing it. Removal deletes
 its BloodBar keys and private profile, not an existing profile or custom folder that you selected.
 
+The page of a provider that is on also says which source brought the current figures and, for Codex, Claude Code, Gemini CLI, Grok,
+Kimi, Kiro and Mistral Vibe, which version of the tool is installed. BloodBar runs the tool with `--version` for that, again only after
+an update of it. Claude Code is not started: its version comes from its files.
+
 </details>
 
 <details>

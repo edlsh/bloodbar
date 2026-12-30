@@ -104,7 +104,12 @@ looking at still shows up when it runs out early.
 **Droid plans.** Which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit your
 company set for you.
 
-**Notices.** When a session runs out or is back. An outage that a service reports shows in the menu, under its name.
+**Notices.** When a session runs out or is back. An outage that a service reports shows in the menu, under its name, with the
+time of the service's last update. For Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trouble.
+
+**Only the figures you want.** Each provider's page in Settings has a switch for every quota, amount and list in the menu.
+
+**Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 

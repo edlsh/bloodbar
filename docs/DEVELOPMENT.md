@@ -51,8 +51,11 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times.
+- `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
+  to a sign-in, the credits page and the changelogs.
 
 ## Tools
 

@@ -1,0 +1,49 @@
+namespace bloodbar
+
+// Monday, 28 December 2026, 14:30 UTC. The answers are invented, in the form of the real ones.
+priv const OUTAGE_NOW: f64 = 1798468200000.0
+priv const PAGE_STATUS: str = "{\"page\":{\"updated_at\":\"2026-12-28T14:10:00Z\"},\"status\":{\"indicator\":\"major\",\"description\":\"Partial System Outage\"}}"
+priv const PAGE_PARTS: str = "{\"components\":[{\"name\":\"Everything\",\"group\":true,\"status\":\"major_outage\"},{\"name\":\"Website\",\"status\":\"operational\"},{\"name\":\"Console\",\"status\":\"degraded_performance\"},{\"name\":\"Example API\",\"status\":\"partial_outage\"}]}"
+priv const INCIDENT_PARTS: str = "{\"summary\":{\"affected_components\":[{\"component_id\":\"c1\",\"status\":\"full_outage\"}],\"structure\":{\"items\":[{\"group\":{\"name\":\"APIs\",\"components\":[{\"component_id\":\"c1\",\"name\":\"Responses\"},{\"component_id\":\"c2\",\"name\":\"Images\"},{\"component_id\":\"c3\",\"name\":\"Secret\",\"hidden\":true}]}},{\"component\":{\"component_id\":\"c4\",\"name\":\"Login\"}}]}}}"
+priv fn part_text(p: Parts) -> str { let out: Vec<str> = []; for x in p.bad { out.push("${x.name}=${x.level}") }; "${std.text.join(out, "|")} +${p.fine}" }
+
+test "a service trouble names its parts, the worst first, without groups" {
+    assert part_text(page_parts(PAGE_PARTS, "claude") ?? Parts {}) == "Example API=major|Console=minor +1"
+    assert part_text(incident_parts(INCIDENT_PARTS) ?? Parts {}) == "APIs · Responses=critical +2"
+    // Zoom's page has many products that are not ZoomMate.
+    let zoom = "{\"components\":[{\"name\":\"Zoom Phone\",\"status\":\"major_outage\"},{\"name\":\"ZoomMate\",\"status\":\"under_maintenance\"}]}"
+    assert part_text(page_parts(zoom, "zoommate") ?? Parts {}) == "ZoomMate=maintenance +0"
+    for bad in ["", "[]", "{}", "{\"components\":7}"] { assert page_parts(bad, "claude").is_none() && incident_parts(bad).is_none() }
+}
+test "the parts are asked for once, and only while the page reports a trouble" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar outage")?
+        defer t.close_quiet()
+        let all: Vec<CaseReply> = [reply_to("/api/v2/status.json", PAGE_STATUS), reply_to("/api/v2/components.json", PAGE_PARTS)]
+        let (known, found) = provide { Http.Script(all, ""), Memory.File(t.path(), "") } { service_status("claude", OUTAGE_NOW) }
+        let x = found ?? Trouble { level: "", words: "" }
+        assert known && x.words == "Partial System Outage" && x.at == .Some(OUTAGE_NOW - 1200000.0) && part_text(x.parts) == "Example API=major|Console=minor +1"
+        // Nobody answers any more. What was said last still counts, with everything in it.
+        let (still, kept) = provide { Http.Script([], ""), Memory.File(t.path(), "") } { service_status("claude", OUTAGE_NOW + 60000.0) }
+        assert still && std.json.encode(kept) == std.json.encode(found)
+        // OpenAI's page has another form.
+        let other: Vec<CaseReply> = [reply_to("/api/v2/status.json", PAGE_STATUS), reply_to("/proxy/status.openai.com", INCIDENT_PARTS)]
+        let (_, codex) = provide { Http.Script(other, ""), Memory.File(t.path(), "") } { service_status("codex", OUTAGE_NOW) }
+        assert part_text((codex ?? Trouble { level: "", words: "" }).parts) == "APIs · Responses=critical +2"
+        let calm: Vec<CaseReply> = [reply_to("/api/v2/status.json", "{\"status\":{\"indicator\":\"none\"}}"), reply_to("/api/v2/components.json", PAGE_PARTS)]
+        let (fine, none) = provide { Http.Script(calm, ""), Memory.File(t.path(), "") } { service_status("augment", OUTAGE_NOW) }
+        assert fine && none.is_none()
+    }
+}
+test "the card says how old the service's report is, and a click shows its parts" {
+    let bad = Trouble { level: "major", words: "Partial System Outage", at: .Some(OUTAGE_NOW - 1200000.0), parts: page_parts(PAGE_PARTS, "claude") ?? Parts {} }
+    let r = Report { provider: "claude", at: OUTAGE_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }), trouble: .Some(bad.clone()) }
+    let d = extras_deck(r, Settings {})
+    let shut = extras_said(d, View {})
+    assert shut.contains("Partial System Outage|updated 20m ago") && !shut.contains("Example API")
+    let v = extras_turn(d, View {}, { z => z.turn is .Rows { .. } }) ?? View {}
+    assert extras_said(d, v).contains("Example API|Partial outage|Console|Slow or unreliable|1 other part works")
+    // A page without parts has nothing to open.
+    let plain = extras_deck(Report { trouble: .Some(Trouble { level: "major", words: "Service outage" }), ..r.clone() }, Settings {})
+    assert extras_turn(plain, View {}, { z => z.turn is .Rows { .. } }).is_none() && !extras_said(plain, View {}).contains("updated")
+}

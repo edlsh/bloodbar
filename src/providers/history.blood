@@ -235,10 +235,15 @@ pub fn zai(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     out
 }
 
+/// The title of the section that compares the last hour with the organization's limits.
+pub const OPENAI_BUSIEST: str = "Busiest minute and your limits"
 /// The setting with what the user copied from OpenAI's page with the organization's limits.
 pub const OPENAI_LIMITS: str = "OPENAI_MODEL_LIMITS"
-pub struct ApiUse { name: str, cost: f64 = 0.0, requests: f64 = 0.0, input: f64 = 0.0, cached: f64 = 0.0, output: f64 = 0.0 }
-priv struct ApiDay { start: f64, end: f64, total: ApiUse, models: Vec<ApiUse> = [], lines: Vec<ApiUse> = [] }
+pub struct ApiUse { name: str, cost: f64 = 0.0, requests: f64 = 0.0, input: f64 = 0.0, cached: f64 = 0.0, output: f64 = 0.0
+    // Something in it has no cost yet.
+    waiting: bool = false
+}
+priv struct ApiDay { start: f64, end: f64, priced: bool = false, total: ApiUse, models: Vec<ApiUse> = [], lines: Vec<ApiUse> = [] }
 priv fn openai_finite(j: J, field: str) -> f64 fails { Failure } {
     let x = if j.is_str() { to_number(j.show()) } else { j.num() ?? std.f64.NAN }
     if !std.f64.is_finite(x) { fail garbled("OpenAI $field must be numeric") }
@@ -300,7 +305,9 @@ pub fn ApiUse.include(mut a: ApiUse, b: ApiUse) {
     a.input += b.input
     a.cached += b.cached
     a.output += b.output
+    a.waiting = a.waiting || b.waiting
 }
+priv fn ApiUse.money(a: ApiUse) -> str { if a.waiting { cost_so_far(a.cost, "USD", true) } else { usd(a.cost) } }
 pub fn include_named(mut list: Vec<ApiUse>, b: ApiUse) {
     for i in 0..list.len() { if list[i].name == b.name { list[i].include(b); return } }
     list.push(b.clone())
@@ -346,7 +353,10 @@ pub fn shared_limit(model: str, all: Vec<ModelLimit>) -> Option<u64> {
 priv struct LimitUse { limit: ModelLimit, tokens: Vec<f64>, requests: Vec<f64> }
 priv const HOUR_MINUTES: u64 = 60
 // `minutes` has the tokens of each minute from `start`, in seconds, and the first `counted` of them are complete.
-priv struct LastHour { tokens: f64 = 0.0, requests: f64 = 0.0, start: f64, minutes: Vec<f64>, counted: u64 = 0, pools: Vec<LimitUse> = [] }
+priv struct LastHour { tokens: f64 = 0.0, requests: f64 = 0.0, start: f64, minutes: Vec<f64>, counted: u64 = 0, pools: Vec<LimitUse> = []
+    // Whether OpenAI said anything about a minute, even that nothing was used.
+    told: Vec<bool>
+}
 priv fn LastHour.time(x: LastHour, i: u64) -> f64 { (x.start + i.to_f64() * 60.0) * 1000.0 }
 priv fn LastHour.clock(x: LastHour, i: u64) -> str needs { std.sys.Clock } { clock_text(x.time(i)) }
 // OpenAI counts a minute some time after it is over. Until then it looks as if nothing had been used, so the hour ends with the last
@@ -365,8 +375,8 @@ priv fn openai_live(ctx: Ctx) -> Option<LastHour> needs { Net } fails { Failure 
     if r.status != 200 { return .None }
     let d = r.json(broken(""))?
     let j = J.of(d)
-    if !j.get("data").is_list() || j.get("data").len() > 60 || !j.get("has_more").is_bool() || !(j.get("next_page").absent() || j.get("next_page").is_str()) { return .None }
-    let out = LastHour { start, minutes: Vec.filled<f64>(HOUR_MINUTES, 0.0) }
+    if !j.get("data").is_list() || j.get("data").len() > 60 || !j.get("has_more").is_false() || !(j.get("next_page").absent() || j.get("next_page").is_str()) { return .None }
+    let out = LastHour { start, minutes: Vec.filled<f64>(HOUR_MINUTES, 0.0), told: Vec.filled<bool>(HOUR_MINUTES, false) }
     // A project is only a part of what the organization's limits are for.
     let limits: Vec<ModelLimit> = if ctx.setting("OPENAI_PROJECT_ID").is_empty() { model_limits(ctx.setting(OPENAI_LIMITS)) ?? [] } else { [] }
     for l in limits { out.pools.push(LimitUse { limit: l.clone(), tokens: Vec.filled<f64>(HOUR_MINUTES, 0.0), requests: Vec.filled<f64>(HOUR_MINUTES, 0.0) }) }
@@ -383,6 +393,7 @@ priv fn openai_live(ctx: Ctx) -> Option<LastHour> needs { Net } fails { Failure 
             out.requests += u.requests
             if out.tokens > MAX_SAFE || out.requests > MAX_SAFE { return .None }
             out.minutes[at] = out.minutes[at] + u.input + u.output
+            out.told[at] = true
             if x.get("batch").is_true() { continue }
             if shared_limit(u.name, limits) is .Some(i) {
                 out.pools[i].tokens[at] = out.pools[i].tokens[at] + u.input + u.output
@@ -419,8 +430,10 @@ priv fn openai_usage(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
                 let amount = x.get("amount")
                 if !amount.absent() && (!amount.is_obj() || !(amount.get("currency").absent() || amount.get("currency").is_str())) { fail garbled("Invalid OpenAI cost amount") }
                 let value = amount.get("value")
-                let cost = if value.absent() || value.str() == .Some("") { 0.0 } else { openai_finite(value, "cost amount")? }
-                let u = ApiUse { name: openai_name(x.get("line_item"), "API")?, cost }
+                let waiting = value.absent() || value.str() == .Some("")
+                let cost = if waiting { 0.0 } else { openai_finite(value, "cost amount")? }
+                if !waiting { all[i].priced = true }
+                let u = ApiUse { name: openai_name(x.get("line_item"), "API")?, cost, waiting }
                 all[i].total.include(u)
                 include_named(mut all[i].lines, u)
             }
@@ -439,11 +452,17 @@ priv fn openai_usage(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         }
     }
     let days: Vec<ApiDay> = []
-    for d in all { if d.start * 1000.0 <= ctx.now { days.push(d.clone()) } }
+    for one in all {
+        if one.start * 1000.0 > ctx.now { continue }
+        let d = one.clone()
+        // OpenAI tells the tokens before the costs.
+        if !d.priced && d.total.input + d.total.output + d.total.requests > 0.0 { d.total.waiting = true }
+        days.push(d)
+    }
     days.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
-    let cost = 0.0
+    let cost = ApiUse { name: "" }
     let skip = if days.len() > span.to_u64() { days.len() - span.to_u64() } else { 0 }
-    for i in 0..days.len() { if if span == 1.0 { ctx.now < days[i].end * 1000.0 } else { i >= skip } { cost += days[i].total.cost } }
+    for i in 0..days.len() { if if span == 1.0 { ctx.now < days[i].end * 1000.0 } else { i >= skip } { cost.include(days[i].total) } }
     let live: Option<LastHour> = .None
     if (try openai_live(ctx)) is .Ok(x) { live = x }
     let project = ctx.setting("OPENAI_PROJECT_ID")
@@ -451,7 +470,7 @@ priv fn openai_usage(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     if live is .Some(x) { per = .Some(PerMinute { values: x.minutes.slice(0, x.counted), lastMinute: x.time(x.counted - 1) }) }
     Snapshot {
         tokensPerMinute: per
-        cost: .Some(Cost { used: cost, period: .Some(if span == 1.0 { "Today" } else { "Last ${show_num(span)} days" }) }), details: openai_details(ctx.now, days, live)
+        cost: .Some(Cost { used: cost.cost, incomplete: if cost.waiting { .Some(true) } else { .None }, period: .Some(if span == 1.0 { "Today" } else { "Last ${show_num(span)} days" }) }), details: openai_details(ctx.now, days, live)
         identity: .Some(Identity { loginMethod: .Some(if project.is_empty() { "Admin API" } else { "Admin API: $project" }), organization: if project.is_empty() { .None } else { .Some("Project: $project") } })
     }
 }
@@ -472,7 +491,7 @@ priv fn live_sections(x: LastHour) -> Vec<Section> needs { std.sys.Clock } {
         for i in 0..n { points.push(Point { label: x.clock(i), value: x.minutes[i] }) }
         out.push(Section {
             title: .Some("Tokens per minute")
-            rows: [row2("Latest", number(x.minutes[n - 1]), x.clock(n - 1)), row2("Peak", number(x.minutes[peak]), x.clock(peak)), row("Average of 5 minutes", number(round(recent / few.to_f64())))]
+            rows: [if x.told[n - 1] { row2("Latest", number(x.minutes[n - 1]), x.clock(n - 1)) } else { row("Latest", "–") }, row2("Peak", number(x.minutes[peak]), x.clock(peak)), row("Average of 5 minutes", number(round(recent / few.to_f64())))]
             chart: .Some(Chart { title: .Some("Last hour"), unit: .Some("tokens"), points })
         })
     }
@@ -483,10 +502,10 @@ priv fn live_sections(x: LastHour) -> Vec<Section> needs { std.sys.Clock } {
         let share = tokens / p.limit.tokens
         let note = "${compact(tokens)} of ${compact(p.limit.tokens)} tokens"
         if p.limit.requests > 0.0 { share = most(share, requests / p.limit.requests); note.push(" · ${compact(requests)} of ${compact(p.limit.requests)} requests") }
-        rows.push(Row { severity: if share >= 0.95 { .Some("critical") } else if share >= 0.8 { .Some("warning") } else { .None }, progress: .Some(least(1.0, share)), ..row2(first_safe(p.limit.model, 120), "${fixed(share * 100.0, 0)}%", note) })
+        rows.push(Row { severity: if share >= 0.95 { .Some("critical") } else if share >= 0.8 { .Some("warning") } else { .None }, progress: .Some(least(1.0, share)), ..row2(first_safe(p.limit.model, 120), percent_text(share * 100.0, true), note) })
     }
     rows.sort_by { a, b => if (a.progress ?? 0.0) > (b.progress ?? 0.0) { .Less } else if (a.progress ?? 0.0) < (b.progress ?? 0.0) { .Greater } else { .Equal } }
-    if rows.len() > 0 { out.push(section("Busiest minute and your limits", rows.slice(0, if rows.len() < 8 { rows.len() } else { 8 }))) }
+    if rows.len() > 0 { out.push(section(OPENAI_BUSIEST, rows.slice(0, if rows.len() < 8 { rows.len() } else { 8 }))) }
     out
 }
 // OpenAI's days begin at midnight UTC.
@@ -494,7 +513,7 @@ priv fn openai_days(label: str, days: Vec<ApiDay>, from: f64, now: f64) -> Optio
     let sum = ApiUse { name: "" }
     let known = false
     for d in days { if d.end * 1000.0 > from && d.start * 1000.0 <= now { known = true; sum.include(d.total) } }
-    if known { .Some(row2(label, usd(sum.cost), "${compact(sum.input + sum.output)} tokens · ${compact(sum.requests)} requests")) } else { .None }
+    if known { .Some(row2(label, sum.money(), "${compact(sum.input + sum.output)} tokens · ${compact(sum.requests)} requests")) } else { .None }
 }
 priv fn openai_details(now: f64, days: Vec<ApiDay>, live: Option<LastHour>) -> Vec<Section> needs { std.sys.Clock } {
     let total = ApiUse { name: "" }
@@ -506,7 +525,7 @@ priv fn openai_details(now: f64, days: Vec<ApiDay>, live: Option<LastHour>) -> V
         total.include(d.total)
         for m in d.models { include_named(mut models, m) }
         for l in d.lines { include_named(mut lines, l) }
-        if i + 120 >= days.len() && valid_date(d.start * 1000.0) { points.push(Point { label: iso_day(d.start * 1000.0), value: d.total.cost }) }
+        if i + 120 >= days.len() && valid_date(d.start * 1000.0) { points.push(Point { label: iso_day(d.start * 1000.0), value: d.total.cost, incomplete: if d.total.waiting { .Some(true) } else { .None } }) }
     }
     let rows: Vec<Row> = [row("Requests", number(total.requests)), row2("Tokens", number(total.input + total.output), "${compact(total.input)} in · ${compact(total.cached)} cached · ${compact(total.output)} out")]
     let today = std.f64.floor(now / DAY) * DAY
@@ -518,7 +537,7 @@ priv fn openai_details(now: f64, days: Vec<ApiDay>, live: Option<LastHour>) -> V
     lines.sort_by { a, b => if a.cost > b.cost { .Less } else if a.cost < b.cost { .Greater } else { a.name.cmp(b.name) } }
     models.sort_by { a, b => if a.input + a.output > b.input + b.output { .Less } else if a.input + a.output < b.input + b.output { .Greater } else { a.name.cmp(b.name) } }
     let spend: Vec<Row> = []
-    for l in lines { if spend.len() < 8 { spend.push(row(first_safe(l.name, 120), usd(l.cost))) } }
+    for l in lines { if spend.len() < 8 { spend.push(row(first_safe(l.name, 120), l.money())) } }
     let used: Vec<Row> = []
     for m in models { if used.len() < 8 { used.push(row2(first_safe(m.name, 120), "${number(m.input + m.output)} tokens", "${number(m.requests)} requests")) } }
     if spend.len() > 0 { out.push(section("Top costs", spend)) }

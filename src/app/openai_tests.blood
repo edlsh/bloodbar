@@ -31,7 +31,6 @@ priv fn openai_rows(u: Snapshot, title: str) -> Vec<str> {
     out
 }
 priv const PER_MINUTE: str = "Tokens per minute"
-priv const LIMITS_TITLE: str = "Busiest minute and your limits"
 
 test "OpenAI's card has figures for today and the last 7 days" {
     provide { std.sys.Host } {
@@ -45,6 +44,53 @@ test "OpenAI's card has figures for today and the last 7 days" {
         assert !old.any({ r => r.starts_with("Today") }) && !old.any({ r => r.starts_with("Last 7 days") })
         let few = openai_rows(openai_check(t.path(), [], openai_answers([], days.slice(4, 8)))?, "API usage")
         assert few.any({ r => r.starts_with("Today") }) && !few.any({ r => r.starts_with("Last 7 days") })
+    }
+}
+
+// Yesterday cost $4, or `past`. Today has 50,000 tokens and these costs.
+priv fn openai_waiting(past: str, today: str) -> Vec<CaseReply> {
+    let start = std.f64.floor(OTHER_NOW / DAY) * 86400.0
+    let costs: Vec<str> = []
+    if !past.is_empty() { costs.push(openai_bucket(start - 86400.0, 86400.0, ["{\"amount\":{\"value\":$past,\"currency\":\"usd\"},\"line_item\":\"gpt-5, input\"}"])) }
+    if today != "-" { costs.push(openai_bucket(start, 86400.0, if today.is_empty() { [] } else { [today.clone()] })) }
+    [reply_to("bucket_width=1m", openai_page([])), reply_to("/organization/costs", openai_page(costs)), reply_to("/usage/completions", openai_page([openai_bucket(start, 86400.0, [openai_use("gpt-5", 50000, 3, "")])]))]
+}
+test "a cost that OpenAI has not told yet is never $0" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let w = desk_need(wiring("openai"))?
+        // No costs for today, none in its entry, and three without an amount.
+        for today in ["-", "", "{\"amount\":null,\"line_item\":\"gpt-5, input\"}", "{\"amount\":{\"currency\":\"usd\"},\"line_item\":\"gpt-5, input\"}", "{\"amount\":{\"value\":\"\",\"currency\":\"usd\"},\"line_item\":\"gpt-5, input\"}"] {
+            let u = openai_check(f, [], openai_waiting("4", today))?
+            let r = Report { provider: "openai", at: OTHER_NOW, usage: .Some(u.clone()) }
+            assert openai_rows(u, "API usage").contains("Today (UTC): cost not known yet · 50K tokens · 3 requests")
+            let c = desk_need(u.cost.clone())?
+            assert c.used == 4.0 && c.incomplete == .Some(true)
+            assert headline(r, OTHER_NOW, false) == "over $$4.00" && figure(r, OTHER_NOW, false) == "over $$4.00 used" && plain_figure(u) == "over $$4.00 used"
+            assert lines_for(r, w, OTHER_NOW, false).main[0] == "Last 30 days  over $$4.00"
+            let chart = desk_need(u.details[0].chart.clone())?
+            let plot = chart_plot(chart, Tone {})
+            assert plot.rest == "over $$4.00" && plot.columns[0].note.ends_with("$$4.00") && !plot.columns[0].note.contains("over") && plot.columns[1].note.ends_with("cost not known yet")
+            assert openai_rows(u, "Top costs") == [if today.contains("line_item") { "gpt-5, input: over $$4.00" } else { "gpt-5, input: $$4.00" }]
+            assert !std.json.encode(u.details).contains("$$0.00")
+            // Nothing else is known.
+            let none = openai_check(f, [], openai_waiting("", today))?
+            let n = Report { provider: "openai", at: OTHER_NOW, usage: .Some(none.clone()) }
+            assert headline(n, OTHER_NOW, false) == "–" && figure(n, OTHER_NOW, false) == "cost not known yet" && plain_figure(none) == "cost not known yet"
+            assert lines_for(n, w, OTHER_NOW, false).main[0] == "Last 30 days  cost not known yet" && !std.json.encode(none.details).contains("$$0.00")
+            let feed = std.json.encode(feed_accounts(Settings { providers: ["openai"] }, [n], OTHER_NOW))
+            assert !feed.contains("$$0.00") && feed.contains("No cap reported")
+        }
+        // A part of today's costs is there, and then all of it. A cost of 0 that OpenAI tells is one.
+        let some = openai_waiting("4", "{\"amount\":{\"value\":1,\"currency\":\"usd\"},\"line_item\":\"a\"},{\"amount\":null,\"line_item\":\"b\"}")
+        assert openai_rows(openai_check(f, [], some)?, "API usage").contains("Today (UTC): over $$1.00 · 50K tokens · 3 requests")
+        for (value, words) in [("1", "$$1.00"), ("0", "$$0.00")] {
+            let u = openai_check(f, [], openai_waiting("4", "{\"amount\":{\"value\":$value,\"currency\":\"usd\"},\"line_item\":\"a\"}"))?
+            assert openai_rows(u, "API usage").contains("Today (UTC): $words · 50K tokens · 3 requests") && (desk_need(u.cost.clone())?).incomplete.is_none()
+            assert !std.json.encode(u).contains("incomplete")
+        }
     }
 }
 
@@ -65,7 +111,17 @@ test "OpenAI's last hour is kept minute by minute, up to the last one that OpenA
         let still = desk_need((openai_check(f, [], openai_answers([ago(10.0, [openai_use("gpt-5", 5, 1, "")])], []))?).tokensPerMinute.clone())?
         assert still.values.len() == 50 && still.lastMinute == began(10.0)
         let none = openai_check(f, [], openai_answers([ago(11.0, [openai_use("gpt-5", 5, 1, "")])], []))?
-        assert (desk_need(none.tokensPerMinute.clone())?).values.len() == 59 && openai_rows(none, PER_MINUTE)[0].starts_with("Latest: 0")
+        assert (desk_need(none.tokensPerMinute.clone())?).values.len() == 59 && openai_rows(none, PER_MINUTE)[0] == "Latest: –"
+        // Unless OpenAI says itself that nothing was used in that minute.
+        let zero = openai_check(f, [], openai_answers([ago(11.0, [openai_use("gpt-5", 5, 1, "")]), ago(1.0, [openai_use("gpt-5", 0, 0, "")])], []))?
+        assert openai_rows(zero, PER_MINUTE)[0] == "Latest: 0 · ${clock_text(began(1.0))}"
+        let empty = openai_check(f, [], openai_answers([ago(11.0, [openai_use("gpt-5", 5, 1, "")]), ago(1.0, [])], []))?
+        assert openai_rows(empty, PER_MINUTE)[0] == "Latest: –"
+        // Only a part of the hour says nothing about it.
+        let part = openai_answers(minutes, [(0.0, "1", 5)])
+        part[0] = reply_to("bucket_width=1m", openai_page(minutes).replace("\"has_more\":false", "\"has_more\":true,\"next_page\":\"p2\""))
+        let first = openai_check(f, [], part)?
+        assert first.tokensPerMinute.is_none() && openai_rows(first, PER_MINUTE).is_empty() && openai_rows(first, "API usage").len() == 3
         // An hour without use needs no chart, and the switch in Settings stops the question itself.
         let idle = openai_check(f, [], openai_answers([], []))?
         assert openai_rows(idle, PER_MINUTE).is_empty() && (desk_need(idle.tokensPerMinute.clone())?).values.len() == 59
@@ -114,15 +170,26 @@ test "OpenAI's busiest minute is compared with the organization's limits" {
         let answers = openai_answers(minutes, [])
         let set = "gpt-5=150, gpt-4.1=2M, o3=1M/20"
         let u = openai_check(f, [("OPENAI_MODEL_LIMITS", set.clone())], answers)?
-        assert openai_rows(u, LIMITS_TITLE) == ["o3: 85% · 1 of 1M tokens · 17 of 20 requests", "gpt-5: 80% · 120 of 150 tokens", "gpt-4.1: 0% · 0 of 2M tokens"]
-        for d in u.details { if d.title == .Some(LIMITS_TITLE.clone()) { assert d.rows[0].severity == .Some("warning") && d.rows[1].progress == .Some(0.8) && d.rows[2].severity.is_none() } }
+        assert openai_rows(u, OPENAI_BUSIEST) == ["o3: 85% · 1 of 1M tokens · 17 of 20 requests", "gpt-5: 80% · 120 of 150 tokens", "gpt-4.1: 0% · 0 of 2M tokens"]
+        for d in u.details { if d.title == .Some(OPENAI_BUSIEST.clone()) { assert d.rows[0].severity == .Some("warning") && d.rows[1].progress == .Some(0.8) && d.rows[2].severity.is_none() } }
+        // Nearly the limit is not all of it, and little is not nothing.
+        for (limit, words) in [("100401", "99%"), ("100400", "99%"), ("100000", "100%"), ("99000", "101%"), ("90000000", "<1%")] {
+            let near = openai_check(f, [("OPENAI_MODEL_LIMITS", "gpt-5=$limit")], openai_answers([ago(5.0, [openai_use("gpt-5", 100000, 1, "")])], []))?
+            assert openai_rows(near, OPENAI_BUSIEST)[0].starts_with("gpt-5: $words · ")
+        }
+        // A fine-tuned model can have the organization's name in it.
+        let tuned = "ft:gpt-4o:rocketclient:x:abc"
+        let own = openai_check(f, [("OPENAI_MODEL_LIMITS", "$tuned=100K")], openai_answers([ago(5.0, [openai_use(tuned, 50000, 1, "")])], []))?
+        assert openai_rows(own, OPENAI_BUSIEST)[0].contains("rocketclient")
+        let hidden = veil_of(Settings { providers: ["openai"], hidePersonal: true }).report(Report { provider: "openai", at: OTHER_NOW, usage: .Some(own) })
+        assert !std.json.encode(hidden).contains("rocketclient") && openai_rows(desk_need(hidden.usage)?, OPENAI_BUSIEST)[0].contains("50%")
         // More than the limit fills the bar and says so.
         let over = openai_check(f, [("OPENAI_MODEL_LIMITS", "gpt-5=100")], answers)?
-        assert openai_rows(over, LIMITS_TITLE) == ["gpt-5: 120% · 120 of 100 tokens"]
-        for d in over.details { if d.title == .Some(LIMITS_TITLE.clone()) { assert d.rows[0].severity == .Some("critical") && d.rows[0].progress == .Some(1.0) } }
+        assert openai_rows(over, OPENAI_BUSIEST) == ["gpt-5: 120% · 120 of 100 tokens"]
+        for d in over.details { if d.title == .Some(OPENAI_BUSIEST.clone()) { assert d.rows[0].severity == .Some("critical") && d.rows[0].progress == .Some(1.0) } }
         // The limits are the organization's, so one project's use says nothing about them.
-        assert openai_rows(openai_check(f, [("OPENAI_MODEL_LIMITS", set), ("OPENAI_PROJECT_ID", "proj_x")], answers)?, LIMITS_TITLE).is_empty()
-        assert openai_rows(openai_check(f, [], answers)?, LIMITS_TITLE).is_empty()
+        assert openai_rows(openai_check(f, [("OPENAI_MODEL_LIMITS", set), ("OPENAI_PROJECT_ID", "proj_x")], answers)?, OPENAI_BUSIEST).is_empty()
+        assert openai_rows(openai_check(f, [], answers)?, OPENAI_BUSIEST).is_empty()
     }
 }
 

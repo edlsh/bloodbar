@@ -101,6 +101,30 @@ function openaiCard(v) {
   return { ...v, usage: { ...v.usage, details, tokensPerMinute } };
 }
 
+const amountOf = (text) => Number(text.replace(/[$,]/g, ""));
+// CodexBar counts a cost that OpenAI has not told as $0, and a minute that it says nothing about as unused. The port says that it does
+// not know. The sum of what is known has to be the same.
+function openaiKnown(theirs, ours, test) {
+  const a = theirs.snapshot, b = ours.snapshot;
+  if (!a || !b) return;
+  delete b.cost?.incomplete;
+  for (const d of b.details ?? []) for (const p of d.chart?.points ?? []) delete p.incomplete;
+  const partly = test.replies.some((r) => r.matches === "bucket_width=1m" && /"has_more":\s*true/.test(JSON.stringify(r.data ?? r.body ?? "").replaceAll("\\", "")));
+  if (partly && a.tokensPerMinute && !b.tokensPerMinute) {
+    delete a.tokensPerMinute;
+    a.details = a.details.filter((d) => d.title !== "Tokens per minute");
+    a.details[0].rows = a.details[0].rows.filter((r) => r.label !== "Last 60 minutes");
+  }
+  for (const d of b.details ?? []) for (const [i, r] of (d.rows ?? []).entries()) {
+    const old = a.details?.find((x) => x.title === d.title)?.rows?.[i];
+    if (!old || old.label !== r.label) continue;
+    if (r.value === "cost not known yet" && old.value === "$0.00") r.value = old.value;
+    // "over" is rounded down.
+    else if (r.value.startsWith("over ") && Math.abs(amountOf(r.value.slice(5)) - amountOf(old.value)) < 0.0101 + 1e-12 * Math.abs(amountOf(old.value))) r.value = old.value;
+    else if (d.title === "Tokens per minute" && r.label === "Latest" && r.value === "–" && old.value === "0") { r.value = old.value; r.secondaryValue = old.secondaryValue; }
+  }
+}
+
 const activity = (date, model, more) => ({ date, model_permaslug: model, model, endpoint_id: "e1", provider_name: "P", prompt_tokens: 100, completion_tokens: 50, reasoning_tokens: 70, requests: 3, usage: 0.25, byok_usage_inference: 0.05, ...more });
 const orKey = (more) => ({ matches: "/api/v1/key", data: { data: { limit: 50, limit_remaining: 37.5, limit_reset: "monthly", usage: 30, usage_daily: 1, usage_weekly: 5.555, usage_monthly: 12.5, is_management_key: false, ...more } } });
 const orCredits = { matches: "/credits", data: { data: { total_credits: 100, total_usage: 45.5 } } };
@@ -124,6 +148,7 @@ export default {
   openai: {
     settings: { OPENAI_API_KEY: "k-test" },
     adapt: openaiCard,
+    reduce: openaiKnown,
     cases: [
       { settings: { OPENAI_HISTORY_DAYS: "40", OPENAI_PROJECT_ID: "proj 1" }, replies: openaiReplies },
       { name: "today", settings: { OPENAI_HISTORY_DAYS: "1", OPENAI_LIVE_MINUTES: "0" }, replies: openaiReplies },

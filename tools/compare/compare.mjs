@@ -364,7 +364,7 @@ for (const id of wanted) {
     const b = results[i];
     if (native) for (const s of [a, b ?? {}]) entry.tidy?.(s, clock);
     // For a port that shows more than the script: brings its answer back to the script's form.
-    else if (b) entry.reduce?.(a.out, b.out);
+    else if (b) entry.reduce?.(a.out, b.out, tests[i][1]);
     kinds[a.out.kind ?? "usage"] = (kinds[a.out.kind ?? "usage"] ?? 0) + 1;
     // Once an answer is refused, the port may skip requests that can no longer matter.
     const asked = a.out.kind ? a.seen.slice(0, Math.max(1, b?.seen.length ?? 0)) : a.seen;

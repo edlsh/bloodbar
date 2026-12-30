@@ -90,10 +90,6 @@ def scroll(child):
     return pane
 
 
-def spend(amount):
-    return f"Today  ${amount['today']:,.2f}     7 days  ${amount['week']:,.2f}     30 days  ${amount['month']:,.2f}"
-
-
 def clock():
     """Seconds that also pass while the computer sleeps."""
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -434,8 +430,7 @@ class Desktop(Gtk.Application):
         clear(self.usage)
         rows = self.frame["rows"]
         self.copy.set_sensitive(bool(self.frame["text"]))
-        totals = self.frame.get("spending")
-        self.status.set_text(spend(totals) if totals else ("Usage" if rows else "Enable a provider in Settings."))
+        self.status.set_text(self.frame["spent"] or ("Usage" if rows else "Enable a provider in Settings."))
         if self.frame["charts"]:
             self.usage.add(self.fold("Spending charts", "charts", self.chart_page(self.frame["charts"])))
         for row in rows:
@@ -457,8 +452,8 @@ class Desktop(Gtk.Application):
                     early.set_margin_start(118)
                     early.get_style_context().add_class("bloodbar-early")
                     content.add(early)
-            if row.get("spending"):
-                costs = label(spend(row["spending"]))
+            if row["spent"]:
+                costs = label(row["spent"])
                 costs.get_style_context().add_class("bloodbar-secondary")
                 content.add(costs)
             for text in row.get("managed", []):

@@ -68,7 +68,9 @@ def window(used, minutes, rest):
         "identity": {"email": "someone@example.com", "loginMethod": "Max"},
         "details": [{"title": "Keys", "rows": [{"label": "ci", "value": "$4.00", "progress": 0.25}],
                      "chart": {"kind": "line", "title": "Requests", "points": [{"label": "Mon", "value": 3}, {"label": "Tue", "value": 9}]}}]}},
-    {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "limit": 10, "balance": 7, "period": "Spend"}}},
+    {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "limit": 10, "balance": 7, "period": "Spend"}, "costUsage": {
+        "currency": "USD", "historyDays": 30, "historyLabel": "Last 30 days", "windowEnd": time.strftime("%Y-%m-%d"),
+        "entries": [{"date": time.strftime("%Y-%m-%d"), "model": "invented", "cost": 2.5, "inputTokens": 10, "requests": 2, "unpricedRequestCount": 1}]}}},
 ]))
 
 
@@ -174,6 +176,9 @@ def checks():
     assert script("menu")[0] == 0
     until("the window", app.window.get_visible)
 
+    # Costs in words: once for all providers, and once for the one that has some.
+    assert len([x for x in texts(app.window) if x == "Today  over $2.50     7 days  over $2.50     30 days  over $2.50"]) == 2, texts(app.window)
+
     # Forecast in words.
     assert re.search(r"Runs out in (59m|1h( 1m)?), (3h|2h 59m) early", " ".join(texts(app.usage))), texts(app.usage)
 
@@ -189,7 +194,7 @@ def checks():
     assert [x.get_expanded() for x in folds()] == [True, False]
 
     # Charts, drawn only when they are open.
-    [chart] = folds("Charts")
+    [chart, _] = folds("Charts")
     assert not [x for x in under(chart) if isinstance(x, desktop.Chart)]
     app.window.resize(620, 900)
     chart.set_expanded(True)

@@ -96,9 +96,9 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 The chart icon shows it over time.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
-Cloudflare AI Gateway. Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes
-that for free only with a local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the
-price is not known.
+Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings.
+Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes that for free only with a
+local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
 activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
@@ -524,8 +524,9 @@ last two, and macOS's own list adds more to the third. Neither changes a proxy t
 
 ```sh
 bloodbar usage                                       # everything that is on; add --json for scripts
-bloodbar cost                                        # Codex and Claude, last 30 days
+bloodbar cost                                        # from the logs on this Mac, last 30 days
 bloodbar cost --period month-to-date --group-by project    # or --days 7, --group-by session, --breakdown
+bloodbar cost --provider codex --remote mini         # this computer and another one, through your SSH
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone

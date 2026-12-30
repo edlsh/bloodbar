@@ -7,50 +7,10 @@ namespace bloodbar
 @derive(std.Json)
 pub struct CostHost { host: str, source: str, @std.Json(omit_empty) summary: Option<CostSummary> = .None, @std.Json(omit_empty) error: Option<str> = .None }
 
-/// Whether this can only be the name of a computer for ssh, never one of its options or a command. A colon is only in an IPv6 address, which
-/// ssh takes without brackets.
-priv fn cost_host_name(name: str) -> bool { name.len() <= 255 && has(r"^([A-Za-z0-9_][A-Za-z0-9._-]*@)?([A-Za-z0-9_][A-Za-z0-9._-]*|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7})$", name) }
 priv const ONE_HOST: str = "--remote takes the name of one computer, as you would type it after ssh. Ports and other options belong in ~/.ssh/config."
 
-/// Never asks, never trusts a new or changed computer, opens nothing that the user's settings may open, and leaves no connection behind.
-priv fn far_words(host: str, question: str) -> Vec<str> {
-    let out: Vec<str> = ["-T"]
-    for x in ["BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ConnectTimeout=5", "ConnectionAttempts=1", "ControlMaster=no", "ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RemoteCommand=none", "LogLevel=ERROR"] { out.push("-o"); out.push(x.clone()) }
-    out.push("--")
-    out.push(host.clone())
-    out.push(question.clone())
-    out
-}
-priv fn cost_question(days: u64) -> str { far_question("cost --provider codex --summary-only --days $days", "cost --provider codex --format json --summary-only --provider-native-only --days $days") }
-/// `ours` and `theirs`: what to ask BloodBar or CodexBar, made of fixed words and numbers only. The login shell there can be any, so sh
-/// reads it. The first program that is there answers: a second one would read all logs again.
-priv fn far_question(ours: str, theirs: str) -> str { REMOTE_COSTS.replace("OURS", ours).replace("THEIRS", theirs) }
-priv const REMOTE_COSTS: str = "exec sh -c 'for p in bloodbar \"$$HOME/.local/bin/bloodbar\" /opt/homebrew/bin/bloodbar /usr/local/bin/bloodbar /Applications/BloodBar.app/Contents/MacOS/BloodBar; do command -v \"$$p\" >/dev/null 2>&1 && exec \"$$p\" OURS; done; for p in codexbar \"$$HOME/.local/bin/codexbar\" /opt/homebrew/bin/codexbar /usr/local/bin/codexbar /Applications/CodexBar.app/Contents/Helpers/CodexBarCLI; do command -v \"$$p\" >/dev/null 2>&1 && exec \"$$p\" THEIRS; done; exit 127'"
-// What ssh and the programs behind it need. The rest stays here, because it can hold keys.
-priv const FAR_NAMES: [str; 10] = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "SSH_AUTH_SOCK", "SSH_SK_PROVIDER", "KRB5CCNAME"]
-priv fn far_env(env: Vec<str>) -> Vec<str> {
-    // Without these two, ssh could still open a window with a question.
-    let out: Vec<str> = ["SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=never"]
-    for e in env {
-        let name = e.split("=")[0].clone()
-        if FAR_NAMES.any({ x => x == name }) || name.starts_with("LC_") || name.starts_with("XDG_") { out.push(e.clone()) }
-    }
-    out
-}
-
-/// What went wrong, in words of our own: what ssh or the other computer says is never shown.
-priv fn cost_ssh_trouble(host: str, code: u8, said: str) -> str {
-    if code == 127 { return "Neither BloodBar nor CodexBar is installed there." }
-    if code != 255 { return OLD_THERE }
-    let low = said.lower()
-    if low.contains("revoked") { return "Its host key is marked as revoked, so SSH refused to connect. Nothing was sent." }
-    if low.contains("identification has changed") || (low.contains("host key for") && low.contains("has changed")) { return "Its host key has changed, so SSH refused to connect." }
-    if low.contains("host key is known for") || low.contains("host key verification failed") { return "SSH does not know this computer yet. Run once: ssh $host" }
-    if low.contains("permission denied") || low.contains("authentication failures") { return "It did not accept your SSH key." }
-    if low.contains("could not resolve") { return "SSH found no computer with this name." }
-    for x in ["timed out", "no route", "refused", "unreachable", "is down"] { if low.contains(x) { return "It cannot be reached." } }
-    "SSH did not connect."
-}
+// Only a number gets in, never anything that the user typed.
+priv fn cost_question(days: u64) -> str { either_there("cost --provider codex --summary-only --days $days", "cost --provider codex --format json --summary-only --provider-native-only --days $days") }
 
 priv const COST_GAPS: [str; 4] = ["unfinished-scan", "missing-logs", "compressed-logs", "deleted-logs"]
 priv fn CostWindow.sound(w: CostWindow) -> bool {
@@ -79,55 +39,26 @@ priv fn cost_summary_in(line: str, days: u64) -> Option<CostSummary> {
     .Some(s)
 }
 
-priv const COST_ANSWER_ROOM: u64 = 65536
 priv const OLD_THERE: str = "It gave no costs. Update BloodBar there."
 /// Asks one computer and waits at most `limit` nanoseconds. `ssh` is the program. Nothing when the user stopped this program.
 priv fn cost_ask_host(ssh: str, at: Place, host: str, days: u64, limit: u64) -> Option<CostHost> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let out = CostHost { host: host.clone(), source: "ssh" }
-    match far_answer(ssh, at, host, cost_question(days), COST_ANSWER_ROOM, limit) ?? return .None {
+    match far_answer(ssh, at, host, cost_question(days), limit) ?? return .None {
         .Ok(text) => { out.summary = cost_summary_from(text, days); if out.summary.is_none() { out.error = .Some(OLD_THERE) } }
         .Err(why) => { out.error = .Some(why) }
     }
     .Some(out)
 }
-/// What the other computer printed, or the problem. More than `space` bytes are no answer. ssh has a session of its own, so it cannot ask on
-/// the terminal, and whatever it started ends with it.
-priv fn far_answer(ssh: str, at: Place, host: str, question: str, space: u64, limit: u64) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    let cmd = std.sys.command(ssh)
-    cmd.args = far_words(host, question)
-    cmd.env = .Some(far_env(at.env))
-    // Ctrl-C does not reach that session, so this program has to pass it on.
-    let watch = (try std.sys.Signals.open([.Int, .Term, .Hup])).ok()
-    let said = std.bytes.Bytes.new()
-    let wrong = std.bytes.Bytes.new()
-    let code: Option<u8> = .None
-    let why = "SSH could not be started."
-    let stopped = false
-    if (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true })) is .Ok(child) {
-        why = ""
-        let until = std.sys.Clock.now() + limit
-        let open = true
-        let more = true
-        while code.is_none() && why.is_empty() && !stopped {
-            if open { open = match try child.read_stdout_within(mut said, 20000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut } }
-            if more { more = match try child.read_stderr_within(mut wrong, 5000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut } }
-            // ssh can close both and go on, and a program that it started can keep them open after its end. Only the end of ssh counts.
-            let ended = if open || more { child.try_wait() ?? .Some(.Unknown) } else { child.wait_within(20000000) ?? .Some(.Unknown) }
-            if ended is .Some(x) {
-                code = .Some(match x { .Code(c) => c, _ => 255 })
-                while open && said.len() <= space { open = match try child.read_stdout_within(mut said, 1000000) { .Ok(n) => n > 0, .Err(_) => false } }
-                while more && wrong.len() <= COST_ANSWER_ROOM { more = match try child.read_stderr_within(mut wrong, 1000000) { .Ok(n) => n > 0, .Err(_) => false } }
-            }
-            if said.len() > space || wrong.len() > COST_ANSWER_ROOM { why = OLD_THERE } else if code.is_none() && std.sys.Clock.now() >= until { why = "No answer in time." }
-            if watch is .Some(w) { if (std.sys.Signals.try_recv(w) ?? .None).is_some() { stopped = true } }
-        }
-        // Also after its end, for what it left behind.
-        std.sys.IoChild.abort(move child)
-    }
-    match move watch { .Some(w) => { let _ = try std.sys.Signals.close(move w) }, .None => () }
-    if stopped { return .None }
-    if !why.is_empty() { return .Some(.Err(why)) }
-    if code == .Some(0) { .Some(.Ok(said.to_str() ?? "")) } else { .Some(.Err(cost_ssh_trouble(host, code ?? 255, wrong.to_str() ?? ""))) }
+/// What the other computer printed, or the problem in words of our own: what ssh or the other computer says is never shown.
+priv fn far_answer(ssh: str, at: Place, host: str, question: str, limit: u64) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let all = ask_over_ssh(ssh, at, program_folders(at.person(), at.var("PATH")), [host.clone()], question, limit) ?? return .None
+    let x = all.get_cloned(0) ?? return .Some(.Err(ONE_HOST))
+    if x.problem.is_empty() { return .Some(.Ok(x.out)) }
+    if x.code == .Some(127) { return .Some(.Err("Neither BloodBar nor CodexBar is installed there.")) }
+    if x.code is .Some(c) { if c != 255 { return .Some(.Err(OLD_THERE)) } }
+    if x.problem == HOST_REVOKED { return .Some(.Err("$HOST_REVOKED. Nothing was sent.")) }
+    // A full stop after a command would be copied with it.
+    .Some(.Err(if x.problem.ends_with(": ssh $host") { x.problem } else { "${x.problem}." }))
 }
 
 pub fn CostWindow.text(w: CostWindow) -> str {

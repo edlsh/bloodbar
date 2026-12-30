@@ -109,9 +109,9 @@ company set for you.
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
-Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
-you typed in Settings.
+organizations, in the menu, in the desktop widget, on the web page and under Usage in Settings. Accounts get numbers, and errors
+are shortened. Not covered: notices, the command line, scripts that use the web dashboard's access key, the Linux window, the quota
+feed, and what you typed in Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.

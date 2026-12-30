@@ -24,8 +24,8 @@ whether this Mac is light or dark.
 Tests can still write files in `/private/tmp` and other shared folders outside of your home folder. The sandbox also cannot protect your
 clipboard, because macOS has one service for all clipboards. A test or hidden preview must make its own with `pasteboardWithUniqueName`,
 and hand it to a function that would take yours. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
-line breaks this rule, so it needs Node. That follows calls by name. It misses a click or key that AppKit itself delivers, a function that is passed on
-without being called, and C code.
+line breaks this rule, so it needs Node. That follows calls by name. It misses a click or key that AppKit itself delivers, a function that
+is passed on without being called, and C code.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
 run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the

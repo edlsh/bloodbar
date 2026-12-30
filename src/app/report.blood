@@ -39,6 +39,8 @@ pub struct Report {
     @std.Json(omit_empty) hint: str = ""
     // Claude accounts that claude-swap or tcr manages, see switchers.blood.
     @std.Json(omit_empty) switchers: Vec<Switcher> = []
+    // What the last check did, see check_steps.blood.
+    @std.Json(omit_empty) details: Option<CheckRecord> = .None
     // What helps when the sign-in is missing or has ended and signing in again is not the answer: "use" the tool,
     // "settings" for a key or another value there, or "other".
     @std.Json(omit_empty) remedy: str = ""
@@ -47,6 +49,8 @@ pub struct Report {
 pub fn Report.asked(r: Report) -> f64 { r.tried ?? r.at }
 /// When the figures were true, which is earlier when another program only noted them for BloodBar.
 pub fn Report.seen(r: Report) -> f64 { if r.usage is .Some(u) { u.seenAt ?? r.at } else { r.at } }
+/// Figures older than this must not look like new ones.
+pub const OLD_AFTER: f64 = 1800000.0
 /// A kept time further ahead of now than this comes from a clock that was wrong.
 pub const AHEAD: f64 = 60000.0
 /// Whether this kept report is from a later check than `r`, which then arrives late. A kept time that is still to come does not
@@ -98,9 +102,9 @@ priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str) -> str {
         "missing-credential" if f.way == .Other => if w.added() && f.message.contains("`") { "${f.message.split(". ")[0]}." } else { f.message.clone() }
         "missing-credential" if !hint.is_empty() => hint.clone()
         // A new sign-in would not help here, but another source does.
-        "missing-credential" if f.message.contains("as the source") => f.message.clone()
+        "missing-credential" if f.message.contains("as the source") && !(w.kind() == "claude" && w.added()) => f.message.clone()
         "missing-credential" if !w.sign_in.is_empty() => w.sign_in.clone()
-        "rate-limited" if w.kind() == "claude" => "Anthropic limits how often a sign-in may ask for its usage, and other apps with the same sign-in count too. BloodBar asks again by itself."
+        "rate-limited" if w.kind() == "claude" && !f.message.contains("claude.ai") => "Anthropic limits how often a sign-in may ask for its usage, and other apps with the same sign-in count too. BloodBar asks again by itself."
         // The services' advice names commands, which would sign in the main account.
         "authentication-expired" | "missing-credential" if w.added() && f.message.contains("`") => "${if f.kind == "missing-credential" { "Not signed in." } else { "The sign-in has ended." }} Open ${w.name} in BloodBar's Settings and choose Sign In."
         // In a terminal the command would say something about the main account.
@@ -181,7 +185,8 @@ pub fn Report.take_costs(mut r: Report, c: CostReport, today: str) {
     if r.activity.is_empty() && !r.activityTokens.is_empty() { r.activity = r.activityTokens.map { _ => 0.0 } }
 }
 /// `by_hand` means that the user asked for new figures now, also where an answer costs money.
-pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt } {
+/// Call fetch_report, which also keeps the notes.
+pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt, Notes } {
     let out = Report { provider: id.clone(), at: now_ms() }
     let .Some(w) = wiring(id) else { out.kind = "missing-credential"; out.error = "Unknown provider"; return out }
     // Its key could also manage the organization, so no check looks for it before the user turned this on.
@@ -198,6 +203,7 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
         if !words.is_empty() { r.refused = .Some(api(words)) }
     }
     let found = if r.refused.is_none() && !key_first(w.kind(), r) { find_sessions(w, s, mut r, at, mut keys) } else { Found {} }
+    note_browsers(found.browsers)
     out.approvals = r.items.clone()
     for item in r.older { out.approvals.push(item.clone()) }
     // A value that must not be used stops everything: no key or cookie leaves this Mac.
@@ -205,7 +211,10 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
     let single = if w.site is .Some(site) { site.single } else { false }
     let worst: Option<Failure> = .None
     for route in chosen_routes(w, s.modes.lookup(id) ?? "auto", r) {
-        match try run_route(route.id, single, out.at, r, found.sessions) {
+        let started = std.sys.Clock.now()
+        let got = try run_route(route.id, single, out.at, r, found.sessions)
+        note_source(route.id, got, started)
+        match got {
             .Ok(x) => {
                 out.hint = missing_hint(w, s, r, found, x, cookies_on(w, s))
                 // A browser that is still locked can have better figures than these.
@@ -303,10 +312,11 @@ pub fn lines_for(r: Report, w: Wiring, now: f64, show_used: bool) -> Lines {
     out
 }
 
-/// The menu bar text: the tightest of the main windows, or the first amount of money.
-pub fn headline(r: Report, now: f64, show_used: bool) -> str {
+/// The menu bar text: the main figure, unless it is old.
+pub fn headline(r: Report, now: f64, show_used: bool) -> str { if r.usage.is_some() && now - r.seen() > OLD_AFTER { "–" } else { main_figure(r, now, show_used) } }
+/// The tightest of the main windows, or the first amount of money, however old.
+pub fn main_figure(r: Report, now: f64, show_used: bool) -> str {
     let .Some(u) = r.usage else { return "!" }
-    if now - r.seen() > 1800000.0 { return "–" }
     let slots = main_windows(kind_of(r.provider), u, now)
     for s in slots {
         let .Some(w) = s else { continue }

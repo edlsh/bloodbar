@@ -1,0 +1,107 @@
+namespace bloodbar
+
+// What the sessions of running agents are called. Only for a user who turned this on, and only names that the agent or the user
+// gave: never the first words of a conversation, which Codex uses as a title where there is no name. Nothing is saved.
+
+// A name is near the beginning of a log or was written again near its end. The rest of a log stays unread.
+priv const NAME_HEAD: u64 = 65536
+priv const NAME_TAIL: u64 = 262144
+// A line with a name is short. Longer ones are what was said, and are not looked into.
+priv const NAME_LINE: u64 = 4096
+
+priv fn short_lines(path: str, head: u64, tail: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return out }
+    if st.kind != .File { return out }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return out }
+    let parts: Vec<(u64, u64)> = if st.len <= head + tail { [(0, st.len)] } else { [(0, head), (st.len - tail, tail)] }
+    for (from, room) in parts {
+        let b = std.bytes.Bytes.new()
+        while b.len() < room { if (std.sys.Fs.read_at(fd, from + b.len(), room - b.len(), mut b) ?? 0) == 0 { break } }
+        let start: u64 = 0
+        // The first line of the last part has lost its beginning.
+        let whole = from == 0
+        for i in 0..b.len() {
+            if b.view_of()[i] != '\n' { continue }
+            if whole && i > start && i - start <= NAME_LINE { if (try std.text.from_utf8_slice(b.view_of()[start..i])) is .Ok(line) { out.push(line) } }
+            whole = true
+            start = i + 1
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+/// A name on one line, without control characters, of at most 64 characters.
+pub fn tidy_name(text: str) -> str {
+    for line in text.split("\n") {
+        let b = std.bytes.Bytes.new()
+        for i in 0..line.len() { b.push_byte(if line.byte(i) < 32 || line.byte(i) == 127 { ' ' } else { line.byte(i) }) }
+        let words = squeeze(b.to_str() ?? "")
+        if !words.is_empty() { return first_chars(words, 64) }
+    }
+    ""
+}
+// The value of the last line of a kind. An empty one takes the name back.
+priv fn last_name(lines: Vec<str>, kind: str, field: str) -> str {
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if !lines[i].contains("\"$kind\"") { continue }
+        let .Ok(d) = try std.json.Doc.parse(lines[i]) else { continue }
+        if J.of(d).get("type").str() == .Some(kind.clone()) { return tidy_name(J.of(d).get(field).str() ?? "") }
+    }
+    ""
+}
+// Codex keeps the names of all sessions in one file next to its folder of logs. The last line for a session counts.
+priv fn codex_index(log: str) -> str {
+    let part = log.split("/sessions/")
+    if part.len() < 2 { return "" }
+    let _ = part.pop() ?? ""
+    "${std.text.join(part, "/sessions/")}/session_index.jsonl"
+}
+priv fn codex_name(index: str, id: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for line in short_lines(index, 0, 1048576) {
+        if !line.contains(id) { continue }
+        let .Ok(d) = try std.json.Doc.parse(line) else { continue }
+        if J.of(d).get("id").str() == .Some(id.clone()) { out = tidy_name(J.of(d).get("thread_name").str() ?? "") }
+    }
+    out
+}
+priv fn omp_name(log: str) -> str needs { std.sys.Fs } {
+    let lines = short_lines(log, NAME_HEAD, 0)
+    let name = last_name(lines, "title", "title")
+    if name.is_empty() { last_name(lines, "session", "title") } else { name }
+}
+priv fn claude_name(log: str) -> str needs { std.sys.Fs } {
+    let lines = short_lines(log, NAME_HEAD, NAME_TAIL)
+    // Claude Code goes on writing its own title after the user chose a name.
+    let own = last_name(lines, "custom-title", "customTitle")
+    if own.is_empty() { last_name(lines, "ai-title", "aiTitle") } else { own }
+}
+/// The names of the last look, by file and session, so that only a file that changed is read again. They stay in memory.
+pub struct NameBook { priv seen: Map<str, (f64, str)> = Map.new() }
+/// Gives the agents whose log is known their names.
+pub fn NameBook.name(mut book: NameBook, mut all: Vec<Agent>) needs { std.sys.Fs } {
+    let next: Map<str, (f64, str)> = Map.new()
+    for i in 0..all.len() {
+        let log = all[i].log.clone()
+        if log.is_empty() { continue }
+        let codex = all[i].info.provider == "codex"
+        if codex && all[i].session.is_empty() { all[i].session = (codex_opening(log) ?? continue).session }
+        let file = if codex { codex_index(log) } else { log.clone() }
+        let at = if file.is_empty() { 0.0 } else { agent_stamp(file) }
+        if at == 0.0 { continue }
+        let key = "$file\t${all[i].session}"
+        let old = book.seen.lookup(key) ?? (0.0, "")
+        let name = if old.0 == at { old.1.clone() } else { match all[i].info.dialect ?? all[i].info.provider {
+            "codex" => codex_name(file, all[i].session)
+            "claude" => claude_name(file)
+            "omp" => omp_name(file)
+            _ => last_name(short_lines(file, NAME_HEAD, NAME_TAIL), "session_info", "name")
+        } }
+        if !name.is_empty() { all[i].info.sessionName = .Some(name.clone()) }
+        next.insert(key, (at, name))
+    }
+    book.seen = next
+}

@@ -14,11 +14,16 @@ pub struct SessionInfo {
     id: str, provider: str, pid: u32, dialect: Option<str> = .None
     host: str = "local", source: str = "cli", state: str = "active"
     cwd: Option<str> = .None, projectName: Option<str> = .None
+    // Only with names switched on, see agent_names.blood.
+    sessionName: Option<str> = .None
     startedAt: str, lastActivityAt: Option<str> = .None
 }
 /// An agent, the processes above it, and when it last did something (0 when nobody knows).
 @derive(std.Json)
-pub struct Agent { info: SessionInfo, parents: Vec<str>, at: f64 = 0.0, known: bool = false }
+pub struct Agent { info: SessionInfo, parents: Vec<str>, at: f64 = 0.0, known: bool = false
+    // Its log, when it is certain which one that is, and the session's name in it, if the log does not start with that.
+    log: str = "", session: str = ""
+}
 
 /// "working", "waiting", or "running" when nothing says which of the two.
 pub fn Agent.doing(a: Agent) -> str { if !a.known { "running" } else if a.info.state == "active" { "working" } else { "waiting" } }
@@ -55,15 +60,17 @@ priv fn agent_processes(text: str) -> Vec<AgentProcess> {
     all
 }
 
-priv fn agent_stamp(path: str) -> f64 needs { std.sys.Fs } {
+pub fn agent_stamp(path: str) -> f64 needs { std.sys.Fs } {
     let .Ok(s) = try std.sys.Fs.stat(path) else { return 0.0 }
     if s.kind == .File { s.modified.ns.to_f64() / 1000000.0 } else { 0.0 }
 }
-// When each log in a folder was last changed, the newest first.
-priv fn agent_stamps(dir: str) -> Vec<f64> needs { std.sys.Fs } {
-    let out: Vec<f64> = []
-    for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .File && e.name.ends_with(".jsonl") && !e.name.starts_with(".") { out.push(agent_stamp("$dir/${e.name}")) } }
-    out.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+// A log and when it was last changed.
+priv struct AgentLog { path: str, at: f64 }
+priv fn agent_logs(dirs: Vec<str>) -> Vec<AgentLog> needs { std.sys.Fs } {
+    let out: Vec<AgentLog> = []
+    for dir in dirs { for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .File && e.name.ends_with(".jsonl") && !e.name.starts_with(".") { let path = "$dir/${e.name}"; out.push(AgentLog { at: agent_stamp(path), path }) } } }
+    // The newest first.
+    out.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
     out
 }
 priv fn Agent.did(mut a: Agent, at: f64, now: f64) {
@@ -101,7 +108,9 @@ priv fn Agent.claude_status(mut a: Agent, p: AgentProcess, homes: Vec<str>, now:
         let j = J.of(d)
         if (j.get("startedAt").num() ?? now) < p.start - 2000.0 { continue }
         let session = j.get("sessionId").str() ?? ""
-        let log = if is_name(session, 100) && !p.dir.is_empty() { agent_stamp("$home/projects/${claude_project(p.dir)}/$session.jsonl") } else { 0.0 }
+        let path = if is_name(session, 100) && !p.dir.is_empty() { "$home/projects/${claude_project(p.dir)}/$session.jsonl" } else { "" }
+        let log = if path.is_empty() { 0.0 } else { agent_stamp(path) }
+        if log > 0.0 { a.log = path }
         a.did(most(log, j.get("statusUpdatedAt").num() ?? 0.0), now)
         // An open dialog of Claude's own, such as the one for the model, also counts as waiting.
         match j.get("status").str() ?? "" {
@@ -117,9 +126,9 @@ priv fn Agent.claude_status(mut a: Agent, p: AgentProcess, homes: Vec<str>, now:
 // ---- Codex
 
 /// What the opening line of a Codex log says.
-priv struct CodexOpening { session: str, dir: str, source: str }
+pub struct CodexOpening { session: str, dir: str, source: str }
 priv const OPENING_MOST: u64 = 262144
-priv fn codex_opening(path: str) -> Option<CodexOpening> needs { std.sys.Fs } {
+pub fn codex_opening(path: str) -> Option<CodexOpening> needs { std.sys.Fs } {
     let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
     let b = std.bytes.Bytes.new()
     let end: u64 = 0
@@ -147,28 +156,28 @@ priv fn pi_project(dir: str) -> str {
     let rest = dir[1..dir.len()].clone()
     "--${rest.replace("/", "-").replace(":", "-")}--"
 }
-priv fn pi_logs(tool: str, dir: str, at: Place) -> Vec<f64> needs { std.sys.Fs } {
+priv fn pi_folder(tool: str, dir: str, at: Place) -> str {
     if tool == "omp" {
         let root = "${at.home}/.omp/agent/sessions"
         if dir == at.home || dir.starts_with("${at.home}/") {
             let rest = dir[at.home.len()..dir.len()].clone()
-            return agent_stamps("$root/${if rest.is_empty() { "-" } else { rest.replace("/", "-").replace(":", "-") }}")
+            return "$root/${if rest.is_empty() { "-" } else { rest.replace("/", "-").replace(":", "-") }}"
         }
-        return agent_stamps("$root/${pi_project(dir)}")
+        return "$root/${pi_project(dir)}"
     }
     let own = at.var("PI_CODING_AGENT_DIR")
-    agent_stamps("${if own.starts_with("/") { own } else { "${at.home}/.pi/agent" }}/sessions/${pi_project(dir)}")
+    "${if own.starts_with("/") { own } else { "${at.home}/.pi/agent" }}/sessions/${pi_project(dir)}"
 }
 
 // Agents of one kind in one folder share a folder of logs, and nothing tells whose log is whose. What is certain is still said:
 // that none of them works, or that all do.
-priv fn share_logs(mut out: Vec<Agent>, mine: Vec<u64>, logs: Vec<f64>, now: f64) {
+priv fn share_logs(mut out: Vec<Agent>, mine: Vec<u64>, logs: Vec<AgentLog>, now: f64) {
     if mine.len() == 1 {
         let i = mine[0]
-        if logs.len() > 0 { if logs[0] >= to_start(out[i]) { out[i].did(logs[0], now) } }
+        if logs.len() > 0 { if logs[0].at >= to_start(out[i]) { out[i].did(logs[0].at, now); out[i].log = logs[0].path.clone() } }
         return
     }
-    let fresh = logs.filter { t => now - t <= AGENT_FRESH }.len()
+    let fresh = logs.filter { t => now - t.at <= AGENT_FRESH }.len()
     if logs.is_empty() || (fresh > 0 && fresh < mine.len()) { return }
     for i in mine { out[i].known = true; out[i].info.state = if fresh > 0 { "active" } else { "idle" } }
 }
@@ -199,7 +208,7 @@ pub fn agents_in(text: str, at: Place, s: Settings, now: f64) -> Vec<Agent> need
         if p.tool == "codex-server" { continue }
         let a = agent_of(p)
         let last = 0.0
-        for l in p.logs { last = most(last, agent_stamp(l)) }
+        for l in p.logs { let t = agent_stamp(l); if t > last { last = t; a.log = l.clone() } }
         a.did(last, now)
         let sure = if p.tool == "claude" { a.claude_status(p, homes, now) } else { a.known }
         out.push(a)
@@ -214,10 +223,9 @@ pub fn agents_in(text: str, at: Place, s: Settings, now: f64) -> Vec<Agent> need
     for key in unsure.keys_view() {
         let part = key.split("\t")
         let mine = unsure.lookup(key) ?? continue
-        let logs: Vec<f64> = []
-        if part[0] == "claude" { for home in homes { for t in agent_stamps("$home/projects/${claude_project(part[1])}") { logs.push(t) } }; logs.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } } }
-        else if part[0] != "codex" { logs = pi_logs(part[0], part[1], at) }
-        share_logs(mut out, mine, logs, now)
+        if part[0] == "codex" { continue }
+        let dirs: Vec<str> = if part[0] == "claude" { homes.map { home => "$home/projects/${claude_project(part[1])}" } } else { [pi_folder(part[0], part[1], at)] }
+        share_logs(mut out, mine, agent_logs(dirs), now)
     }
     out.sort_by { a, b =>
         let first = a.info.state == "active"
@@ -244,6 +252,8 @@ priv fn served(mut out: Vec<Agent>, mut unsure: Map<str, Vec<u64>>, p: AgentProc
         if o.source == "cli" && terminals.len() > 0 {
             let i = terminals[0]
             out[i].did(last, now)
+            out[i].log = l.clone()
+            out[i].session = o.session.clone()
             unsure.insert(key, terminals.filter { x => x != i })
             seen.push((o.session.clone(), i))
             continue
@@ -256,6 +266,8 @@ priv fn served(mut out: Vec<Agent>, mut unsure: Map<str, Vec<u64>>, p: AgentProc
         a.info.projectName = .None
         a.settle_in(o.dir)
         a.did(last, now)
+        a.log = l.clone()
+        a.session = o.session.clone()
         out.push(a)
         seen.push((o.session.clone(), out.len() - 1))
     }

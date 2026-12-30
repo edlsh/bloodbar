@@ -174,9 +174,27 @@ def check(cli, home):
     toon = run(*shown, "--format", "toon")
     assert toon.startswith("[1]:\n  - provider: claude\n") and "usedPercent: 20\n" in toon, toon
     assert all(f"{name}:" in toon for name in rows[0])
-    assert "Status: " in run(*shown, "--status")
+    assert json.loads(run(*shown, "--json-only"))[0]["usage"] == rows[0]["usage"]
     assert run("usage", "--provider", "nothing", "--format", "toon", expected=1).startswith("error: ")
-    run("guard", "--provider", "claude", "--format", "toon", expected=64)
+    for bad in (["guard", "--provider", "claude", "--format", "toon"], ["guard", "--provider", "claude", "--format", "json"],
+                ["cards", "--format", "json"], ["cards", "--format", "text"], ["cards", "--json-only"],
+                ["guard", "--provider", "claude", "--status"], ["guard", "--provider", "claude", "--no-credits"],
+                ["cost", "--provider", "codex", "--status"], ["cost", "--provider", "codex", "--no-credits"],
+                ["cost", "--provider", "codex", "--format", "json"], ["dashboard", "--format", "json"]):
+        assert "is only for" in run(*bad, expected=64), bad
+    # --status asks even when incidents are off, in usage and in non-brief cards.
+    kept = (folder / "config.json").read_text()
+    settings = json.loads(kept)
+    settings["incidents"] = False
+    (folder / "config.json").write_text(json.dumps(settings))
+    try:
+        assert "Status" not in run(*shown)
+        assert "Status: unknown" in run(*shown, "--status")
+        cards = run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--no-credits")
+        assert "80% left" in cards and "Status" not in cards, cards
+        assert "Status: unknown" in run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--status")
+    finally:
+        (folder / "config.json").write_text(kept)
 
     # A provider's program that hangs costs the time limit and does not stay behind, also what it started itself.
     asking = ["--provider", "amp", "--source", "cli"]

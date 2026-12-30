@@ -18,7 +18,7 @@ answers none of them, calls with a limit show no spending and ask again after si
 | Flag | Meaning |
 | --- | --- |
 | `--format text\|json\|toon` | Pick the output. `toon` has the same fields in the same order as `--json`, for `usage` only; `--format text` is the default. |
-| `--json-only` | Same as `--json`. |
+| `--json-only` | Same as `--json` in commands that take `--json`. |
 | `--status` | Ask the services' status pages even when Settings has outages off, and say when all is well. |
 | `--no-credits` | Leave Codex's credits out of the text of `usage`, and also of `cards`. |
 
@@ -38,6 +38,8 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 | `--timeout SECONDS` | Limit for all providers together. None by default. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
+| `--no-credits` | Leave Codex's credits out, including its limit-reset credits. |
+| `--status` | Ask the services' status pages even when Settings has outages off. Non-brief cards say `Status: Operational`, `Status: unknown` or the service's trouble. |
 
 `COLUMNS` sets the width; otherwise the terminal does, or 80 when the output is piped. The table needs 34 columns.
 `BLOODBAR_CARDS_ENHANCED=1` or `0` turns 24-bit colours on or off. Emails are shown in full.

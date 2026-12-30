@@ -254,10 +254,35 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   The command line tool and an access token only know their own workspace.
 - **Use another app's sign-in** is off by default and for the main account only. When Codex has no sign-in in `~/.codex`,
   BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
-- BloodBar looks for the Codex program at `CODEX_CLI_PATH`, in the usual folders, inside the ChatGPT and Codex apps, and last in
-  your login shell's `PATH`. It starts that shell at most once a day, or when you check by hand.
 - When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
   check at most.
+
+</details>
+
+<details>
+<summary><strong>Where BloodBar looks for command line tools</strong></summary>
+
+Some providers need an installed tool, such as `codex`, `agy`, `grok` or `gcloud`. BloodBar looks in this order:
+
+1. The program that you chose yourself.
+2. The folders in its own `PATH` and the usual ones, such as `~/.local/bin` and `/opt/homebrew/bin`. Also `~/.grok/bin` for Grok, and
+   `~/.claude/local` and `~/.claude/bin` for Claude Code.
+3. Inside apps: ChatGPT and Codex for `codex`, Gemini for `agy`.
+4. The `PATH` of your login shell, for example for tools installed with nvm.
+
+BloodBar starts that shell only when a tool of a provider that is on is found nowhere else. One answer counts for all tools for a day.
+After you installed something, **Refresh Now** and **Check Now** ask again. The shell runs its start-up files and gets three seconds.
+
+| Tool | Choose it in | If the chosen program can't run |
+| --- | --- | --- |
+| `agy` | **Settings → Antigravity → Options**, or `ANTIGRAVITY_CLI_PATH` | Error |
+| `grok` | **Settings → Grok → Options**, or `GROK_CLI_PATH` | Error |
+| `claude` | `CLAUDE_CLI_PATH` | Error |
+| `codex` | `CODEX_CLI_PATH` | The search goes on |
+| `aws` | `AWS_CLI_PATH` | The search goes on |
+
+Settings counts before the variable, and a choice is for all accounts. Apps opened from Finder usually don't get variables that you set
+in your shell's files.
 
 </details>
 

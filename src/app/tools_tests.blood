@@ -1,0 +1,152 @@
+namespace bloodbar
+
+// Where BloodBar finds the programs of providers. All of them are small scripts in the test's own folder.
+
+priv fn tool_at(at: Place, name: str, ask: AskShell) -> str needs { Machine } { if look_for(at, name, ["${at.person()}/bin"], ["${at.person()}/mine", "${at.person()}/all"], ask) is .Some(x) { x.path[at.person().len() + 1..x.path.len()].clone() } else { "" } }
+/// A shell that counts its starts and knows one more folder.
+priv fn counting_shell(f: str) needs { std.sys.Fs } fails { std.sys.IoError } { program_file("$f/shell", "#!/bin/sh\necho x >> '$f/asked.txt'\nexport PATH='$f/node/bin:/usr/bin:/bin'\neval \"$$4\"\n")? }
+
+test "each program is found in the usual folders, then where only it is, in its apps, through the shell, and last behind a stand-in" {
+    provide { std.sys.Host } {
+        for (name, best, rest) in [
+            ("agy", "bin/agy", ["mine/Gemini.app/Contents/Helpers/agy", "all/Gemini.app/Contents/Helpers/agy", "node/bin/agy"])
+            ("grok", "bin/grok", [".grok/bin/grok", "node/bin/grok", ""])
+            ("claude", "bin/claude", [".claude/local/claude", ".claude/bin/claude", "node/bin/claude"])
+            ("kiro-cli", "bin/kiro-cli", ["node/bin/kiro-cli", "", ""])
+        ] {
+            let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+            defer t.close_quiet()
+            let f = t.path().clone()
+            counting_shell(f)?
+            let at = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=$f/shell"] }
+            assert tool_at(at, name, .Daily).is_empty()
+            // cmux's stand-in only looks for a real Claude Code, so it must not hide one that the shell knows.
+            if name == "claude" { program_file("$f/all/cmux.app/Contents/Resources/bin/claude", "")?; assert tool_at(at, name, .Daily) == "all/cmux.app/Contents/Resources/bin/claude" }
+            // Each is found before those that were there already.
+            for i in 0..3 { if !rest[2 - i].is_empty() { program_file("$f/${rest[2 - i]}", "")?; assert tool_at(at, name, .Daily) == rest[2 - i] } }
+            program_file("$f/$best", "")?
+            assert tool_at(at, name, .Daily) == best && times_asked(f) == 1
+        }
+    }
+}
+test "one answer of the shell serves all programs, and a refresh by hand asks again only for one that is missing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        counting_shell(f)?
+        for name in ["agy", "gcloud"] { program_file("$f/node/bin/$name", "")? }
+        let at = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=$f/shell"] }
+        let names: Vec<str> = ["agy", "grok", "kiro-cli", "gcloud", "auggie", "claude"]
+        // Settings and the menu never start it.
+        for name in names { assert tool_at(at, name, .No).is_empty() }
+        assert times_asked(f) == 0
+        // Two copies of BloodBar at once start it once.
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let one = fork { tool_at(at, "agy", .Daily) }
+                let two = fork { tool_at(at, "gcloud", .Daily) }
+                let first = std.tasks.Task.join_ok(move one)
+                let second = std.tasks.Task.join_ok(move two)
+                assert first == "node/bin/agy" && second == "node/bin/gcloud"
+            }
+        }
+        for name in names { let _ = tool_at(at, name, .Daily) }
+        assert times_asked(f) == 1 && tool_at(at, "agy", .No) == "node/bin/agy"
+        // An hour later.
+        let state = std.sys.Fs.read_text("$f/data/state.json")?
+        let kept = std.json.decode<Map<str, str>>(state)?.lookup("shell.path") ?? ""
+        let when = to_number(pick("\"at\":([0-9.]+)", kept) ?? "")
+        assert when > 0.0
+        std.sys.write_text("$f/data/state.json", std.json.encode({ let m: Map<str, str> = Map.new(); m.insert("shell.path", kept.replace(pick("\"at\":([0-9.]+)", kept) ?? "", show_num(when - 3600000.0))); m }))?
+        assert tool_at(at, "agy", .ByHand) == "node/bin/agy" && times_asked(f) == 1
+        for name in names { let _ = tool_at(at, name, .ByHand) }
+        assert times_asked(f) == 2
+    }
+    let s = Settings { providers: ["grok"] }
+    assert may_ask(s, "grok", false) == .Daily && may_ask(s, "antigravity", false) == .No && may_ask(s, "antigravity", true) == .ByHand
+}
+test "a program that the user chose and that cannot run is an error, and nothing takes its place" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for name in ["agy", "grok", "claude", "codex", "aws"] { program_file("$f/bin/$name", "")? }
+        program_file("$f/own/good", "")?
+        std.sys.write_text("$f/own/note", "")?
+        let base = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=/nothing"] }
+        for (name, variable, strict) in [("agy", "ANTIGRAVITY_CLI_PATH", true), ("grok", "GROK_CLI_PATH", true), ("claude", "CLAUDE_CLI_PATH", true), ("codex", "CODEX_CLI_PATH", false), ("aws", "AWS_CLI_PATH", false)] {
+            for (own, works) in [("$f/own/good", true), ("$f/own/gone", false), ("$f/own/note", false), ("$f/own", false), ("agy", false)] {
+                let at = Place { env: ["SHELL=/nothing", "$variable=$own"], ..base.clone() }.with_choices(Settings {})
+                assert tool_at(at, name, .Now) == (if works { "own/good" } else if strict { "" } else { "bin/$name" })
+                let words = lost_words(at, name, Settings {})
+                assert (if works || !strict { words.is_empty() } else { words == "The $name program “${own.replace(f, "~")}” can’t run. Check the variable $variable." })
+            }
+        }
+    }
+}
+test "Settings counts before the variable, also for added accounts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for name in ["one", "two"] { program_file("$f/own/$name", "")? }
+        let at = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=/nothing", "ANTIGRAVITY_CLI_PATH=$f/own/one", "GROK_CLI_PATH=~/own/one"] }
+        let s = Settings { accounts: ["antigravity@Work", "grok@Work"] }
+        s.values.insert("antigravity/ANTIGRAVITY_CLI_PATH", " ~/own/two ")
+        for (id, name, path) in [("antigravity", "agy", "own/two"), ("antigravity@Work", "agy", "own/two"), ("grok", "grok", "own/one"), ("grok@Work", "grok", "own/one")] { assert tool_at(account_place(at, id, s), name, .No) == path }
+        s.values.insert("antigravity/ANTIGRAVITY_CLI_PATH", "~/own/gone")
+        let place = account_place(at, "antigravity@Work", s)
+        assert lost_words(place, "agy", s) == "The agy program “~/own/gone” can’t run. Change its path in Settings, or leave it empty."
+        // One field, with the main account.
+        for (id, name) in [("antigravity", "ANTIGRAVITY_CLI_PATH"), ("grok", "GROK_CLI_PATH")] {
+            let fields = (wiring(id) ?? return assert false).fields.filter { x => x.name == name && x.open() }
+            let added = (wiring("$id@Work") ?? return assert false).fields.filter { x => x.name == name }
+            assert fields.len() == 1 && added.is_empty()
+        }
+        // Settings says so where it would offer to sign in.
+        for id in ["antigravity", "antigravity@Work"] {
+            let w = wiring(id) ?? return assert false
+            let ways = sign_ins_here(w, account_place(at, id, s), s).filter { x => x.way == "tool" }
+            assert ways.len() == 1 && !ways[0].ready && ways[0].note.contains("“~/own/gone” can’t run")
+        }
+    }
+}
+test "a check says that the chosen program cannot run, and hidden output does not name its path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        std.sys.Fs.make_dir_all("$f/data")?
+        // Another source would work.
+        std.sys.write_text("$f/data/antigravity-statusline.json", "{\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":0.5}}}")?
+        let s = Settings { providers: ["antigravity", "grok"] }
+        for (id, name) in [("antigravity", "ANTIGRAVITY_CLI_PATH"), ("grok", "GROK_CLI_PATH")] {
+            s.values.insert("$id/$name", "/Users/ben@example.com/Example Corp/\u{201d}x\u{201c}/tool")
+            for (mode, stops) in [("auto", true), ("cli", true), ("statusline", false)] {
+                if id == "grok" && !stops { continue }
+                s.modes.insert(id.clone(), mode.clone())
+                let place = account_place(Place { home: f.clone(), folder: "$f/data", env: ["SHELL=/nothing"] }, id, s)
+                let keys = BrowserKeys {}
+                let r = provide { Http.Script([], ""), Keys.Fixed(Map.new()), Tool.Still(place), Memory.Fixed([]), Crypt } { fetch_report(id, s, place, "", false, mut keys) }
+                assert r.usage.is_some() != stops && r.error.contains("Example Corp") == stops
+                if !stops { continue }
+                assert r.kind == "api-failure" && r.error.ends_with("can’t run. Change its path in Settings, or leave it empty.")
+                let hidden = hide_report(r, .Redacted).error
+                for part in ["Users", "Example", "tool", "“", "”"] { assert !hidden.contains(part) }
+                assert hidden.contains("program can’t run") && hide_report(r, .Hidden).error == "Account usage unavailable"
+            }
+        }
+    }
+}
+test "the version of a chosen Claude Code counts, not that of another one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for version in ["2.1.300", "2.1.400"] { program_file("$f/claude/versions/$version", "")? }
+        std.sys.Fs.make_dir_all("$f/bin")?
+        std.sys.Fs.symlink("$f/claude/versions/2.1.300", "$f/bin/claude")?
+        assert claude_code_in(["$f/bin"], "") == "2.1.300" && claude_code_in(["$f/bin"], "$f/claude/versions/2.1.400") == "2.1.400" && claude_code_in(["$f/bin"], "$f/gone").is_empty()
+    }
+}

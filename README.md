@@ -179,7 +179,7 @@ brew install --cask edlsh/tap/bloodbar
 
 This installs the app and the `bloodbar` command. Then open BloodBar from Applications.
 
-Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
+Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball, or the one with `linux-musl` in its name for Alpine, and follow the [Linux guide](docs/LINUX.md).
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
@@ -251,8 +251,20 @@ or stop the others from refreshing.
 
 The tile shows the account you chose last, and any other one that runs out early.
 
-For Droid, Command Code, Venice and Xiaomi MiMo, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
+For Droid, Command Code, Venice, Xiaomi MiMo and Groq, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
 **Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
+For Groq, **Automatic** uses the browser when there is no key or the key gives no figures, but only if another provider that is on
+already reads your browsers, or you turn on **Use browser sign-in** for Groq. Command Code and Xiaomi MiMo count only with
+**Browser session** as their source, because with a key they read no browser. Only Enterprise keys give live rates; the browser session
+shows spend, tokens and models of the last 30 days (UTC) for every account.
+
+Kilo's settings list your organizations after **Check Now**. Turn one on to see its credits next to your personal account.
+
+For Grok Build (Cursor), the list of browser profiles shows the account of each one after **Check Now**, also while the figures come
+from the app.
+
+Augment: **Refresh Session** in the menu asks its site about your browser session at once. **Keep the browser session alive** does so
+during the usual checks, at most every 30 minutes. It is off by default.
 
 In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies. It uses
 that token last, when no other browser sign-in works.
@@ -297,6 +309,25 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
 - When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
   check at most.
+
+</details>
+
+<details>
+<summary><strong>Claude: Claude Code or claude.ai</strong></summary>
+
+| Source | What it uses |
+| --- | --- |
+| Automatic | Claude Code's sign-in, else its status line. Never a browser. |
+| OAuth sign-in | Only Claude Code's sign-in |
+| Status line | Only what Claude Code last told its status line |
+| Browser session | Only claude.ai, with the sign-in of your browser |
+
+- **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
+  is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
+- **Organization** lists those of the browser's sign-in after the first check. If the chosen one is gone, BloodBar says so and never shows
+  another one instead. In a terminal: `bloodbar set --provider claude --name CLAUDE_ORGANIZATION --value "Name or ID"`.
+- BloodBar sends only the session key, only to claude.ai, and only reads there. It never signs you in or out.
+- When claude.ai asks for a check that only a browser can pass, BloodBar says so and doesn't try to get around it. Another network can help.
 
 </details>
 

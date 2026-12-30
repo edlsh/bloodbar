@@ -140,36 +140,50 @@ priv fn opencodego_query(path: str, sql: str, limit: u64) -> (str, str) needs { 
     if run.code == 0 { (run.out.clone(), "") } else { ("", if run.err.contains("no such table") { "no table" } else { "failed" }) }
 }
 priv const OPENCODEGO_MESSAGES: str = r#"SELECT id AS messageID, CAST(COALESCE(json_extract(data, '$.time.created'), time_created) AS INTEGER) AS createdMs, CAST(json_extract(data, '$.cost') AS REAL) AS cost,
-  json_type(data, '$.cost') IN ('integer', 'real') AS hasCost, json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens FROM message
+  json_type(data, '$.cost') IN ('integer', 'real') AS hasCost, json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens, json_extract(data, '$.time.completed') AS done FROM message
   WHERE json_valid(data) AND json_extract(data, '$.providerID') = 'opencode-go' AND json_extract(data, '$.role') = 'assistant'"#
-// Finished steps carry the cost when there are any; otherwise the message does.
-priv const OPENCODEGO_STEPS: str = r#"SELECT CASE WHEN p.message_id IS NULL THEN m.createdMs ELSE CAST(COALESCE(json_extract(p.data, '$.time.created'), p.time_created, m.createdMs) AS INTEGER) END AS createdMs,
+// A forked session starts with copies of the old answers under new IDs. Start, end, model and cost stay the same.
+// Without the CAST sqlite3 makes no index for the ID, and the newer table takes seconds.
+priv const OPENCODEGO_ONCE: str = "SELECT CAST(min(messageID) AS TEXT) AS messageID, createdMs, cost, hasCost, model, tokens, done FROM (MESSAGES) WHERE createdMs >= SINCE GROUP BY createdMs, done, model, cost, CASE WHEN done IS NULL THEN messageID END"
+// Finished steps carry the cost when there are any; otherwise the message does. Copied steps have the time of the fork, which is after the answer's end.
+priv const OPENCODEGO_STEPS: str = r#"SELECT CASE WHEN p.message_id IS NULL THEN m.createdMs ELSE CAST(COALESCE(json_extract(p.data, '$.time.created'), min(p.time_created, m.done), p.time_created, m.createdMs) AS INTEGER) END AS createdMs,
   CASE WHEN p.message_id IS NULL THEN m.cost ELSE CAST(json_extract(p.data, '$.cost') AS REAL) END AS cost, m.messageID AS messageID,
-  m.model AS model, CASE WHEN p.message_id IS NULL THEN m.tokens ELSE json_extract(p.data, '$.tokens') END AS tokens
+  m.model AS model, CASE WHEN p.message_id IS NULL THEN m.tokens ELSE json_extract(p.data, '$.tokens') END AS tokens, m.createdMs AS made, m.done AS done
   FROM (MESSAGES) m LEFT JOIN part p ON m.messageID = p.message_id AND CASE WHEN substr(p.data, 1, 15) IN ('{"type":"tool",', '{"type":"text",') THEN 0
     WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') = 'step-finish' AND json_type(p.data, '$.cost') IN ('integer', 'real') ELSE 0 END
   WHERE p.message_id IS NOT NULL OR m.hasCost"#
-// Newer versions write another table; a message that is in both counts once.
-priv const OPENCODEGO_NEWER: str = r#"UNION ALL SELECT CAST(COALESCE(json_extract(s.data, '$.time.created'), s.time_created) AS INTEGER), CAST(json_extract(s.data, '$.cost') AS REAL),
-    json_extract(s.data, '$.model.id'), json_extract(s.data, '$.tokens') FROM session_message s
+// Newer versions write another table. It can have the same messages, which count once.
+priv const OPENCODEGO_NEWER: str = r#"SELECT s.id AS messageID, CAST(COALESCE(json_extract(s.data, '$.time.created'), s.time_created) AS INTEGER) AS createdMs, CAST(json_extract(s.data, '$.cost') AS REAL) AS cost,
+    json_extract(s.data, '$.model.id') AS model, json_extract(s.data, '$.tokens') AS tokens, json_extract(s.data, '$.time.completed') AS done, s.type AS type FROM session_message s
   WHERE s.type IN ('assistant', 'compaction') AND json_valid(s.data) AND json_extract(s.data, '$.model.providerID') = 'opencode-go' AND json_type(s.data, '$.cost') IN ('integer', 'real')
-    AND NOT EXISTS (SELECT 1 FROM old WHERE old.messageID = s.id AND old.createdMs > 0 AND old.cost BETWEEN 0 AND 1.7976931348623157e308)"#
+    AND NOT EXISTS (SELECT 1 FROM OLD WHERE messageID = s.id AND GOOD)"#
+// Copies in that table. A compaction has no end.
+priv const OPENCODEGO_NEWER_ONCE: str = r#"SELECT min(messageID), createdMs, cost, model, tokens FROM (NEWER) n WHERE createdMs >= SINCE AND NOT EXISTS (SELECT 1 FROM old WHERE old.made = n.createdMs AND old.done = n.done AND GOOD)
+  GROUP BY createdMs, done, model, cost, CASE WHEN done IS NULL AND type != 'compaction' THEN messageID END"#
 // A count of tokens; anything but a positive number is 0.
 priv fn opencodego_count(name: str) -> str { "CASE WHEN json_valid(tokens) THEN max(0, CAST(COALESCE(json_extract(tokens, '$$.$name'), 0) AS INTEGER)) ELSE 0 END" }
 /// Prints the first use ever, then "time|cost" since `from`, then "time|cost|input|output|requests|model" for each quarter of an hour, which
-/// is enough to split days in every time zone, then "end".
+/// is enough to split days in every time zone, then "end". sqlite3 keeps only the answers since `from` in memory, as the history can be years long.
 priv fn opencodego_sql(tables: Vec<str>, from: f64) -> str {
-    let messages = tables.contains("message")
-    let old = if !messages { "SELECT NULL AS createdMs, NULL AS cost, NULL AS messageID, NULL AS model, NULL AS tokens WHERE 0" } else if tables.contains("part") { OPENCODEGO_STEPS.replace("MESSAGES", OPENCODEGO_MESSAGES) } else { "SELECT createdMs, cost, messageID, model, tokens FROM ($OPENCODEGO_MESSAGES) WHERE hasCost" }
-    let newer = if tables.contains("session_message") { OPENCODEGO_NEWER } else { "" }
     let good = "createdMs > 0 AND cost BETWEEN 0 AND 1.7976931348623157e308"
+    let none = "SELECT NULL AS createdMs, NULL AS cost, NULL AS messageID, NULL AS model, NULL AS tokens, NULL AS made, NULL AS done WHERE 0"
+    let plain = "SELECT createdMs, cost, messageID, model, tokens, createdMs AS made, done FROM (MESSAGES) WHERE hasCost"
+    let rows = if !tables.contains("message") { none } else if tables.contains("part") { OPENCODEGO_STEPS } else { plain }
+    let every = rows.replace("MESSAGES", OPENCODEGO_MESSAGES)
+    let first = "SELECT createdMs, cost FROM ($every)"
+    let used = "SELECT createdMs, cost, model, tokens FROM old"
+    if tables.contains("session_message") {
+        first = "$first UNION ALL SELECT createdMs, cost FROM (${OPENCODEGO_NEWER.replace("OLD", "($every)")})"
+        used = "$used UNION ALL SELECT createdMs, cost, model, tokens FROM (${OPENCODEGO_NEWER_ONCE.replace("NEWER", OPENCODEGO_NEWER.replace("OLD", "old"))})"
+    }
     let input = "${opencodego_count("input")} + ${opencodego_count("cache.read")} + ${opencodego_count("cache.write")}"
     let output = "${opencodego_count("output")} + ${opencodego_count("reasoning")}"
-    let since = "createdMs >= ${show_num(from)}"
     // A line break in a name would end the row.
     let model = "replace(replace(COALESCE(model, ''), char(10), ' '), char(13), ' ')"
-    let quarters = "SELECT (createdMs / 900000 * 900000) || '|' || total(cost) || '|' || total($input) || '|' || total($output) || '|' || count(*), $model AS name FROM used WHERE $since GROUP BY createdMs / 900000, name"
-    "WITH old AS MATERIALIZED ($old), used AS MATERIALIZED (SELECT * FROM (SELECT createdMs, cost, model, tokens FROM old $newer) WHERE $good) SELECT 'first', min(createdMs) FROM used UNION ALL SELECT createdMs, cost FROM used WHERE $since UNION ALL SELECT * FROM ($quarters) UNION ALL SELECT 'end', 0"
+    let quarters = "SELECT (createdMs / 900000 * 900000) || '|' || total(cost) || '|' || total($input) || '|' || total($output) || '|' || count(*), $model AS name FROM used GROUP BY createdMs / 900000, name"
+    let sql = "WITH old AS MATERIALIZED (${rows.replace("MESSAGES", OPENCODEGO_ONCE.replace("MESSAGES", OPENCODEGO_MESSAGES))}), used AS MATERIALIZED (SELECT * FROM ($used) WHERE GOOD AND createdMs >= ${show_num(from)}) SELECT 'first', min(createdMs) FROM ($first) WHERE GOOD UNION ALL SELECT createdMs, cost FROM used UNION ALL SELECT * FROM ($quarters) UNION ALL SELECT 'end', 0"
+    // An answer can start before `from` and have steps after it.
+    sql.replace("GOOD", good).replace("SINCE", show_num(from - DAY))
 }
 // The same day and time in a month, or the month's last day at that time.
 priv fn opencodego_month(year: i64, month: i64, anchor: f64) -> f64 {

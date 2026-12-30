@@ -92,6 +92,8 @@ pub enum Act {
     Update
     // Starts claude-swap.
     Swap { wish: SwapWish }
+    // Brings the app with a running agent to the front.
+    Agent { id: str }
 }
 priv struct Menu {
     target: Obj
@@ -141,6 +143,7 @@ priv struct State {
     // The account whose locked item macOS is asking about.
     asking: str = ""
     swap: SwapNote = SwapNote {}
+    agents: Option<Vec<Agent>> = .None
 }
 
 // A click that started nothing. Whether Claude has to be asked again: whoever changed the list can have changed its sign-in, too.
@@ -168,7 +171,7 @@ priv fn draw_provider(mut m: Menu, menu: Obj, page: u64, deck: Deck, state: Stat
     } }
     if wiring(id) is .Some(w) {
         if main_secret(w) is .Some(f) { let _ = m.own(menu, "Set ${f.label}…", "key", page, DO_KEY, .Ask { id: w.id.clone(), name: f.name.clone() }) }
-        if by_browser(w) && !w.added() {
+        if by_browser(w) && !w.added() && uses_browser(w.kind(), mode_of(w, state.settings)) {
             let item = m.item(menu, "Use Browser Sign-in", "", cookies_on(w, state.settings), .Cookies { id: w.id.clone() })
             symbol(item, "globe")
             Canvas.identify(item, ns(act_name(page, 0)))
@@ -199,13 +202,18 @@ priv fn draw_pages(mut m: Menu, menu: Obj, deck: Deck, page: u64, state: State, 
     m.card = .Some(card)
     let more = m.sub(menu, "More")
     for i in 0..m.pages.len() { draw_provider(mut m, more, i + 1, deck, state) }
-    draw_app(mut m, more, state)
+    draw_app(mut m, more, state, deck.now)
     let view = prior.clone()
     view.page = page
     show_view(card, deck, view)
 }
 // What belongs to the app.
-priv fn draw_app(mut m: Menu, menu: Obj, state: State) needs { Cocoa, Canvas } {
+priv fn draw_app(mut m: Menu, menu: Obj, state: State, now: f64) needs { Cocoa, Canvas } {
+    if state.agents is .Some(all) {
+        let list = m.sub(menu, "Agents")
+        if all.is_empty() { m.text(list, "None running") }
+        for i in 0..all.len() { Canvas.identify(m.item(list, first_chars(all[i].line(now), 100), "", false, .Agent { id: all[i].info.id.clone() }), ns(act_name(0, DO_AGENT + i + 1))) }
+    }
     if state.busy { m.text(menu, "Refreshing…") } else { Canvas.identify(m.item(menu, "Refresh Now", "r", false, .Refresh), ns(act_name(0, DO_REFRESH))) }
     Canvas.identify(m.item(menu, "Settings…", ",", false, .Window { pane: "" }), ns(act_name(0, DO_SETTINGS)))
     if state.update.kind == NOTE_FAILED || state.update.kind == NOTE_OVERDUE { Canvas.identify(m.item(menu, "${state.update.words()}…", "", false, .Window { pane: UPDATE_FAILED.clone() }), ns(act_name(0, DO_TROUBLE))) }
@@ -234,7 +242,7 @@ pub fn preview_menu(canvas: Obj, deck: Deck, page: u64, settings: Settings) -> O
     Cocoa.auto_enable(menu, false)
     let m = Menu { target: if target_class() is .Some(cls) { Cocoa.new_obj(cls) } else { menu }, canvas, pages: [] }
     m.pages = deck.pages.clone()
-    draw_pages(mut m, menu, deck, page, State { settings: settings.clone(), reports: deck.reports.clone(), update: deck.update.clone(), newer: deck.update.version.clone(), swap: deck.swap.clone() }, View {})
+    draw_pages(mut m, menu, deck, page, State { settings: settings.clone(), reports: deck.reports.clone(), update: deck.update.clone(), newer: deck.update.version.clone(), swap: deck.swap.clone(), agents: deck.agents.clone() }, View {})
     menu
 }
 // The status bar doesn't keep a strong reference on our behalf. Keep one retain
@@ -288,8 +296,9 @@ priv fn render_one(status: Obj, mut m: Menu, state: State, now: f64, view: View,
         deck.zone = state.zone
         deck.update = state.update.clone()
         deck.swap = state.swap.clone()
+        deck.agents = state.agents.clone()
         draw_pages(mut m, menu, deck, page, state, view)
-    } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu); draw_app(mut m, menu, state) }
+    } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu); draw_app(mut m, menu, state, now) }
     let id = if group.is_empty() { state.settings.providers.get_cloned(0) ?? "" } else { m.pages[page - 1].clone() }
     draw_button(Cocoa.button(status), state, id, group, now)
     Cocoa.set_menu(status, menu)
@@ -298,14 +307,14 @@ priv fn render_one(status: Obj, mut m: Menu, state: State, now: f64, view: View,
 priv fn draw_button(button: Obj, state: State, id: str, group: str, now: f64) needs { Cocoa, Canvas } {
     let first: Option<Report> = .None
     for x in state.reports { if x.provider == id { first = .Some(x.clone()) } }
-    let image = template_image(if group.is_empty() { meter_icon(first, now, state.settings.showUsed) } else { status_icon(group, first, now, state.settings.showUsed) })
+    let face = bar_face(first, state.settings, group, now)
+    let image = template_image(face.icon)
     Canvas.set_image(button, image)
     Cocoa.release(image)
     let words = if group.is_empty() { "BloodBar" } else { short_name(group) }
-    let title = ""
+    let title = if face.text.is_empty() { "" } else { " ${face.text}" }
     if first is .Some(x) {
         if wiring(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
-        if state.settings.barText { title = " ${headline(x, now, state.settings.showUsed)}" }
     }
     Canvas.image_side(button, if title.is_empty() { 1 } else { 2 })
     Cocoa.title(button, ns(title))
@@ -384,7 +393,7 @@ priv fn settle(mut state: State, act: Act, asked: Asked, at: Place) -> bool need
     let .Some(next) = load_settings(at.folder) else { state.note = DAMAGED; return false }
     if act is .Cookies(id) { if wiring(id) is .Some(w) { next.cookies.insert(id.clone(), if cookies_on(w, next) { "off" } else { "on" }) } }
     if act is .Ask { id, name } {
-        if asked.stored { select_saved(mut next, id, name) }
+        if asked.stored { select_saved(mut next, id, name); bind_key(mut next, id, name, at) }
         if asked.stored || asked.gone { turn_key(mut next, id) }
         let place = secret_name(id, name)
         if asked.value is .Some(v) { if v.is_empty() { let _ = next.values.remove(place) } else { next.values.insert(place, v.clone()) } }
@@ -522,6 +531,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let grant_item = ""
     // claude-swap at work. It is never stopped, and there is never a second one.
     let swap = first_work(mut state, at.folder, now_ms())
+    let agents = AgentWatch {}
     // The copy that hands the figures to the desktop widget: never two, so an older one cannot win.
     let widget = has_widget(program, at)
     let widget_due = widget
@@ -560,6 +570,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                     if start_refresh(program, at, item, false, [id.clone()]) is .Some(c) { granting.push_linear(move c); state.asking = id.clone() } else { state.note = "BloodBar could not ask macOS. Try again." }
                 }
             } else if act is .Swap(wish) { swap.click(mut state, wish, at, now)
+            } else if act is .Agent(id) { state.note = focus_agent(id, at, state.settings, now)
             } else if act is .Update { plan.ask(now)
             } else if act is .Window(pane) { if start_copy(program, at, if pane.is_empty() { ["settings"] } else { ["settings", pane.clone()] }) is .Some(c) { copies.push_linear(move c) } } else if change(mut state, app, act, at) { due = 0.0 }
             redraw = 0.0
@@ -612,6 +623,8 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             }
         }
         if swap.step(mut state, at.folder, now) { redraw = 0.0 }
+        let news = agents.step(mut state, now) { s => running_agents(at, s, now) }
+        if news { redraw = 0.0 }
         if swap.follow(mut queue, jobs.len()) { by_hand = false }
         let retry = next_retry(state.reports, state.settings.providers, now, due)
         let only = if retry is .Some(x) { if x.1 <= now && now < due { x.0.clone() } else { "" } } else { "" }

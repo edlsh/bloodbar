@@ -50,6 +50,25 @@ check claude 80
 check "$provider" 7
 echo "Main and added account status lines stayed separate."
 
+# agy also sends events without a quota, for example while it signs in. The last quota stays, with its time.
+"$bb" source --provider antigravity --set statusline
+line="$BLOODBAR_HOME/antigravity-statusline.json"
+"$bb" antigravity-statusline <<'JSON'
+{"quota":{}}
+JSON
+test ! -e "$line"
+echo '{"quota":{"gemini-5h":{"remaining_fraction":0.25,"reset_in_seconds":36000000}}}' | "$bb" antigravity-statusline
+touch -t 202601010000 "$line"
+cp -p "$line" "$temp/line"
+for event in '{}' '{"quota":{}}' '{"quota":{"gemini-5h":{"disabled":true}}}'; do echo "$event" | "$bb" antigravity-statusline; done
+if echo 'no json' | "$bb" antigravity-statusline; then echo "Accepted a broken status line" >&2; exit 1; fi
+cmp "$line" "$temp/line"
+test ! "$line" -nt "$temp/line"
+"$bb" usage --provider antigravity | grep -q 'Last updated .* ago'
+echo '{"quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_in_seconds":36000000}}}' | "$bb" antigravity-statusline
+check antigravity 75
+echo "Antigravity's last quota stayed until the next one, with its age."
+
 # Stop the simulated login before any quota request. If the command is wrong, the
 # directory changes, or a real credential variable leaks, the witness won't exist.
 # Installers leave a link to the program, often with a relative path.

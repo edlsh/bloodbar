@@ -3,6 +3,7 @@ import fcntl
 from hashlib import sha256
 import json
 import os
+import pty
 import pwd
 import signal
 from pathlib import Path
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 
@@ -108,7 +110,15 @@ printf '%s\\n' "$@" >> '{asked}'
         assert "BatchMode=yes" in words and "StrictHostKeyChecking=yes" in words and words[words.index("--") + 1] == "mini"
         given = Path(f"{asked}.env").read_text()
         assert f"HOME={home}\n" in given and marker not in given, "ssh got more than it needs"
-        # Stopped alone, bloodbar ends ssh and what ssh started. Neither has a terminal to ask on.
+        # Stopped alone, bloodbar ends ssh and what ssh started. Neither has a terminal to ask on, although bloodbar has one here.
+        # GitHub's computers have none, so this makes its own. A terminal ends with its first program, so each gets a new one.
+        ends = []
+        def in_terminal(*args):
+            outer, inner = pty.openpty()
+            ends.extend([outer, inner])
+            return subprocess.Popen([*guard, *args], env=env, stdin=inner, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        assert in_terminal("/bin/sh", "-c", ": > /dev/tty").wait(timeout=10) == 0, "this check has no terminal"
         pids = home / "pids"
         ssh.write_text(f"""#!/bin/sh
 trap '' HUP
@@ -122,13 +132,14 @@ wait
             state = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
             return bool(state) and not state.startswith("Z")
         for sig in [signal.SIGTERM, signal.SIGINT]:
-            asking = subprocess.Popen([*guard, cli, "sessions", "--remote"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            asking = in_terminal(cli, "sessions", "--remote")
             started = []
             try:
                 until = time.monotonic() + 20
                 while not pids.exists() and time.monotonic() < until:
                     time.sleep(.02)
                 started = pids.read_text().split()
+                assert started != ["terminal"], "ssh can ask on the user's terminal"
                 assert len(started) == 2 and all(map(runs, started)), started
                 asking.send_signal(sig)
                 assert asking.wait(timeout=10) == 130
@@ -144,6 +155,8 @@ wait
                     if pid.isdigit() and runs(pid):
                         os.kill(int(pid), signal.SIGKILL)
                 pids.unlink(missing_ok=True)
+        for end in ends:
+            os.close(end)
     finally:
         env.update(PATH=usual)
         config.unlink(missing_ok=True)

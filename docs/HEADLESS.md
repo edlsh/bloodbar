@@ -62,6 +62,7 @@ line. The server compares SHA-256 digests, never logs the token, and does not pa
 | Route | Token | Answer |
 | --- | --- | --- |
 | `GET /` | no | The page. It asks for the token and holds no data itself. |
+| `GET /icons/ID.png` | no | A provider's icon, the same for everybody. Black where it is solid; the page gives it the provider's colour. |
 | `GET /health` | no | `{"status":"ok","version":"…"}` |
 | `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. |
 | `GET /usage` | yes | The raw reports, as in `usage --json`. `?provider=ID`, and with it `&allAccounts=true`. |
@@ -83,19 +84,26 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 
 - `host`: `codexBarVersion` is always `null`; `bloodBarVersion`, `refreshIntervalSeconds`, `usageBarsShowUsed`.
 - `staleAfterSeconds`: three times the refresh interval, at least 180.
-- `providers[]`: `id`, `name`, `enabled`, `source`, `status`, `identity` (`accountEmail`, `plan`), `windows`, `credits`, `cost`
-  (`todayUSD`, `last30DaysUSD`), `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
-  own `reason`), `updatedAt`, and `accounts` with `--all-accounts`.
+- `providers[]`: `id`, `name`, `enabled`, `source`, `status`, `identity` (`accountEmail`, `plan`), `windows`, `credits`, `cost`, `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
+  own `reason`), `updatedAt`, `pluginDetails`, and `accounts` with `--all-accounts`.
+- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. Two counts say that a cost is too low, and
+  are absent when it is complete. `incompleteRequestCount`: requests of Claude that never finished, which no figure includes.
+  `unpricedRequestCount`: requests without a known price; their tokens are counted elsewhere. For the sums they are called
+  `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When
+  every request of a day is of these kinds, its cost is `null`, not 0.
+- `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used.
-- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`. Claude also lists the accounts of claude-swap
+- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. `pace` counts the working days chosen in Settings. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
-`redacted` replaces the part before the @ of email addresses. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
+`redacted` replaces the part before the @ of email addresses. The names of keys, models and the like in `pluginDetails` stay visible, so
+give a key a name that others may see, or use `none`. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
 replace the name of an added account, also in its ID; that ID works in `?provider=`.
 
 ### Not the same as CodexBar
 
-Without `--all-accounts`, an added account has a row of its own. There is no `--config` (use `BLOODBAR_HOME`), no `--json-output`
+Without `--all-accounts`, an added account has a row of its own. `cost.daily` and the counts of requests without a price are
+BloodBar's own. CodexBar has `pluginDetails` only for plugins. There is no `--config` (use `BLOODBAR_HOME`), no `--json-output`
 log, no list of extra host names, and no yearly cost history on the page.
 
 ## For another entry point
@@ -119,4 +127,5 @@ cost --lines --provider ID
 ```
 
 The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
-`serve.blood` is the server and `serve_page.blood` its page.
+`serve.blood` is the server, `serve_page.blood` its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
+the snapshot.

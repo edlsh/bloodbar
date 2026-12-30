@@ -1,0 +1,280 @@
+namespace bloodbar
+
+// What claude.ai adds to Claude Code's figures, and that nothing waits for it. The accounts are those of claude_web_tests.
+
+/// Whatever is said and asked goes into one file, each with its time.
+priv fn late_note(folder: str, what: str) needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$folder/order.txt"
+    let _ = try std.sys.write_text(path, "${file_text(path)}${std.sys.Clock.now() / 1000000} ${trim(what)}\n")
+}
+layer Stdio.Noted(folder: str): std.sys.Stdio needs { std.sys.Fs, std.sys.Clock } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { late_note(folder, "say ${std.text.from_utf8_slice(bytes) ?? ""}") }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
+/// claude.ai takes `slow` milliseconds for each answer. Like curl, a request gives up after its whole seconds.
+layer Http.Late(folder: str, replies: Vec<CaseReply>, slow: u64): Http needs { std.sys.Fs, std.sys.Clock } {
+    fn send(a: Ask) -> Reply fails { Failure } { late_wait(folder, [a.clone()], slow); late_reply(a, replies, slow)? }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { late_wait(folder, all, slow); all.map { a => try late_reply(a, replies, slow) } }
+}
+priv fn late_wait(folder: str, all: Vec<Ask>, slow: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let most: u64 = 0
+    for a in all {
+        late_note(folder, "ask ${a.url}")
+        if !a.url.contains("claude.ai") { continue }
+        let own = if a.seconds * 1000 < slow { a.seconds * 1000 } else { slow }
+        if own > most { most = own }
+    }
+    std.sys.Clock.sleep(std.time.millis(most.to_i64()))
+}
+priv fn late_reply(a: Ask, replies: Vec<CaseReply>, slow: u64) -> Reply fails { Failure } {
+    if a.url.contains("claude.ai") && a.seconds * 1000 < slow { fail offline("the request timed out") }
+    web_reply(a, replies)?
+}
+
+priv fn late_json(all: Vec<Report>) -> str { std.json.encode(all) }
+priv fn late_answers(person: str) -> Vec<CaseReply> { let out = web_code(person, WEB_FIRM); for r in web_money() { out.push(r.clone()) }; out }
+@target(os: "macos")
+test "the figures are said before claude.ai is asked, a limit holds with a slow claude.ai, and guard does not ask it" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude late")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        web_plain(f, "Google Chrome", "Google/Chrome/Default", SITE_ADA)
+        std.sys.Fs.make_dir_all("$f/data")?
+        let s = web_adding()
+        s.incidents = false
+        let at = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=/nothing"] }
+        // How long each answer takes, the limit in seconds, whether claude.ai is asked, and whether the balance comes.
+        let cases: Vec<(u64, f64, bool, bool)> = [
+            (100, 0.0, true, true), (100, 4.5, true, true), (100, 2.5, true, true), (1300, 4.5, true, true)
+            (9000, 0.0, true, false), (9000, 4.5, true, false), (9000, 2.5, true, false), (9000, 1.5, true, false), (1800, 2.5, true, false), (9000, 0.9, false, false), (100, 0.9, false, false)
+        ]
+        for (slow, limit, asked, comes) in cases {
+            for check in [false, true] {
+                let _ = try std.sys.Fs.remove("$f/order.txt")
+                let _ = try std.sys.Fs.remove("$f/data/state.json")
+                let args: Vec<str> = if check { ["guard", "--lines", "--provider", "claude"] } else { ["usage", "--lines", "--no-cost", "--provider", "claude"] }
+                if limit > 0.0 { args.push("--timeout"); args.push(show_num(limit)) }
+                let .Some(o) = options(args) else { assert false; return }
+                let took = provide { std.sys.Clock.Test } {
+                    std.sys.Clock.sleep(std.time.seconds(1798468215))
+                    let start = std.sys.Clock.now()
+                    provide { Stdio.Noted(f), Http.Late(f, late_answers(WEB_ADA), slow), Keys.Seen(f) } { assert query(s, at, o) == 0 }
+                    (std.sys.Clock.now() - start) / 1000000
+                }
+                let said: Vec<Report> = []
+                let asks: u64 = 0
+                for line in file_text("$f/order.txt").lines() {
+                    if line.contains(" ask https://claude.ai/") { assert check || said.len() > 0; asks += 1 }
+                    let at = line.find(" say ") ?? continue
+                    let r = std.json.decode<Report>(line[at + 5..line.len()])?
+                    // Each line is complete without the balance.
+                    assert web_first(r.usage ?? Snapshot {}) == 33.0 && r.error.is_empty()
+                    if said.is_empty() { assert asks == 0 && to_number(line[0..at]) == 1798468215000.0 }
+                    said.push(r)
+                }
+                assert (asks > 0) == (asked && !check) && took <= (if limit > 0.0 { (limit * 1000.0).to_u64() } else { ADDITIONS_LIMIT.to_u64() })
+                // Near the end of a limit it does not even begin, so there is nothing to say about it.
+                if check || !asked { assert said.len() == (if check { 1 } else { 2 }) && took == 0 && web_why(f, "").is_empty() }
+                if check { continue }
+                let u = said[said.len() - 1].usage.clone() ?? Snapshot {}
+                assert (u.cost ?? Cost { used: 0.0 }).balance == (if comes { .Some(12.34) } else { .None }) && u.subscriptionRenewsAt.is_some() == comes
+                if asked && !comes { assert web_why(f, "").starts_with("Nothing was added.") || web_why(f, "").contains("could not read") }
+            }
+        }
+    }
+}
+test "a line that comes later in the same check adds to the first one, and is no news" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude late")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let first = Report { provider: "claude", at: WEB_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 33.0 }) }) }
+        let whole = first.clone()
+        whole.usage = .Some(Snapshot { primary: .Some(Limit { usedPercent: 33.0 }), cost: .Some(Cost { used: 12.34, balance: .Some(12.34), period: .Some(CLAUDE_BALANCE.clone()) }) })
+        std.sys.write_text("$f/first", "${std.json.encode(first)}\n")?
+        std.sys.write_text("$f/whole", "${std.json.encode(whole)}\n")?
+        // The second line comes only after the first one was taken.
+        program_file("$f/copy", "#!/bin/sh\n/bin/cat '$f/first'\nfor i in 1 2 3 4 5 6 7 8 9 10; do [ -e '$f/taken' ] && break; /bin/sleep 1; done\n/bin/cat '$f/whole'\n")?
+        let jobs = Vec.new_linear<Job>()
+        let queue: Vec<str> = ["claude"]
+        let seen: Vec<Report> = []
+        let start = std.sys.Clock.now()
+        while (jobs.len() > 0 || !queue.is_empty()) && std.sys.Clock.now() - start < 20000000000 {
+            let out: Vec<Report> = []
+            jobs = step_jobs(move jobs, mut queue, mut out, "$f/copy", Place { home: f.clone(), folder: f.clone() }, now_ms(), false)
+            for r in out { seen.push(r.clone()); let _ = try std.sys.write_text("$f/taken", "") }
+        }
+        stop_jobs(move jobs)
+        assert late_json(seen) == late_json([first.clone(), whole.clone()])
+        // The menu, and the Settings window, which reads the file with the reports.
+        let menu: Vec<Report> = []
+        let desk: Vec<Report> = []
+        for r in seen { merge(mut menu, [r.clone()], WEB_NOW); assert put_report(mut desk, r, WEB_NOW) && !put_report(mut desk, r, WEB_NOW) }
+        assert late_json(menu) == late_json([whole.clone()]) && late_json(desk) == late_json(menu)
+        // Hooks and notices hear of a check once.
+        let rules = HookList { enabled: true, events: [HookRule { id: "a", enabled: true, event: "usage_updated", executable: "/usr/bin/true" }] }
+        let state = HookState {}
+        assert state.attempts(rules, [], [first.clone()], WEB_NOW).len() == 1 && state.attempts(rules, [first.clone()], [whole.clone()], WEB_NOW + 1000000.0).is_empty()
+        // Whoever waits for the end gets the last line only.
+        assert late_json(take_reports(std.bytes.of_str("${std.json.encode(first)}\n${std.json.encode(whole)}\n").view_of(), "claude", WEB_NOW)) == late_json([whole])
+    }
+}
+test "the last balance stays until the new one is there, but only for the same account and organization" {
+    let old = Snapshot { primary: .Some(Limit { usedPercent: 10.0 }), identity: .Some(Identity { accountID: .Some("$WEB_ADA/$WEB_FIRM"), loginMethod: .Some("Claude Team Premium") }), subscriptionRenewsAt: .Some(WEB_NOW + 1000.0) }
+    let limited_old = old.clone()
+    old.cost = .Some(Cost { used: 12.34, currency: "USD", period: .Some(CLAUDE_BALANCE.clone()), balance: .Some(12.34) })
+    limited_old.cost = .Some(Cost { used: 7.0, limit: 50.0, currency: "USD", period: .Some("Monthly cap") })
+    claude_put_balance(mut limited_old, 12.34, "USD")
+    // Whose the new figures are, how old the last ones are, "Show extra usage", and whether the last additions stay.
+    let cases: Vec<(str, f64, bool, bool, bool)> = [("$WEB_ADA/$WEB_FIRM", 1800000.0, true, true, true), ("$WEB_ADA/$WEB_FIRM", 1800000.0, false, true, false), ("$WEB_ADA/$WEB_FIRM", 3700000.0, true, false, false), ("$WEB_ADA/$WEB_HOME", 60000.0, true, false, false), ("$WEB_BEN/$WEB_FIRM", 60000.0, true, false, false), ("", 60000.0, true, false, false)]
+    for (whose, age, money, dates, balance) in cases {
+        for last in [old.clone(), limited_old.clone()] {
+            let now = Snapshot { primary: .Some(Limit { usedPercent: 33.0 }), identity: .Some(Identity { accountID: .Some(whose.clone()) }) }
+            let kept: Vec<Report> = [Report { provider: "claude@Work", at: WEB_NOW, usage: .Some(old.clone()) }, Report { provider: "claude", at: WEB_NOW - age, usage: .Some(last.clone()), approvals: ["browser:Chrome", "claude-code"] }]
+            let r = before_additions(Report { provider: "claude", at: WEB_NOW, usage: .Some(now) }, kept, Settings { optionalUsage: money })
+            let u = r.usage ?? Snapshot {}
+            assert web_first(u) == 33.0 && u.subscriptionRenewsAt.is_some() == dates && (web_who(u).2 == "Claude Team Premium") == dates
+            // Of the monthly limit nothing old shows: that one is Claude Code's to tell.
+            assert (u.cost ?? Cost { used: 0.0 }).balance == (if balance { .Some(12.34) } else { .None }) && (u.cost ?? Cost { used: 0.0 }).limit == 0.0 && u.details.is_empty()
+            assert r.approvals == (if age < 3600000.0 { ["browser:Chrome"] } else { [] })
+        }
+    }
+}
+@target(os: "macos")
+test "a balance or date that claude.ai refuses is named with the reason, and after a 429 it is left alone" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude late")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        web_plain(f, "Google Chrome", "Google/Chrome/Default", SITE_ADA)
+        let page = "<html><title>Just a moment...</title></html>"
+        // The part, its status and answer, what is said of it, and whether BloodBar waits before it asks again.
+        let cases: Vec<(str, u64, str, str, bool)> = [
+            ("prepaid", 429, "{}", "could not read the balance. claude.ai limits how often", true), ("prepaid", 500, "{}", "could not read the balance. claude.ai has a problem", false), ("prepaid", 403, page, "could not read the balance. claude.ai asks for a check", false)
+            ("prepaid", 200, "<html>", "could not read the balance. claude.ai gave an answer", false), ("subscription_details", 429, "{}", "could not read the plan’s dates. claude.ai limits", true)
+            // Members of a team may not see these.
+            ("prepaid", 403, "{}", "", false), ("prepaid", 404, "{}", "", false)
+        ]
+        for web in [false, true] {
+            for (part, status, body, says, waits) in cases {
+                let _ = try std.sys.Fs.remove("$f/data/state.json")
+                let s = if web { Settings { providers: ["claude"] } } else { web_adding() }
+                if web { assert set_mode(mut s, wiring("claude") ?? Wiring { id: "", name: "", labels: [] }, "web"); s.values.insert("claude/$CLAUDE_ORG", WEB_FIRM.clone()) }
+                let replies: Vec<CaseReply> = [src_answer(part, status, body)]
+                for r in late_answers(WEB_ADA) { replies.push(r.clone()) }
+                let first = if web { 70.0 } else { 33.0 }
+                let r = web_check(f, "claude", s, replies)
+                let u = r.usage ?? Snapshot {}
+                // The rest is there, and the limits are no worse for it.
+                assert web_first(u) == first && r.error.is_empty() && u.subscriptionRenewsAt.is_some() == (part == "prepaid") && u.cost.is_some() == (part != "prepaid")
+                assert if says.is_empty() { web_why(f, "").is_empty() } else { web_why(f, "").contains(says) } && !web_why(f, "").contains("choose OAuth")
+                // With the browser as the source there is no switch that could say it.
+                assert (r.hint == web_why(f, "")) == (web || says.is_empty())
+                let again = web_check(f, "claude", s, late_answers(WEB_ADA))
+                let sent = file_text("$f/sent.txt")
+                assert web_first(again.usage ?? Snapshot {}) == first && (sent.contains("prepaid") || sent.contains("subscription_details")) == !waits && (again.usage ?? Snapshot {}).cost.is_some() == !waits
+                if waits { assert web_why(f, "").contains("limits how often") && (web || !sent.contains("claude.ai")) }
+            }
+        }
+    }
+}
+/// Claude Code's sign-in and a pasted cookie are both in the Keychain.
+layer Keys.Pasted(folder: str, cookie: str, login: str): Keys needs { std.sys.Fs } {
+    fn password(service: str, account: str, prompt: bool) -> Secret {
+        let _ = try std.sys.write_text("$folder/looked.txt", "${file_text("$folder/looked.txt")}$service $account\n")
+        if service.starts_with("Claude Code-credentials") { return if login.is_empty() { .Missing } else { .Found { value: login.clone() } } }
+        if service == KEYCHAIN_SERVICE && account == "claude/COOKIE_HEADER" { .Found { value: cookie.clone() } } else { .Missing }
+    }
+    fn internet(server: str, prompt: bool) -> Secret { .Missing }
+}
+test "a pasted cookie never gets to Anthropic, and a plan that Claude Code knows is not replaced" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude late")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        std.sys.Fs.make_dir_all("$f/data")?
+        let at = Place { home: f.clone(), folder: "$f/data" }
+        for (kind, tier, plan) in [("max", "default_claude_max_20x", "Claude Max 20x"), ("pro", "default_claude_pro", "Claude Pro"), ("enterprise", "", "Claude Enterprise"), ("team", "", "Claude Team Premium"), ("", "", "Claude Team Premium")] {
+            for name in ["sent.txt", "looked.txt"] { std.sys.write_text("$f/$name", "")? }
+            let login = "{\"claudeAiOauth\":{\"accessToken\":\"invented-token\",\"expiresAt\":9000000000000,\"scopes\":[\"user:profile\"],\"subscriptionType\":\"$kind\",\"rateLimitTier\":\"$tier\"}}"
+            provide { Http.Site(f, late_answers(WEB_ADA)), Keys.Pasted(f, "sessionKey=$SITE_ADA", login), Tool.Fixed([], []), Memory.File("$f/data", "") } {
+                let k = BrowserKeys {}
+                let r = fetch_report("claude", web_adding(), at, "", false, mut k)
+                // The figures are there before anybody looks for the cookie.
+                assert web_first(r.usage ?? Snapshot {}) == 33.0 && r.source == "claude" && !file_text("$f/looked.txt").contains("COOKIE_HEADER") && !file_text("$f/sent.txt").contains("claude.ai/api")
+                add_from_claude_ai(mut r, web_adding(), at, "", mut k)
+                let u = r.usage ?? Snapshot {}
+                assert (u.cost ?? Cost { used: 0.0 }).balance == .Some(12.34) && web_who(u).2 == plan
+            }
+            for x in sent_lines(f) { assert x.contains("api.anthropic.com") != x.contains(SITE_ADA) && x.contains("Cookie") == x.contains("https://claude.ai/") }
+        }
+    }
+}
+@target(os: "macos")
+test "for figures that name nobody no browser is searched, and a reason does not outlive its figures" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude late")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed(".claude.ai", "sessionKey", JAR_NEW))
+        std.sys.Fs.make_dir_all("$f/data")?
+        let .Some(w) = wiring("claude") else { assert false; return }
+        let line = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":21}}}"
+        for mode in ["statusline", "auto"] {
+            let s = web_adding()
+            assert set_mode(mut s, w, mode) && claude_adds(w, s) == (mode == "auto")
+            let at = account_place(Place { home: f.clone(), folder: "$f/data" }, "claude", s)
+            std.sys.write_text("$f/looked.txt", "")?
+            provide { Http.Site(f, []), Keys.Pasted(f, "", ""), Tool.Fixed([CaseHeader { name: "$f/data/claude-statusline.json", value: line.clone() }], []), Memory.File("$f/data", "") } {
+                let k = BrowserKeys {}
+                let r = fetch_report("claude", s, at, "", false, mut k)
+                add_from_claude_ai(mut r, s, at, "", mut k)
+                assert web_first(r.usage ?? Snapshot {}) == 21.0 && r.approvals.is_empty() && !file_text("$f/looked.txt").contains("Safe Storage") && claude_extras_why().contains("do not say whose") == (mode == "auto")
+            }
+            // Settings says it next to the switch, and nothing about an earlier check with the other source.
+            let d = Desk { settings: s, at: Place { home: f.clone(), folder: "$f/data" }, pane: "claude", lender: "The reason." }
+            let note = (line_of(desk_page(d, WEB_NOW), "flag/claude/$CLAUDE_EXTRAS") ?? DeskLine { title: "" }).note
+            assert note.contains("Adds nothing to figures from the status line") == (mode == "statusline") && note.contains("The reason.") == (mode == "auto")
+        }
+        // Another account, and then a check without any figures.
+        web_plain(f, "Brave Browser", "BraveSoftware/Brave-Browser/Default", SITE_ADA)
+        let _ = web_check(f, "claude", web_adding(), late_answers(WEB_BEN))
+        assert web_why(f, "").contains("another Claude account")
+        let gone = web_check(f, "claude", web_adding(), [src_answer("api.anthropic.com", 503, "{}")])
+        assert gone.usage.is_none() && web_why(f, "").is_empty()
+    }
+}
+@target(os: "macos")
+test "a search for cookies ends with the time of its call" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude late")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        web_plain(f, "Google Chrome", "Google/Chrome/Default", SITE_ADA)
+        let .Some(w) = wiring("claude") else { assert false; return }
+        for (left, finds) in [(0u64, true), (60000000000, true), (1, false)] {
+            let k = BrowserKeys {}
+            // The way that a check takes.
+            let place = Place { home: f.clone(), folder: "$f/data", until: if left == 0 { 0 } else { std.sys.Clock.now() + left } }
+            let r = Resolved {}
+            assert provide { Keys.Fixed(Map.new()), Tool.Fixed([], []) } { find_sessions(w, web_adding(), mut r, place, mut k) }.sessions.len() == (if finds { 1 } else { 0 })
+            let want = CookieWant { domains: ["claude.ai"], required: ["sessionKey"], now: JAR_NOW, until: if left == 0 { 0 } else { std.sys.Clock.now() + left } }
+            assert provide { Keys.Fixed(Map.new()) } { cookie_scan(f, ["$f/Applications"], want, mut k) }.sessions.len() == (if finds { 1 } else { 0 })
+        }
+    }
+}
+test "only figures that name a full account and organization can get additions" {
+    let plain = Snapshot { identity: .Some(Identity { accountID: .Some("$WEB_ADA/$WEB_FIRM") }) }
+    assert claude_whose(plain) == .Some((WEB_ADA.clone(), WEB_FIRM.clone()))
+    let loud = Snapshot { identity: .Some(Identity { accountID: .Some("${WEB_ADA.upper()}/${WEB_FIRM.upper()}") }) }
+    assert claude_whose(loud) == .Some((WEB_ADA.upper(), WEB_FIRM.upper()))
+    for odd in ["nobody/$WEB_FIRM", "$WEB_ADA/nobody", "$WEB_ADA", "/$WEB_FIRM", "$WEB_ADA/$WEB_FIRM/extra", "", "$WEB_ADA/$WEB_FIRM "] {
+        let one = Snapshot { identity: .Some(Identity { accountID: .Some(odd.clone()) }) }
+        assert claude_whose(one).is_none()
+    }
+    assert claude_whose(Snapshot {}).is_none()
+}

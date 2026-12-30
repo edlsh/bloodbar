@@ -9,7 +9,7 @@ pub shareable extern service Crypt {
         @ptr data: [u8], len: std.ffi.CSize, @ptr mut out: [u8], room: std.ffi.CSize, mut moved: u64) -> i32 = "CCCrypt"
 }
 
-pub bundle CookieFiles = { std.sys.Fs, std.sys.Process, Crypt }
+pub bundle CookieFiles = { std.sys.Fs, std.sys.Process, std.sys.Clock, Crypt }
 
 @derive(Copy, Eq)
 pub enum BrowserState {
@@ -42,6 +42,8 @@ pub struct CookieWant {
     only: Vec<str> = []
     // The page to be read: cookies for other paths are left out. Empty takes every path.
     path: str = ""
+    // When the call has to end, or 0.
+    until: u64 = 0
 }
 /// What one refresh has learned from the Keychain, so that many providers cost one look and one prompt. Never store it.
 pub struct BrowserKeys { ready: Map<str, Vec<u8>> = Map.new(), locked: Vec<str> = [], missing: Vec<str> = [], asked: bool = false }
@@ -69,7 +71,12 @@ priv fn cookie_chromium(name: str, app: str, folder: str, keys: Vec<str>) -> Coo
     CookieBrowser { name: name.clone(), engine: .Chromium, apps: [app.clone()], folder: folder.clone(), keys: keys.clone() }
 }
 
-// SweetCookieKit's default import order, without the Claude app. Keys are "service|account".
+/// Claude's desktop app, as the profile that a user chooses. It is another program's own sign-in, so nothing looks at it before that.
+pub const CLAUDE_APP: str = "Claude app/App"
+priv const CLAUDE_APP_NAME: str = "Claude app"
+pub const CLAUDE_APP_TITLE: str = "Claude desktop app"
+priv fn cookie_claude_app() -> CookieBrowser { cookie_chromium(CLAUDE_APP_NAME, "Claude", "Claude", ["Claude Safe Storage|Claude Key"]) }
+// SweetCookieKit's default import order, without the Claude app: this list is for every provider. Keys are "service|account".
 priv fn cookie_browsers() -> Vec<CookieBrowser> {
     [
         CookieBrowser { name: "Safari", engine: .Safari, apps: [], folder: "", keys: [] }
@@ -300,13 +307,14 @@ priv fn cookie_file_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.e
 
 /// Lines of a query, or nothing when the file cannot be read. When the browser holds the lock, the file is opened as immutable.
 /// So it is when a write-ahead log has no index file, because SQLite would create one in the profile.
-priv fn cookie_query(path: str, sql: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+priv fn cookie_query(path: str, sql: str, until: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let modes: Vec<str> = if !cookie_file_there("$path-wal") || cookie_file_there("$path-shm") { ["mode=ro", "immutable=1"] } else { ["immutable=1"] }
     for mode in modes {
+        if time_over(until) { return .None }
         let cmd = std.sys.command("/usr/bin/sqlite3")
         cmd.args = ["-init", "/dev/null", "-batch", "-noheader", "-list", "-readonly", "file:${encode(path).replace("%2F", "/")}?$mode", sql.clone()]
         cmd.env = .Some([])
-        cmd.timeout_ns = 10000000000
+        cmd.timeout_ns = room(until, 10000000000)
         let .Ok(r) = try std.sys.run_bytes(cmd, COOKIE_BYTES) else { continue }
         if !(r.status is .Code(0)) || r.truncated || r.timed_out { continue }
         if (try std.text.from_utf8_slice(r.stdout)) is .Ok(s) { return .Some(s.lines()) }
@@ -316,13 +324,13 @@ priv fn cookie_query(path: str, sql: str) -> Option<Vec<str>> needs { std.sys.Fs
 priv fn cookie_hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
 priv fn cookie_hex_text(s: str) -> str { std.text.from_utf8(cookie_hex(s)) ?? "" }
 
-priv fn chromium_cookies(path: str, domains: Vec<str>) -> Option<Vec<BrowserCookie>> needs { std.sys.Fs, std.sys.Process } {
-    let head = cookie_query(path, "SELECT value FROM meta WHERE key = 'version'") ?? return .None
+priv fn chromium_cookies(path: str, domains: Vec<str>, until: u64) -> Option<Vec<BrowserCookie>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let head = cookie_query(path, "SELECT value FROM meta WHERE key = 'version'", until) ?? return .None
     if head.len() == 0 { return .None }
     let version = std.num.parse_u64(head[0]) ?? return .None
     // Cookies of embedded sites are kept apart since version 15 and do not belong to a normal visit.
     let whole = if version >= 15 { " AND top_frame_site_key = ''" } else { "" }
-    let rows = cookie_query(path, "SELECT hex(host_key), hex(name), hex(path), expires_utc, hex(value), hex(encrypted_value) FROM cookies WHERE (${cookie_filter("host_key", domains)})$whole ORDER BY rowid") ?? return .None
+    let rows = cookie_query(path, "SELECT hex(host_key), hex(name), hex(path), expires_utc, hex(value), hex(encrypted_value) FROM cookies WHERE (${cookie_filter("host_key", domains)})$whole ORDER BY rowid", until) ?? return .None
     let out: Vec<BrowserCookie> = []
     for row in rows {
         let f = row.split("|")
@@ -336,9 +344,9 @@ priv fn chromium_cookies(path: str, domains: Vec<str>) -> Option<Vec<BrowserCook
     .Some(out)
 }
 
-priv fn firefox_cookies(dir: str, domains: Vec<str>) -> Option<Vec<BrowserCookie>> needs { std.sys.Fs, std.sys.Process } {
+priv fn firefox_cookies(dir: str, domains: Vec<str>, until: u64) -> Option<Vec<BrowserCookie>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let path = "$dir/cookies.sqlite"
-    let head = cookie_query(path, "PRAGMA user_version; SELECT name FROM pragma_table_info('moz_cookies')") ?? return .None
+    let head = cookie_query(path, "PRAGMA user_version; SELECT name FROM pragma_table_info('moz_cookies')", until) ?? return .None
     if head.len() < 2 { return .None }
     // Seconds before version 16, then milliseconds.
     let unit = if (std.num.parse_u64(head[0]) ?? 0) >= 16 { 1.0 } else { 1000.0 }
@@ -346,7 +354,7 @@ priv fn firefox_cookies(dir: str, domains: Vec<str>) -> Option<Vec<BrowserCookie
     // Leave out containers, private windows and embedded sites.
     if head.contains("originAttributes") { whole.push(" AND originAttributes = ''") }
     if head.contains("isPartitionedAttributeSet") { whole.push(" AND isPartitionedAttributeSet = 0") }
-    let rows = cookie_query(path, "SELECT hex(host), hex(name), hex(path), expiry, hex(value) FROM moz_cookies WHERE (${cookie_filter("host", domains)})$whole ORDER BY rowid") ?? return .None
+    let rows = cookie_query(path, "SELECT hex(host), hex(name), hex(path), expiry, hex(value) FROM moz_cookies WHERE (${cookie_filter("host", domains)})$whole ORDER BY rowid", until) ?? return .None
     let out: Vec<BrowserCookie> = []
     for row in rows {
         let f = row.split("|")
@@ -527,6 +535,13 @@ priv fn cookie_profiles(b: CookieBrowser, home: str) -> CookieProfiles needs { s
         }
         .Chromium => {
             let root = "$home/Library/Application Support/${b.folder}"
+            // The app has one store and no profiles.
+            if b.name == CLAUDE_APP_NAME {
+                let files: Vec<str> = []
+                for f in ["$root/Network/Cookies", "$root/Cookies"] { if cookie_file_there(f) { files.push(f.clone()) } }
+                if files.len() > 0 { out.found.push(CookieProfile { name: "App", files }) }
+                return out
+            }
             for name in cookie_folders(root, mut out.refused) {
                 if name != "Default" && !name.starts_with("Profile ") && !name.starts_with("user-") { continue }
                 let files: Vec<str> = []
@@ -555,6 +570,7 @@ pub fn cookie_scan(home: str, apps: Vec<str>, want: CookieWant, mut keys: Browse
     let out = BrowserScan {}
     if !home.starts_with("/") { return out }
     let all = cookie_browsers()
+    if want.profiles.one == CLAUDE_APP && want.domains == ["claude.ai"] { all = [cookie_claude_app()] }
     let ids: Vec<str> = []
     let seen: Vec<str> = []
     for b in all {
@@ -575,8 +591,8 @@ pub fn cookie_scan(home: str, apps: Vec<str>, want: CookieWant, mut keys: Browse
             let cookies: Vec<BrowserCookie> = []
             for file in p.files {
                 let read: Option<Vec<BrowserCookie>> = match b.engine {
-                    .Chromium => chromium_cookies(file, want.domains)
-                    .Firefox => firefox_cookies(file, want.domains)
+                    .Chromium => chromium_cookies(file, want.domains, want.until)
+                    .Firefox => firefox_cookies(file, want.domains, want.until)
                     .Safari => match try std.sys.Fs.read_regular_bounded(file, COOKIE_BYTES) {
                         .Ok(bytes) => safari_cookies(bytes)
                         .Err(e) => {
@@ -659,4 +675,9 @@ pub fn browser_profiles(home: str, apps: Vec<str>) -> Vec<(str, str)> needs { st
         }
     }
     out
+}
+/// Claude's desktop app as a choice next to the browser profiles, if it is on this Mac. This only looks whether the app is there.
+pub fn claude_app_choice(apps: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    for dir in apps { if cookie_file_there("$dir/Claude.app") { return [(CLAUDE_APP.clone(), CLAUDE_APP_TITLE.clone())] } }
+    []
 }

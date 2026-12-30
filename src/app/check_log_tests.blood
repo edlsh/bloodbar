@@ -1,0 +1,263 @@
+namespace bloodbar
+
+// The log file in folders of the test, with invented accounts.
+
+priv const LOGGED_AT: f64 = 1798468215000.0
+/// Writes only half of what it gets: a disk that fills up in the middle of a line.
+layer std.sys.Fs.Filling: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes[0..bytes.len() / 2])? }
+    ..
+}
+/// Writes down that somebody waited.
+layer std.sys.Clock.Watched(folder: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(d: std.time.Duration) { let _ = try std.sys.write_text("$folder/waited", "yes"); std.sys.Clock.sleep(d) }
+    ..
+}
+priv fn logged_report(id: str, end: StepEnd) -> Report {
+    Report { provider: id.clone(), at: LOGGED_AT, error: "Ada Example, sk-ant-ada", details: .Some(CheckRecord { at: LOGGED_AT, end, steps: [
+        .Request { host: listed_name("api.anthropic.com"), status: if end == .Fine { 200 } else { 403 }, end, ms: 412 }, .Browser { name: listed_name("Chrome"), end: .Absent }, .Folder { name: listed_name("/usr/bin") }
+    ] }) }
+}
+/// What a program does that asks once.
+priv fn log_once(folder: str, s: Settings, done: Vec<Report>) needs { std.sys.Fs, std.sys.Clock } { let b = LogBook {}; b.add(folder, s, done) }
+priv fn log_text(folder: str, text: str) needs { std.sys.Fs, std.sys.Clock } { let _ = write_log(folder, [text.clone()]) }
+priv fn logging(level: str) -> Settings { Settings { providers: ["claude"], accounts: ["claude@Ada Private"], logLevel: level.clone() } }
+
+test "the log is off until the user chooses a level, and each level says more" {
+    let good = logged_report("claude", .Fine)
+    let bad = logged_report("claude@Ada Private", .Refused)
+    assert Settings {}.logLevel == "off"
+    for level in ["off", "", "everything"] { assert log_lines(good, logging(level)).is_empty() && log_lines(bad, logging(level)).is_empty() }
+    let at = "2026-12-28T14:30:15.000Z"
+    let failed = "$at claude 2: no access\n$at claude 2  request api.anthropic.com: HTTP 403, no access, 0.4 s\n"
+    assert log_lines(good, logging("problems")).is_empty() && log_lines(bad, logging("problems")) == failed
+    assert log_lines(good, logging("checks")) == "$at claude: worked\n" && log_lines(bad, logging("checks")) == failed
+    assert log_lines(good, logging("steps")) == "$at claude: worked\n$at claude  request api.anthropic.com: HTTP 200, worked, 0.4 s\n$at claude  browser Chrome: no sign-in for this provider\n$at claude  folder /usr/bin\n"
+    assert log_lines(Report { provider: "claude", at: LOGGED_AT, error: "sk-ant-ada" }, logging("problems")) == "$at claude: the check did not finish\n"
+}
+test "nothing is written while the log is off, and the file is only for the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        log_once(f, logging("off"), [logged_report("claude", .Refused)])
+        assert std.sys.Fs.list(f)?.is_empty()
+        log_once(f, logging("steps"), [logged_report("claude", .Refused)])
+        let text = file_text("$f/bloodbar.log")
+        assert text == log_lines(logged_report("claude", .Refused), logging("steps")) && std.sys.Fs.stat("$f/bloodbar.log")?.mode % 512 == 384
+        log_once(f, logging("problems"), [Report { provider: "claude", at: LOGGED_AT }, Report { provider: "claude@Gone", at: LOGGED_AT }])
+        assert file_text("$f/bloodbar.log") == "${text}2026-12-28T14:30:15.000Z claude: the check did not finish\n"
+        // A folder that is not there, or a link to another file, changes nothing.
+        log_text("$f/nothing/here", "x\n")
+        std.sys.write_text("$f/other", "mine")?
+        std.sys.Fs.remove("$f/bloodbar.log")?
+        std.sys.Fs.symlink("$f/other", "$f/bloodbar.log")?
+        log_text(f, "x\n")
+        assert file_text("$f/other") == "mine" && !std.sys.Fs.exists("$f/nothing")?
+        assert std.sys.Fs.read_link("$f/bloodbar.log")? == "$f/other" && !std.sys.Fs.exists("$f/bloodbar.old.log")?
+    }
+}
+test "the log keeps one older file, so it never grows beyond its limit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let line = "x"
+        while line.len() < 100000 { line = "$line$line" }
+        for i in 0..40 {
+            log_text(f, "$i $line\n")
+            assert std.sys.Fs.stat("$f/bloodbar.log")?.len <= LOG_MOST
+        }
+        assert std.sys.Fs.stat("$f/bloodbar.old.log")?.len <= LOG_MOST && file_text("$f/bloodbar.log").contains("39 x")
+        log_text(f, std.text.join([line.clone(), line.clone(), line.clone(), line.clone(), line], ""))
+        assert file_text("$f/bloodbar.log").ends_with("\n")
+    }
+}
+test "nobody waits for a log that is in use, and the entries come later" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let s = logging("checks")
+        let book = LogBook {}
+        let turn = std.sys.Fs.lock_path("$f/bloodbar.log")?
+        provide { std.sys.Clock.Watched(f) } {
+            log_once(f, s, [logged_report("claude", .Fine)])
+            book.add(f, s, [logged_report("claude", .Fine), logged_report("claude@Ada Private", .Fine)])
+            book.add(f, s, [logged_report("claude", .Service)])
+        }
+        std.sys.Fs.Lock.release(move turn)
+        assert !std.sys.Fs.exists("$f/waited")? && !std.sys.Fs.exists("$f/bloodbar.log")? && book.waiting.len() == 3 && book.missing == 0
+        book.add(f, s, [logged_report("claude@Ada Private", .Fine)])
+        let who = file_text("$f/bloodbar.log").lines().filter({ x => !x.contains("  ") }).map { x => x.split("Z ")[1].clone() }
+        assert who.len() == 4 && who[0] == "claude: worked" && who[1] == "claude 2: worked" && who[3] == "claude 2: worked" && book.waiting.is_empty()
+    }
+}
+test "only so much waits, the log says how many entries are missing, and turning it off drops them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let s = logging("checks")
+        let one = logged_report("claude", .Fine)
+        let fit = LOG_WAITING / log_lines(one, s).len()
+        let book = LogBook {}
+        let turn = std.sys.Fs.lock_path("$f/bloodbar.log")?
+        for _ in 0..fit + 2 { book.add(f, s, [one.clone()]) }
+        let kept = book.waiting.len()
+        std.sys.Fs.Lock.release(move turn)
+        assert kept == fit && book.missing == 2
+        book.add(f, s, [one.clone()])
+        let lines = file_text("$f/bloodbar.log").lines()
+        assert lines.len() == fit + 2 && lines[fit].ends_with(" 2 entries are missing") && lines[fit + 1].ends_with(" claude: worked") && book.missing == 0
+        let again = std.sys.Fs.lock_path("$f/bloodbar.log")?
+        book.add(f, s, [one.clone()])
+        std.sys.Fs.Lock.release(move again)
+        assert book.waiting.len() == 1
+        book.add(f, logging("off"), [one.clone()])
+        assert book.waiting.is_empty() && file_text("$f/bloodbar.log").lines().len() == lines.len()
+    }
+}
+test "the menu gets its reports while the log is in use" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Stands in for BloodBar. tools/check-details.py tries that a real copy never touches the log.
+        let program = "$f/copy"
+        std.sys.write_text(program, "#!/bin/sh\nfor id; do :; done\nprintf '{\"provider\":\"%s\",\"at\":1798468215000,\"details\":{\"at\":1798468215000,\"end\":\"refused\"}}\\n' \"$$id\"\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", program.clone()]
+        let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+        let s = Settings { providers: ["claude", "codex", "grok"], logLevel: "checks" }
+        let book = LogBook {}
+        let got: Vec<str> = []
+        let turn = std.sys.Fs.lock_path("$f/bloodbar.log")?
+        let jobs = Vec.new_linear<Job>()
+        let queue = s.providers.clone()
+        let start = std.sys.Clock.now()
+        while (jobs.len() > 0 || !queue.is_empty()) && std.sys.Clock.now() - start < 60000000000 {
+            let out: Vec<Report> = []
+            jobs = step_jobs(move jobs, mut queue, mut out, program, Place { home: f.clone(), folder: f.clone() }, now_ms(), false)
+            for r in out { got.push(r.provider.clone()) }
+            if out.len() > 0 { provide { std.sys.Clock.Watched(f) } { book.add(f, s, out) } }
+        }
+        stop_jobs(move jobs)
+        std.sys.Fs.Lock.release(move turn)
+        assert got.len() == 3 && book.waiting.len() == 3 && !std.sys.Fs.exists("$f/waited")? && !std.sys.Fs.exists("$f/bloodbar.log")?
+        book.add(f, s, [Report { provider: "claude", at: LOGGED_AT }])
+        let text = file_text("$f/bloodbar.log")
+        for id in s.providers { assert text.contains(" $id: ") }
+        assert text.lines().len() == 4
+    }
+}
+test "the menu keeps what the copies found first, and then writes the log" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let s = logging("checks")
+        assert save_settings(f, s)
+        let state = State { settings: s, at: Place { home: f.clone(), folder: f.clone() } }
+        let book = LogBook {}
+        let turn = std.sys.Fs.lock_path("$f/bloodbar.log")?
+        let told = provide { std.sys.Clock.Watched(f) } { take_in_reports(mut state, mut book, [logged_report("claude", .Refused)], LOGGED_AT) }
+        std.sys.Fs.Lock.release(move turn)
+        assert told.is_empty() && state.reports.len() == 1 && all_reports(f).len() == 1
+        assert book.waiting.len() == 1 && !std.sys.Fs.exists("$f/bloodbar.log")?
+        // One that broke down has no record and is in the log too.
+        let _ = take_in_reports(mut state, mut book, [Report { provider: "claude@Ada Private", at: LOGGED_AT, kind: "transport", error: "sk-ant-ada" }], LOGGED_AT)
+        let text = file_text("$f/bloodbar.log")
+        assert text.contains(" claude: no access\n") && text.ends_with(" claude 2: the check did not finish\n") && book.waiting.is_empty()
+    }
+}
+test "a log that others could read stays, but only for the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$f/bloodbar.log"), .CreateNew, 420)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str("before\n"))
+        std.sys.Fs.close(move fd)?
+        wrote?
+        assert std.sys.Fs.stat("$f/bloodbar.log")?.mode % 512 == 420
+        log_text(f, "after\n")
+        assert file_text("$f/bloodbar.log") == "after\n" && file_text("$f/bloodbar.old.log") == "before\n"
+        for name in ["bloodbar.log", "bloodbar.old.log"] { assert std.sys.Fs.stat("$f/$name")?.mode % 512 == 384 }
+        // Also when it is time for a new file.
+        for name in ["bloodbar.log", "bloodbar.old.log"] { std.sys.Fs.remove("$f/$name")? }
+        let full = "x"
+        while full.len() < LOG_MOST { full = "$full$full" }
+        let big = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$f/bloodbar.log"), .CreateNew, 420)?
+        let filled = try std.sys.Fs.write_all(big, std.bytes.of_str(full[0..LOG_MOST]).view_of())
+        std.sys.Fs.close(move big)?
+        filled?
+        log_text(f, "after\n")
+        assert file_text("$f/bloodbar.log") == "after\n" && std.sys.Fs.stat("$f/bloodbar.old.log")?.len == LOG_MOST
+        for name in ["bloodbar.log", "bloodbar.old.log"] { assert std.sys.Fs.stat("$f/$name")?.mode % 512 == 384 }
+    }
+}
+test "a log that is bigger than BloodBar makes one goes, whoever could read it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let huge = "x"
+        while huge.len() <= LOG_MOST { huge = "$huge$huge" }
+        for mode in [384u32, 420] {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$f/bloodbar.log"), .CreateNew, mode)?
+            let filled = try std.sys.Fs.write_all(fd, std.bytes.of_str(huge).view_of())
+            std.sys.Fs.close(move fd)?
+            filled?
+            log_text(f, "after\n")
+            assert file_text("$f/bloodbar.log") == "after\n" && !std.sys.Fs.exists("$f/bloodbar.old.log")?
+            std.sys.Fs.remove("$f/bloodbar.log")?
+        }
+    }
+}
+test "a full disk leaves no half line" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        log_text(f, "a whole line\n")
+        provide { std.sys.Fs.Filling } { log_once(f, logging("steps"), [logged_report("claude", .Refused)]) }
+        assert file_text("$f/bloodbar.log") == "a whole line\n"
+        log_text(f, "another one\n")
+        assert file_text("$f/bloodbar.log") == "a whole line\nanother one\n"
+    }
+}
+test "Settings offers the log, saves the level and opens the file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: Settings {}, at: Place { home: "/Users/ada", folder: f.clone() }, pane: "advanced" }
+            assert save_settings(f, d.settings)
+            let line = line_of(desk_page(d, LOGGED_AT), "log") ?? { assert false; return }
+            assert line.control is .Choice { now, .. } && now == "off"
+            let _ = perform(mut d, wanted("log-open", false, "") ?? .Close, "")
+            assert d.note.starts_with("There is no log yet. Choose first") && file_text("$f/hands.txt").is_empty()
+            let _ = perform(mut d, wanted("log", false, "problems") ?? .Close, "")
+            assert (load_settings(f) ?? Settings {}).logLevel == "problems" && d.note.is_empty()
+            let _ = perform(mut d, wanted("log", false, "everything") ?? .Close, "")
+            assert d.settings.logLevel == "problems" && d.note == "There is no such choice."
+            log_text(f, "x\n")
+            let _ = perform(mut d, wanted("log-open", false, "") ?? .Close, "")
+            assert file_text("$f/hands.txt") == "open $f/bloodbar.log\n"
+            // Turning it off leaves the files, says so, and offers to delete both.
+            std.sys.write_text("$f/bloodbar.old.log", "older\n")?
+            let _ = perform(mut d, wanted("log", false, "off") ?? .Close, "")
+            // The page notices files that the menu wrote while it is open.
+            assert !d.logged && reread(mut d, LOGGED_AT) && d.logged
+            let files = line_of(desk_page(d, LOGGED_AT), "log-open") ?? { assert false; return }
+            assert files.note.contains("stays in the settings folder until you delete it") && std.sys.Fs.exists("$f/bloodbar.log")?
+            let _ = perform(mut d, wanted("log-delete", false, "") ?? .Close, "")
+            assert d.note.is_empty() && !d.logged && !std.sys.Fs.exists("$f/bloodbar.log")? && !std.sys.Fs.exists("$f/bloodbar.old.log")?
+            let gone = line_of(desk_page(d, LOGGED_AT), "log-open") ?? { assert false; return }
+            assert gone.note.starts_with("There is none yet.")
+            if gone.control is .Buttons { list, .. } { assert !list[1].enabled } else { assert false }
+        }
+    }
+}

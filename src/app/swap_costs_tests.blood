@@ -1,0 +1,383 @@
+namespace bloodbar
+
+// One owner for each folder of local session logs. Invented logs only.
+
+layer Http.Unused: Http {
+    fn send(a: Ask) -> Reply fails { Failure } { fail Failure { kind: "transport", message: "unused" } }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { _ => Result<Reply, Failure>.Err(Failure { kind: "transport", message: "unused" }) } }
+}
+priv fn swap_log(dir: str, id: str, output: u64, at: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/-p")?
+    std.sys.write_text("$dir/-p/$id.jsonl", "{\"type\":\"assistant\",\"timestamp\":\"${iso(at)}\",\"sessionId\":\"$id\",\"requestId\":\"q$id\",\"message\":{\"id\":\"m$id\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10,\"output_tokens\":$output,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n")?
+}
+priv fn swap_scan(id: str, base: Place, s: Settings, now: f64) -> Report needs { Http, std.sys.Fs, std.sys.Clock } {
+    let r = Report { provider: id.clone(), at: now }
+    let at = account_place(base.clone(), id.clone(), s.clone())
+    scan_costs(mut r, at, base, s)
+    r
+}
+priv fn swap_month(ids: Vec<str>, reports: Vec<Report>) -> f64 {
+    let today = ""
+    for r in reports { if r.costs is .Some(h) { if h.windowEnd > today { today = h.windowEnd.clone() } } }
+    if spent_lately(ids, reports, today, 0.0) is .Some(x) { x.month } else { 0.0 }
+}
+priv fn swap_same(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+priv fn swap_settings(data: str, ids: Vec<str>, accounts: Vec<str>, folders: Vec<(str, str)>) -> Settings needs { std.sys.Fs } {
+    let s = Settings { providers: ids.clone(), accounts: accounts.clone() }
+    for f in folders { s.values.insert(secret_name(f.0.clone(), FOLDER), f.1.clone()) }
+    assert save_settings(data, s)
+    s
+}
+priv fn swap_base(h: str, data: str) -> Place { Place { home: h.clone(), folder: data.clone() } }
+
+test "current settings: a claude-swap folder of an added account counts there, not in the main account" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$work/projects", "work", 20000, now - 1000.0)?
+        let s = swap_settings(data, ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work.clone())])
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base, s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501)
+        assert swap_same(swap_month(["claude@Work"].to_vec(), [added.clone()]), 0.10001)
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main.clone(), added.clone()]), 0.10502)
+        let l = ledger_of(s.clone(), [main.clone(), added.clone()], cost_day_name(now, zone_name()), 0.0) ?? Ledger { sources: [], first: 0, last: 0 }
+        assert swap_same(l.sum(Stretch { from: l.first, days: l.last - l.first + 1 }, 0).cost, 0.10502)
+        assert added.hint.is_empty() && main.costs.is_some()
+    }
+}
+test "current settings: an added account sharing the main history shows a note and no costs" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$h/.claude/projects", "work", 20000, now - 1000.0)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.symlink("$h/.claude/projects", "$work/projects")?
+        let s = swap_settings(data, ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work)])
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base, s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.10502)
+        assert added.costs.is_none() && added.hint == "Shares its history with Claude. Costs are counted there." && added.activity.is_empty()
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main, added]), 0.10502)
+    }
+}
+test "two added accounts with the same folder: the first in the list owns it" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$work/projects", "work", 20000, now - 1000.0)?
+        // The second account names the same folder through a link and with `..`.
+        let alias = "$h/alias"
+        std.sys.Fs.symlink(work, alias)?
+        let via = "$h/alias/../alias"
+        let s = swap_settings(data, ["claude", "claude@Work", "claude@Home"].to_vec(), ["claude@Work", "claude@Home"].to_vec(), [("claude@Work", work.clone()), ("claude@Home", via.clone())])
+        assert owner_key(work.clone()) == owner_key(via.clone()) && owner_key(work.clone()) == owner_key(alias.clone())
+        if std.os.target_os() == 1u8 { assert owner_key(work.clone()) == owner_key(work.upper()) }
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let work_r = swap_scan("claude@Work", base.clone(), s.clone(), now)
+        let home_r = swap_scan("claude@Home", base, s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501)
+        assert swap_same(swap_month(["claude@Work"].to_vec(), [work_r.clone()]), 0.10001)
+        assert home_r.costs.is_none() && home_r.hint == "Shares its history with another account. Costs are counted there."
+        assert swap_same(swap_month(["claude", "claude@Work", "claude@Home"].to_vec(), [main, work_r, home_r]), 0.10502)
+    }
+}
+test "a folder inside the main folder stays with the main account, and the added one shows the note" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        let inner = "$h/.claude/projects/inner"
+        swap_log("$inner/projects", "nested", 20000, now - 1000.0)?
+        let s = swap_settings(data, ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", inner)])
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base, s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.10502)
+        assert added.costs.is_none() && added.hint == "Shares its history with Claude. Costs are counted there."
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main, added]), 0.10502)
+    }
+}
+test "Codex: an added account whose folder is the main one's shows the note and counts once" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let at = iso(now - 10000.0)
+        costs_put("$h/.codex/sessions/2026/12/30/rollout-x-a.jsonl", [cx_meta(at.clone(), "a", ""), cx_turn(at.clone(), "t1", "gpt-5.5"), cx_count(at, [500000, 0, 100000, 0], [500000, 0, 100000, 0])])?
+        let s = swap_settings(data, ["codex", "codex@Work"].to_vec(), ["codex@Work"].to_vec(), [("codex@Work", "$h/.codex".clone())])
+        let base = swap_base(h, data)
+        let main = swap_scan("codex", base.clone(), s.clone(), now)
+        let added = swap_scan("codex@Work", base, s, now)
+        let one = swap_month(["codex"].to_vec(), [main.clone()])
+        assert one > 0.0 && added.costs.is_none() && added.hint == "Shares its history with Codex. Costs are counted there."
+        assert swap_same(swap_month(["codex", "codex@Work"].to_vec(), [main, added]), one)
+    }
+}
+test "stored sums: adding the account moves live logs, drops old logs of the folder and never counts twice" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$work/projects", "work", 20000, now - 1000.0)?
+        swap_log("$work/projects", "gone", 60000, now - 2000.0)?
+        let base = swap_base(h.clone(), data.clone())
+        // Before the account exists the main account counts all three logs.
+        let before = swap_scan("claude", base.clone(), Settings { providers: ["claude"] }, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [before]), 0.40503)
+        // One log is deleted after the main scan read it, before the added account ever read it.
+        std.sys.Fs.remove("$work/projects/-p/gone.jsonl")?
+        let s = swap_settings(data.clone(), ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work.clone())])
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base.clone(), s.clone(), now)
+        // The live folder is the added one's. A deleted log that only the main book had goes with the old folder.
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501)
+        assert swap_same(swap_month(["claude@Work"].to_vec(), [added.clone()]), 0.10001)
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main.clone(), added.clone()]), 0.10502)
+        // The main file no longer holds any log of the work folder.
+        let book = cost_load(cost_path(data.clone(), CostSource { name: "claude" })) ?? CostBook { source: "missing" }
+        assert !book.logs.any({ f => f.name.contains("/1-work/") })
+        // Switching the account off leaves the folder out of the main account.
+        let off = s.clone(); off.providers = ["claude"]
+        assert save_settings(data.clone(), off)
+        let off_main = swap_scan("claude", base.clone(), off, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [off_main.clone()]), 0.00501)
+        // Removing it gives the folder back to the main account, also its live logs.
+        let gone_s = s.clone(); remove_account(mut gone_s, "claude@Work")
+        assert save_settings(data.clone(), gone_s)
+        let back = swap_scan("claude", base.clone(), gone_s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [back]), 0.10502)
+    }
+}
+test "stored sums: another folder for the account leaves each log with one account" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let a = "$h/.claude-swap-backup/sessions/1-work"
+        let b = "$h/.claude-swap-backup/sessions/2-home"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$a/projects", "one", 20000, now - 1000.0)?
+        swap_log("$b/projects", "two", 5000, now - 1000.0)?
+        let base = swap_base(h, data.clone())
+        let s = swap_settings(data.clone(), ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", a.clone())])
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base.clone(), s.clone(), now)
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main.clone(), added.clone()]), 0.13003)
+        let s2 = s.clone(); s2.values.insert(secret_name("claude@Work", FOLDER), b.clone())
+        assert save_settings(data.clone(), s2)
+        let main2 = swap_scan("claude", base.clone(), s2.clone(), now)
+        let added2 = swap_scan("claude@Work", base.clone(), s2.clone(), now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main2.clone()]), 0.10502)
+        assert swap_same(swap_month(["claude@Work"].to_vec(), [added2.clone()]), 0.02501)
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main2, added2]), 0.13003)
+    }
+}
+test "bloodbar cost says when an added account shares the main history" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.symlink("$h/.claude/projects", "$work/projects")?
+        let s = swap_settings(data, ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work)])
+        let base = swap_base(h, data)
+        let text = match cost_answer(["claude", "claude@Work"].to_vec(), s, base, CostFlags {}, now, "UTC", std.sys.Clock.now() + 60000000000) { .Ok(x) => x.clone(), .Err(_) => "" }
+        assert text.contains("Shares its history with Claude. Costs are counted there.") && !text.contains("no sessions found")
+    }
+}
+
+test "an added account with its own folder counts its logs, apart from the main account" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        std.sys.Fs.make_dir_all(data.clone())?; assert make_own_folder(data.clone(), "claude@Work")
+        swap_log("$data/accounts/claude@Work/.claude/projects", "own", 20000, now - 1000.0)?
+        let s = swap_settings(data.clone(), ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [])
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base.clone(), s.clone(), now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501)
+        assert swap_same(swap_month(["claude@Work"].to_vec(), [added.clone()]), 0.10001) && added.hint.is_empty()
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main, added]), 0.10502)
+    }
+}
+
+test "ownership: a disabled added account never takes a folder from an enabled one" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$work/projects", "work", 20000, now - 1000.0)?
+        let s = swap_settings(data, ["claude", "claude@B"].to_vec(), ["claude@A", "claude@B"].to_vec(), [("claude@A", work.clone()), ("claude@B", work.clone())])
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let b = swap_scan("claude@B", base.clone(), s.clone(), now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501)
+        assert b.costs.is_some() && b.hint.is_empty() && swap_same(swap_month(["claude@B"].to_vec(), [b.clone()]), 0.10001)
+        assert swap_same(swap_month(["claude", "claude@B"].to_vec(), [main, b]), 0.10502)
+    }
+}
+test "ownership: an enabled added account owns the main folder when the main account is off" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$h/.claude/projects", "work", 20000, now - 1000.0)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.symlink("$h/.claude/projects", "$work/projects")?
+        let s = swap_settings(data, ["claude@B"].to_vec(), ["claude@B"].to_vec(), [("claude@B", work)])
+        let base = swap_base(h, data)
+        let b = swap_scan("claude@B", base, s, now)
+        assert b.costs.is_some() && b.hint.is_empty() && swap_same(swap_month(["claude@B"].to_vec(), [b.clone()]), 0.10502)
+    }
+}
+test "ownership: a disabled added account keeps its folder out of the enabled main account" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$work/projects", "work", 20000, now - 1000.0)?
+        let s = swap_settings(data, ["claude"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work)])
+        let base = swap_base(h, data)
+        let main = swap_scan("claude", base, s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501) && main.hint.is_empty()
+    }
+}
+priv fn swap_codex_log(root: str, id: str, input: i64, output: i64, at: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = iso(at)
+    let ts = iso(at - 10000.0)
+    costs_put("$root/${d[0..4]}/${d[5..7]}/${d[8..10]}/rollout-2026-12-30T00-00-00-$id.jsonl", [cx_meta(ts.clone(), id, ""), cx_turn(ts.clone(), "t$id", "gpt-5.5"), cx_count(ts, [input, 0, output, 0], [input, 0, output, 0])])?
+}
+test "upgrade: a deleted log both old books counted is kept by the added account only (Claude)" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        swap_log("$work/projects", "work", 20000, now - 1000.0)?
+        swap_log("$work/projects", "gone", 60000, now - 2000.0)?
+        let z = zone_name()
+        // The old version had no owners: both books read the swap folder.
+        let _ = cost_scan("claude", "", h.clone(), data.clone(), [], now, z.clone(), 91, 6000.0)
+        let env: Vec<Header> = [Header { name: "CLAUDE_CONFIG_DIR", value: work.clone() }]
+        let _ = cost_scan("claude", "Work", work.clone(), data.clone(), env.clone(), now, z.clone(), 91, 6000.0)
+        std.sys.Fs.remove("$work/projects/-p/gone.jsonl")?
+        let s = swap_settings(data.clone(), ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work.clone())])
+        let base = swap_base(h, data.clone())
+        let main = swap_scan("claude", base.clone(), s.clone(), now)
+        let added = swap_scan("claude@Work", base, s, now)
+        assert swap_same(swap_month(["claude"].to_vec(), [main.clone()]), 0.00501)
+        assert swap_same(swap_month(["claude@Work"].to_vec(), [added.clone()]), 0.40002)
+        assert swap_same(swap_month(["claude", "claude@Work"].to_vec(), [main, added]), 0.40503)
+        let mb = cost_load(cost_path(data.clone(), CostSource { name: "claude" })) ?? CostBook { source: "missing" }
+        assert !mb.logs.any({ f => f.name.contains("/1-work/") })
+        let ab = cost_load(cost_path(data.clone(), cost_source("claude", "Work", work, data, env))) ?? CostBook { source: "missing" }
+        assert ab.logs.any({ f => f.name.ends_with("/gone.jsonl") && f.kept })
+    }
+}
+test "upgrade: a deleted log both old books counted is kept by the main account only (Codex)" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let root = "$h/.codex/sessions"
+        swap_codex_log(root.clone(), "live", 400000, 80000, now - 1000.0)?
+        swap_codex_log(root.clone(), "gone", 200000, 50000, now - 2000.0)?
+        let z = zone_name()
+        let env: Vec<Header> = [Header { name: "CODEX_HOME", value: "$h/.codex".clone() }]
+        // The old version had no owners: both books read the main Codex folder.
+        let _ = cost_scan("codex", "", h.clone(), data.clone(), [], now, z.clone(), 91, 6000.0)
+        let _ = cost_scan("codex", "Work", h.clone(), data.clone(), env.clone(), now, z.clone(), 91, 6000.0)
+        std.sys.Fs.remove("$root/2026/12/30/rollout-2026-12-30T00-00-00-gone.jsonl")?
+        let s = swap_settings(data.clone(), ["codex", "codex@Work"].to_vec(), ["codex@Work"].to_vec(), [("codex@Work", "$h/.codex".clone())])
+        let base = swap_base(h, data.clone())
+        let owners = log_owners("codex", base.clone(), s.clone())
+        let mc = cost_scan("codex", "", h.clone(), data.clone(), [], now, z.clone(), 91, 6000.0, owners.clone())
+        let ac = cost_scan("codex", "Work", h.clone(), data.clone(), env.clone(), now, z.clone(), 91, 6000.0, owners)
+        let mr = Report { provider: "codex", at: now }
+        mr.costs = cost_history(mc, cost_day_name(now, z.clone()))
+        let ar = Report { provider: "codex@Work", at: now }
+        ar.costs = cost_history(ac, cost_day_name(now, z))
+        let one = swap_month(["codex"].to_vec(), [mr.clone()])
+        assert one > 0.0 && ar.costs.is_none() && swap_same(swap_month(["codex", "codex@Work"].to_vec(), [mr, ar]), one)
+        let mb = cost_load(cost_path(data.clone(), CostSource { name: "codex" })) ?? CostBook { source: "missing" }
+        assert mb.logs.any({ f => f.name.ends_with("-gone.jsonl") && f.kept })
+        let ab = cost_load(cost_path(data.clone(), cost_source("codex", "Work", h, data, env))) ?? CostBook { source: "missing" }
+        assert ab.logs.is_empty()
+    }
+}
+
+priv fn swap_cost_said(base: Place, s: Settings, words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Stdio.Capture } {
+        let code = cost_command(s, base, options(words) ?? Options {})
+        "$code ${std.sys.Stdio.Capture.stdout_text() ?? "?"}"
+    }
+}
+test "bloodbar cost without --days shows the sharing hint too" {
+    provide { std.sys.Host, Http.Unused } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar swap")?
+        defer t.close_quiet()
+        let h = t.path().clone(); let data = "$h/data"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let work = "$h/.claude-swap-backup/sessions/1-work"
+        swap_log("$h/.claude/projects", "main", 1000, now - 1000.0)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.symlink("$h/.claude/projects", "$work/projects")?
+        let s = swap_settings(data.clone(), ["claude", "claude@Work"].to_vec(), ["claude@Work"].to_vec(), [("claude@Work", work)])
+        std.sys.write_text("$data/prices.tried", "")?
+        let base = swap_base(h, data)
+        let out = swap_cost_said(base, s, ["cost", "--provider", "claude@Work"].to_vec())
+        assert out.starts_with("0 ") && out.contains("Shares its history with Claude. Costs are counted there.") && !out.contains("No sessions in the last 30 days")
+    }
+}
+
+test "a sharing hint shows when the added account has no usage figures either" {
+    let w = wiring("claude@Work") ?? return assert false
+    let hint = "Shares its history with Claude. Costs are counted there."
+    let r = Report { provider: "claude@Work", at: 0.0, kind: "authentication-expired", error: "Sign in again.", hint: hint.clone() }
+    let l = lines_for(r.clone(), w.clone(), 0.0, false)
+    assert l.main.contains(hint.clone())
+    let d = desktop_details(r, w, 0.0, false, Habit {})
+    assert d.any({ p => p.note == hint })
+}

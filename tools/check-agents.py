@@ -3,6 +3,7 @@ import fcntl
 from hashlib import sha256
 import json
 import os
+import pty
 import pwd
 import signal
 from pathlib import Path
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 
@@ -22,7 +24,7 @@ def check(cli, home):
     if sys.platform == "darwin":
         real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         folders = " ".join(f'(subpath "{real / name}")' for name in [".codex", ".claude", ".config/claude", ".pi", ".omp"])
-        guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny file-read-data {folders})"]
+        guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny file-read-data {folders})(deny process-exec* (literal \"/usr/bin/ssh\"))"]
     def run(*args, expected=0, data=None):
         result = subprocess.run([*guard, cli, *args], env=env, input=data, timeout=6, capture_output=True, text=True)
         if result.returncode != expected:
@@ -82,6 +84,84 @@ def check(cli, home):
         shutil.copy(helper, own)
         row, = rows_of(own)
         assert row["source"] == source, (row["source"], source)
+
+    # Other computers, through a stand-in for ssh that is found before the real one.
+    tools = home / "tools"
+    tools.mkdir()
+    asked = home / "asked"
+    ssh = tools / "ssh"
+    ssh.write_text(f"""#!/bin/sh
+printf '%s\\n' "$@" >> '{asked}'
+/usr/bin/env > '{asked}.env'
+""" + """printf '%s\\n' '[{"id":"claude:7:1","provider":"claude","state":"idle","cwd":"/private/site","projectName":"site"}]'
+""")
+    ssh.chmod(0o700)
+    config = home / "config.json"
+    before = config.read_bytes() if config.exists() else None
+    usual = env["PATH"]
+    env.update(PATH=f"{tools}:{usual}")
+    try:
+        assert json.loads(run("sessions", "--remote", "--json")) == [] and not asked.exists(), "asked without a name"
+        config.write_text(json.dumps(dict(agentHosts=["mini"])))
+        text = run("sessions", "--remote", "--json")
+        one, = json.loads(text)
+        assert one["host"] == "mini" and one["agents"][0]["info"]["projectName"] == "site" and "/private/site" not in text
+        words = asked.read_text().split("\n")
+        assert "BatchMode=yes" in words and "StrictHostKeyChecking=yes" in words and words[words.index("--") + 1] == "mini"
+        given = Path(f"{asked}.env").read_text()
+        assert f"HOME={home}\n" in given and marker not in given, "ssh got more than it needs"
+        # Stopped alone, bloodbar ends ssh and what ssh started. Neither has a terminal to ask on, although bloodbar has one here.
+        # GitHub's computers have none, so this makes its own. A terminal ends with its first program, so each gets a new one.
+        ends = []
+        def in_terminal(*args):
+            outer, inner = pty.openpty()
+            ends.extend([outer, inner])
+            return subprocess.Popen([*guard, *args], env=env, stdin=inner, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        assert in_terminal("/bin/sh", "-c", ": > /dev/tty").wait(timeout=10) == 0, "this check has no terminal"
+        pids = home / "pids"
+        ssh.write_text(f"""#!/bin/sh
+trap '' HUP
+if (: > /dev/tty) 2>/dev/null; then echo terminal > '{pids}'; exit 1; fi
+/bin/sleep 60 &
+echo $$ $! > '{pids}.new'
+mv '{pids}.new' '{pids}'
+wait
+""")
+        def runs(pid):
+            state = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            return bool(state) and not state.startswith("Z")
+        for sig in [signal.SIGTERM, signal.SIGINT]:
+            asking = in_terminal(cli, "sessions", "--remote")
+            started = []
+            try:
+                until = time.monotonic() + 20
+                while not pids.exists() and time.monotonic() < until:
+                    time.sleep(.02)
+                started = pids.read_text().split()
+                assert started != ["terminal"], "ssh can ask on the user's terminal"
+                assert len(started) == 2 and all(map(runs, started)), started
+                asking.send_signal(sig)
+                assert asking.wait(timeout=10) == 130
+                until = time.monotonic() + 10
+                while any(map(runs, started)) and time.monotonic() < until:
+                    time.sleep(.02)
+                assert not any(map(runs, started)), f"{sig.name} left ssh or its helper running"
+            finally:
+                if asking.poll() is None:
+                    asking.kill()
+                    asking.wait()
+                for pid in started:
+                    if pid.isdigit() and runs(pid):
+                        os.kill(int(pid), signal.SIGKILL)
+                pids.unlink(missing_ok=True)
+        for end in ends:
+            os.close(end)
+    finally:
+        env.update(PATH=usual)
+        config.unlink(missing_ok=True)
+        if before is not None:
+            config.write_bytes(before)
 
     script = home / "record"
     dest = home / "event"

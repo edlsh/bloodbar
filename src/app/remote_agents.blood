@@ -1,0 +1,247 @@
+namespace bloodbar
+
+// Agents on other computers. A short-lived copy of this program asks them through the user's own SSH, see ssh.blood, so the menu never
+// waits for a network. BloodBar has to be installed there, too. Only names of folders and sessions come back, and nothing is saved.
+
+/// What one computer said. `typed` when the user named it, and not only Tailscale. One that is `held` waits for the user, and one whose
+/// connection `broke` is asked again after a longer pause, see AskAgain.
+@derive(std.Json)
+pub struct HostAgents { host: str, typed: bool = true, problem: str = "", held: bool = false, broke: bool = false, agents: Vec<Agent> = [] }
+
+// ---- Tailscale
+
+priv fn first_label(name: str) -> str { name.split(".")[0].clone() }
+/// The user's own computers that are online, from `tailscale status --json`. Computers that others share, and servers that belong
+/// to a tag and not to a person, are left out: nobody asked BloodBar to knock there.
+pub fn tailscale_hosts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(d) = try std.json.Doc.parse(text) else { return out }
+    let j = J.of(d)
+    if j.get("BackendState").str() != .Some("Running") { return out }
+    let me = j.get("Self").get("UserID").num() ?? return out
+    let here = first_label(j.get("Self").get("DNSName").str() ?? "").lower()
+    for p in j.get("Peer").values() {
+        let os = p.get("OS").str() ?? ""
+        if !p.get("Online").is_true() || (os != "macOS" && os != "linux") || p.get("UserID").num() != .Some(me) || p.get("Tags").len() > 0 { continue }
+        let name = first_label(p.get("DNSName").str() ?? "").lower()
+        if is_host(name) && name != here && !out.contains(name) { out.push(name) }
+    }
+    out.sort()
+    out
+}
+/// Tailscale's command line tool. The one inside its app is left out, and so is a script that may lead there: either can open the
+/// app and connect it.
+pub fn tailscale_tool(folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for f in folders {
+        let path = "$f/tailscale"
+        if !can_run(path) { continue }
+        let real = std.sys.Fs.resolve(path) ?? continue
+        if real.lower().contains(".app/") { continue }
+        let .Ok(fd) = try std.sys.Fs.open(real, .Read) else { continue }
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 4, mut b) ?? 0
+        std.sys.Fs.close_quiet(move fd)
+        if b.len() < 4 { continue }
+        let start = (b.view_of()[0].to_u64() << 24) | (b.view_of()[1].to_u64() << 16) | (b.view_of()[2].to_u64() << 8) | b.view_of()[3].to_u64()
+        if PROGRAM_STARTS.any({ x => x == start }) { return .Some(path) }
+    }
+    .None
+}
+// Programs for macOS, for one or several processors, and for Linux.
+priv const PROGRAM_STARTS: [u64; 4] = [0xCFFAEDFE, 0xCAFEBABE, 0xCAFEBABF, 0x7F454C46]
+
+// ---- The question
+
+/// The agents in the answer of another computer. Nothing in it is trusted: only known words and short lines of text count.
+pub fn agents_from(text: str, host: str, names: bool, now: f64) -> Option<Vec<Agent>> {
+    // Start-up files may print something before it, and others after it.
+    let line = ""
+    for x in text.split("\n") { if x.starts_with("[") { if (try std.json.Doc.parse(x)) is .Ok(d) { if J.of(d).is_list() { line = x.clone() } } } }
+    let .Ok(d) = try std.json.Doc.parse(line) else { return .None }
+    let out: Vec<Agent> = []
+    for j in J.of(d).list() {
+        if out.len() == AGENTS_THERE { break }
+        let provider = j.get("provider").str() ?? ""
+        if provider != "codex" && provider != "claude" && provider != "pi" { continue }
+        let source = j.get("source").str() ?? ""
+        let a = Agent { info: SessionInfo { id: tidy_name(j.get("id").str() ?? ""), provider, pid: 0, host: host.clone(), source: if source == "desktopApp" || source == "ide" { source } else { "cli" }, startedAt: "" }, parents: [] }
+        if j.get("dialect").str() == .Some("omp") { a.info.dialect = .Some("omp") }
+        let project = tidy_name(j.get("projectName").str() ?? "")
+        if !project.is_empty() { a.info.projectName = .Some(project) }
+        let name = if names { tidy_name(j.get("sessionName").str() ?? "") } else { "" }
+        if !name.is_empty() { a.info.sessionName = .Some(name) }
+        let idle = j.get("state").str() == .Some("idle")
+        if idle { a.info.state = "idle" }
+        // An older BloodBar says "active" for every agent, and never when it did something.
+        if timestamp(j.get("lastActivityAt").str() ?? "") is .Some(t) { a.at = least(t, now); a.known = true }
+        if idle { a.known = true }
+        out.push(a)
+    }
+    .Some(out)
+}
+
+priv const AGENTS_THERE: u64 = 100
+/// The agents of all these computers, as the user listed them. `ssh` is the program. Nothing when the user stopped this one.
+pub fn visit(ssh: str, at: Place, hosts: Vec<(str, bool)>, names: bool, limit: u64, now: f64) -> Option<Vec<HostAgents>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let got = ask_over_ssh(ssh, at, program_folders(at.person(), at.var("PATH")), hosts.map { x => x.0.clone() }, bloodbar_there("sessions --json-v2"), limit) ?? return .None
+    let out: Vec<HostAgents> = []
+    for x in got {
+        let one = HostAgents { host: x.host.clone(), problem: x.problem.clone(), held: x.again == .User, broke: x.again == .Later }
+        for (host, typed) in hosts { if host == x.host { one.typed = typed; break } }
+        if x.problem.is_empty() { if agents_from(x.out, x.host, names, now) is .Some(all) { one.agents = all.clone() } else { one.problem = "Its BloodBar gave no answer" } }
+        out.push(one)
+    }
+    .Some(out)
+}
+/// The computers to ask: those that the user named, then those that Tailscale found. A name counts once.
+pub fn hosts_to_ask(typed: Vec<str>, found: Vec<str>, held: Vec<str>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let seen: Vec<str> = []
+    for (list, own) in [(typed.clone(), true), (found.clone(), false)] { for x in list {
+        let machine = first_label(x.split("@")[x.split("@").len() - 1]).lower()
+        if !is_host(x) || (!own && seen.contains(machine)) { continue }
+        seen.push(machine)
+        if !held.contains(x) { out.push((x.clone(), own)) }
+    } }
+    out
+}
+priv const VISIT_LIMIT: u64 = 12000000000
+/// `bloodbar sessions --remote [--json] [--skip NAMES]`. The menu runs this, too.
+pub fn remote_command(args: Vec<str>, at: Place, s: Settings) -> u8 needs { Machine, std.sys.Signals, std.sys.Stdio } {
+    let json = false
+    let held: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--json" { json = true } else if args[i] == "--skip" && i + 1 < args.len() { i += 1; held = args[i].split(",") } else if args[i] != "--remote" { std.sys.Stdio.eprintln("Expected sessions --remote [--json]."); return 64 }
+        i += 1
+    }
+    let found: Vec<str> = []
+    let folders = program_folders(at.person(), at.var("PATH"))
+    if s.agentTailscale {
+        if tailscale_tool(folders) is .Some(path) { if check_command(at, Program { path, folders: folders.clone() }, ["status", "--json"], 5) is .Some(cmd) {
+            let r = run_apart([cmd], 5000000000, 8388608) ?? return 130
+            if r[0].end == (ApartEnd.Code { code: 0 }) { found = tailscale_hosts(r[0].out) }
+        } }
+    }
+    let hosts = hosts_to_ask(s.agentHosts, found, held)
+    let all: Vec<HostAgents> = []
+    if hosts.len() > 0 {
+        let .Some(ssh) = ssh_tool(folders) else { std.sys.Stdio.eprintln("ssh was not found."); return 1 }
+        all = visit(ssh, at, hosts, s.agentNames, VISIT_LIMIT, now_ms()) ?? return 130
+    }
+    if json { say(std.json.encode(all)); return 0 }
+    if all.is_empty() { say("No other computers. Name them in Settings › Menu Bar & Menu.") }
+    for h in all { say(h.host); for x in h.lines(now_ms()) { say("  $x") } }
+    0
+}
+
+// ---- The menu
+
+/// What there is to say about a computer, one line for each agent.
+pub fn HostAgents.lines(h: HostAgents, now: f64) -> Vec<str> { if !h.problem.is_empty() { [h.problem.clone()] } else if h.agents.is_empty() { ["None running"] } else { h.agents.map { a => a.line(now) } } }
+
+/// Asks the other computers from time to time, with at most one copy at work.
+pub linear struct RemoteWatch { due: f64 = 0.0, since: f64 = 0.0, how: str = "", child: Vec<std.sys.IoChild>, text: std.bytes.Bytes
+    // The computers that the last look left out, and how often and when the connection to one broke.
+    skipped: Vec<str> = [], broken: Map<str, (u64, f64)> = Map.new()
+}
+pub fn first_remote() -> RemoteWatch { RemoteWatch { child: Vec.new_linear<std.sys.IoChild>(), text: std.bytes.Bytes.new() } }
+pub fn RemoteWatch.busy(w: RemoteWatch) -> bool { w.child.len() > 0 }
+/// Every minute while the menu is in use, every ten minutes otherwise and while the Mac saves power.
+pub fn remote_pause(opened: f64, now: f64) -> f64 needs { Power } { if now >= opened && now - opened < 3600000.0 && !Power.saving() { 60000.0 } else { 600000.0 } }
+/// How long a computer is left alone after its connection broke this many times in a row: 2 minutes, then twice as long each time, and
+/// an hour at most.
+pub fn broken_pause(times: u64) -> f64 {
+    let out = 60000.0
+    for _ in 0..times { if out < 3600000.0 { out = least(out * 2.0, 3600000.0) } }
+    out
+}
+priv fn RemoteWatch.rests(w: RemoteWatch, host: str, now: f64) -> bool {
+    let (times, at) = w.broken.lookup(host) ?? return false
+    // Before that time only after the clock was set back.
+    now >= at && now - at < broken_pause(times)
+}
+/// One step of the menu's loop. True when the menu has to be drawn again. `wished` is a click on Refresh: all are asked.
+pub fn RemoteWatch.step(mut w: RemoteWatch, mut state: State, wished: bool, opened: f64, now: f64, start: (Vec<str>) -> Option<std.sys.IoChild>) -> bool needs { Power, std.sys.Process } {
+    let s = state.settings.clone()
+    let on = s.agents && s.agentRemote && (s.agentHosts.len() > 0 || s.agentTailscale)
+    let how = "$on ${s.agentTailscale} ${s.agentNames} ${std.text.join(s.agentHosts, ",")}"
+    let news = false
+    if how != w.how {
+        // What the old settings asked for must not show under the new ones.
+        w.stop()
+        w.how = how
+        w.due = 0.0
+        w.broken = Map.new()
+        news = state.hosts.len() > 0
+        state.hosts = []
+    }
+    if !on { return news }
+    if wished { w.due = 0.0; w.broken = Map.new(); for i in 0..state.hosts.len() { state.hosts[i].held = false } }
+    if (try w.child.pop_linear()) is .Ok(c) {
+        let more = match try c.read_stdout_within(mut w.text, 1000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
+        if more && now >= w.since && now - w.since < 60000.0 && w.text.len() < 33554432 { w.child.push_linear(move c); return news }
+        end_apart(move c)
+        let fresh = if more { [] } else { std.json.decode<Vec<HostAgents>>(trim(w.text.to_str() ?? "")) ?? [] }
+        w.text = std.bytes.Bytes.new()
+        let skipped = w.skipped.clone()
+        let all = state.hosts.filter { h => skipped.contains(h.host) }
+        for h in fresh {
+            if h.broke { w.broken.insert(h.host.clone(), ((w.broken.lookup(h.host) ?? (0, 0.0)).0 + 1, now)) } else { let _ = w.broken.remove(h.host) }
+            all.retain { x => x.host != h.host }
+            all.push(h.clone())
+        }
+        // As the user listed them, whoever was asked last.
+        let next: Vec<HostAgents> = []
+        for name in s.agentHosts { for h in all { if h.host == name { next.push(h.clone()) } } }
+        for h in all { if !s.agentHosts.contains(h.host) { next.push(h.clone()) } }
+        if std.json.encode(next) != std.json.encode(state.hosts) { state.hosts = next; news = true }
+        return news
+    }
+    // Earlier than the last look means that the clock was set back.
+    if now >= w.since && now < w.due { return news }
+    w.due = now + remote_pause(opened, now)
+    w.since = now
+    w.skipped = []
+    for h in state.hosts { if h.held || w.rests(h.host, now) { w.skipped.push(h.host.clone()) } }
+    let skipped = w.skipped.clone()
+    if !s.agentTailscale && s.agentHosts.filter({ x => !skipped.contains(x) }).is_empty() { return news }
+    if start(skipped) is .Some(c) { w.child.push_linear(move c) }
+    news
+}
+pub fn RemoteWatch.stop(mut w: RemoteWatch) needs { std.sys.Process } {
+    while (try w.child.pop_linear()) is .Ok(c) { end_apart(move c) }
+    w.text = std.bytes.Bytes.new()
+}
+pub fn RemoteWatch.leave(move w: RemoteWatch) needs { std.sys.Process } { let RemoteWatch { child, .. } = move w; child.drain_with { move c => end_apart(move c) } }
+/// The copy that asks.
+pub fn start_remote(program: str, at: Place, held: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["sessions", "--remote", "--json"]
+    if held.len() > 0 { cmd.args.push("--skip"); cmd.args.push(std.text.join(held, ",")) }
+    cmd.env = .Some(at.env.clone())
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+
+priv const HOSTS_DRAWN: u64 = 4
+priv const HOST_ROWS: u64 = 4
+/// The other computers below this one's agents. One that only Tailscale found is there when it has agents; what keeps the others
+/// from answering is under More › Agents.
+pub fn Scene.host_list(mut s: Scene, all: Vec<HostAgents>, now: f64) needs { Ruler } {
+    let shown = all.filter { h => h.typed || !h.agents.is_empty() }
+    for i in 0..shown.len() {
+        if i == HOSTS_DRAWN { s.note("${shown.len() - i} more computers under More › Agents", .Faint); break }
+        let h = shown[i].clone()
+        let working = h.agents.filter { a => a.doing() == "working" }.len()
+        let right = if !h.problem.is_empty() { h.problem.clone() } else if h.agents.is_empty() { "None running" } else { "$working of ${h.agents.len()} working" }
+        s.height += 4.0
+        // The way out of a problem needs more room than the end of a line.
+        if h.problem.len() > 34 { s.pair(h.host, "", 11.0, MEDIUM, .Faint, .Faint); s.note(h.problem, .Faint) } else { s.pair(h.host, right, 11.0, MEDIUM, .Faint, .Faint) }
+        s.height += 2.0
+        s.spoken = "${s.spoken}On ${h.host}: $right. "
+        for k in 0..h.agents.len() {
+            if k == HOST_ROWS { s.note("${h.agents.len() - k} more under More › Agents", .Faint); break }
+            s.agent_row(h.agents[k], now, 0)
+        }
+    }
+}

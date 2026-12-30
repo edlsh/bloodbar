@@ -5,6 +5,7 @@ import Quickshell
 QtObject {
     property var command: []
     property bool running: false
+    property int starts: 0
     property QtObject stdout
     property QtObject stderr
     signal exited(int code)
@@ -14,5 +15,6 @@ QtObject {
         running = false;
         exited(code);
     }
+    onRunningChanged: if (running) ++starts
     Component.onCompleted: Quickshell.processes = Quickshell.processes.concat([this])
 }

@@ -320,6 +320,19 @@ struct Tests {
         func redrawn(_ p: [Placed], _ new: Figures) -> [String] { Placed.redrawn(p, possible: WidgetData.redrawn(quotas: .none, written: .unseen, from: all, to: new, large: true), quotas: false, from: all, to: new, page: nil, date: now) }
         check("redraws only the widget that shows the days when they change", WidgetData.redrawn(quotas: .none, written: .unseen, from: all, to: more, large: true) == ["BloodBarHistory"] && redrawn(placed, more) == ["BloodBarHistory"] && redrawn(other, more).isEmpty && more.looksLike(all))
         check("redraws no days for a newer time", later.daysLike(all) && redrawn(placed, later).isEmpty)
+        var before = all, after = more
+        (before.amounts, after.amounts) = (true, true)
+        check("does not redraw amounts when only the days change", after.costsLike(before) && WidgetData.redrawn(quotas: .none, written: .unseen, from: before, to: after, large: true) == ["BloodBarHistory"])
+        // z.ai has no days here.
+        let silent = [Placed(kind: "BloodBarHistory", size: .medium, choice: .quota("zai|per day"))]
+        var found = all, gone = all
+        found.accounts[6].days = d
+        found.accounts[6].days!.at = 1798468215000
+        gone.accounts.remove(at: 6)
+        check("redraws a chart without days only when there are some, or its account goes", redrawn(silent, more).isEmpty && !redrawn(silent, found).isEmpty
+            && !Placed.redrawn(silent, possible: ["BloodBarHistory"], quotas: false, from: all, to: gone, page: nil, date: now).isEmpty)
+        let states: [QuotaEntry.State] = [.figures(WidgetData(items: [])), .off, .unlisted, .noChart, .noDays, .noAmount, .waiting, .otherVersion, .unsupported]
+        check("tells every reason for an empty widget from the others", states.indices.allSatisfy { i in states.indices.allSatisfy { states[i].looksLike(states[$0]) == (i == $0) } })
     }
 
     static func amounts(_ all: Figures) {

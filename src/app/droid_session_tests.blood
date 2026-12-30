@@ -1,0 +1,89 @@
+namespace bloodbar
+
+// Invented cookies, tokens and answers. Nothing is sent.
+
+/// Factory as it answers a session: it refuses each request that has one of the `old` cookies or tokens, and wants `good` in the rest.
+layer Http.Droid(old: Vec<str>, good: str, status: u64, log: str): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { droid_answer(a, old, good, status, log) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(.Ok(droid_answer(a, old, good, status, log))) }; out }
+}
+priv fn droid_answer(a: Ask, old: Vec<str>, good: str, status: u64, log: str) -> Reply needs { std.sys.Fs } {
+    let sent = ""
+    for h in a.headers { if h.name == "Cookie" || h.name == "Authorization" { sent.push("${h.name}: ${h.value}|") } }
+    if !log.is_empty() { let _ = try std.sys.write_text(log, "${std.sys.Fs.read_text(log) ?? ""}${a.url} $sent\n") }
+    for x in old { if sent.contains(x) { return Reply { status, body: "{\"detail\":\"stale token\"}", url: a.url.clone() } } }
+    if !sent.contains(good) { return Reply { status: 401, body: "{}", url: a.url.clone() } }
+    if a.url.contains("/auth/me") { return Reply { status: 200, body: "{\"userProfile\":{\"id\":\"u\",\"email\":\"a@x.test\"},\"organization\":{\"name\":\"Org\"}}", url: a.url.clone() } }
+    if a.url.contains("/billing/limits") { return Reply { status: 200, body: "{\"usesTokenRateLimitsBilling\":true,\"limits\":{\"standard\":{\"fiveHour\":{\"usedPercent\":7,\"secondsRemaining\":60}}}}", url: a.url.clone() } }
+    Reply { status: 404, body: "{}", url: a.url.clone() }
+}
+priv fn droid_with(header: str, old: Vec<str>, good: str, status: u64, log: str) -> Result<Snapshot, Failure> needs { std.sys.Host } {
+    provide { Http.Droid(old.clone(), good, status, log), Tool.Fixed([], []), Memory.Fixed([]) } {
+        try run_provider("factory", ACC_NOW, "UTC", set_of([("SOURCE_MODE", "web")]), [Session { id: "Chrome/Default", header: header.clone() }])
+    }
+}
+
+test "an old Droid cookie next to a good one does not hide the figures" {
+    provide { std.sys.Host } {
+        for status in [401u64, 409] {
+            for (header, old, good) in [
+                // Only the Authorization header is refused, the cookies are fine.
+                ("access-token=old.jwt; wos-session=good", "Bearer old.jwt", "wos-session=good")
+                ("access-token=old.jwt; wos-session=good", "old.jwt", "wos-session=good")
+                ("__recent_auth=old; wos-session=good", "__recent_auth", "wos-session=good")
+                ("session=old; wos-session=old2; access-token=good.jwt", "session=old", "Bearer good.jwt")
+                ("access-token=old.jwt; session=old; next-auth.session-token=good.jwt", "=old", "Bearer good.jwt")
+                ("theme=old; access-token=old.jwt; next-auth.session-token.0=go; next-auth.session-token.1=od", "=old", "token.0=go; next-auth.session-token.1=od")
+            ] {
+                let .Ok(s) = droid_with(header, [old.clone()], good, status, "") else { assert false; return }
+                assert (s.primary ?? Limit { usedPercent: 0.0 }).usedPercent == 7.0
+            }
+        }
+    }
+}
+/// Knows every session, or only those without `old`, but shows none of them its usage.
+layer Http.DroidClosed(old: str, status: u64, log: str): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { droid_closed(a, old, status, log) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(.Ok(droid_closed(a, old, status, log))) }; out }
+}
+priv fn droid_closed(a: Ask, old: str, status: u64, log: str) -> Reply needs { std.sys.Fs } {
+    if a.url.contains("/auth/me") { return droid_answer(a, if old.is_empty() { [] } else { [old.clone()] }, "", 401, log) }
+    let _ = droid_answer(a, [], "", 401, log)
+    Reply { status, body: "{}", url: a.url.clone() }
+}
+test "a Droid session that Factory knows is not tried with fewer cookies when only the usage is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar droid")?
+        defer t.close_quiet()
+        let log = "${t.path()}/log"
+        let header = "access-token=old.jwt; __recent_auth=x; session=a; wos-session=b; next-auth.session-token=c.d; theme=dark"
+        assert droid_retries(header).len() == 5
+        // Five requests for each of the two servers. With an old token, the four refused ones and one that finds the good rest come first.
+        for (old, most) in [("", 5u64), ("Bearer old.jwt", 10)] {
+            for status in [401u64, 403] {
+                std.sys.write_text(log, "")?
+                let .Err(f) = provide { Http.DroidClosed(old, status, log), Tool.Fixed([], []), Memory.Fixed([]) } { try run_provider("factory", ACC_NOW, "UTC", set_of([("SOURCE_MODE", "web")]), [Session { id: "Chrome/Default", header: header.clone() }]) } else { assert false; return }
+                assert f.kind == "authentication-expired" && std.sys.Fs.read_text(log)?.lines().len() == 2 * most
+            }
+        }
+    }
+}
+test "a refused Droid session asks for a sign-in, and other trouble is not tried again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar droid")?
+        defer t.close_quiet()
+        let log = "${t.path()}/log"
+        let .Err(f) = droid_with("access-token=old.jwt; wos-session=old", [], "nothing", 401, log) else { assert false; return }
+        assert f.kind == "authentication-expired"
+        // Two servers: four requests at first, then one for each other way to ask.
+        assert std.sys.Fs.read_text(log)?.lines().len() == 2 * (4 + droid_retries("access-token=old.jwt; wos-session=old").len())
+        std.sys.write_text(log, "")?
+        let .Err(busy) = droid_with("access-token=old.jwt; wos-session=x", ["old.jwt"], "nothing", 503, log) else { assert false; return }
+        assert busy.kind != "authentication-expired" && std.sys.Fs.read_text(log)?.lines().len() == 8
+        // A good session is asked as before.
+        std.sys.write_text(log, "")?
+        assert droid_with("access-token=good.jwt", [], "Bearer good.jwt", 401, log).is_ok()
+        assert std.sys.Fs.read_text(log)?.lines().len() == 4
+        assert droid_retries("access-token=only.jwt") == [("access-token=only.jwt", "")]
+    }
+}

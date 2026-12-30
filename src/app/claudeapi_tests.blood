@@ -1,0 +1,345 @@
+namespace bloodbar
+
+// What an organization spends on the Claude API, with an invented key. The answers have the form that Anthropic documents.
+
+// Monday, 28 December 2026, 14:30:15 UTC.
+priv const SPEND_NOW: f64 = 1798468215000.0
+priv const SPEND_KEY: str = "invented-admin-key"
+priv const PAST_DAYS: str = "cost?starting_at=2026-11-29T00:00:00Z&ending_at=2026-12-28T00:00:00Z&time_bucket_width=1d&group_by[]=model&group_by[]=cost_type&order_by=time&order=asc"
+priv const THIS_DAY: str = "cost?starting_at=2026-12-28T00:00:00Z&group_by[]=model&group_by[]=cost_type"
+priv const ALL_TOKENS: str = "usage?starting_at=2026-11-29T00:00:00Z&group_by[]=model"
+
+/// Answers only with the right key and the headers of the report, and keeps the address of each request.
+layer Http.Admin(folder: str, key: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        let old = std.sys.Fs.read_text("$folder/sent.txt") ?? ""
+        let _ = try std.sys.write_text("$folder/sent.txt", "$old${a.url}\n")
+        let sent = ""
+        for h in a.headers { sent.push("${h.name.lower()}: ${h.value}\n") }
+        if !sent.contains("x-api-key: $key\n") || !sent.contains("anthropic-version: 2026-10-21\n") || !sent.contains("anthropic-beta: analytics-usage-cost-2026-08-24\n") || sent.contains("authorization:") { return Reply { status: 401, headers: [], body: "{}", url: a.url.clone() } }
+        for r in replies { if !r.error.is_empty() && a.url.contains(r.matches) { fail Failure { kind: "transport", message: r.error.clone() } } }
+        for r in replies {
+            if !a.url.contains(r.matches) { continue }
+            let headers: Vec<Header> = []
+            for h in r.headers { headers.push(header(h.name, h.value)) }
+            return Reply { status: r.status, headers, body: r.body.clone(), url: a.url.clone() }
+        }
+        Reply { status: 404, headers: [], body: "{}", url: a.url.clone() }
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { [] }
+}
+priv fn page_of(what: str, rows: Vec<str>, until: str, next: str) -> CaseReply {
+    let more = if next.is_empty() { "false,\"next_page\":null" } else { "true,\"next_page\":\"$next\"" }
+    CaseReply { matches: what.clone(), body: "{\"data\":[${std.text.join(rows, ",")}],\"has_more\":$more,\"data_refreshed_at\":${if until.is_empty() { "null" } else { "\"$until\"" }}}" }
+}
+priv fn word_or_null(x: str) -> str { if x.is_empty() { "null" } else { "\"$x\"" } }
+priv fn cost_row(from: str, to: str, model: str, kind: str, space: str, cents: str) -> str {
+    "{\"starting_at\":\"${from}T00:00:00Z\",\"ending_at\":\"$to:00:00Z\",\"group\":{\"product\":null,\"model\":${word_or_null(model)},\"cost_type\":${word_or_null(kind)},\"workspace_id\":${word_or_null(space)}},\"cost\":{\"currency\":\"USD\",\"amount\":\"$cents\",\"list_amount\":\"$cents\",\"requests\":null}}"
+}
+priv fn token_row(model: str, fresh: u64, written: u64, cached: u64, output: u64) -> str {
+    "{\"starting_at\":\"2026-11-29T00:00:00Z\",\"ending_at\":\"2026-12-28T14:00:00Z\",\"group\":{\"model\":${if model.is_empty() { "null" } else { "\"$model\"" }}},\"usage\":{\"uncached_input_tokens\":$fresh,\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":$written},\"cache_read_input_tokens\":$cached,\"output_tokens\":$output,\"total_tokens\":${fresh + written + cached + output},\"server_tool_use\":{\"web_search_requests\":1},\"requests\":3}}"
+}
+priv const REFRESHED: str = "2026-12-28T11:02:11Z"
+priv fn spend_pages() -> Vec<CaseReply> {
+    [
+        page_of(PAST_DAYS, [cost_row("2026-11-29", "2026-11-30T00", "claude-opus-5-5", "tokens", "", "100000.000000"), cost_row("2026-12-26", "2026-12-27T00", "claude-opus-5-5", "tokens", "", "1050.700000"), cost_row("2026-12-26", "2026-12-27T00", "", "web_search", "", "200.000000"), cost_row("2026-12-27", "2026-12-28T00", "claude-sonnet-5", "tokens", "", "300.000000")], REFRESHED, "")
+        page_of(THIS_DAY, [cost_row("2026-12-28", "2026-12-28T14", "claude-sonnet-5", "tokens", "", "49.900000")], REFRESHED, "")
+        page_of(ALL_TOKENS, [token_row("claude-opus-5-5", 1000, 200, 3000, 800), token_row("", 0, 0, 0, 0)], REFRESHED, "")
+    ]
+}
+priv struct SpendTry { key: str = "", hand: bool = false, more: Vec<CaseReply> = [] }
+priv fn SpendTry.at(c: SpendTry, folder: str, minutes: f64) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let key = if c.key.is_empty() { SPEND_KEY.clone() } else { c.key.clone() }
+    let replies = c.more.clone()
+    for r in spend_pages() { replies.push(r.clone()) }
+    let settings = set_of([(ADMIN_KEY, key.clone()), ("BY_HAND", if c.hand { "1" } else { "" })])
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    provide { Http.Admin(folder, key, replies), Tool.Fixed([], []), Memory.File(folder, "") } { try run_provider("claudeapi", SPEND_NOW + minutes * 60000.0, "Asia/Tokyo", settings, []) }
+}
+priv fn spend_sent(folder: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/sent.txt") ?? "").lines().filter { x => !x.is_empty() } }
+priv fn rows_of(s: Snapshot, title: str) -> Vec<str> {
+    for d in s.details { if d.title == .Some(title.clone()) { return d.rows.map { r => "${r.label}: ${r.value}" } } }
+    []
+}
+priv const SPEND_TITLE: str = "API spend, days in UTC"
+
+test "Claude API shows what the organization spent, with today so far" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let s = SpendTry {}.at(f, 0.0)?
+        assert spend_sent(f) == ["https://api.anthropic.com/v1/organizations/analytics/$PAST_DAYS&limit=500", "https://api.anthropic.com/v1/organizations/analytics/$THIS_DAY&limit=500", "https://api.anthropic.com/v1/organizations/analytics/$ALL_TOKENS&limit=500"]
+        assert rows_of(s, SPEND_TITLE) == ["Today so far: $$0.50", "Yesterday: $$3.00", "Last 7 days: $$16.01", "Reported until: Dec 28, 11:02 UTC", "Tokens, 30 days: 5,000"]
+        let cost = s.cost.clone() ?? Cost { used: 0.0 }
+        assert std.f64.abs(cost.used - 1016.006) < 0.000001 && cost.period == .Some("Last 30 days") && cost.limit == 0.0 && cost.currency == "USD"
+        assert rows_of(s, "Top costs, 30 days") == ["claude-opus-5-5: $$1,010.51", "claude-sonnet-5: $$3.50", "Web search: $$2.00"]
+        assert rows_of(s, "Top models, 30 days") == ["claude-opus-5-5: 5,000 tokens"]
+        let .Some(chart) = s.details[0].chart else { assert false; return }
+        assert chart.points.len() == 30 && chart.points[0].label == "2026-11-29" && chart.points[1].value == 0.0 && chart.points[28].label == "2026-12-27" && chart.points[29].label == "2026-12-28 so far"
+        // The same figures in the terminal, the menu and the menu bar.
+        let r = Report { provider: "claudeapi", at: SPEND_NOW, usage: .Some(s) }
+        assert headline(r, SPEND_NOW, false) == "$$1,016.01"
+        // Nothing here is a limit that a notice, a hook or the widget could count.
+        assert r.usage.is_some() && session_news([r.clone()], [r.clone()], ["claudeapi"], SPEND_NOW).is_empty()
+    }
+}
+test "days that Anthropic has not reported yet are never shown as nothing spent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let past = spend_pages()[0].body.clone()
+        // How far the figures of the past days and of today reach, what today and yesterday say, and the days in the chart.
+        let cases: Vec<(str, str, str, str, u64)> = [
+            ("2026-12-27T20:00:00Z", "", "Not reported yet", "Yesterday so far: $$3.00", 29)
+            ("2026-12-28T00:00:00Z", "", "Not reported yet", "Yesterday: $$3.00", 29)
+            ("2026-12-28T03:00:00Z", "2026-12-28T03:00:00Z", "$$0.00", "Yesterday: $$3.00", 30)
+        ]
+        for (reach, now, today, yesterday, days) in cases {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let s = SpendTry { more: [CaseReply { matches: PAST_DAYS.clone(), body: past.replace(REFRESHED, reach) }, page_of(THIS_DAY, [], now, "")] }.at(f, 0.0)?
+            let rows = rows_of(s, SPEND_TITLE)
+            assert rows[0] == "Today so far: $today" && rows[1] == yesterday
+            let .Some(chart) = s.details[0].chart else { assert false; return }
+            assert chart.points.len() == days
+        }
+        // Nothing at all is reported: no amount, not even $0. Before one in the morning there is no full hour to ask for.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let none = SpendTry { more: [page_of(PAST_DAYS, [], "", ""), page_of(THIS_DAY, [], "", ""), page_of(ALL_TOKENS, [], "", "")] }.at(f, 0.0)?
+        assert none.cost.is_none() && rows_of(none, SPEND_TITLE) == ["Today so far: Not reported yet", "Yesterday: Not reported yet"] && none.details[0].chart.is_none()
+        let night = page_of("cost?starting_at=2026-11-30T00:00:00Z&ending_at=2026-12-29T00:00:00Z", [], "2026-12-28T21:00:00Z", "")
+        let early = SpendTry { more: [night, page_of("usage?starting_at=2026-11-30T00:00:00Z", [], "2026-12-28T21:00:00Z", "")] }.at(f, 10.0 * 60.0)?
+        assert spend_sent(f).len() == 2 && rows_of(early, SPEND_TITLE)[0] == "Today so far: Not reported yet" && rows_of(early, SPEND_TITLE)[1] == "Yesterday: Not reported yet"
+    }
+}
+test "every page of the spending report counts, or there is no amount" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let a = cost_row("2026-12-26", "2026-12-27T00", "claude-opus-5-5", "tokens", "", "100.000000")
+        let b = cost_row("2026-12-27", "2026-12-28T00", "claude-opus-5-5", "tokens", "", "200.000000")
+        let two = SpendTry { more: [page_of("&page=second%2F2", [b.clone()], REFRESHED, ""), page_of(PAST_DAYS, [a.clone()], REFRESHED, "second/2")] }.at(f, 0.0)?
+        assert std.f64.abs((two.cost ?? Cost { used: 0.0 }).used - 3.499) < 0.000001 && spend_sent(f).len() == 4
+        // The cursor expired, or the second page has newer figures than the first: BloodBar starts again, three times at most.
+        for second in [CaseReply { matches: "&page=second", status: 410, body: "{}" }, page_of("&page=second", [b.clone()], "2026-12-28T14:00:00Z", "")] {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let e = failure_of(SpendTry { more: [second.clone(), page_of(PAST_DAYS, [a.clone()], REFRESHED, "second")] }.at(f, 0.0))
+            assert e.kind == "provider-unavailable" && spend_sent(f).len() == 6
+        }
+        // A cursor that comes back, one that is missing, and a report without an end.
+        for (next, asked) in [("again", 2u64), ("", 1u64)] {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let round = page_of(PAST_DAYS, [a.clone()], REFRESHED, "again")
+            if next.is_empty() { round.body = round.body.replace("\"next_page\":\"again\"", "\"next_page\":null") }
+            assert failure_of(SpendTry { more: [round] }.at(f, 0.0)).kind == "parse-failure" && spend_sent(f).len() == asked
+        }
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let endless: Vec<CaseReply> = []
+        for i in 0..30 { endless.push(page_of("&page=p${29 - i}x", [a.clone()], REFRESHED, "p${30 - i}x")) }
+        endless.push(page_of(PAST_DAYS, [a.clone()], REFRESHED, "p1x"))
+        let e = failure_of(SpendTry { more: endless }.at(f, 0.0))
+        assert e.kind == "api-failure" && e.message.contains("longer than BloodBar reads") && spend_sent(f).len() == 20
+        // So is an answer that is too large.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        assert failure_of(SpendTry { more: [CaseReply { matches: PAST_DAYS.clone(), error: "$TOO_LARGE the 5 MB limit" }] }.at(f, 0.0)).message.contains("longer than BloodBar reads")
+    }
+}
+test "a spending report in an unknown form gives an error and never an amount" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Which answer, and what is different in it.
+        let cases: Vec<(u64, str, str)> = [
+            (0, "\"USD\"", "\"EUR\""), (0, "\"1050.700000\"", "1050.7"), (0, "\"1050.700000\"", "\"1,050.70\""), (0, "\"1050.700000\"", "\"1e3\""), (0, "\"amount\"", "\"net_amount\"")
+            (0, "\"data\"", "\"rows\""), (0, "\"has_more\":false", "\"has_more\":\"no\""), (0, "\"group\"", "\"dimensions\""), (0, "\"model\":null", "\"model\":5"), (0, "\"$REFRESHED\"", "\"soon\""), (0, "\"$REFRESHED\"", "5")
+            // Another day than asked for, half a day, and a week in one row.
+            (0, "\"starting_at\":\"2026-11-29T00", "\"starting_at\":\"2026-11-28T00"), (0, "\"starting_at\":\"2026-12-27T00", "\"starting_at\":\"2026-12-27T06"), (0, "\"ending_at\":\"2026-12-28T00", "\"ending_at\":\"2027-01-03T00")
+            (1, "\"starting_at\":\"2026-12-28T00", "\"starting_at\":\"2026-12-27T00"), (1, "\"ending_at\":\"2026-12-28T14", "\"ending_at\":\"2026-12-30T14")
+            // Tokens that are in the total and nowhere else.
+            (2, "\"total_tokens\":5000", "\"total_tokens\":5001"), (2, "\"cache_creation\":{", "\"cache_creation\":5,\"x\":{"), (2, "\"output_tokens\":800", "\"output_tokens\":-800"), (2, "\"starting_at\":\"2026-11-29", "\"starting_at\":\"2026-11-30")
+        ]
+        for (i, old, new) in cases {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let odd = spend_pages()[i].clone()
+            assert odd.body.contains(old)
+            odd.body = odd.body.replace(old, new)
+            let e = failure_of(SpendTry { more: [odd] }.at(f, 0.0))
+            assert e.kind == "parse-failure" && e.message.contains("does not know")
+        }
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        assert failure_of(SpendTry { more: [CaseReply { matches: PAST_DAYS.clone(), body: "<html>" }] }.at(f, 0.0)).kind == "parse-failure"
+        // A new kind of cost still counts, under its own name.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let new = spend_pages()[0].clone()
+        new.body = new.body.replace("web_search", "batch_storage")
+        assert rows_of(SpendTry { more: [new] }.at(f, 0.0)?, "Top costs, 30 days").contains("Batch Storage: $$2.00")
+    }
+}
+test "Anthropic's refusals say what to do, and never contain the key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let cases: Vec<(u64, str, str)> = [(400, "api-failure", "beta"), (401, "authentication-expired", "Create a new one"), (403, "permission-denied", "Admin API key"), (404, "api-failure", "error 404"), (429, "rate-limited", "limits how often"), (503, "provider-unavailable", "error 503")]
+        for (status, kind, words) in cases {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let refusal = CaseReply { matches: "/analytics/", status, body: "{\"error\":{\"message\":\"bad key $SPEND_KEY\"}}" }
+            let e = failure_of(SpendTry { more: [refusal] }.at(f, 0.0))
+            assert e.kind == kind && e.message.contains(words) && !e.message.contains("invented") && spend_sent(f).len() == 1
+            assert !std.sys.Fs.read_text("$f/state.json")?.contains("invented")
+        }
+        // Anthropic can ask for a longer pause than an hour.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let slow = SpendTry { more: [CaseReply { matches: "/analytics/", status: 429, body: "{}", headers: [CaseHeader { name: "retry-after", value: "7200" }] }] }
+        assert failure_of(slow.at(f, 0.0)).retry == .Some(7200.0) && failure_of(slow.at(f, 100.0)).retry == .Some(1200.0) && spend_sent(f).is_empty()
+        assert SpendTry {}.at(f, 121.0).is_ok()
+    }
+}
+test "BloodBar asks for the spending once an hour, unless the user asks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert SpendTry {}.at(f, 0.0).is_ok() && spend_sent(f).len() == 3
+        // The kept answer is whole.
+        assert std.json.encode(SpendTry {}.at(f, 59.0)?) == std.json.encode(SpendTry {}.at(f, 1.0)?) && spend_sent(f).is_empty()
+        assert SpendTry { hand: true }.at(f, 59.0).is_ok() && spend_sent(f).len() == 3
+        assert SpendTry {}.at(f, 118.0).is_ok() && spend_sent(f).is_empty()
+        assert SpendTry {}.at(f, 120.0).is_ok() && spend_sent(f).len() == 3
+        // The clock was set back.
+        assert SpendTry {}.at(f, 60.0).is_ok() && spend_sent(f).len() == 3
+        // A refusal counts as long, and trouble with the network for a quarter of an hour.
+        let troubles: Vec<(CaseReply, f64)> = [(CaseReply { matches: "/analytics/", status: 403, body: "{}" }, 60.0), (CaseReply { matches: "/analytics/", error: "no answer" }, 15.0)]
+        for (reply, pause) in troubles {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let c = SpendTry { more: [reply.clone()] }
+            let first = failure_of(c.at(f, 0.0))
+            assert spend_sent(f).len() == 1 && first.message == failure_of(c.at(f, pause - 1.0)).message && spend_sent(f).is_empty()
+            assert SpendTry { hand: true }.at(f, pause - 1.0).is_ok()
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            assert c.at(f, 0.0).is_err() && SpendTry {}.at(f, pause).is_ok() && spend_sent(f).len() == 3
+        }
+        // After midnight in UTC the kept "today" is yesterday.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        assert SpendTry {}.at(f, 560.0).is_ok()
+        let _ = SpendTry {}.at(f, 565.0)
+        assert spend_sent(f).is_empty()
+        let _ = SpendTry {}.at(f, 575.0)
+        assert !spend_sent(f).is_empty()
+    }
+}
+priv fn spend_report(s: Settings, at: Place, keys: Map<str, Secret>, replies: Vec<CaseReply>, key: str) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, Crypt } {
+    let _ = try std.sys.write_text("${at.folder}/sent.txt", "")
+    provide { Http.Admin(at.folder, key, replies), Keys.Fixed(keys), Tool.Fixed([], []), Memory.File(at.folder, "") } { let k = BrowserKeys {}; fetch_report("claudeapi", s, at, "", true, mut k) }
+}
+test "no key is used before Claude API is turned on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert !Settings {}.providers.contains("claudeapi") && !(load_settings(f) ?? Settings { providers: ["claudeapi"] }).providers.contains("claudeapi")
+        let down: Vec<CaseReply> = [CaseReply { matches: "/analytics/", status: 403, body: "{}" }]
+        let saved: Map<str, Secret> = Map.new()
+        saved.insert(KEYCHAIN_SERVICE.clone(), .Found(SPEND_KEY.clone()))
+        let none: Map<str, Secret> = Map.new()
+        let places: Vec<(str, Map<str, Secret>)> = [("ANTHROPIC_ADMIN_KEY=$SPEND_KEY", none.clone()), ("ANTHROPIC_ADMIN_API_KEY=$SPEND_KEY", none), ("X=y", saved)]
+        for (env, keys) in places {
+            let at = Place { home: f.clone(), folder: f.clone(), env: [env.clone()] }
+            let off = provide { Crypt } { spend_report(Settings { providers: ["claude"] }, at, keys, down, SPEND_KEY) }
+            assert off.usage.is_none() && off.error.contains("Claude API is off") && spend_sent(f).is_empty() && !std.json.encode(off).contains(key_mark(SPEND_KEY))
+            let on = provide { Crypt } { spend_report(Settings { providers: ["claudeapi"] }, at, keys, down, SPEND_KEY) }
+            assert on.kind == "permission-denied" && spend_sent(f).len() == 1 && !std.json.encode(on).contains("invented")
+        }
+        // Claude itself does not look at the key.
+        let .Some(claude) = wiring("claude") else { assert false; return }
+        for x in claude.fields { assert x.name != ADMIN_KEY }
+    }
+}
+
+priv fn amount_of(amount: f64, turn: str, minutes: f64) -> Report {
+    Report { provider: "claudeapi", at: SPEND_NOW + minutes * 60000.0, turn: turn.clone(), usage: .Some(Snapshot { cost: .Some(Cost { used: amount }), identity: .Some(Identity { accountID: .Some("mark-$amount") }) }) }
+}
+test "after a change of the key no view shows the old organization's amounts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone() }
+        let later = SPEND_NOW + 600000.0
+        for want in [Want.Keep { id: "claudeapi", name: ADMIN_KEY.clone() }, .Forget { id: "claudeapi", name: ADMIN_KEY.clone() }] {
+            let s = load_settings(f) ?? Settings {}
+            s.providers = ["claudeapi"]
+            assert save_settings(f, s)
+            let turn = key_turn(s, "claudeapi")
+            let _ = try std.sys.Fs.remove("$f/reports.json")
+            assert (publish_reports(f, [amount_of(5.0, turn, 0.0)]) ?? []).len() == 1
+            provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+                let d = first_desk(at, "/test/BloodBar", "claudeapi", later)
+                assert d.reports.len() == 1
+                let _ = perform(mut d, want, "invented-other-key")
+                assert d.reports.is_empty() && !std.json.encode(d.settings).contains("invented")
+                let now = load_settings(f) ?? Settings {}
+                assert key_turn(now, "claudeapi") != turn && all_reports(f).len() == 1
+                // The feed, the widget, the Linux desktop, a menu that starts, and one that is open.
+                assert shown_reports(f, now).is_empty() && kept_reports(f, now, later).is_empty()
+                let open: Vec<Report> = [amount_of(5.0, turn, 0.0)]
+                let past: Vec<Track> = []
+                forget_strangers(mut open, mut past, now)
+                assert open.is_empty()
+                // A check that began with the old key arrives only now.
+                answered(mut d, "${std.json.encode(amount_of(6.0, turn, 1.0))}\n", later)
+                let _ = reread(mut d, later)
+                assert d.reports.is_empty() && (publish_reports(f, [amount_of(6.0, turn, 1.0)]) ?? [amount_of(1.0, "", 0.0)]).is_empty()
+                // The new key's own answer shows.
+                assert (publish_reports(f, [amount_of(7.0, key_turn(now, "claudeapi"), 2.0)]) ?? []).len() == 1
+                let _ = reread(mut d, later)
+                assert d.reports.len() == 1
+            }
+        }
+        // Another provider's key changes nothing, and the next check carries the mark of the present key.
+        let s = load_settings(f) ?? Settings {}
+        let next = provide { Crypt } { spend_report(s, at, Map.new(), [], SPEND_KEY) }
+        assert !next.turn.is_empty() && next.turn == key_turn(s, "claudeapi")
+        let before = std.json.encode(s)
+        turn_key(mut s, "moonshot")
+        assert std.json.encode(s) == before
+    }
+}
+priv fn with_key(f: str, key: str) -> Place { Place { home: f.clone(), folder: f.clone(), env: ["ANTHROPIC_ADMIN_KEY=$key"] } }
+test "a new key in the environment ends the old organization's amounts, too" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let s = Settings { providers: ["claudeapi"] }
+        assert save_settings(f, s)
+        let mine = amount_of(5.0, "|${key_mark("invented-1")}", 0.0)
+        assert (publish_reports(f, [mine.clone()]) ?? []).len() == 1
+        drop_old_keys(with_key(f, "invented-1"))
+        assert all_reports(f).len() == 1
+        drop_old_keys(with_key(f, "invented-2"))
+        assert all_reports(f).is_empty()
+        // A report says which key from the environment it is from, and nothing about a saved one.
+        let down: Vec<CaseReply> = [CaseReply { matches: "/analytics/", status: 403, body: "{}" }]
+        assert provide { Crypt } { spend_report(s, with_key(f, "invented-1"), Map.new(), down, "invented-1") }.turn == "|${key_mark("invented-1")}"
+        let saved: Map<str, Secret> = Map.new()
+        saved.insert(KEYCHAIN_SERVICE.clone(), .Found("invented-3"))
+        assert provide { Crypt } { spend_report(s, with_key(f, "invented-1"), saved, down, "invented-3") }.turn.is_empty()
+        // Without a new answer the last amounts stay for the same key only.
+        for (key, stays) in [("invented-1", true), ("invented-2", false)] {
+            let e = failure_of(SpendTry { key: key.clone(), hand: true, more: [CaseReply { matches: "/analytics/", status: 401, body: "{}" }] }.at(f, 0.0))
+            let old = mine.clone()
+            if old.usage is .Some(u) { let x = u.clone(); x.identity = .Some(Identity { accountID: .Some(key_mark("invented-1")) }); old.usage = .Some(x) }
+            let list: Vec<Report> = [old]
+            merge(mut list, [Report { provider: "claudeapi", at: SPEND_NOW + 60000.0, kind: e.kind.clone(), error: e.message.clone(), owner: e.owner.clone() }], SPEND_NOW + 60000.0)
+            assert list[0].usage.is_some() == stays && !list[0].error.is_empty()
+        }
+        // Nor is the kept answer of one key used for another.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        assert SpendTry { key: "invented-1" }.at(f, 0.0).is_ok() && SpendTry { key: "invented-2" }.at(f, 1.0).is_ok() && spend_sent(f).len() == 3
+        assert !std.sys.Fs.read_text("$f/state.json")?.contains("invented")
+    }
+}

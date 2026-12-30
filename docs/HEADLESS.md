@@ -31,7 +31,8 @@ Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
 
 ## `bloodbar cost`
 
-Adds up the session logs of Codex and Claude on this computer, at list prices. Without the flags below it shows the last 30 days, and its
+Adds up the session logs of Codex and Claude on this computer, at list prices, and those of Antigravity, the Grok CLI and Muse Code once
+you turn that on in their settings. Without the flags below it shows the last 30 days, and its
 JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
 
 | Flag | Meaning |
@@ -43,6 +44,7 @@ JSON stays as it was. There a request without a known price has the cost 0, and 
 | `--group-by project\|session` | A line per project, or per session. Only this shows names of folders or session IDs. |
 | `--json`, `--pretty` | JSON, and with line breaks. |
 | `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
+| `--remote HOST` | Also the Codex costs of another computer. Needs `--provider codex` and at most 365 days. |
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
@@ -54,11 +56,21 @@ BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` a
   `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
 - **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
   `historyGaps`: `unfinished-scan` (run it again), `missing-logs` (a session continues one that is gone, or an account's folder is a link),
-  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many) and `deleted-logs`
-  (always with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log that BloodBar is not
-  allowed to read is left out without a word.
+  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many),
+  `unreadable-logs` (a log of Antigravity, the Grok CLI or Muse Code, or a request in one, could not be read) and `deleted-logs` (always
+  with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log of Codex or Claude that
+  BloodBar is not allowed to read is left out without a word.
 
-Exit code: 0, 1 for a wrong value, 64 for an unknown flag.
+**Another computer.** `bloodbar cost --provider codex --remote mini` shows this computer and `mini`, each on its own. They are not added
+up, because the same session can be on both. BloodBar asks through your own SSH setup, so `HOST` is what you would type after `ssh`; ports
+and other options belong in `~/.ssh/config`. It never asks for a password, and refuses a computer that SSH does not know yet or whose key
+has changed. A program that keeps your SSH keys may still ask you to allow their use. BloodBar or CodexBar has to be installed there, in a
+version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
+names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
+SSH gets only the environment variables that it needs, so no keys that are in others.
+
+Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
+another computer.
 
 ## `bloodbar dashboard`
 
@@ -138,7 +150,8 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
   are absent when it is complete. `incompleteRequestCount`: requests of Claude that never finished, which no figure includes.
   `unpricedRequestCount`: requests without a known price; their tokens are counted elsewhere. For the sums they are called
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When
-  every request of a day is of these kinds, its cost is `null`, not 0.
+  every request of a day is of these kinds, its cost is `null`, not 0. `incomplete` is `true` when some logs could not be read, so that all
+  sums are too low. `note` says that in words, or that some requests may count twice.
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used. `blocked`
   says that a longer window is used up, so nothing is left of this one until `blockedUntil`, if that is known; `usedPercent` stays what the service said.

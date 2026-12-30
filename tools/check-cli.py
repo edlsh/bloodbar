@@ -219,6 +219,12 @@ def check(cli, home):
     for more in ([], ["--timeout", "20"]):
         run("guard", *asking, *more)
         assert not helpers(0), (more, "a clean-up without work")
+    # The answer counts as soon as the program itself has ended. What it left running holds its output, and is left alone.
+    for more in ([], ["--timeout", "20"]):
+        stand_in(f"echo 'Amp Free: $4/$10 remaining (replenishes +$0.42/hour)'\n/bin/sleep {HANGS} &\necho $! >> '{started}'")
+        since = time.monotonic()
+        assert json.loads(run("guard", *asking, "--json", *more))["remainingPercent"] == 40
+        assert time.monotonic() - since < 8 and not helpers(0) and stay(0) == 1, (more, "a helper that holds the output")
     # One that starts itself again and again is stopped too, and the clean-up still ends.
     stand_in(f"trap '' TERM\n[ $(/usr/bin/wc -l < '{started}') -gt 60 ] && exit\n/bin/sleep .3\n\"$0\" &\nwait")
     run("guard", *asking, "--timeout", "2", expected=69)

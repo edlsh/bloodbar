@@ -4,13 +4,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,7 +22,7 @@
 #include <sys/syscall.h>
 #endif
 
-enum { MOST_LISTED = 16384, MOST_MINE = 512, MOST_HEARD = 16, STEP_MS = 100, AFTER_TERM_MS = 2000 };
+enum { MOST_LISTED = 16384, MOST_MINE = 512, MOST_HEARD = 2, STEP_MS = 100, AFTER_TERM_MS = 2000 };
 struct member {
     pid_t pid, parent, group;
     // `ended`: nobody has collected it yet, so its number and its group are still its own.
@@ -37,8 +37,8 @@ struct family {
     // Another thread can be in the signal handler while this changes.
     _Atomic uint32_t patience_ms;
     long files;
-    // Where a program that is seen off writes its output. Without a reader, its next word would end it in the middle of anything.
-    bool listens;
+    // The pipes from bb_pipe in which a program that is seen off writes. Without a reader, its next word would end it in the middle of
+    // anything.
     int heard[MOST_HEARD], ears;
     // `theirs` are children that this process already had when it began, as after `server & exec bloodbar usage`.
     struct member mine[MOST_MINE], theirs[MOST_MINE], all[MOST_LISTED];
@@ -194,14 +194,13 @@ static void drop_output(const struct family *f) {
         while (read(f->heard[i], text, sizeof text) > 0) {}
 }
 
-// Closes everything but the ends of pipes that this process reads, and only when it listens. Whoever reads the caller's output waits
-// until nobody holds it any more, and a server's port must be free again.
-static void close_files(struct family *f) {
+// Whoever reads the caller's output waits until nobody holds it any more, and a server's port must be free again. Others can be files of
+// the user's script, which nobody here may read or change.
+static void close_files(const struct family *f) {
     for (int fd = 0; fd < f->files; fd++) {
-        struct stat st;
-        int how = f->listens && fd > 2 && f->ears < MOST_HEARD ? fcntl(fd, F_GETFL) : -1;
-        if (how >= 0 && (how & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && fcntl(fd, F_SETFL, how | O_NONBLOCK) == 0) f->heard[f->ears++] = fd;
-        else close(fd);
+        bool ear = false;
+        for (int i = 0; i < f->ears; i++) ear = ear || f->heard[i] == fd;
+        if (!ear) close(fd);
     }
 }
 
@@ -292,12 +291,38 @@ int32_t bb_end_family(const uint32_t *copies, uint64_t count, uint32_t patience_
     return programs;
 }
 
+// A pipe for the output of a program. The library that starts programs does not tell which files are its pipes.
+bool bb_pipe(int32_t *ends) {
+#ifdef __APPLE__
+    if (pipe(ends) != 0) return false;
+    for (int i = 0; i < 2; i++) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+#else
+    if (pipe2(ends, O_CLOEXEC) != 0) return false;
+#endif
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    return true;
+}
+// Reads what is there, or waits for it that long. 0 at the end, and -1 when nothing came.
+int64_t bb_hear(int32_t ear, uint8_t *to, uint64_t size, int32_t wait_ms) {
+    struct pollfd p = {.fd = ear, .events = POLLIN};
+    if (poll(&p, 1, wait_ms) <= 0) return -1;
+    ssize_t n = read(ear, to, size);
+    return n < 0 ? (errno == EAGAIN || errno == EINTR ? -1 : 0) : n;
+}
+void bb_hang_up(int32_t end) { close(end); }
+
+// Does not collect it. After that, nobody could find what it started.
+bool bb_has_ended(uint32_t program) {
+    struct member x;
+    return !look((pid_t)program, &x) || x.ended;
+}
+
 // The same for one program that this process started itself, in a group of its own, and does not want to wait for any longer. It is not
-// halted. 0 when nothing runs any more, or when nobody could see to it later.
-int32_t bb_see_off(uint32_t program, uint32_t patience_ms) {
+// halted. `ears` are the ends from bb_pipe in which it writes. 0 when nothing runs any more, or when nobody could see to it later.
+int32_t bb_see_off(uint32_t program, uint32_t patience_ms, const int32_t *ears, uint64_t count) {
     struct family *f = new_family(patience_ms);
     if (!f) return 0;
-    f->listens = true;
+    for (uint64_t i = 0; i < count && f->ears < MOST_HEARD; i++) f->heard[f->ears++] = ears[i];
     if (program > 1 && look((pid_t)program, &f->mine[0]) && f->mine[0].parent == getpid()) f->n = 1;
     grow(f);
     int left = tell(f->mine, f->n, 0);

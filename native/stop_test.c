@@ -144,10 +144,51 @@ static void time_to_finish(void) {
     pid_t p = start(saves);
     check(until(told_one, 5000), "the stand-in did not start");
     int64_t began = clock_ms();
-    check(bb_see_off((uint32_t)p, SOON_MS) == 1 && clock_ms() - began < SOON_MS / 2, "somebody waited for a late program");
+    check(bb_see_off((uint32_t)p, SOON_MS, NULL, 0) == 1 && clock_ms() - began < SOON_MS / 2, "somebody waited for a late program");
     check(until(none_left, AT_LAST_MS) && told->go, "a late program could not finish");
-    check(bb_see_off((uint32_t)p, SOON_MS) == 0, "a program that has ended is still seen off");
+    check(bb_see_off((uint32_t)p, SOON_MS, NULL, 0) == 0, "a program that has ended is still seen off");
     waitpid(p, NULL, 0);
+}
+
+static int32_t output[2];
+// More than a pipe holds, so it needs a reader until the end.
+static void says_much_and_saves(void) {
+    static char text[300000];
+    tell_mine();
+    while (!told->go) nap(5);
+    for (size_t at = 0; at < sizeof text;) {
+        ssize_t n = write(output[1], text, sizeof text - at);
+        if (n <= 0) _exit(1);
+        at += (size_t)n;
+    }
+    told->earlier = getpid();
+    _exit(0);
+}
+// As in `while read -r -u 3 job; do bloodbar usage; done 3< <(list)`: the script reads the same pipe, so its content and flags are shared.
+static void files_of_the_user(void) {
+    fresh();
+    told->earlier = 0;
+    int script[2], again[2];
+    char got[16] = {0};
+    check(bb_pipe(output), "no pipe");
+    pid_t p = start(says_much_and_saves);
+    bb_hang_up(output[1]);
+    check(until(told_one, 5000), "the stand-in did not start");
+    // Only now, so that the stand-in does not hold them too.
+    check(pipe(script) == 0 && pipe(again) == 0 && write(script[1], "job two\n", 8) == 8, "no files for the script");
+    int how = fcntl(script[0], F_GETFL);
+    check(bb_see_off((uint32_t)p, 3000, output, 1) == 1, "the stand-in had ended already");
+    bb_hang_up(output[0]);
+    close(again[0]);
+    // The clean-up has read what it reads by then.
+    nap(3 * STEP_MS);
+    check(write(again[1], "x", 1) < 0 && errno == EPIPE, "the clean-up holds a file of the user open");
+    told->go = true;
+    check(until(none_left, AT_LAST_MS) && told->earlier == p, "a late program lost the reader of its output");
+    check(fcntl(script[0], F_GETFL) == how, "the clean-up changed a file of the user's script");
+    check(fcntl(script[0], F_SETFL, how | O_NONBLOCK) == 0 && read(script[0], got, sizeof got) == 8 && !memcmp(got, "job two\n", 8), "the clean-up read what the user's script wanted to read");
+    waitpid(p, NULL, 0);
+    close(script[0]); close(script[1]); close(again[1]);
 }
 
 static void *churn(void *seed) {
@@ -203,12 +244,14 @@ static void a_signal_in_the_middle_of_anything(void) {
 int main(void) {
     told = mmap(NULL, sizeof *told, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (told == MAP_FAILED) return 1;
+    signal(SIGPIPE, SIG_IGN);
     numbers_are_reused();
     a_helper_whose_parent_has_ended();
     a_program_that_starts_later();
     a_copy_starts_nothing_any_more();
     by_force_at_last();
     time_to_finish();
+    files_of_the_user();
     a_signal_in_the_middle_of_anything();
     puts("Programs that BloodBar started end with it, and nobody else's.");
 }

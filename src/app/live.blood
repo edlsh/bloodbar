@@ -478,26 +478,31 @@ pub fn run_found(at: Place, program: Program, args: Vec<str>, seconds: u64, limi
     let cmd = check_command(at, program, args, seconds) ?? return unless_late(at, Ran { found: true, code: 126 })
     // The library would stop a late program at once, in the middle of anything.
     cmd.timeout_ns = 0
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) else { return Ran { found: true, code: 126 } }
+    let .Some(out_wire) = new_wire() else { return Ran { found: true, code: 126 } }
+    defer hang_up(move out_wire)
+    let .Some(err_wire) = new_wire() else { return Ran { found: true, code: 126 } }
+    defer hang_up(move err_wire)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out_wire.stream(), stderr: err_wire.stream(), own_group: true, reset_sigpipe: true }) else { return Ran { found: true, code: 126 } }
+    out_wire.started()
+    err_wire.started()
     let until = std.sys.Clock.now() + seconds * 1000000000
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let status: Option<std.sys.Exit> = .None
     let open = true
+    // Its own end counts. What it started can hold the output for ever, and is left alone, because the program ended by itself.
     while status.is_none() {
-        let now = std.sys.Clock.now()
-        if now >= until { see_off(move child); return TOO_LATE }
+        if std.sys.Clock.now() >= until { see_off(move child, [out_wire.ear, err_wire.ear]); return TOO_LATE }
+        if open { open = !(out_wire.hear(mut out, 20) is .End) }
+        err_wire.rest(mut err, limit)
         if out.len() > limit || err.len() > limit { std.sys.IoChild.abort(move child); return Ran { found: true, code: 255, out: out.to_str() ?? "", err: err.to_str() ?? "" } }
-        let turn = std.num.min(until - now, 200000000)
-        // The output of helpers counts too, so this ends when nobody holds it any more.
-        if open {
-            match try child.read_stdout_within(mut out, turn) { .Ok(n) => { open = n > 0 }, .Err(e) => { open = e.kind is .TimedOut } }
-        } else { status = match try child.wait_within(turn) { .Ok(x) => x, .Err(_) => .Some(.Unknown) } }
-        let _ = try child.read_stderr_within(mut err, 0)
+        status = match try child.wait_within(if open { 0 } else { 20000000 }) { .Ok(x) => x, .Err(_) => .Some(.Unknown) }
     }
-    while (child.read_stderr_within(mut err, 0) ?? 0) > 0 {}
+    out_wire.rest(mut out, limit)
+    err_wire.rest(mut err, limit)
     let _ = try std.sys.IoChild.close_exit(move child)
-    Ran { found: true, code: match status { .Some(.Code(c)) => c, _ => 255 }, out: out.to_str() ?? "", err: err.to_str() ?? "" }
+    let much = out.len() > limit || err.len() > limit
+    Ran { found: true, code: match status { .Some(.Code(c)) if !much => c, _ => 255 }, out: out.to_str() ?? "", err: err.to_str() ?? "" }
 }
 /// Only files. No program starts through it.
 pub layer Tool.Files: Tool needs { std.sys.Fs } {
@@ -532,19 +537,26 @@ pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, las
     if time_over(at.until) { return out }
     let cmd = check_command(at, found, args, seconds) ?? return out
     cmd.timeout_ns = 0
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+    let .Some(wire) = new_wire() else { return out }
+    defer hang_up(move wire)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: wire.stream(), stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+    wire.started()
     let until = std.sys.Clock.now() + seconds * 1000000000
     let text = std.bytes.Bytes.new()
-    let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
-    let done = !sent
-    while !done && std.sys.Clock.now() < until && text.len() < 1048576 {
-        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
-        if n == 0 { break }
-        let all = text.to_str() ?? continue
-        if has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", all) { done = true }
+    let done = false
+    let ended = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_err()
+    while !done && !ended && std.sys.Clock.now() < until && text.len() < 1048576 {
+        let word = wire.hear(mut text, 20)
+        // As above, a helper can hold the output although the program has ended.
+        if word is .None {
+            if !Family.has_ended(child.pid()) { continue }
+            wire.rest(mut text, 1048576)
+        }
+        ended = !(word is .Some)
+        done = has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", text.to_str() ?? "")
     }
     // It may be renewing its sign-in although it did not answer. After an answer nothing is left to wait for.
-    if done { std.sys.IoChild.abort(move child) } else { see_off(move child) }
+    if done { std.sys.IoChild.abort(move child) } else { see_off(move child, [wire.ear]) }
     for line in (text.to_str() ?? "").split("\n") { if line.starts_with("{") { out.push(line.clone()) } }
     out
 }

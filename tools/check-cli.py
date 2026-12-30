@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -46,7 +47,8 @@ def check(cli, home):
     program = tools / "amp"
 
     def run(*args, expected=0, data=None):
-        result = subprocess.run([*box, *args], env=env, input=data,
+        current = ["/usr/bin/sandbox-exec", "-f", str(rules)] if sys.platform == "darwin" else []
+        result = subprocess.run([*current, cli, *args], env=env, input=data,
                                 timeout=30, capture_output=True, text=True)
         assert result.returncode == expected, (args, result.returncode, result.stdout[:300], result.stderr[:300])
         return result.stdout + result.stderr if expected else result.stdout
@@ -368,6 +370,29 @@ esac; done
     run("set", "--provider", "claude", "--name", "CLAUDE_TCR", "--value", "on")
     told = json.loads(run(*claude_call).splitlines()[-1])
     assert told["usage"] and told["switchers"][0]["note"] == "tcr did not answer." and asked.exists(), told
+
+
+    # Commands before the first start of the menu bar app leave files, but nobody has chosen anything yet, so the first start still searches.
+    fresh, quiet = home / "fresh", home / "rules-fresh"
+    quiet.write_text(rules.read_text() + '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))\n')
+    names = ("codex", "claude")
+    for name in names:
+        (tools / name).write_text(f"#!/bin/sh\necho {name} >> '{started}'\nexit 1\n")
+        (tools / name).chmod(0o700)
+    env.update(BLOODBAR_HOME=str(fresh), SHELL="/nothing")
+    rules = quiet
+    for args, code in ((["usage"], 3), (["cards"], 3), (["guard", "--provider", "codex"], 69), (["dashboard"], 0), (["diagnose", "--provider", "codex"], 3), (["cost"], 0)):
+        shutil.rmtree(fresh, ignore_errors=True)
+        started.unlink(missing_ok=True)
+        run(*args, expected=code)
+        left_over = sorted(x.name for x in fresh.iterdir())
+        assert left_over and "config.json" not in left_over, (args, left_over)
+        assert ("no-browser" in left_over) == started.exists() == (args != ["cost"]), (args, left_over)
+        started.unlink(missing_ok=True)
+        run("first-start")
+        assert (fresh / "config.json").exists(), (args, "the first start took these files for use", left_over)
+        assert json.loads((fresh / "config.json").read_text())["providers"] == list(names) and not started.exists(), args
+    env["BLOODBAR_HOME"] = str(folder)
 
     # Help needs no settings, so it also works when they are damaged.
     (folder / "config.json").write_text("{")

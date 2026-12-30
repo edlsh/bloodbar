@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Functions that search the usual folders and the installed apps, or start what they find there. Others can do so too.
-const REAL = /\bTool\.Mac\b|\b(?:find_tool|find_program|program_folders|run_login_tool|claude_code)\s*\(|\bfind_codex\s*\(.*"\/Applications/;
+const REAL = /\bTool\.Mac\b|\b(?:find_tool|find_program|program_folders|run_login_tool|run_sign_tool|claude_code)\s*\(|\bfind_codex\s*\(.*"\/Applications/;
 
 /** The lines of a source file in which a test takes one of these ways. */
 export function reaches(name, text) {

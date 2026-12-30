@@ -4,6 +4,8 @@ The CLI and providers are compiled from the same Blood source as the Mac app. Th
 
 A quota that will run out before its reset says when, such as "Runs out in 1h, 3h early". **Details** below a provider has its plan, further limits and other figures of the service, and the reason when a check failed. **Copy Summary** puts all quotas on the clipboard as text. Neither says who is signed in; email addresses in a service's texts lose their names.
 
+**Charts** below a provider shows how its quotas were used, what each day cost, and the service's own charts. The history builds up while the window or its tray icon runs. Point at a chart to see the figures of one place.
+
 ## Install on Ubuntu 24.04
 
 Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd64. Check it with `sha256sum -c BloodBar-<version>-linux-<arch>.tar.gz.sha256` in the directory containing both downloads. Extract the archive and run `bash BloodBar/install.sh`. This copies the program under your XDG data folder, creates a desktop launcher and links `~/.local/bin/bloodbar`. Add that directory to your PATH.
@@ -11,7 +13,7 @@ Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd
 ```sh
 sudo apt install curl ca-certificates libsecret-1-0 sqlite3
 # For the desktop:
-sudo apt install python3-gi gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
 bloodbar menu
 ```
 
@@ -23,10 +25,31 @@ bloodbar enable --provider openrouter
 bloodbar usage --provider openrouter
 ```
 
-Use a provider's own CLI login or a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
+**Sign In…** on a provider's page runs the provider's own tool in a terminal, such as `claude auth login`. **Sign Out…** is there for Codex and Claude, and asks first. For an added account both use only that account's folder. BloodBar checks again when the tool is done. In a terminal, `bloodbar login --provider claude` and `bloodbar logout --provider claude` do the same.
+
+You can also use a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
 
 The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
 
+## Start at login
+
+This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. On a desktop without a tray, open BloodBar like any other app to see the window.
+
+## Control from scripts
+
+While BloodBar runs, a script or a panel of the same user can ask it:
+
+| Command | What it does |
+| --- | --- |
+| `bloodbar window figures` | Prints what the window knows as JSON. It asks no provider. |
+| `bloodbar window refresh` | Starts a check of all providers, as the timer does. It never pays again for an answer that costs money. |
+| `bloodbar window quit` | Ends BloodBar. |
+| `bloodbar window background` | Starts BloodBar in the tray, if it does not run yet. |
+
+The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
+
+`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `summary`, `note`, `at` (when it was checked) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+
 ## Build
 
-Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.
+Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libglib2.0-bin libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.

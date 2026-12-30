@@ -45,17 +45,23 @@ pub fn cost_scan(provider: str, mark: str, home: str, folder: str, env: Vec<Head
     let budget = (clamp(budget_ms, 0.0, 86400000.0) * 1000000.0).to_u64()
     // The day before is read too, as CodexBar does, so files are kept for one more day than they are shown.
     let run = CostRun { home: home.clone(), until: std.sys.Clock.now() + budget, least: budget / 4, now, oldest: z.start(since - 1), file: path.clone() }
-    let book = cost_load(path) ?? CostBook { source: source.name.clone(), from: run.oldest }
+    let scans = budget_ms > 0.0 && !busy
+    let book = cost_open(folder, source) ?? CostBook { source: source.name.clone(), from: run.oldest }
     // An older BloodBar can have run since the last scan, and read logs that were compressed or deleted in the meantime.
     let usual = cost_source(provider, mark, home, folder, []).name
     let state = cost_old_state(folder, usual)
     let fresh = budget_ms > 0.0 && state != 0 && state != book.before
-    let old: Option<CostBook> = if book.whole && !fresh { .None } else { cost_old(folder, usual, provider, roots) }
     // The start of a day, because a limit that moves with the clock would make every scan write the file.
-    if book.from < run.oldest { run.oldest = most(book.from, least(run.oldest, z.start(today - COST_KEPT_DAYS.to_i64()))) }
+    let limit = least(run.oldest, z.start(today - COST_KEPT_DAYS.to_i64()))
+    if book.from < run.oldest { run.oldest = most(book.from, limit) }
+    let sight = if scans { cost_sight(provider, roots, run) } else { 0 }
+    // When no log changed, the sums are all that is needed. They are a small part of the file.
+    let quiet = !fresh && book.whole && !book.partial && book.seen != 0 && book.seen == sight
+    if scans && !quiet { book = CostBook {}; book = cost_load(path) ?? CostBook { source: source.name.clone(), from: run.oldest } }
+    let old: Option<CostBook> = if book.whole && !fresh { .None } else { cost_old(folder, usual, provider, roots) }
     run.first = z.day(run.oldest)
     run.models = std.mem.take(mut book.models)
-    if budget_ms > 0.0 && !busy {
+    if scans && !quiet {
         let before: Option<CostBook> = if fresh { old.clone() } else { .None }
         if provider == "codex" { codex_scan(mut run, mut book, roots, before) } else { claude_scan(mut run, mut book, roots, before) }
         run.changed = run.changed || fresh || book.whole == run.partial || book.from != run.oldest
@@ -63,21 +69,36 @@ pub fn cost_scan(provider: str, mark: str, home: str, folder: str, env: Vec<Head
         book.whole = book.whole || !run.partial
         book.from = run.oldest
         book.models = run.models.clone()
+        // Taken before the logs were read, so whatever changes in the meantime makes the next scan look at them.
+        let seen: u64 = if run.partial || book.again || book.logs.any({ f => !f.kept && !f.done }) { 0 } else { sight }
+        if seen != book.seen { run.changed = true; book.seen = seen }
         if run.changed && !folder.is_empty() {
             if lock.is_some() { let _ = cost_sweep(folder, source.name, false) }
             let _ = try cost_save(path, mut book)
         }
-    } else { run.partial = true; book.models = run.models.clone() }
+    } else { run.partial = !quiet; book.models = run.models.clone() }
     let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
     let lost = book.lost
     let report = CostReport { partial: run.partial || book.partial }
     let ask = CostAsk { from: iso_day(since.to_f64() * DAY), to: iso_day(today.to_f64() * DAY), zone: z, by: [.Day, .Model], served: [provider.clone()] }
     let whole = book.whole
-    book.flatten()
+    if !book.logs.is_empty() { book.flatten() }
     report.days = cost_days([book], list, ask)
     if !whole { if old is .Some(x) { x.flatten(); report.days = cost_higher(report.days, cost_days([x], list, ask)) } }
     if lost > 0 { report.note = "$lost continued Codex ${if lost == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if lost == 1 { "it continues" } else { "they continue" }} is missing." }
     report
+}
+/// The state of all logs in these folders, and the first moment that counts. Whatever a scan could find new changes it.
+priv fn cost_sight(provider: str, roots: Vec<str>, run: CostRun) -> u64 needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for r in roots { if r.ends_with(".jsonl") { paths.push(r.clone()) } else { cost_walk(r, if provider == "codex" { 8 } else { 32 }, mut paths) } }
+    paths.sort()
+    let h = cost_mix(19, run.oldest.to_i64().to_u64())
+    for p in paths {
+        let s = cost_stat(p) ?? continue
+        for x in [cost_hash(p), s.size, s.time.to_u64(), s.inode] { h = cost_mix(h, x) }
+    }
+    if h == 0 { 1 } else { h }
 }
 priv fn cost_days(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<CostDay> {
     cost_table(books, list, ask).map { l => CostDay { day: l.day.clone(), model: l.model.clone(), input: l.input, cached: l.cached, written: l.written, output: l.output, reasoning: l.reasoning, requests: l.requests, cost: l.cost, left_out: l.left_out, unpriced: l.unpriced } }

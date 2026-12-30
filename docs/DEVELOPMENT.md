@@ -197,6 +197,18 @@ first turn of its parent that ends after it. Where that turn is too small or nam
 that it may count twice. Turning the switch off takes the costs away at once (`only_counted`) and deletes the sums, except where they have
 logs that are already deleted (`drop_more_costs`).
 
+OpenCodex is a proxy for Codex that serves other providers' models and writes one line for each request into `~/.opencodex/usage.jsonl`
+(or under `OPENCODEX_HOME`). With `OPENCODEX_COSTS` at Codex, off at first, `cost_opencodex.blood` counts its requests for Codex, OpenCode
+Go, Kimi, DeepSeek or Nous, whichever served them, in one `opencodex` source of its own. `cost_scan` takes the provider that was served, so
+each provider sees only its own requests. Only OpenAI's own route uses OpenAI's prices; the other routes use the price list, and what has
+none stays unknown, never $0.00; `nous` is a price-list provider as well. A non-OpenAI route whose price list lacks a cache price
+leaves a request that used that cache class without a price, instead of charging it as input; OpenAI's own route keeps that fallback. A log OpenCodex renamed to `usage-segments/*.pending.jsonl`
+keeps its name and is read on; compressed ones stay as sums of deleted logs. A refused line (`status` 400 or more) without tokens is
+ignored, except 499, a client that closed the request itself; an empty line that is not refused counts as a request that never finished.
+`OPENCODEX_HIDES_CODEX` looks at the days BloodBar read (91 days for reports and the usual periods): while OpenCodex has requests of Codex
+there, Codex's own logs are left out of the view, but are still read so their sums return when the switch counts again. Otherwise the total
+says that requests can count twice. Added accounts have neither switch.
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

@@ -13,7 +13,7 @@ pub fn day_run(first: str, last: str, most_days: u64) -> Vec<str> {
     out
 }
 // `loose` are entries that only count requests which never finished. They have no place of their own, see shown_costs.
-struct Spender { id: str, name: str, history: History, loose: Vec<Entry> = [], behind: u64 = 0, before: u64 = 0 }
+struct Spender { id: str, name: str, history: History, loose: Vec<Entry> = [], behind: u64 = 0, before: u64 = 0, own: bool = false, proxied: bool = false }
 
 // A report whose folders another selected report counted entirely leaves them out. The main provider wins when both counted the same
 // folders. Reports from a cache written before folders were recorded have none and are not dropped here; they clear on the first refresh.
@@ -88,22 +88,23 @@ priv fn spenders(ids: Vec<str>, reports: Vec<Report>, today: u64 = 0, began: f64
         let w = wiring(id) ?? continue
         for r in reports {
             if r.provider != id { continue }
-            let own: Option<History> = .None
-            if r.usage is .Some(u) { own = u.costUsage.clone() }
-            let h = if own.is_some() { own } else { shown_costs(r) }
+            let own = r.reports_costs()
+            let proxied = r.proxied()
+            let h = known_costs(r)
             // A source whose logs could not be read has no sums of its own, but the combined sum then leaves it out and must say so.
             if h.is_none() { if r.costs is .Some(c) { if c.short == .Some(true) && c.currency == "USD" { let blank = c.clone(); blank.entries = []; h = .Some(blank) } } }
             // Only dollars can be added up.
             if h is .Some(x) { if x.currency == "USD" && (x.entries.len() > 0 || x.short == .Some(true)) {
                 let loose: Vec<Entry> = []
-                if r.usage is .Some(u) && u.costUsage.is_some() {} else if r.costs is .Some(c) { loose = c.entries.filter { e => (e.incompleteRequestCount ?? 0) > 0 && e.cost == 0.0 && e.inputTokens + e.outputTokens == 0.0 && e.requests == 0.0 } }
-                out.push(Spender { id: id.clone(), name: w.name.clone(), history: x, loose, behind: days_behind(r, today, began), before: if own.is_some() { days_since(r.seen(), began) } else { 0 } })
+                if own && !proxied {} else if all_costs(r) is .Some(c) { loose = c.entries.filter { e => (e.incompleteRequestCount ?? 0) > 0 && e.cost == 0.0 && e.inputTokens + e.outputTokens == 0.0 && e.requests == 0.0 } }
+                out.push(Spender { id: id.clone(), name: w.name.clone(), history: x, loose, behind: days_behind(r, today, began), before: if own { days_since(r.seen(), began) } else { 0 }, own, proxied })
             } }
         }
     }
     // What Pi used through a service that reports its costs itself must not count twice. Some of these reports end yesterday; from then on only Pi knows.
+    // What came from logs beside a report, or from OpenCodex' log, says nothing about Pi's requests, so it does not count here.
     let ends: Map<str, str> = Map.new()
-    for a in out { let kind = kind_of(a.id); if a.history.windowEnd > (ends.lookup(kind) ?? "") { ends.insert(kind, a.history.windowEnd.clone()) } }
+    for a in out { if !a.own || a.proxied { continue }; let kind = kind_of(a.id); if a.history.windowEnd > (ends.lookup(kind) ?? "") { ends.insert(kind, a.history.windowEnd.clone()) } }
     for i in 0..out.len() { if kind_of(out[i].id) == "pi" { out[i].history.entries.retain { e => e.date > (ends.lookup(pi_billed(e.model ?? "")) ?? "") } } }
     out.retain { a => a.history.entries.len() > 0 || a.history.short == .Some(true) }
     out
@@ -190,7 +191,7 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str, began: f64 = 0
     for a in all { for e in a.history.entries { if day_number(e.date) is .Some(n) { if n < first { first = n } } } }
     if first > last { return .None }
     if last - first >= PAGE_DAYS { first = last - PAGE_DAYS + 1 }
-    let l = Ledger { sources: all.map { a => Source { id: a.id.clone(), name: a.name.clone(), torn: a.history.short == .Some(true), behind: a.behind } }, first, last, behind: most_behind(ids, reports, last, began) }
+    let l = Ledger { sources: all.map { a => Source { id: a.id.clone(), name: a.name.clone(), torn: a.history.short == .Some(true), own: a.own, behind: a.behind } }, first, last, behind: most_behind(ids, reports, last, began) }
     for k in 0..all.len() { for e in all[k].history.entries {
         let day = day_number(e.date) ?? continue
         l.parts.push(SpentPart { day, source: k, model: model_name(e.model ?? all[k].name), spent: Spent { cost: e.cost, input: e.inputTokens, output: e.outputTokens, requests: e.requests
@@ -226,7 +227,7 @@ priv fn add_activity(mut l: Ledger, set: Settings, ids: Vec<str>, reports: Vec<R
         if r.costs is .Some(h) { end = day_number(h.windowEnd) ?? end }
         let k = l.sources.len()
         for i in 0..l.sources.len() { if l.sources[i].id == r.provider { k = i } }
-        if k == l.sources.len() { l.sources.push(Source { id: r.provider.clone(), name: veil_of(set).name(r.provider) }) }
+        if k == l.sources.len() { l.sources.push(Source { id: r.provider.clone(), name: veil_of(set).name(r.provider), own: r.reports_costs() }) }
         for i in 0..r.activity.len() {
             let day = end + i + 1
             if day < l.use_first + r.activity.len() || day > l.last + r.activity.len() + 1 { continue }
@@ -364,7 +365,7 @@ priv fn Scene.map(mut s: Scene, l: Ledger, p: Picked, group: u64) needs { Ruler 
     if !open { return }
     // The other providers do not say what each day cost this far back.
     let logs = true
-    for k in 0..l.sources.len() { let kind = kind_of(l.sources[k].id); if kind != "codex" && kind != "claude" && !more_costs(kind) && l.sum(l.whole(), k + 1).any() { logs = false } }
+    for k in 0..l.sources.len() { if l.sources[k].own && l.sum(l.whole(), k + 1).any() { logs = false } }
     if !logs { s.height += 2.0; s.note("Only what the logs on this Mac say.", .Fainter) }
 }
 
@@ -516,7 +517,7 @@ pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked
     s.ranking(l, p, only, shown, 120)
     s.map(l, p, 2)
     s.height += 6.0
-    let more = reports.any({ r => r.costs.is_some() && more_costs(kind_of(r.provider)) && set.providers.contains(r.provider) })
+    let more = reports.any({ r => r.costs.is_some() && (more_costs(kind_of(r.provider)) || ocx_counts(r.provider, set)) && set.providers.contains(r.provider) })
     s.words(Box { x: PAD, y: s.height, w: INNER, h: 15.0 }, if more { "Costs from this Mac's logs are list prices." } else { "Codex and Claude: this Mac's logs at list prices." }, 10.0, REGULAR, .Fainter, .Left)
     s.height += 15.0
     let left_out = left_out_note(set, reports)

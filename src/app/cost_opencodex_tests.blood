@@ -1,0 +1,553 @@
+namespace bloodbar
+
+// Invented lines of OpenCodex. The expected numbers were worked out by hand.
+
+priv const OCX_MS: f64 = 1784179200000.0   // 2026-07-16 05:20 UTC
+priv const OCX_DAY: str = "2026-07-16"
+priv const OCX_TAB: str = "\t"
+priv const OCX_DAY_MS: f64 = 86400000.0
+priv fn ocx_made(id: str, at: f64, provider: str, model: str, usage: str, conv: str, more: str) -> str {
+    "{\"requestId\":\"$id\",\"timestamp\":${at.to_u64()},\"provider\":\"$provider\",\"model\":\"$model\",\"usageStatus\":\"reported\",\"conversationId\":\"$conv\"$more${if usage.is_empty() { "" } else { ",\"usage\":{$usage}" }}}"
+}
+priv fn ocx(id: str, provider: str, model: str, usage: str) -> str { ocx_made(id, OCX_MS, provider, model, usage, "c", "") }
+priv fn ocx_show(u: OcxUse) -> str { "${show_num(u.input)} ${show_num(u.cached)} ${show_num(u.written)} ${show_num(u.output)} ${show_num(u.reasoning)}${if u.priced { " priced" } else { "" }}${if u.empty { " empty" } else { "" }}" }
+priv fn ocx_tell(line: str) -> str { if ocx_line(line) is .Some(u) { ocx_show(u) } else { "none" } }
+priv fn ocx_price_row(provider: str, model: str, input: str, output: str, read: str, write: str) -> str {
+    "$provider${OCX_TAB}$model${OCX_TAB}$model${OCX_TAB}$input${OCX_TAB}$output${OCX_TAB}$read${OCX_TAB}$write${OCX_TAB}0${OCX_TAB}-1${OCX_TAB}-1${OCX_TAB}-1${OCX_TAB}-1"
+}
+priv fn ocx_write_prices(d: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$d/data")?
+    let p = "bloodbar-prices 1"
+    p.push("\n${ocx_price_row("deepseek", "deepseek-chat", "1", "2", "0.1", "0.2")}")
+    p.push("\n${ocx_price_row("kimi-coding", "k3", "4", "10", "0.5", "5")}")
+    p.push("\n${ocx_price_row("opencode-go", "glm-5", "2", "8", "0.2", "0")}")
+    std.sys.write_text("$d/data/prices.txt", p)?
+}
+priv fn ocx_scan_seen(kind: str, d: str, env: Vec<Header>, now: f64, owners: CostOwn, served: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    more_seen(cost_scan(kind, "", d, "$d/data", env, now, "UTC", 30, 60000.0, owners, served))
+}
+priv fn ocx_words(s: Scene) -> Vec<str> { let out: Vec<str> = []; for i in s.items { if i.shape is .Words { text, .. } { out.push(text.clone()) } }; out }
+priv fn ocx_close(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0000001 }
+
+test "OpenCodex: the kinds of tokens, which OpenAI counts differently from everybody else" {
+    let n = "\"inputTokens\":100,\"outputTokens\":20,\"cacheReadInputTokens\":10,\"cacheCreationInputTokens\":5,\"reasoningOutputTokens\":7"
+    assert ocx_tell(ocx("a", "openai", "gpt-x", n)) == "85 10 5 20 7 priced"
+    assert ocx_tell(ocx("a", "anthropic", "claude-x", n)) == "100 10 5 20 7 priced"
+    // An older line, where the model names the real route.
+    assert ocx_tell(ocx("a", "openai", "deepseek/x", n)) == "100 10 5 20 7 priced"
+    // More cached than read, the older name for cached, and more reasoning than output.
+    assert ocx_tell(ocx("a", "openai", "gpt-x", "\"inputTokens\":8,\"outputTokens\":2,\"cachedInputTokens\":10,\"cacheCreationInputTokens\":5,\"reasoningOutputTokens\":9")) == "0 8 0 2 2 priced"
+    // Without one of the two counts there is no right price. A count that is none leaves the others.
+    assert ocx_tell(ocx("a", "openai", "gpt-x", "\"outputTokens\":20,\"cachedInputTokens\":3,\"inputTokens\":-1")) == "0 3 0 20 0"
+    assert ocx_tell(ocx("a", "openai", "gpt-x", "\"inputTokens\":12.9,\"outputTokens\":1e40")) == "12 0 0 0 0"
+    // Only a sum, and nothing at all.
+    assert ocx_tell(ocx("a", "x", "y", "\"totalTokens\":50")) == "50 0 0 0 0" && ocx_tell(ocx("a", "x", "y", "")) == "0 0 0 0 0 empty"
+    assert ocx_tell(ocx("a", "openai", "gpt-x", n).replace("reported", "unsupported")) == "85 10 5 20 7"
+    for bad in ["", "not json", ocx("", "x", "y", n), ocx("a", " ", "y", n), ocx("a", "x", "", n), ocx("a", "x", "y", n).replace("1784179200000", "0"), ocx("a", "x", "y", n).replace("1784179200000", "true")] { assert ocx_tell(bad) == "none" }
+    for at in ["1784179200", "\"1784179200000\"", "\"2026-07-16T05:20:00.000Z\""] { assert (ocx_line(ocx("a", "x", "y", n).replace("1784179200000", at)) ?? OcxUse { key: 0, at: 0.0, provider: "", model: "" }).at == 1784179200000.0 }
+}
+
+test "OpenCodex: who served a request" {
+    for (provider, model, route, owner) in [
+        ("openai", "gpt-x", "openai", "codex"), ("OpenAI ", "opencode-go/glm", "opencode-go", "opencodego"), ("openai", "kimi-coding/k3", "kimi-coding", "kimi")
+        ("nous", "h", "nous", "nous"), ("openai", "nous/hermes", "nous", "nous"), ("openai", "mystery/x", "openai", "codex"), ("opencode", "x", "opencode", "")
+        // A model of OpenAI's that somebody else serves is no use of the Codex subscription.
+        ("openrouter", "openai/gpt-x", "openrouter", ""), ("litellm", "deepseek/x", "litellm", "")
+    ] { assert ocx_route(provider, model) == route && ocx_owner(provider, model) == owner }
+}
+
+test "OpenCodex: a later line replaces an earlier one, and a line that still grows is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = ocx_path(t.path(), "")
+        assert p == "${t.path()}/.opencodex/usage.jsonl" && ocx_path("/home", " /own ") == "/own/usage.jsonl"
+        // A file that is not there cannot be read: it may have been renamed or compressed since it was listed.
+        assert !ocx_read(p, 0).sure && ocx_read(p, 0).uses.is_empty()
+        let line = (ocx("a", "x", "y", "\"inputTokens\":1,\"outputTokens\":0"), ocx("b", "x", "y", "\"inputTokens\":2,\"outputTokens\":0"), ocx("a", "x", "y", "\"inputTokens\":4,\"outputTokens\":0"))
+        costs_put(p, [line.0.clone(), "broken", "{\"junk\":\"${std.text.repeat("x", 1200000)}\"}", line.1.clone()])?
+        let first = ocx_read(p, 0)
+        assert first.uses.len() == 2 && first.lost == 2 && first.next == std.sys.Fs.stat(p)?.len
+        // The last line has no end yet. It counts, but the next reading begins before it.
+        let whole = std.sys.Fs.read_text(p)?
+        std.sys.write_text(p, "$whole${line.2}")?
+        let more = ocx_read(p, first.next)
+        assert more.uses.len() == 1 && more.next == first.next && more.lost == 0
+        assert more.uses[0].key == first.uses[0].key && more.uses[0].input == 4.0
+        std.sys.write_text(p, "$whole${line.2[0..line.2.len() / 2]}")?
+        assert ocx_read(p, first.next).uses.is_empty() && ocx_read(p, first.next).next == first.next
+        // A line that is too long and still growing is counted only once it has an end.
+        std.sys.write_text(p, "{\"junk\":\"${std.text.repeat("y", 1100000)}\"}")?
+        assert ocx_read(p, 0).lost == 0 && ocx_read(p, 0).uses.is_empty()
+        costs_into(p, "${std.sys.Fs.read_text(p) ?? ""}${std.text.repeat("z", 100)}")?
+        assert ocx_read(p, 0).lost == 0
+        costs_into(p, "${std.sys.Fs.read_text(p) ?? ""}\n")?
+        assert ocx_read(p, 0).lost == 1
+    }
+}
+
+test "OpenCodex costs: owners, prices, refused requests and a later line" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = OCX_MS + 3600000.0
+        ocx_write_prices(d)?
+        let n = "\"inputTokens\":100,\"outputTokens\":10,\"cacheReadInputTokens\":40,\"cacheCreationInputTokens\":0,\"reasoningOutputTokens\":3"
+        costs_put(ocx_path(d, ""), [
+            ocx_made("a", OCX_MS, "openai", "gpt-5.5", n, "c", "")
+            ocx_made("a", OCX_MS + 500.0, "openai", "gpt-5.5", "\"inputTokens\":110,\"outputTokens\":10,\"cacheReadInputTokens\":40,\"reasoningOutputTokens\":3", "c", "")
+            ocx_made("b", OCX_MS + 1000.0, "deepseek", "deepseek-chat", "\"inputTokens\":200,\"outputTokens\":50,\"cacheReadInputTokens\":100", "c", "")
+            ocx_made("c", OCX_MS + 2000.0, "openai", "kimi-coding/k3", "\"inputTokens\":300,\"outputTokens\":20,\"cachedInputTokens\":100", "c", "")
+            ocx_made("n", OCX_MS + 3000.0, "nous", "hermes", "\"inputTokens\":40,\"outputTokens\":5", "c", "")
+            ocx_made("o", OCX_MS + 3500.0, "opencode", "glm-5", "\"inputTokens\":10,\"outputTokens\":1", "c", "")
+            ocx_made("m", OCX_MS + 3600.0, "anthropic", "claude-x", n, "c", "")
+            ocx_made("f", OCX_MS + 4000.0, "openai", "gpt-5.5", "", "c", ",\"status\":500")
+            ocx_made("x", OCX_MS + 4100.0, "openai", "gpt-5.5", "", "c", ",\"status\":499")
+            ocx_made("y", OCX_MS + 4200.0, "openai", "gpt-5.5", "", "c", ",\"status\":200")
+            ocx_made("u", OCX_MS + 5000.0, "openai", "opencode-go/glm-5", "\"inputTokens\":30,\"outputTokens\":0", "c", "").replace("reported", "unsupported")
+            ocx_made("t", OCX_MS + 6000.0, "deepseek", "deepseek-chat", "\"totalTokens\":50", "c", "")
+            ocx_made("e", OCX_MS + 7000.0, "deepseek", "deepseek-chat", "\"inputTokens\":100,\"outputTokens\":0", "c", "").replace("reported", "estimated")
+            ocx_made("old", OCX_MS - 31.0 * OCX_DAY_MS, "deepseek", "deepseek-chat", "\"inputTokens\":999,\"outputTokens\":0", "c", "")
+        ])?
+        // k3: 300 x $4 + 100 x $0.50 + 20 x $10, per million. gpt-5.5: 70 x $5 + 40 x $0.50 + 10 x $30. DeepSeek owns none for the
+        // request with only a total; its other two cost $0.00031 and $0.00010.
+        let want = "2026-07-16 k3 300 100 0 20 1 0.001450; 2026-07-16 gpt-5.5 70 40 0 10 1 0.000670; 2026-07-16 deepseek-chat 350 100 0 50 3 0.000410; 2026-07-16 glm-5 30 0 0 0 1 none; 2026-07-16 hermes 40 0 0 5 1 none"
+        for _ in 0..2 { assert more_seen(more_ask("opencodex", d, [], now)) == want }
+        // The 499 and the empty 200 line are requests that never finished; the refused 500 line is not counted.
+        let asked = more_ask("opencodex", d, [], now)
+        let gpt = asked.days.filter({ x => x.model == "gpt-5.5" })[0]
+        assert gpt.left_out == 2.0 && gpt.requests == 1.0
+        // The sums belong to one file of OpenCodex, not to each provider.
+        assert std.sys.Fs.exists("$d/data/costs2-opencodex.bin")? && !std.sys.Fs.exists("$d/data/costs2-deepseek.bin")?
+        // Only what Codex served.
+        assert ocx_scan_seen(OCX, d, [], now, CostOwn {}, "codex") == "2026-07-16 gpt-5.5 70 40 0 10 1 0.000670"
+        let codex = cost_scan(OCX, "", d, "$d/data", [], now, "UTC", 30, 60000.0, CostOwn {}, "codex")
+        assert costs_days(codex) == "2026-07-16=70"
+    }
+}
+
+test "OpenCodex costs: renamed and compressed logs, a restore, a damaged cache and a folder that cannot be listed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = OCX_MS + 3600000.0
+        ocx_write_prices(d)?
+        let root = "$d/.opencodex"
+        let p = "$root/usage.jsonl"
+        let seg = "$root/usage-segments"
+        let pending = "$seg/0000000000000000-0000000100000000.1_2_3.pending.jsonl"
+        let cache = "$d/data/costs2-opencodex.bin"
+        let a = ocx_made("a", OCX_MS, "deepseek", "deepseek-chat", "\"inputTokens\":1000000,\"outputTokens\":0", "c", "")
+        let b = ocx_made("b", OCX_MS + 1000.0, "deepseek", "deepseek-chat", "\"inputTokens\":2000000,\"outputTokens\":0", "c", "")
+        let c = ocx_made("c", OCX_MS + 2000.0, "deepseek", "deepseek-chat", "\"inputTokens\":3000000,\"outputTokens\":0", "c", "")
+        let line_d = ocx_made("d", OCX_MS + 3000.0, "deepseek", "deepseek-chat", "\"inputTokens\":500000,\"outputTokens\":0", "c", "")
+        costs_put(p, [a.clone()])?
+        // 1M tokens at $1 per million.
+        assert more_seen(more_ask("opencodex", d, [], now)) == "2026-07-16 deepseek-chat 1000000 0 0 0 1 1.000000"
+        // It grows: only the new line is read.
+        costs_into(p, "$a\n$b\n")?
+        assert more_seen(more_ask("opencodex", d, [], now)) == "2026-07-16 deepseek-chat 3000000 0 0 0 2 3.000000"
+        // Renamed when large, and a new usage.jsonl starts. The renamed file keeps its name.
+        std.sys.Fs.make_dir_all(seg)?
+        std.sys.Fs.rename(p, pending)?
+        costs_put(p, [c.clone()])?
+        assert more_seen(more_ask("opencodex", d, [], now)) == "2026-07-16 deepseek-chat 6000000 0 0 0 3 6.000000"
+        // A line appended to the renamed file.
+        costs_into(pending, "$a\n$b\n$line_d\n")?
+        assert more_seen(more_ask("opencodex", d, [], now)) == "2026-07-16 deepseek-chat 6500000 0 0 0 4 6.500000"
+        // Compressed and deleted: the sums stay.
+        std.sys.Fs.remove(pending)?
+        for _ in 0..2 { assert more_seen(more_ask("opencodex", d, [], now)) == "2026-07-16 deepseek-chat 6500000 0 0 0 4 6.500000" }
+        // A restore puts every row into a new usage.jsonl: none counts twice.
+        std.sys.Fs.remove(p)?
+        costs_put(p, [a.clone(), b.clone(), line_d.clone(), c.clone()])?
+        for _ in 0..2 { assert more_seen(more_ask("opencodex", d, [], now)) == "2026-07-16 deepseek-chat 6500000 0 0 0 4 6.500000" }
+        // The folder of the renamed logs cannot be listed: what is known stays, and the total says that it may be too low.
+        let full = "2026-07-16 deepseek-chat 6500000 0 0 0 4 6.500000"
+        std.sys.Fs.remove(seg)?
+        std.sys.write_text(seg, "a file")?
+        assert more_seen(more_ask("opencodex", d, [], now)) == "$full $MORE_LOW"
+        let settled = std.sys.Fs.stat(cache)?
+        assert more_seen(more_ask("opencodex", d, [], now)) == "$full $MORE_LOW" && std.sys.Fs.stat(cache)?.modified.ns == settled.modified.ns
+        std.sys.Fs.remove(seg)?
+        std.sys.Fs.make_dir_all(seg)?
+        assert more_seen(more_ask("opencodex", d, [], now)) == full
+        // A damaged cache costs one more reading, and no sums.
+        let bytes = std.sys.Fs.read(cache)?
+        bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 255
+        std.sys.Fs.write(cache, bytes)?
+        for _ in 0..2 { assert more_seen(more_ask("opencodex", d, [], now)) == full }
+        // A damaged line and a row that is too long are requests that could not be read.
+        std.sys.Fs.remove(cache)?
+        costs_put(p, [a.clone(), "not json", "{\"junk\":\"${std.text.repeat("x", 1100000)}\"}"])?
+        let low = "2026-07-16 deepseek-chat 1000000 0 0 0 1 1.000000 2 requests could not be read in full, so the total is too low."
+        for _ in 0..2 { assert more_seen(more_ask("opencodex", d, [], now)) == low }
+        // Another folder has its own sums, and OPENCODEX_HOME names it.
+        costs_put("$d/own/usage.jsonl", [ocx_made("z", OCX_MS, "deepseek", "deepseek-chat", "\"inputTokens\":4000000,\"outputTokens\":0", "c", "")])?
+        assert ocx_scan_seen(OCX, d, [header("OPENCODEX_HOME", "$d/own")], now, CostOwn {}, "") == "2026-07-16 deepseek-chat 4000000 0 0 0 1 4.000000"
+        assert cost_env(OCX, Settings {}, Place { home: d.clone(), folder: "$d/data", env: ["OPENCODEX_HOME=$d/own"] }).any({ h => h.name == "OPENCODEX_HOME" && h.value == "$d/own" })
+    }
+}
+
+test "OpenCodex: a legacy nous route counts for Nous, and its price list works" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = OCX_MS + 3600000.0
+        let answer = r#"{"openai":{"models":{"gpt-5.5":{"id":"gpt-5.5","cost":{"input":7,"output":33}}}},"anthropic":{"models":{"claude-x":{"id":"claude-x","cost":{"input":2,"output":8}}}},"nous":{"models":{"hermes":{"id":"hermes","cost":{"input":3,"output":6}},"hermes-no-cache":{"id":"hermes-no-cache","cost":{"input":3,"output":6}},"hermes-cached":{"id":"hermes-cached","cost":{"input":3,"output":6,"cache_read":0.5,"cache_write":1}}}}}"#
+        let list = cost_prices(cost_prices_from(answer, "") ?? "")
+        assert ocx_price("nous", "hermes", list).rate.is_some() && ocx_price("codex", "hermes", list).rate.is_none()
+        // OpenAI's own route keeps its fallback for a cache price that it does not publish; the other routes do not.
+        assert !ocx_price("openai", "gpt-5-pro", CostPrices {}).strict_cache && ocx_price("nous", "hermes", list).strict_cache
+        costs_put("$d/data/prices.txt", [cost_prices_from(answer, "") ?? ""])?
+        costs_put(ocx_path(d, ""), [
+            ocx_made("a", OCX_MS, "openai", "nous/hermes", "\"inputTokens\":1000000,\"outputTokens\":0", "c", "")
+            ocx_made("b", OCX_MS + 1000.0, "openai", "nous/unknown", "\"inputTokens\":1000,\"outputTokens\":0", "c", "")
+            // A consumed cache class whose price the list lacks leaves the request without a price, not priced as input.
+            ocx_made("c", OCX_MS + 2000.0, "openai", "nous/hermes-no-cache", "\"inputTokens\":1000000,\"outputTokens\":0,\"cacheReadInputTokens\":1000", "c", "")
+            // With its cache prices in the list: 1M x $3 + 1K x $0.50 + 2K x $1 per million.
+            ocx_made("d", OCX_MS + 3000.0, "nous", "hermes-cached", "\"inputTokens\":1000000,\"outputTokens\":0,\"cacheReadInputTokens\":1000,\"cacheCreationInputTokens\":2000", "c", "")
+        ])?
+        let want = "2026-07-16 hermes-cached 1000000 1000 2000 0 1 3.002500; 2026-07-16 hermes 1000000 0 0 0 1 3.000000; 2026-07-16 hermes-no-cache 1000000 1000 0 0 1 none; 2026-07-16 unknown 1000 0 0 0 1 none"
+        assert more_seen(more_ask("opencodex", d, [], now)) == want
+        assert ocx_scan_seen(OCX, d, [], now, CostOwn {}, "nous") == want
+        assert ocx_scan_seen(OCX, d, [], now, CostOwn {}, "codex") == ""
+    }
+}
+
+test "OpenCodex costs: Codex's own logs beside OpenCodex, or left out" {
+    let one = CostDay { day: OCX_DAY, model: "gpt-5.5", input: 10.0, cached: 0.0, written: 0.0, output: 1.0, reasoning: 0.0, requests: 1.0, cost: .Some(0.2) }
+    let two = CostDay { day: OCX_DAY, model: "other", input: 1.0, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, requests: 1.0, cost: .None, unpriced: 1.0 }
+    let own = CostReport { days: [one.clone()], note: "own note" }
+    let through = CostReport { days: [CostDay { day: OCX_DAY, model: "gpt-5.5", input: 5.0, cached: 0.0, written: 0.0, output: 2.0, reasoning: 0.0, requests: 1.0, cost: .Some(0.1) }, two.clone()], short: true, missing: MORE_LOW.clone() }
+    let both = ocx_beside(own.clone(), through.clone(), false)
+    assert both.days.len() == 2 && both.days[0].requests == 2.0 && both.days[0].input == 15.0 && both.days[0].output == 3.0 && ocx_close(both.days[0].cost ?? 0.0, 0.3) && !both.short && both.note == "own note"
+    assert both.missing == "$MORE_LOW ${OCX_TWICE}"
+    // With only OpenCodex, Codex's own logs stay out.
+    let alone = ocx_beside(own.clone(), through.clone(), true)
+    assert alone.days.len() == 2 && alone.days[0].cost == .Some(0.1) && alone.short && alone.note.is_empty() && alone.missing == "$MORE_LOW ${OCX_ALONE}"
+    // No Codex request went through OpenCodex: nothing is left out and nothing counts twice.
+    let none = CostReport {}
+    let keep = ocx_beside(own.clone(), none.clone(), true)
+    assert keep.days.len() == 1 && keep.days[0].cost == .Some(0.2) && keep.missing.is_empty() && !keep.short && keep.note == "own note"
+    assert ocx_beside(own.clone(), none, false).missing.is_empty()
+    // A sum that leaves use out is not "over" when requests may count twice.
+    let twice = ocx_beside(CostReport { short: true, missing: MORE_LOW.clone(), ..own.clone() }, through, false)
+    assert !twice.short && twice.missing.contains(OCX_TWICE) && twice.missing.contains(MORE_LOW)
+}
+
+test "OpenCodex costs: the switch at Codex, the two switches in Settings, and only the main account" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        ocx_write_prices(d)?
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        costs_put("$d/.codex/sessions/2026/12/28/rollout-2026-12-28T13-00-00-cx.jsonl", [
+            cx_meta("2026-12-28T13:00:00.000Z", "cx", "")
+            cx_turn("2026-12-28T13:00:01.000Z", "t1", "gpt-5.5")
+            cx_count("2026-12-28T13:01:00.000Z", [1000000, 400000, 100000, 0], [1000000, 400000, 100000, 0])
+        ])?
+        let at_ocx = LOGS_NOW - 3600000.0
+        costs_put(ocx_path(d, ""), [
+            ocx_made("cx", at_ocx, "openai", "gpt-5.5", "\"inputTokens\":110000,\"outputTokens\":10000,\"cacheReadInputTokens\":40000", "conv-a", "")
+            ocx_made("ds", at_ocx, "deepseek", "deepseek-chat", "\"inputTokens\":2000000,\"outputTokens\":500000,\"cacheReadInputTokens\":1000000", "conv-b", "")
+            ocx_made("km", at_ocx, "openai", "kimi-coding/k3", "\"inputTokens\":1000000,\"outputTokens\":100000,\"cacheReadInputTokens\":200000", "conv-c", "")
+            ocx_made("go", at_ocx, "openai", "opencode-go/glm-5", "\"inputTokens\":1500000,\"outputTokens\":100000", "conv-d", "")
+            ocx_made("ns", at_ocx, "nous", "hermes", "\"inputTokens\":40,\"outputTokens\":5", "conv-e", "")
+        ])?
+        let s = Settings { providers: ["codex", "deepseek", "kimi", "opencodego", "nous"] }
+        let off_codex = Report { provider: "codex", at: 0.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        provide { Http.Script([], "") } { scan_costs(mut off_codex, at, at, s) }
+        let h0 = off_codex.costs ?? fail garbled("no costs")
+        assert h0.entries.len() == 1 && fixed(h0.entries[0].cost, 2) == "10.90" && h0.entries[0].requests == 1.0 && !off_codex.proxied() && costs_note(off_codex).is_empty()
+        assert !std.sys.Fs.exists("$d/data/costs2-opencodex.bin")?
+        // While the switch is off, no provider gets a cost from OpenCodex.
+        let off_ds = Report { provider: "deepseek", at: 0.0 }
+        provide { Http.Script([], "") } { scan_costs(mut off_ds, at, at, s) }
+        assert off_ds.costs.is_none() && !counts_logs("deepseek", s)
+        s.values.insert(secret_name("codex", OCX_COSTS), "on")
+        // Codex: its own $6.20 and $0.67 from OpenCodex, with a note that requests can count twice.
+        let codex = Report { provider: "codex", at: 0.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        provide { Http.Script([], "") } { scan_costs(mut codex, at, at, s) }
+        let hc = codex.costs ?? fail garbled("no costs")
+        assert hc.entries.len() == 1 && hc.entries[0].model == .Some("gpt-5.5") && hc.entries[0].requests == 2.0 && fixed(hc.entries[0].cost, 2) == "11.57" && codex.proxied() && costs_note(codex) == OCX_TWICE
+        // Each provider whose subscription served a request gets its own.
+        for (id, model, cost) in [("deepseek", "deepseek-chat", "3.10"), ("kimi", "k3", "5.10"), ("opencodego", "glm-5", "3.80")] {
+            assert counts_logs(id, s)
+            let r = Report { provider: id.clone(), at: 0.0 }
+            provide { Http.Script([], "") } { scan_costs(mut r, at, at, s) }
+            let h = r.costs ?? fail garbled("no costs")
+            assert h.entries.len() == 1 && h.entries[0].model == .Some(model.clone()) && h.entries[0].requests == 1.0 && fixed(h.entries[0].cost, 2) == cost && r.proxied() && costs_note(r).is_empty()
+        }
+        // Nous has tokens but no listed price: never $0.00.
+        let nous = Report { provider: "nous", at: 0.0 }
+        provide { Http.Script([], "") } { scan_costs(mut nous, at, at, s) }
+        let hn = nous.costs ?? fail garbled("no costs")
+        assert hn.entries.len() == 1 && hn.entries[0].cost == 0.0 && (hn.entries[0].unpricedRequestCount ?? 0) == 1 && history_cost(hn) == "no known price"
+        // "Leave out Codex's own logs": only what OpenCodex served, and the note says so.
+        s.values.insert(secret_name("codex", OCX_ONLY), "on")
+        let alone = Report { provider: "codex", at: 0.0 }
+        provide { Http.Script([], "") } { scan_costs(mut alone, at, at, s) }
+        let ha = alone.costs ?? fail garbled("no costs")
+        assert ha.entries.len() == 1 && ha.entries[0].requests == 1.0 && fixed(ha.entries[0].cost, 2) == "0.67" && costs_note(alone) == OCX_ALONE
+        assert ocx_alone(s) && ocx_on(s)
+        // The hide switch is Codex's alone: the other providers keep their requests and get no such note.
+        for (id, cost) in [("deepseek", "3.10"), ("kimi", "5.10"), ("opencodego", "3.80")] {
+            let r = Report { provider: id.clone(), at: 0.0 }
+            provide { Http.Script([], "") } { scan_costs(mut r, at, at, s) }
+            let h = r.costs ?? fail garbled("no costs")
+            assert costs_note(r).is_empty() && h.entries.len() == 1 && h.entries[0].requests == 1.0 && fixed(h.entries[0].cost, 2) == cost
+        }
+        let sunk = Report { provider: "nous", at: 0.0 }
+        provide { Http.Script([], "") } { scan_costs(mut sunk, at, at, s) }
+        assert costs_note(sunk).is_empty() && (sunk.costs ?? fail garbled("no costs")).entries.len() == 1
+        // Added accounts have neither switch, and their values do not turn the main account's on.
+        let main_w = wiring("codex") ?? fail_wiring()
+        assert main_w.fields.any({ f => f.name == OCX_COSTS && f.default == "off" }) && main_w.fields.any({ f => f.name == OCX_ONLY && f.default == "off" })
+        let added = wiring("codex@Work") ?? fail_wiring()
+        assert !added.fields.any({ f => f.name == OCX_COSTS || f.name == OCX_ONLY })
+        let only_added = Settings { providers: ["codex"], accounts: ["codex@Work"] }
+        only_added.values.insert(secret_name("codex@Work", OCX_COSTS), "on")
+        assert !ocx_on(only_added) && !ocx_counts("codex@Work", only_added) && counts_logs("codex@Work", only_added)
+    }
+}
+
+test "OpenCodex: the view of a period, its sessions, and logs that could not be read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        ocx_write_prices(d)?
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        costs_put("$d/.codex/sessions/2026/12/28/rollout-2026-12-28T13-00-00-cx.jsonl", [
+            cx_meta("2026-12-28T13:00:00.000Z", "cx", "")
+            cx_turn("2026-12-28T13:00:01.000Z", "t1", "gpt-5.5")
+            cx_count("2026-12-28T13:01:00.000Z", [1000000, 400000, 100000, 0], [1000000, 400000, 100000, 0])
+        ])?
+        let at_ocx = LOGS_NOW - 3600000.0
+        let old = LOGS_NOW - 20.0 * OCX_DAY_MS
+        let p = ocx_path(d, "")
+        costs_put(p, [
+            ocx_made("cx", at_ocx, "openai", "gpt-5.5", "\"inputTokens\":110000,\"outputTokens\":10000,\"cacheReadInputTokens\":40000", "conv-a", "")
+            ocx_made("ds", at_ocx, "deepseek", "deepseek-chat", "\"inputTokens\":2000000,\"outputTokens\":500000,\"cacheReadInputTokens\":1000000", "conv-b", "")
+            ocx_made("old", old, "deepseek", "deepseek-chat", "\"inputTokens\":4000000,\"outputTokens\":0", "conv-old", "")
+        ])?
+        let off = Settings { providers: ["codex", "deepseek"] }
+        let on = Settings { providers: ["codex", "deepseek"] }
+        on.values.insert(secret_name("codex", OCX_COSTS), "on")
+        let alone = on.clone()
+        alone.values.insert(secret_name("codex", OCX_ONLY), "on")
+        let until = std.sys.Clock.now() + 10000000000
+        let ask7 = CostFlags { days: .Some("7") }
+        // Off: Codex has only its own logs, and DeepSeek has no costs.
+        let plain = cost_answer(["codex"], off, at, ask7.clone(), LOGS_NOW, "UTC", until).ok() ?? ""
+        assert plain.contains("  Last 7 days: $$10.90") && !plain.contains("11.57") && !plain.contains(OCX_TWICE)
+        // On: both, and the note that Codex logs them too.
+        let both = cost_answer(["codex"], on, at, ask7.clone(), LOGS_NOW, "UTC", until).ok() ?? ""
+        assert both.contains("  Last 7 days: $$11.57") && both.contains(OCX_TWICE)
+        let both_json = cost_answer(["codex"], on, at, CostFlags { json: true, ..ask7.clone() }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert both_json.contains("\"historyCoverageIsEstablished\":true") && both_json.contains("\"last30DaysCostUSD\":11.57")
+        // Only what OpenCodex served, and Codex's own scan still runs so its sums stay for later.
+        std.sys.Fs.remove("$d/data/costs2-codex.bin")?
+        let only = cost_answer(["codex"], alone, at, ask7.clone(), LOGS_NOW, "UTC", until).ok() ?? ""
+        assert only.contains("  Last 7 days: $$0.67") && only.contains(OCX_ALONE) && !only.contains("11.57") && std.sys.Fs.exists("$d/data/costs2-codex.bin")?
+        // DeepSeek: 7 days has the newer request alone, 30 days both.
+        let week = cost_answer(["deepseek"], on, at, ask7.clone(), LOGS_NOW, "UTC", until).ok() ?? ""
+        assert week.contains("DeepSeek") && week.contains("  Last 7 days: $$3.10")
+        let month = cost_answer(["deepseek"], on, at, CostFlags { days: .Some("30") }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert month.contains("  Last 30 days: $$7.10") && month.contains("deepseek-chat: $$7.10")
+        let week_json = cost_answer(["deepseek"], on, at, CostFlags { json: true, ..ask7.clone() }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert week_json.contains("\"totalTokens\":3500000")
+        // A session is the conversation of OpenCodex.
+        let by_session = cost_answer(["deepseek"], on, at, CostFlags { days: .Some("7"), group: .Some("session") }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert by_session.contains("conv-b: $$3.10")
+        // Codex's own log can be gone now, and its sums still count with the hide switch off.
+        std.sys.Fs.remove("$d/.codex/sessions/2026/12/28/rollout-2026-12-28T13-00-00-cx.jsonl")?
+        let kept = cost_answer(["codex"], on, at, CostFlags { days: .Some("30") }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert kept.contains("  Last 30 days: $$11.57")
+        // A line that cannot be read makes the period incomplete.
+        costs_into(p, "${std.sys.Fs.read_text(p) ?? ""}not json\n")?
+        let broken = cost_answer(["deepseek"], on, at, ask7.clone(), LOGS_NOW, "UTC", until).ok() ?? ""
+        assert broken.contains("incomplete") && broken.contains("1 request could not be read in full, so the total is too low.")
+        let broken_json = cost_answer(["deepseek"], on, at, CostFlags { json: true, ..ask7.clone() }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert broken_json.contains("\"historyGaps\":[\"unreadable-logs\"]")
+    }
+    // Nothing was read at all: the period says that its cost is not known, never that nobody used it.
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(ocx_path(d, ""), ["not json"])?
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        let s = Settings { providers: ["deepseek"] }
+        s.values.insert(secret_name("codex", OCX_COSTS), "on")
+        let until = std.sys.Clock.now() + 10000000000
+        let text = cost_answer(["deepseek"], s, at, CostFlags { days: .Some("7") }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert text.contains("  Today: cost not known") && text.contains("  Last 7 days: cost not known  ·  incomplete") && text.contains("1 request could not be read in full") && !text.contains("no sessions found")
+    }
+}
+
+test "OpenCodex: a log that vanished before it is read keeps what was known" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = OCX_MS + 3600000.0
+        ocx_write_prices(d)?
+        let a = ocx_made("a", OCX_MS, "deepseek", "deepseek-chat", "\"inputTokens\":1000000,\"outputTokens\":0", "c", "")
+        costs_put(ocx_path(d, ""), [a])?
+        let want = "2026-07-16 deepseek-chat 1000000 0 0 0 1 1.000000"
+        assert more_seen(more_ask("opencodex", d, [], now)) == want
+        // A path that was listed but is gone when it is opened is no empty log: nothing is overwritten or marked read.
+        let run = CostRun { home: d.clone(), oldest: 0.0 }
+        let f = CostLog { name: "usage-1" }
+        ocx_log(mut run, mut f, MoreFound { name: "usage-1", stat: CostStat { size: 10, time: 1, inode: 1 }, paths: ["$d/.opencodex/gone.jsonl"] })
+        assert run.partial && run.changed && !f.done && !f.has_bytes() && f.sessions.is_empty()
+        // The sums of the log that is still there stay after its file is gone.
+        std.sys.Fs.remove(ocx_path(d, ""))?
+        for _ in 0..2 { assert more_seen(more_ask("opencodex", d, [], now)) == want }
+    }
+}
+
+test "OpenCodex costs: reports and the view agree on short when both logs count" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        ocx_write_prices(d)?
+        costs_put("$d/.codex/sessions/2026/12/28/rollout-2026-12-28T13-00-00-cx.jsonl", [
+            cx_meta("2026-12-28T13:00:00.000Z", "cx", "")
+            cx_turn("2026-12-28T13:00:01.000Z", "t1", "gpt-5.5")
+            cx_count("2026-12-28T13:01:00.000Z", [100000, 40000, 10000, 0], [100000, 40000, 10000, 0])
+        ])?
+        // One Codex request through OpenCodex and a line that cannot be read: OpenCodex is incomplete.
+        costs_put(ocx_path(d, ""), [
+            ocx_made("cx", LOGS_NOW - 3600000.0, "openai", "gpt-5.5", "\"inputTokens\":110000,\"outputTokens\":10000,\"cacheReadInputTokens\":40000", "c", "")
+            "not json"
+        ])?
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        let s = Settings { providers: ["codex"] }
+        s.values.insert(secret_name("codex", OCX_COSTS), "on")
+        let r = Report { provider: "codex", at: 0.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        provide { Http.Script([], "") } { scan_costs(mut r, at, at, s.clone()) }
+        // Both logs count, so the sum is not "over" although OpenCodex had a line it could not read.
+        let h = r.costs ?? fail garbled("no costs")
+        assert h.short.is_none() && costs_note(r).contains(OCX_TWICE) && costs_note(r).contains("1 request could not be read in full")
+        let until = std.sys.Clock.now() + 10000000000
+        let ask = CostFlags { days: .Some("7") }
+        let text = cost_answer(["codex"], s, at, ask.clone(), LOGS_NOW, "UTC", until).ok() ?? ""
+        assert text.contains("  Last 7 days: $$1.29") && text.contains(OCX_TWICE) && !text.contains("incomplete")
+        let json = cost_answer(["codex"], s, at, CostFlags { json: true, ..ask }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert json.contains("\"historyCoverageIsEstablished\":true") && !json.contains("historyGaps") && !json.contains("unreadable-logs")
+        // With Codex's own logs left out only OpenCodex is incomplete, and both say so.
+        s.values.insert(secret_name("codex", OCX_ONLY), "on")
+        let lone = Report { provider: "codex", at: 0.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        provide { Http.Script([], "") } { scan_costs(mut lone, at, at, s.clone()) }
+        assert (lone.costs ?? fail garbled("no costs")).short == .Some(true)
+        let lone_text = cost_answer(["codex"], s, at, CostFlags { days: .Some("7") }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert lone_text.contains("incomplete") && lone_text.contains(OCX_ALONE)
+    }
+}
+
+test "OpenCodex costs: the hide switch looks at the days read, in reports and in the view alike" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        ocx_write_prices(d)?
+        costs_put("$d/.codex/sessions/2026/12/28/rollout-2026-12-28T13-00-00-cx.jsonl", [
+            cx_meta("2026-12-28T13:00:00.000Z", "cx", "")
+            cx_turn("2026-12-28T13:00:01.000Z", "t1", "gpt-5.5")
+            cx_count("2026-12-28T13:01:00.000Z", [1000000, 400000, 100000, 0], [1000000, 400000, 100000, 0])
+        ])?
+        // One Codex request through OpenCodex, forty days ago: inside the days read, outside the last thirty.
+        costs_put(ocx_path(d, ""), [ocx_made("old", LOGS_NOW - 40.0 * OCX_DAY_MS, "openai", "gpt-5.5", "\"inputTokens\":110000,\"outputTokens\":10000,\"cacheReadInputTokens\":40000", "c", "")])?
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        let s = Settings { providers: ["codex"] }
+        s.values.insert(secret_name("codex", OCX_COSTS), "on")
+        s.values.insert(secret_name("codex", OCX_ONLY), "on")
+        let r = Report { provider: "codex", at: 0.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        provide { Http.Script([], "") } { scan_costs(mut r, at, at, s.clone()) }
+        assert r.proxied() && costs_note(r) == OCX_ALONE && shown_costs(r).is_none()
+        let until = std.sys.Clock.now() + 10000000000
+        let text = cost_answer(["codex"], s, at, CostFlags { days: .Some("7") }, LOGS_NOW, "UTC", until).ok() ?? ""
+        assert text.contains(OCX_ALONE) && !text.contains("10.90")
+    }
+}
+
+test "OpenCodex costs: OpenCode Go's own report, and Pi's use of DeepSeek, count once" {
+    let own = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [
+        Entry { date: "2026-12-28", model: .Some("glm-5"), inputTokens: 10.0, requests: 1.0, cost: 0.5 }
+        Entry { date: "2026-12-27", model: .Some("own"), inputTokens: 5.0, requests: 1.0, cost: 1.25 }
+    ] }
+    let more = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [
+        Entry { date: "2026-12-28", model: .Some("glm-5"), inputTokens: 30.0, outputTokens: 4.0, requests: 2.0, cost: 0.00006, unpricedRequestCount: .Some(1) }
+        Entry { date: "2026-12-26", model: .Some("glm-5"), inputTokens: 7.0, requests: 1.0, cost: 0.25 }
+    ], short: .Some(true), note: .Some(MORE_LOW.clone()), proxied: .Some(true) }
+    let r = Report { provider: "opencodego", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(own) }), costs: .Some(more) }
+    let all = all_costs(r) ?? fail garbled("no costs")
+    assert all.entries.len() == 3 && all.short == .Some(true) && (all.note ?? "") == MORE_LOW
+    let day = all.entries.filter { e => e.date == "2026-12-28" }
+    assert day.len() == 1 && day[0].cost == 0.50006 && day[0].requests == 3.0 && day[0].inputTokens == 40.0 && day[0].outputTokens == 4.0 && (day[0].unpricedRequestCount ?? 0) == 1
+    // A report that is not proxied keeps the zeros its service wrote.
+    let zero = Entry { date: "2026-12-28", model: .Some("m"), requests: 0.0, cost: 0.0 }
+    let plain = Report { provider: "opencodego", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [zero, Entry { date: "2026-12-27", model: .Some("m"), requests: 1.0, cost: 1.0 }] }) }) }
+    assert (known_costs(plain) ?? fail garbled("no costs")).entries.len() == 2 && (all_costs(plain) ?? fail garbled("no costs")).entries.len() == 2
+    // Combined spending adds them up: today $0.50006, and both days are marked "over".
+    let lately = spent_lately(["opencodego"], [r.clone()], "2026-12-28", 0.0) ?? Lately {}
+    assert ocx_close(lately.sum(0).cost, 0.50006) && ocx_close(lately.sum(2).cost, 2.00006) && lately.sum(2).money() == "over $$2.00" && lately.sum(0).short()
+    // Pi's use of DeepSeek stays, because DeepSeek's figures come from OpenCodex' log and not from a report of its own.
+    let pi = Report { provider: "pi", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [
+        Entry { date: "2026-12-28", model: .Some("litellm/gpt-x"), inputTokens: 5.0, requests: 1.0, cost: 10.0 }
+        Entry { date: "2026-12-27", model: .Some("deepseek/deepseek-chat"), inputTokens: 5.0, requests: 1.0, cost: 4.0 }
+    ] }) }) }
+    let lite = Report { provider: "litellm", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [Entry { date: "2026-12-28", model: .Some("gpt-x"), inputTokens: 5.0, requests: 1.0, cost: 12.0 }] }) }) }
+    let ds = Report { provider: "deepseek", at: 0.0, costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [Entry { date: "2026-12-28", model: .Some("deepseek-chat"), inputTokens: 10.0, requests: 1.0, cost: 1.0 }], proxied: .Some(true) }) }
+    let spent = spent_lately(["pi", "litellm", "deepseek"], [pi, lite, ds], "2026-12-28", 0.0) ?? Lately {}
+    assert ocx_close(spent.sum(2).cost, 17.0) && ocx_close(spent.sum(0).cost, 13.0)
+}
+
+test "OpenCodex costs: the switches in Settings, and the sums that go when they are turned off" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        ocx_write_prices(d)?
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        let key = secret_name("codex", OCX_COSTS)
+        let only_key = secret_name("codex", OCX_ONLY)
+        let s = Settings { providers: ["codex", "deepseek"] }
+        s.values.insert(key.clone(), "on")
+        assert save_settings(at.folder, s)
+        let line = ocx_made("a", now - 60000.0, "deepseek", "deepseek-chat", "\"inputTokens\":2000000,\"outputTokens\":0", "c", "")
+        for gone in [false, true] {
+            costs_put(ocx_path(d, ""), [line.clone()])?
+            let scanned = Report { provider: "deepseek", at: 0.0 }
+            provide { Http.Script([], "") } { scan_costs(mut scanned, at, at, s) }
+            assert scanned.costs.is_some() && std.sys.Fs.exists("$d/data/costs2-opencodex.bin")?
+            if gone { std.sys.Fs.remove(ocx_path(d, ""))? }
+            provide { Hands.Noted(at.folder, true), Keys.Fixed(Map.new()) } {
+                let desk = first_desk(at, "/x/BloodBar", "codex", now)
+                let kept = Report { provider: "deepseek", at: now, costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30", entries: [Entry { date: "2026-12-30", model: .Some("deepseek-chat"), inputTokens: 10.0, requests: 1.0, cost: 4.0 }], proxied: .Some(true) }), usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+                desk.reports = [kept]
+                let page = desk_page(desk, now)
+                assert (line_of(page, "flag/$key") ?? DeskLine { title: "" }).note.starts_with(OCX_NOTE)
+                assert (line_of(page, "flag/$only_key") ?? DeskLine { title: "" }).note == OCX_ONLY_NOTE
+                let _ = perform(mut desk, wanted("flag/$key", false, "") ?? .Close, "")
+                assert !ocx_on(desk.settings) && desk.reports.len() == 1 && desk.reports[0].costs.is_none() && desk.reports[0].activity.is_empty()
+                assert std.sys.Fs.exists("$d/data/costs2-opencodex.bin")? == gone
+                let off_line = line_of(desk_page(desk, now), "flag/$key") ?? DeskLine { title: "" }
+                assert off_line.note.starts_with(OCX_NOTE) && off_line.note.ends_with(OLD_COSTS_NOTE) == gone
+                assert line_of(desk_page(desk, now), "flag/$only_key").is_none()
+                let _ = perform(mut desk, wanted("flag/$key", true, "") ?? .Close, "")
+                assert ocx_on(desk.settings) && !(line_of(desk_page(desk, now), "flag/$key") ?? DeskLine { title: "" }).note.contains(OLD_COSTS_NOTE)
+                assert line_of(desk_page(desk, now), "flag/$only_key").is_some()
+            }
+        }
+    }
+}

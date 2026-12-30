@@ -98,7 +98,9 @@ count only your working days, or turn it off. While no check works, the forecast
 time goes on.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
-Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings.
+Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings. If
+OpenCodex, a proxy for Codex, is on this Mac, its log can count too once you turn on **Count costs from OpenCodex's log** in Codex's
+settings: each request counts for Codex, OpenCode Go, Kimi, DeepSeek or Nous, whichever served it.
 Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes that for free only with a
 local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).

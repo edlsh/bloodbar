@@ -96,8 +96,13 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 The chart icon shows it over time.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
-Cloudflare AI Gateway.
+Cloudflare AI Gateway. Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes
+that for free only with a local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the
+price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
+On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
+activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
 looking at still shows up when it runs out early.
@@ -106,15 +111,21 @@ looking at still shows up when it runs out early.
 company set for you.
 
 **Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
-percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**. An
-outage that a service reports shows in the menu, under its name.
+percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**.
+
+**Outages.** An outage that a service reports shows in the menu, under its name, with the time of the service's last update. For
+Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trouble.
+
+**Only the figures you want.** Each provider's page in Settings has a switch for every quota, amount and list in the menu.
+
+**Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
 organizations, in the menu, in the desktop widget, in notices, on the web page and under Usage in Settings. Accounts get numbers,
-and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, the
-quota feed, and what you typed in Settings.
+and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, and
+what you typed in Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.

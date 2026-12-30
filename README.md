@@ -95,7 +95,8 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 **Will it last?** A mark on each bar shows where even use would be. A line in red says when you will run out at this speed.
 The chart icon shows it over time.
 
-**What it costs.** Spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
+**What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
+Cloudflare AI Gateway.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't

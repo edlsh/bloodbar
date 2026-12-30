@@ -20,7 +20,7 @@ def check(cli, home):
     if sys.platform == "darwin":
         real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         folders = " ".join(f'(subpath "{real / name}")' for name in [".codex", ".claude", ".config/claude", ".pi", ".omp"])
-        guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny file-read-data {folders})"]
+        guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny file-read-data {folders})(deny process-exec* (literal \"/usr/bin/ssh\"))"]
     def run(*args, expected=0, data=None):
         result = subprocess.run([*guard, cli, *args], env=env, input=data, timeout=6, capture_output=True, text=True)
         if result.returncode != expected:
@@ -80,6 +80,35 @@ def check(cli, home):
         shutil.copy(helper, own)
         row, = rows_of(own)
         assert row["source"] == source, (row["source"], source)
+
+    # Other computers, through a stand-in for ssh that is found before the real one.
+    tools = home / "tools"
+    tools.mkdir()
+    asked = home / "asked"
+    ssh = tools / "ssh"
+    ssh.write_text("""#!/bin/sh
+printf '%s\\n' "$@" >> "$ASKED"
+printf '%s\\n' '[{"id":"claude:7:1","provider":"claude","state":"idle","cwd":"/private/site","projectName":"site"}]'
+""")
+    ssh.chmod(0o700)
+    config = home / "config.json"
+    before = config.read_bytes() if config.exists() else None
+    usual = env["PATH"]
+    env.update(PATH=f"{tools}:{usual}", ASKED=str(asked))
+    try:
+        assert json.loads(run("sessions", "--remote", "--json")) == [] and not asked.exists(), "asked without a name"
+        config.write_text(json.dumps(dict(agentHosts=["mini"])))
+        text = run("sessions", "--remote", "--json")
+        one, = json.loads(text)
+        assert one["host"] == "mini" and one["agents"][0]["info"]["projectName"] == "site" and "/private/site" not in text
+        words = asked.read_text().split("\n")
+        assert "BatchMode=yes" in words and "StrictHostKeyChecking=yes" in words and words[words.index("--") + 1] == "mini"
+    finally:
+        env.update(PATH=usual)
+        del env["ASKED"]
+        config.unlink(missing_ok=True)
+        if before is not None:
+            config.write_bytes(before)
 
     script = home / "record"
     dest = home / "event"

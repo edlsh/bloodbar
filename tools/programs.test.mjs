@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Functions that search the usual folders and the installed apps, or start what they find there. Others can do so too.
-const REAL = /\bTool\.Mac\b|\b(?:find_tool|find_program|program_folders|run_login_tool|run_sign_tool|claude_code)\s*\(|\bfind_codex\s*\(.*"\/Applications/;
+const REAL = /\bTool\.Mac\b|\b(?:find_tool|program_folders|app_folders|run_login_tool|run_sign_tool|claude_code)\s*\(|\b(?:look_for|run_tool)\s*\(.*"\/Applications/;
 
 /** The lines of a source file in which a test takes one of these ways. */
 export function reaches(name, text) {
@@ -35,13 +35,13 @@ test("no test takes a known direct way to an installed program", () => {
 
 test("the rule finds the direct ways it knows, and allows a test's own folders", () => {
   const inTest = (line) => 'test "x" {\n    ' + line + "\n}\n";
-  for (const line of ['provide { Tool.Mac(place) } { run() }', 'find_tool(at, "codex", .No)', "run_login_tool(at, s, id)", "claude_code(at)", 'find_codex(at, [], ["/Applications"], .No)']) {
+  for (const line of ['provide { Tool.Mac(place, .Daily) } { run() }', 'find_tool(at, "codex", .No)', "run_login_tool(at, s, id)", "claude_code(at)", 'look_for(at, "codex", [], ["/Applications"], .No)', 'run_tool(at, "agy", [], ["/Applications"], .No, [], 1, 1)']) {
     assert.deepEqual(reaches("a_tests.blood", inTest(line)), ["a_tests.blood:2"]);
     assert.deepEqual(reaches("a_tests.blood", "priv fn helper() {\n    " + line + "\n}\n"), ["a_tests.blood:2"]);
     assert.deepEqual(reaches("a.blood", "pub fn f() {\n    " + line + "\n}\n" + inTest(line)), ["a.blood:5"]);
   }
-  const still = "layer Tool.Still(at: Place): Tool needs { Machine } {\n    provide { Tool.Mac(at) } {}\n}\n";
+  const still = "layer Tool.Still(at: Place): Tool needs { Machine } {\n    provide { Tool.Mac(at, .No) } {}\n}\n";
   assert.deepEqual(reaches("a_tests.blood", still), []);
-  assert.deepEqual(reaches("a_tests.blood", still + inTest("provide { Tool.Mac(at) } {}")), ["a_tests.blood:5"]);
-  for (const line of ['find_codex(at, ["$f/bin"], ["$f/apps"], .Daily)', "provide { Tool.Still(at) } {}", 'claude_code_in(["$f/bin"])', "// Tool.Mac(at)"]) assert.deepEqual(reaches("a_tests.blood", inTest(line)), []);
+  assert.deepEqual(reaches("a_tests.blood", still + inTest("provide { Tool.Mac(at, .No) } {}")), ["a_tests.blood:5"]);
+  for (const line of ['look_for(at, "codex", ["$f/bin"], ["$f/apps"], .Daily)', "provide { Tool.Still(at) } {}", 'claude_code_in(["$f/bin"])', "// Tool.Mac(at)"]) assert.deepEqual(reaches("a_tests.blood", inTest(line)), []);
 });

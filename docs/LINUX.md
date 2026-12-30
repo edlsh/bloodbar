@@ -48,7 +48,7 @@ While BloodBar runs, a script or a panel of the same user can ask it:
 
 The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
 
-`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `summary`, `note`, `at` (when it was checked) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `summary`, `note`, `at` (when it was checked), `seen` (when the figures were noted, or 0 if that was during the check) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
 
 ## Build
 

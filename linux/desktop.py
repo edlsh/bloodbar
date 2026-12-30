@@ -222,7 +222,7 @@ class Desktop(Gtk.Application):
         """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
         frame = self.frame or {"rows": [], "text": ""}
         return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
-                "providers": [{key: row[key] for key in ("id", "name", "summary", "note", "at", "quotas")} for row in frame["rows"]]}
+                "providers": [{key: row[key] for key in ("id", "name", "summary", "note", "at", "seen", "quotas")} for row in frame["rows"]]}
 
     def build(self):
         self.window = Gtk.ApplicationWindow(application=self, title="BloodBar")
@@ -401,7 +401,9 @@ class Desktop(Gtk.Application):
             provider.get_style_context().add_class("bloodbar-provider")
             title.pack_start(provider, True, True, 0)
             if row["at"]:
-                when = label(datetime.fromtimestamp(row["at"] / 1000).strftime("Checked %H:%M"))
+                seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
+                day = "" if seen.date() == datetime.now().date() else "%d %b "
+                when = label(seen.strftime(("Figures from " if row["seen"] else "Checked ") + day + "%H:%M"))
                 when.get_style_context().add_class("bloodbar-secondary")
                 title.add(when)
             title.add(button("Configure", lambda ident=row["id"]: self.settings(ident)))

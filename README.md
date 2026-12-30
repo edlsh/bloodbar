@@ -228,7 +228,8 @@ or stop the others from refreshing.
 The tile shows the account you chose last, and any other one that runs out early.
 
 For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and **Automatic** tries the key first.
-In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies.
+In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies. It uses
+that token last, when no other browser sign-in works.
 
 For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
 the other region, so that your key isn't sent there.

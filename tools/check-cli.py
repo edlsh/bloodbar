@@ -2,6 +2,7 @@
 
 Invented accounts, and a stand-in for one provider's program. A sandbox keeps installed programs and other computers out of reach."""
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -133,6 +134,12 @@ esac; done
     codex_call = ["usage", "--provider", "codex", "--source", "oauth", "--no-cost", "--json"]
     run(*codex_call, "--timeout", "0.6", expected=3)
     assert not pids(), "Codex was found too early for this check"
+    # Nor does the copy that asks wait longer when another BloodBar is asking the shell just now. The command would hide that by ending it.
+    with open(folder / ".shell.path.lock", "a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        since = time.monotonic()
+        assert "No answer in time." in run("usage", "--lines", "--provider", "codex", "--source", "oauth", "--no-cost", "--timeout", "0.6")
+        assert time.monotonic() - since < 3 and not pids()
     assert json.loads(run(*codex_call))[0]["usage"]["primary"]["usedPercent"] == 12 and len(pids()) == 1
 
     # Help needs no settings, so it also works when they are damaged.

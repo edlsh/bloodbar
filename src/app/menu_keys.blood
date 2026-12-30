@@ -1,0 +1,294 @@
+namespace bloodbar
+
+// Keys that work the menu: two shortcuts from any app, and those that count while the menu is open. shortcuts.blood has the rules,
+// native/keys.c talks to macOS, keys_desk.blood has the page in Settings.
+
+pub extern service KeySystem {
+    fn set(id: u32, on: bool, code: u32, mods: u32, hit: std.ffi.CFn<fn(u64, u32) -> ()>, to: u64) -> i32 = "bb_set_hot_key"
+    fn used(code: u32, mods: u32, apps: bool) -> i32 = "bb_key_use"
+    fn waits() -> bool = "bb_key_waits"
+    fn count() -> u64 = "bb_key_count"
+    fn watch(each: std.ffi.CFn<fn(u64) -> ()>, to: u64) = "bb_watch_menu"
+    @c_symbol("bloodbar_key_hit") fn hit_fn() -> std.ffi.CFn<fn(u64, u32) -> ()>
+    @c_symbol("bloodbar_key_pass") fn pass_fn() -> std.ffi.CFn<fn(u64) -> ()>
+}
+pub extern service KeyEvents {
+    @objc("type") fn kind(event: Obj) -> u64
+    @objc("keyCode") fn code(event: Obj) -> u16
+    @objc("modifierFlags") fn flags(event: Obj) -> u64
+    @objc("isARepeat") fn again(event: Obj) -> bool
+    @objc("charactersByApplyingModifiers:") fn letters(event: Obj, flags: u64) -> Option<Obj>
+    @objc("highlightedItem") fn chosen(menu: Obj) -> Option<Obj>
+    @objc("window") fn window(v: Obj) -> Option<Obj>
+    @objc("isVisible") fn seen(window: Obj) -> bool
+    @objc("performClick:") fn click(button: Obj, sender: Option<Obj>)
+    @objc_class("NSEvent") fn event_class() -> Obj
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:") fn event(cls: Obj, kind: u64, move at: Spot, flags: u64, time: f64, window: i64, context: Option<Obj>, what: i16, one: i64, two: i64) -> Option<Obj>
+    @objc("postEvent:atStart:") fn queue(app: Obj, event: Obj, first: bool)
+}
+/// A key as macOS reports it. Only a key that goes down or up is one.
+pub fn key_press(event: Obj) -> Option<KeyPress> needs { Cocoa, KeyEvents } {
+    let kind = KeyEvents.kind(event)
+    if kind != 10 && kind != 11 { return .None }
+    let flags = KeyEvents.flags(event)
+    let mods: u64 = 0
+    for (bit, own) in [(1u64 << 18, WITH_CONTROL), (1u64 << 19, WITH_OPTION), (1u64 << 17, WITH_SHIFT), (1u64 << 20, WITH_COMMAND)] { if flags & bit != 0 { mods |= own } }
+    let key = if KeyEvents.letters(event, 0) is .Some(s) { (Cocoa.chars(s).to_str() ?? "").upper() } else { "" }
+    .Some(KeyPress { code: KeyEvents.code(event).to_u64(), mods, key, down: kind == 10, again: KeyEvents.again(event) })
+}
+
+// ---- From any app ----
+
+/// The part of macOS that hands out shortcuts. A service, so that no test takes a key away from anybody.
+pub service HotKeys {
+    /// Gives a shortcut its keys, or none. False when macOS refuses. `to` goes to `bloodbar_key_hit`.
+    fn set(id: str, keys: Option<Chord>, to: u64) -> bool
+    /// Calls `bloodbar_key_pass` with `to` each time before an open menu looks for events.
+    fn watch(to: u64)
+}
+pub layer HotKeys.Mac: HotKeys needs { KeySystem } {
+    fn set(id: str, keys: Option<Chord>, to: u64) -> bool {
+        let n: u32 = if id == OPEN_KEYS { 0 } else { 1 }
+        if keys is .Some(c) { KeySystem.set(n, true, c.code.to_u32(), c.mods.to_u32(), KeySystem.hit_fn(), to) == 0 } else { KeySystem.set(n, false, 0, 0, KeySystem.hit_fn(), to) == 0 }
+    }
+    fn watch(to: u64) { KeySystem.watch(KeySystem.pass_fn(), to) }
+}
+/// What the callbacks know. The main loop stands still while the menu is open, so this lives in a box of its own.
+pub struct KeyWatch {
+    keys: Shortcuts = Shortcuts {}
+    // The shortcuts that macOS gave us, and those that it refused, as `mark` writes them. Nothing before the first try.
+    set: Vec<(str, Chord)> = []
+    refused: Option<str> = .None
+    // Whether a menu is open. It has the shortcuts back then, because macOS would keep them for later instead of telling the menu.
+    open: bool = false
+    // The card of each menu, with the provider of its icon.
+    cards: Vec<(str, Obj)> = []
+    gate: KeyGate = KeyGate {}
+    // The shortcut that was pressed, and the icon whose menu was open last.
+    asked: str = ""
+    last: str = ""
+}
+priv const REFUSED_KEYS: str = "keys.refused"
+priv const ICON_SHOWS: str = "icon.shows"
+priv fn mark(id: str, c: Chord) -> str { "$id/${c.code}/${c.mods}" }
+/// Gives the shortcuts back until the menu is closed.
+pub fn KeyWatch.pause(mut w: KeyWatch, to: u64) needs { HotKeys } {
+    w.open = true
+    for x in w.set { let _ = HotKeys.set(x.0, .None, to) }
+    w.set = []
+}
+/// The main loop runs again, so no menu is open any more.
+pub fn KeyWatch.closed(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys } { if w.open { w.gate = KeyGate {}; w.settle(s, to) } }
+/// Brings macOS to the shortcuts of the settings. It asks again for one that was refused.
+pub fn KeyWatch.settle(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys } {
+    w.open = false
+    w.keys = shortcuts_of(s)
+    let refused: Vec<str> = []
+    // First all that go, so that two can change places.
+    for id in [OPEN_KEYS, ICON_KEYS] {
+        let now = w.keys.of(id)
+        let kept: Vec<(str, Chord)> = []
+        for x in w.set {
+            if x.0 != id { kept.push((x.0.clone(), x.1.clone())); continue }
+            if now is .Some(c) { if c.code == x.1.code && c.mods == x.1.mods { kept.push((x.0.clone(), x.1.clone())); continue } }
+            let _ = HotKeys.set(id, .None, to)
+        }
+        w.set = kept
+    }
+    for id in [OPEN_KEYS, ICON_KEYS] {
+        if w.set.any({ x => x.0 == id }) { continue }
+        let c = w.keys.of(id) ?? continue
+        if HotKeys.set(id, .Some(c.clone()), to) { w.set.push((id.clone(), c)) } else { refused.push(mark(id, c)) }
+    }
+    w.refused = .Some(std.text.join(refused, " "))
+}
+/// Whether macOS refused these keys to the menu when it asked last.
+pub fn were_refused(folder: str, id: str, c: Chord) -> bool needs { std.sys.Fs, std.sys.Clock } { (provide { Memory.File(folder, "") } { Memory.recall(REFUSED_KEYS) }).split(" ").contains(mark(id, c)) }
+
+/// Does something with what the callbacks know. Nothing when they work with it right now.
+priv fn with_watch<R>(to: u64, work: (mut KeyWatch) -> R) -> Option<R> {
+    let w = std.hot.try_box_take<KeyWatch>(to) ?? return .None
+    let out = work(mut w)
+    std.hot.box_put<KeyWatch>(to, move w)
+    .Some(move out)
+}
+/// Starts to listen. Returns the name of what the callbacks know, 0 when there is none.
+pub fn start_keys(mut state: State, folder: str) -> u64 needs { HotKeys, std.sys.Fs, std.sys.Clock } {
+    state.turned = provide { Memory.File(folder, "") } { Memory.recall(ICON_SHOWS) }
+    match std.hot.try_box_new<KeyWatch>(KeyWatch {}) { .Ok(to) => { HotKeys.watch(to); to }, .Err(_) => 0 }
+}
+/// After each drawing of the menus: their new cards, and maybe other keys.
+pub fn renew_keys(to: u64, bars: Vec<Bar>, s: Settings, folder: str) needs { HotKeys, std.sys.Fs, std.sys.Clock } {
+    let cards: Vec<(str, Obj)> = []
+    for b in bars { if b.card is .Some(v) { cards.push((b.group.clone(), v)) } }
+    let (was, is_now) = with_watch(to) { mut w => let was = w.refused.clone(); w.cards = cards.clone(); w.settle(s, to); (was, w.refused.clone()) } ?? return
+    if was != is_now { if is_now is .Some(x) { provide { Memory.File(folder, "") } { Memory.keep(REFUSED_KEYS, x) } } }
+}
+@c_fn("bloodbar_key_hit")
+pub fn key_hit(to: u64, n: u32) {
+    let _ = with_watch(to) { mut w => w.asked = if n == 0 { OPEN_KEYS.clone() } else { ICON_KEYS.clone() } }
+    provide { Cocoa, KeyEvents } { let pool = Cocoa.pool(); end_wait(Cocoa.shared(Cocoa.application())); Cocoa.drain(pool) }
+}
+// The main loop waits up to half a minute for an event. This one means nothing else.
+priv fn end_wait(app: Obj) needs { KeyEvents } { if KeyEvents.event(KeyEvents.event_class(), 15, Spot { x: 0.0, y: 0.0 }, 0, 0.0, 0, .None, 0, 0, 0) is .Some(event) { KeyEvents.queue(app, event, false) } }
+
+// The icon whose menu opens: the one that was open last, or the first.
+pub fn bar_to_open(groups: Vec<str>, last: str) -> Option<u64> {
+    for i in 0..groups.len() { if groups[i] == last { return .Some(i) } }
+    if groups.is_empty() { .None } else { .Some(0) }
+}
+/// Does what a shortcut asked for since the last call. `click` opens the menu of an icon and comes back when it is closed.
+pub fn follow_keys(to: u64, mut state: State, bars: Vec<Bar>, folder: str, click: |Obj| -> ()) -> str needs { Cocoa, Canvas, HotKeys, std.sys.Fs, std.sys.Clock } {
+    let (asked, last) = with_watch(to) { mut w =>
+        w.closed(state.settings, to)
+        (std.mem.replace(mut w.asked, ""), w.last.clone())
+    } ?? return ""
+    if asked == OPEN_KEYS { if bar_to_open(bars.map { b => b.group.clone() }, last) is .Some(i) {
+        click(bars[i].status)
+        let _ = with_watch(to) { mut w => w.closed(state.settings, to) }
+    } }
+    if asked == ICON_KEYS && !state.settings.separateIcons && bars.len() > 0 { turn_icon(mut state, bars[0].card, folder) }
+    asked
+}
+/// Opens the menu as a click on the icon does.
+pub fn click_status(status: Obj) needs { Cocoa, KeyEvents } { KeyEvents.click(Cocoa.button(status), .None) }
+
+/// The account in the icon: the one that the shortcut turned to, or the first.
+pub fn icon_account(s: Settings, turned: str) -> str { if s.providers.contains(turned) { turned.clone() } else { s.providers.get_cloned(0) ?? "" } }
+/// The next provider in the order of the list, with the account that the user chose in the menu.
+pub fn next_in_icon(s: Settings, now: str, selected: Vec<str>) -> str {
+    let kinds = provider_groups(s.providers)
+    if kinds.is_empty() { return "" }
+    let next: u64 = 0
+    for i in 0..kinds.len() { if kinds[i] == kind_of(now) { next = (i + 1) % kinds.len() } }
+    let first = ""
+    for id in s.providers {
+        if kind_of(id) != kinds[next] { continue }
+        if selected.contains(id) { return id.clone() }
+        if first.is_empty() { first = id.clone() }
+    }
+    first
+}
+/// Somebody who puts another provider first wants to see that one in the icon.
+pub fn turn_back(mut state: State, new: Settings, folder: str) needs { std.sys.Fs, std.sys.Clock } { if state.settings.providers.get_cloned(0) != new.providers.get_cloned(0) { keep_turned(mut state, "", folder) } }
+priv fn keep_turned(mut state: State, id: str, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    if state.turned == id { return }
+    state.turned = id.clone()
+    provide { Memory.File(folder, "") } { Memory.keep(ICON_SHOWS, id) }
+}
+priv fn turn_icon(mut state: State, card: Option<Obj>, folder: str) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
+    let selected = if card is .Some(v) { menu_state(v).selected } else { [] }
+    let next = next_in_icon(state.settings, icon_account(state.settings, state.turned), selected)
+    keep_turned(mut state, if next == icon_account(state.settings, "") { "" } else { next.clone() }, folder)
+    // The menu opens with the same provider.
+    if card is .Some(v) { if card_deck_of(v) is .Some(d) { for i in 0..d.pages.len() { if d.pages[i] == next { open_page(v, d, i + 1) } } } }
+}
+
+// ---- While the menu is open ----
+
+/// The page that a key leads to. Previous and Next go around, with the Overview in front. A number is a tile as it is drawn.
+pub fn Deck.page_for(d: Deck, v: View, action: str) -> Option<u64> {
+    if provider_groups(d.pages).len() < 2 || v.page == 0 || v.page > d.pages.len() { return .None }
+    let (full, small) = d.tiles(v, v.page)
+    let tiles: Vec<u64> = []
+    for t in full { tiles.push(t.page) }
+    for t in small { tiles.push(t.page) }
+    if action != PREVIOUS_KEYS && action != NEXT_KEYS { let n = std.num.parse_u64(action) ?? return .None; return if n == 0 { .None } else { tiles.get_cloned(n - 1) } }
+    let all: Vec<u64> = if d.pages[0] == OVERVIEW { [1] } else { [] }
+    for p in tiles { all.push(p) }
+    for i in 0..all.len() { if all[i] == v.page { return .Some(all[(if action == NEXT_KEYS { i + 1 } else { i + all.len() - 1 }) % all.len()]) } }
+    .None
+}
+priv fn card_deck_of(v: Obj) -> Option<Deck> needs { Cocoa, Canvas } { (try std.json.decode_bytes<Deck>(view_bytes(v, DECK) ?? return .None)).ok() }
+// The same as a click on its tile, but a second time does not close it.
+priv fn open_page(v: Obj, d: Deck, page: u64) needs { Cocoa, Canvas } {
+    if page == shown_page(v) { return }
+    let deck = d.clone()
+    if shown_scene(v) is .Some(s) { if s.level() is .Some(x) { deck.update.level = x } }
+    show_view(v, deck, deck.turn(menu_state(v), Zone { at: Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, page }))
+}
+/// What a key does in an open menu, or "" when it is macOS's. `opens`: the chosen entry has a submenu, which the arrow keys open and close.
+pub fn Shortcuts.in_menu(keys: Shortcuts, k: KeyPress, opens: bool) -> str {
+    if !k.down || (opens && k.mods == 0 && (k.code == LEFT_KEY || k.code == RIGHT_KEY)) { return "" }
+    let action = keys.action(k.code, k.mods)
+    if action == ICON_KEYS { "" } else { action }
+}
+/// Does what a key means in the menu with this card. False leaves the key to macOS.
+pub fn press_in_menu(v: Obj, keys: Shortcuts, k: KeyPress) -> bool needs { Cocoa, Canvas, KeyEvents } {
+    let menu = Canvas.item_menu(Canvas.own_item(v) ?? return false) ?? return false
+    let action = keys.in_menu(k, if KeyEvents.chosen(menu) is .Some(item) { Canvas.submenu(item).is_some() } else { false })
+    if action.is_empty() { return false }
+    if action == OPEN_KEYS { Canvas.end_tracking(menu); return true }
+    let d = card_deck_of(v) ?? return false
+    let view = menu_state(v)
+    view.page = shown_page(v)
+    open_page(v, d, d.page_for(view, action) ?? return false)
+    true
+}
+
+/// Whether it is worth asking AppKit for a waiting key. Asking at each move of the pointer would slow the menu down.
+/// This and `take_waiting` are from CodexBar, which found out the hard way: macOS counts a key before or after AppKit has it, does not
+/// count repeats, and an open menu tells nobody else about its keys.
+pub struct KeyGate { counted: Option<u64> = .None, held: Vec<u64> = [], tries: u64 = 0 }
+pub fn KeyGate.due(mut g: KeyGate, count: u64, waits: bool) -> bool {
+    if g.counted != .Some(count) {
+        g.counted = .Some(count)
+        // The first one can still be too early.
+        if g.tries < 2 { g.tries = 2 }
+    }
+    waits || g.tries > 0 || !g.held.is_empty()
+}
+pub fn KeyGate.saw(mut g: KeyGate, k: KeyPress) {
+    if g.tries == 0 { g.tries = 1 }
+    if k.down { if !g.held.contains(k.code) { g.held.push(k.code) } } else { g.held.retain { x => x != k.code } }
+}
+pub fn KeyGate.none_left(mut g: KeyGate, found: bool) { if g.tries > 0 { g.tries -= 1 }; if found && g.tries == 0 { g.tries = 1 } }
+/// The keys that wait for the menu, the first one first.
+pub service KeyQueue {
+    fn first() -> Option<KeyPress>
+    fn drop_first()
+}
+/// The first event of these kinds that waits in the app's own queue. It looks in a mode of its own, in which nothing else can run: in the
+/// menu's mode, AppKit's own work would run in the middle of ours.
+pub fn waiting_event(app: Obj, kinds: u64, take: bool) -> Option<Obj> needs { Cocoa } { Cocoa.next(app, kinds, Cocoa.after(Cocoa.date(), -1.0), ns("sh.edl.bloodbar.keys"), take) }
+// Keys that go down or up.
+priv const KEY_KINDS: u64 = 0xC00
+pub layer KeyQueue.Mac(app: Obj): KeyQueue needs { Cocoa, KeyEvents } {
+    fn first() -> Option<KeyPress> { key_press(waiting_event(app, KEY_KINDS, false) ?? return .None) }
+    fn drop_first() { let _ = waiting_event(app, KEY_KINDS, true) }
+}
+/// Hands the waiting keys to `act`. The first one that it leaves alone, and all behind it, stay for the menu.
+pub fn take_waiting(mut g: KeyGate, count: u64, waits: bool, act: |KeyPress| -> bool) needs { KeyQueue } {
+    if !g.due(count, waits) { return }
+    let found = false
+    while KeyQueue.first() is .Some(k) {
+        found = true
+        g.saw(k)
+        if !act(k) { return }
+        KeyQueue.drop_first()
+    }
+    g.none_left(found)
+}
+/// The card of the menu that is on the screen.
+pub fn open_card(cards: Vec<(str, Obj)>, seen: |Obj| -> bool) -> Option<(str, Obj)> { for c in cards { if seen(c.1) { return .Some((c.0.clone(), c.1)) } }; .None }
+priv fn on_screen(v: Obj) -> bool needs { KeyEvents } { if KeyEvents.window(v) is .Some(w) { KeyEvents.seen(w) } else { false } }
+// One look for keys, while a menu may be open.
+priv fn look_for_keys(to: u64) needs { Cocoa, Canvas, KeyEvents, KeySystem, HotKeys, KeyQueue } {
+    let _ = with_watch(to) { mut w =>
+        if open_card(w.cards, { v => on_screen(v) }) is .Some(c) {
+            // It only just opened. Keys count from the next look on, when macOS is done with that.
+            if !w.open { w.last = c.0.clone(); w.pause(to); return }
+            let keys = std.mem.replace(mut w.keys, Shortcuts {})
+            take_waiting(mut w.gate, KeySystem.count(), KeySystem.waits()) { k => press_in_menu(c.1, keys, k) }
+            w.keys = keys
+        }
+    }
+}
+@c_fn("bloodbar_key_pass")
+pub fn key_pass(to: u64) {
+    provide { Cocoa, Canvas, KeyEvents, KeySystem } {
+        let pool = Cocoa.pool()
+        provide { HotKeys.Mac, KeyQueue.Mac(Cocoa.shared(Cocoa.application())) } { look_for_keys(to) }
+        Cocoa.drain(pool)
+    }
+}

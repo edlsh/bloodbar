@@ -1,0 +1,542 @@
+namespace bloodbar
+
+// Costs from the logs of other programs than Codex and Claude Code. Each is counted only after the user turns it on.
+
+/// The switch, "on" or "off".
+pub const LOCAL_COSTS: str = "LOCAL_COSTS"
+/// Folders of other Gemini profiles, with commas between them.
+pub const GEMINI_PROFILES: str = "GEMINI_PROFILES"
+priv const MORE_COSTS: [str; 3] = ["antigravity", "grok", "muse"]
+priv const MORE_FOLDERS: [str; 5] = ["GROK_HOME", "MUSE_SESSIONS_DIR", "XDG_DATA_HOME", "GEMINI_CLI_HOME", "TOKSCALE_CONFIG_DIR"]
+
+pub fn more_costs(kind: str) -> bool { MORE_COSTS.any({ x => x == kind }) }
+/// Whether BloodBar adds up the logs of this provider or account.
+pub fn counts_logs(id: str, s: Settings) -> bool {
+    let kind = kind_of(id)
+    kind == "codex" || kind == "claude" || (id == kind && more_costs(kind) && clean(s.values.lookup(secret_name(id, LOCAL_COSTS)) ?? "") == "on")
+}
+/// What Settings says below the switch.
+pub fn more_note(kind: str) -> str {
+    match kind {
+        "antigravity" => "BloodBar then reads Antigravity’s conversations on this Mac. It keeps only the numbers. Costs are list prices, not what you pay. A conversation that Tokscale copied counts from the copy until BloodBar can read Antigravity’s own database of it. What only the copy had of it is then left out."
+        "grok" => "BloodBar then reads the usage files of the Grok CLI’s sessions. Costs are xAI’s list prices, not what you pay."
+        _ => "BloodBar then reads Muse Code’s session logs. It keeps only the numbers. Costs are Meta’s list prices, not what you pay."
+    }
+}
+/// Below the switch while it is off and sums are left.
+pub const OLD_COSTS_NOTE: str = "BloodBar still has the sums of logs that are deleted, because nothing could bring them back. They show again when you turn this on."
+pub const PROFILES_NOTE: str = "Only with the switch above. Full paths, with commas between them. OMP’s own folder does not belong here, because Pi’s costs already have that use."
+/// The folders that the user or the environment names.
+pub fn more_env(id: str, s: Settings, at: Place) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for name in MORE_FOLDERS {
+        let value = clean(s.values.lookup(secret_name(id, name)) ?? "")
+        if value.is_empty() { value = at.var(name) }
+        if !value.is_empty() { out.push(Header { name: name.clone(), value: at.path(value) }) }
+    }
+    let more = clean(s.values.lookup(secret_name(id, GEMINI_PROFILES)) ?? "")
+    if !more.is_empty() { out.push(Header { name: GEMINI_PROFILES.clone(), value: more }) }
+    out
+}
+priv fn more_given(env: Vec<Header>, name: str) -> str { for h in env { if h.name == name { return trim(h.value) } }; "" }
+priv fn more_place(env: Vec<Header>, name: str, usual: str) -> str { let own = more_given(env, name); if own.starts_with("/") { own } else { usual.clone() } }
+/// Where the logs are. For Antigravity: the home folder, Gemini's folder, Tokscale's copies, and the folders of other profiles.
+priv fn more_roots(kind: str, home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
+    if kind == "grok" { return [more_place(env, "GROK_HOME", "$home/.grok")] }
+    if kind == "muse" { return [muse_root(home, more_given(env, "MUSE_SESSIONS_DIR"), more_given(env, "XDG_DATA_HOME"))] }
+    let out: Vec<str> = [home.clone(), more_place(env, "GEMINI_CLI_HOME", "$home/.gemini"), "${more_place(env, "TOKSCALE_CONFIG_DIR", "$home/.config/tokscale")}/antigravity-cache/sessions"]
+    let seen: Vec<str> = [cost_real(out[1])]
+    let more: Vec<str> = []
+    for raw in more_given(env, GEMINI_PROFILES).split(",") {
+        let one = trim(raw)
+        if one == "~" { one = home.clone() } else if one.starts_with("~/") { one = "$home${one[1..one.len()]}" }
+        if !one.starts_with("/") || seen.contains(cost_real(one)) { continue }
+        seen.push(cost_real(one))
+        more.push(one)
+    }
+    more.sort()
+    for m in more { out.push(m.clone()) }
+    out
+}
+pub fn more_folders(kind: str, s: Settings, at: Place) -> Vec<str> needs { std.sys.Fs } { if more_costs(kind) { more_roots(kind, at.home, cost_env(kind, s, at)) } else { [] } }
+// Whether the sums are also those of a log that is no longer there. Nothing could make them again.
+priv fn more_gone(kind: str, book: CostBook, roots: Vec<str>) -> bool needs { std.sys.Fs } {
+    let there: Set<str> = Set.new()
+    if kind == "antigravity" {
+        for a in agy_files(agy_roots(roots[0], roots[1], roots.slice(3, roots.len())), ".db") ?? return true { let _ = there.insert(a.name.clone()) }
+        for a in agy_files([roots[2].clone()], ".jsonl") ?? return true { let _ = there.insert("tokscale/${a.name}") }
+    }
+    for f in book.logs {
+        if f.kept { return true }
+        if !f.has_bytes() { continue }
+        let here = match kind { "antigravity" => there.contains(f.name), "grok" => cost_stat("${f.name}/usage.json").is_some() || cost_stat("${f.name}/signals.json").is_some(), _ => cost_stat(f.name).is_some() }
+        if !here { return true }
+    }
+    false
+}
+priv fn more_files(folder: str, kind: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with("costs2-") || !e.name.ends_with(".bin") { continue }
+        let source = e.name[7..e.name.len() - 4].clone()
+        if source == kind || source.starts_with("$kind#") { out.push(source) }
+    }
+    out
+}
+pub fn costs_left(folder: str, kind: str) -> bool needs { std.sys.Fs } { !more_files(folder, kind).is_empty() }
+/// Once these logs no longer count: removes the sums that could be made again from the logs. False when some stay.
+pub fn drop_more_costs(folder: str, kind: str, roots: Vec<str>, seconds: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !more_costs(kind) { return true }
+    let clean = true
+    for source in more_files(folder, kind) {
+        let kept = if cost_load(cost_path(folder, CostSource { name: source.clone() })) is .Some(b) { more_gone(kind, b, roots) } else { false }
+        if kept || !forget_source(folder, source, seconds) { clean = false }
+    }
+    clean
+}
+/// The name of this source's sums. Folders other than the usual ones have sums of their own, or those of deleted logs would show for the
+/// wrong folder.
+pub fn more_source(kind: str, home: str, env: Vec<Header>) -> CostSource needs { std.sys.Fs } {
+    let now = std.text.join(more_roots(kind, home, env).map { r => cost_real(r) }, "|")
+    if now == std.text.join(more_roots(kind, home, []).map { r => cost_real(r) }, "|") { CostSource { name: kind.clone() } } else { CostSource { name: "$kind#${cost_hash(now)}" } }
+}
+priv fn more_scan(kind: str, mut run: CostRun, mut book: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match kind { "grok" => grok_logs(mut run, mut book, roots), "muse" => muse_scan(mut run, mut book, roots), _ => agy_scan(mut run, mut book, roots) }
+}
+
+// ---- What a scan remembers of a log. The bytes stay in the cache file until somebody asks for them.
+
+priv fn more_bytes(run: CostRun, f: CostLog) -> Vec<u8> needs { std.sys.Fs } {
+    let .Ok(fd) = try cost_reader(run.file) else { return [] }
+    let b = f.bytes(fd)
+    std.sys.Fs.close_quiet(move fd)
+    b
+}
+/// One request. `key` tells which one it is, so that a copy in another log does not count again. Without `sure` it only says when, where and
+/// how much: two such requests can be alike, so they count twice, except when one of them is from a log that is gone.
+@derive(Copy)
+pub struct MoreRow { key: u64, sure: bool, sum: CostRow }
+/// `lost`: requests in this log that could not be read.
+pub struct MoreRows { list: Vec<MoreRow> = [], lost: u64 = 0 }
+priv fn more_pack(r: MoreRows) -> Vec<u8> {
+    let o = CostOut {}
+    o.u(r.lost)
+    for x in r.list {
+        o.h(x.key)
+        o.flag(x.sure)
+        cost_put_row(mut o, x.sum, 0)
+    }
+    o.b.into_vec()
+}
+priv fn more_unpack(b: Vec<u8>) -> Option<MoreRows> {
+    if b.is_empty() { return .None }
+    let c = CostIn { b: b.clone() }
+    let out = MoreRows { lost: c.u() }
+    while c.at < c.b.len() && !c.bad { out.list.push(MoreRow { key: c.h(), sure: c.flag(), sum: cost_got_row(mut c, 0) }) }
+    if c.bad { .None } else { .Some(out) }
+}
+/// This part of the cache file is damaged, so the log is read again.
+priv fn more_again(mut run: CostRun, mut f: CostLog) { if f.has_bytes() && !f.kept { f.at = 0; f.done = false; run.partial = true; run.again = true } }
+// Whether this log is one of Tokscale's copies of an Antigravity conversation.
+priv fn is_copy(f: CostLog) -> bool { f.name.starts_with("tokscale/") }
+priv fn more_numbers(x: CostRow) -> u64 { cost_hash("${x.slot} ${show_num(x.input)} ${show_num(x.cached)} ${show_num(x.written)} ${show_num(x.output)}") }
+priv struct CopyBest { log: u64, tokens: f64, whole: bool }
+/// The logs that count, Tokscale's copies last. Times and IDs in a copy do not have to be those of the database, so each conversation counts
+/// from one of the two: from the database once all of it could be read, otherwise from whichever has more tokens.
+priv fn more_order(book: CostBook, fd: std.os.Fd) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    if !book.logs.any({ f => is_copy(f) }) { for i in 0..book.logs.len() { out.push(i) }; return out }
+    let copies: Map<str, CopyBest> = Map.new()
+    let bases: Map<str, CopyBest> = Map.new()
+    for i in 0..book.logs.len() {
+        if book.logs[i].sessions.is_empty() { continue }
+        let all = more_unpack(book.logs[i].bytes(fd)) ?? continue
+        let tokens = 0.0
+        for r in all.list { tokens += r.sum.input + r.sum.cached + r.sum.written + r.sum.output }
+        let one = CopyBest { log: i, tokens, whole: all.lost == 0 && !all.list.is_empty() }
+        let id = book.logs[i].sessions[0].id.clone()
+        let known = if is_copy(book.logs[i]) { copies.lookup(id) } else { bases.lookup(id) }
+        if known is .Some(k) { if k.tokens >= one.tokens { continue } }
+        if is_copy(book.logs[i]) { copies.insert(id, one) } else { bases.insert(id, one) }
+    }
+    let last: Vec<u64> = []
+    for i in 0..book.logs.len() {
+        // What cannot be read any more is looked at again by the caller.
+        if book.logs[i].sessions.is_empty() { out.push(i); continue }
+        let id = book.logs[i].sessions[0].id.clone()
+        let copy = copies.lookup(id)
+        let wins = false
+        if copy is .Some(c) { wins = c.tokens > 0.0; if bases.lookup(id) is .Some(b) { wins = !b.whole && c.tokens > b.tokens } }
+        if !is_copy(book.logs[i]) { if !wins { out.push(i) } } else if wins { if copy is .Some(c) { if c.log == i { last.push(i) } } } else if more_unpack(book.logs[i].bytes(fd)).is_none() { last.push(i) }
+    }
+    for i in last { out.push(i) }
+    out
+}
+/// Adds up all logs. Of a request that is in several of them the first counts. Logs that are gone come last.
+priv fn more_total(mut run: CostRun, mut book: CostBook) needs { std.sys.Fs } {
+    let .Ok(fd) = try cost_reader(run.file) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let places = book.join_sessions()
+    let sums = CostSums {}
+    let seen: Set<u64> = Set.new()
+    let alike: Set<u64> = Set.new()
+    let numbers: Set<u64> = Set.new()
+    book.lost = 0
+    let order = more_order(book, fd)
+    let copies = order.any({ i => is_copy(book.logs[i]) })
+    for i in order {
+        let all = more_unpack(book.logs[i].bytes(fd)) ?? { more_again(mut run, mut book.logs[i]); continue }
+        book.lost += all.lost
+        let mine: Vec<u64> = []
+        for r in all.list {
+            if r.sum.session.to_u64() >= places[i].len() || r.sum.model.to_u64() >= run.models.len() { continue }
+            if r.sure { if !seen.insert(r.key) { continue } } else { if book.logs[i].kept && alike.contains(r.key) { continue }; mine.push(r.key) }
+            // A copy can give a request another time, but in another conversation it is then still the same quarter hour with the same numbers.
+            if copies { if is_copy(book.logs[i]) { if numbers.contains(more_numbers(r.sum)) { continue } } else { let _ = numbers.insert(more_numbers(r.sum)) } }
+            let x = r.sum
+            x.session = places[i][r.sum.session.to_u64()]
+            sums.add(x)
+        }
+        for k in mine { let _ = alike.insert(k) }
+    }
+    book.total = sums.list.clone()
+}
+
+// ---- Which logs there are.
+
+/// A log as it is now. `paths`: its files. `folder`: where its session ran, if the log's place says so.
+pub struct MoreFound { name: str, stat: CostStat, paths: Vec<str> = [], id: str = "", folder: str = "", old: bool = false }
+/// Several files that change together, seen as one. Nothing when none of them is there.
+priv fn more_stat(paths: Vec<str>, own: bool) -> Option<CostStat> needs { std.sys.Fs } {
+    let out: Option<CostStat> = .None
+    for p in paths {
+        let s = (if own { agy_stat(p) } else { cost_stat(p) }) ?? continue
+        out = if out is .Some(x) { .Some(CostStat { size: x.size + s.size, time: if s.time > x.time { s.time } else { x.time }, inode: cost_mix(x.inode, s.inode) }) } else { .Some(s) }
+    }
+    out
+}
+/// Takes over what is known of these logs. The sums of one that is gone stay, as long as the period reaches back to its last change. Returns
+/// which ones have to be read, the newest first, but last those that could not be read before: a log that takes too long each time must not
+/// keep the others waiting.
+priv fn more_logs(mut run: CostRun, mut book: CostBook, mut found: Vec<MoreFound>) -> Vec<u64> {
+    // For a longer period every log is read again, because earlier requests were left out.
+    if run.oldest < book.from { for i in 0..book.logs.len() { if !book.logs[i].kept { book.logs[i].at = 0; book.logs[i].done = false } } }
+    let there: Set<str> = Set.new()
+    for f in found { let _ = there.insert(f.name.clone()) }
+    found.retain { f => f.stat.time.to_f64() / 1000000.0 >= run.oldest }
+    let known: Map<str, u64> = Map.new()
+    // Sums that were kept stay beside a log that comes back under the same name; the total counts each request once.
+    for i in 0..book.logs.len() { if !book.logs[i].kept { known.insert(book.logs[i].name.clone(), i) } }
+    let logs: Vec<CostLog> = []
+    for f in found { if known.lookup(f.name) is .Some(k) { logs.push(std.mem.replace(mut book.logs[k], CostLog { name: "" })) } else { logs.push(CostLog { name: f.name.clone() }) } }
+    for f in book.logs {
+        if f.name.is_empty() { continue }
+        if !f.has_bytes() || (!f.kept && there.contains(f.name)) || f.time.to_f64() / 1000000.0 < run.oldest { run.changed = true; continue }
+        let g = f.clone()
+        if !g.kept { g.kept = true; g.done = true; run.changed = true }
+        logs.push(g)
+    }
+    book.logs = logs
+    let order: Vec<u64> = []
+    for i in 0..found.len() { if !book.logs[i].same(found[i].stat) { order.push(i) } }
+    order.sort_by { a, b =>
+        let x = book.logs[a].kin_size == more_state(found[a].stat)
+        let y = book.logs[b].kin_size == more_state(found[b].stat)
+        if x != y { if x { .Greater } else { .Less } } else if found[a].stat.time > found[b].stat.time { .Less } else if found[a].stat.time < found[b].stat.time { .Greater } else { a.cmp(b) }
+    }
+    order
+}
+priv fn more_state(s: CostStat) -> u64 { cost_mix(cost_mix(s.inode, s.size), std.f64.to_bits(s.time.to_f64())) >> 1 }
+/// The log was read up to this state.
+priv fn more_read(mut run: CostRun, mut f: CostLog, s: CostStat) {
+    f.size = s.size
+    f.time = s.time
+    f.inode = s.inode
+    f.done = true
+    f.kin_size = 0
+    run.changed = true
+}
+// Turns of subagents that may be in their parent's turn too.
+pub fn more_twice(kind: str, book: CostBook) -> u64 { let n: u64 = 0; if kind == "grok" { for f in book.logs { n += f.mates } }; n }
+/// What a scan has to say about its sums. `stuck`: some logs are there but cannot be read.
+pub fn more_missing(kind: str, book: CostBook, stuck: bool) -> str {
+    let out: Vec<str> = []
+    if stuck { out.push("Some logs could not be read, so the total can be too low.") }
+    if book.lost > 0 { out.push("${book.lost} ${if book.lost == 1 { "request" } else { "requests" }} could not be read in full, so the total is too low.") }
+    let twice = more_twice(kind, book)
+    if twice > 0 { out.push("$twice ${if twice == 1 { "request" } else { "requests" }} of subagents may count twice, so the total can be too high.") }
+    std.text.join(out, " ")
+}
+/// The log could not be read now. What was known of it stays.
+priv fn more_missed(mut run: CostRun, mut f: CostLog, s: CostStat) {
+    if f.kin_size != more_state(s) { f.kin_size = more_state(s); run.changed = true }
+    run.partial = true
+}
+priv fn more_mark(path: str, at: u64) -> u64 needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return 0 }
+    let m = cost_mark(fd, at)
+    std.sys.Fs.close_quiet(move fd)
+    m
+}
+
+// ---- Muse Code.
+
+priv fn muse_scan(mut run: CostRun, mut book: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let paths = muse_files(roots[0]) ?? { run.partial = true; return }
+    paths.sort()
+    let found: Vec<MoreFound> = []
+    for p in paths {
+        let stat = cost_stat(p) ?? continue
+        let parts = p.split("/")
+        found.push(MoreFound { name: p.clone(), stat, id: parts[parts.len() - 2].clone() })
+    }
+    let order = more_logs(mut run, mut book, mut found)
+    run.begin()
+    for i in order {
+        if run.over() { run.partial = true; run.again = true; break }
+        run.read = true
+        muse_log(mut run, mut book.logs[i], found[i])
+    }
+    if run.changed { more_total(mut run, mut book) }
+    book.partial = run.partial
+}
+priv fn muse_log(mut run: CostRun, mut f: CostLog, found: MoreFound) needs { std.sys.Fs } {
+    let rows = MoreRows {}
+    let from: u64 = 0
+    if f.at > 0 && f.inode == found.stat.inode && f.at <= found.stat.size && more_mark(f.name, f.at) == f.mark {
+        if more_unpack(more_bytes(run, f)) is .Some(x) { rows = x; from = f.at }
+    }
+    let r = muse_read(f.name, from)
+    if !r.sure { more_missed(mut run, mut f, found.stat); return }
+    if from == 0 { f.sessions = [] }
+    let session = f.session_of(mut run, found.id, "")
+    rows.lost += r.lost
+    for u in r.uses {
+        if u.at < run.oldest { continue }
+        let model = run.model(CostName { whose: "muse", name: u.model.clone(), by: "muse" })
+        rows.list.push(MoreRow { key: u.key, sure: true, sum: CostRow { session, model, input: u.input, cached: u.cached, written: u.written, output: u.output, reasoning: u.reasoning, requests: 1.0 }.placed(u.at) })
+    }
+    f.put_bytes(more_pack(rows))
+    f.at = r.next
+    f.mark = more_mark(f.name, r.next)
+    more_read(mut run, mut f, found.stat)
+}
+
+// ---- Antigravity.
+
+priv fn agy_scan(mut run: CostRun, mut book: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let all = agy_files(agy_roots(roots[0], roots[1], roots.slice(3, roots.len())), ".db") ?? { run.partial = true; return }
+    let copies = agy_files([roots[2].clone()], ".jsonl") ?? { run.partial = true; return }
+    let found: Vec<MoreFound> = []
+    for (list, copied) in [(all, false), (copies, true)] { for a in list {
+        let stat = more_stat(a.paths, !copied) ?? continue
+        found.push(MoreFound { name: "${if copied { "tokscale/" } else { "" }}${a.name}", stat, paths: a.paths.clone(), id: a.name.clone(), old: copied })
+    } }
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    let order = more_logs(mut run, mut book, mut found)
+    run.begin()
+    for i in order {
+        if run.over() { run.partial = true; run.again = true; break }
+        // The first one gets more time, or a very long conversation would never be read to its end. One that failed before and has not
+        // changed since does not, or it would cost that much at every refresh.
+        let until = if run.read || book.logs[i].kin_size == more_state(found[i].stat) { run.until } else { std.sys.Clock.now() + AGY_LONGEST }
+        run.read = true
+        agy_log(mut run, mut book.logs[i], found[i], until)
+    }
+    if run.changed { more_total(mut run, mut book) }
+    book.partial = run.partial
+}
+priv fn agy_log(mut run: CostRun, mut f: CostLog, found: MoreFound, until: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = found.id.clone()
+    let r = AgyRead { sure: false }
+    if found.old { if agy_copy(found.paths[0]) is .Some(x) { id = x.0.clone(); r = agy_uses([x.1.clone()]) } } else { r = agy_conversation(found.paths, until) }
+    if !r.sure {
+        // The time ran out, so the next scan can still read it, unless it had its chance before.
+        if f.kin_size != more_state(found.stat) && run.over() { run.again = true }
+        more_missed(mut run, mut f, found.stat)
+        return
+    }
+    f.sessions = []
+    let session = f.session_of(mut run, id, "")
+    let rows = MoreRows { lost: r.lost }
+    for u in r.uses {
+        if u.at < run.oldest { continue }
+        let model = run.model(CostName { whose: "antigravity", name: u.model.clone(), by: "antigravity" })
+        let key = u.key
+        if key == 0 { key = cost_hash("$id ${show_num(u.at)} ${u.model} ${show_num(u.input)} ${show_num(u.cached)} ${show_num(u.written)} ${show_num(u.output)}") }
+        rows.list.push(MoreRow { key, sure: u.key != 0, sum: CostRow { session, model, speed: if u.free { 3 } else { 0 }, input: u.input, cached: u.cached, written: u.written, output: u.output, reasoning: u.reasoning, requests: 1.0 }.placed(u.at) })
+    }
+    f.put_bytes(more_pack(rows))
+    more_read(mut run, mut f, found.stat)
+}
+
+// ---- The Grok CLI. A subagent's work can also be in its parent's session, so all sessions are remembered as they are and added up together.
+
+// The older folder's name is the path of the project, as in an address.
+priv fn grok_project(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < name.len() {
+        let n = if name.byte(i) == '%' && i + 2 < name.len() { to_number("0x${std.text.from_utf8_slice(std.bytes.of_str(name).view_of()[i + 1..i + 3]) ?? "?"}") } else { std.f64.NAN }
+        if std.f64.is_nan(n) { out.push_byte(name.byte(i)); i += 1 } else { out.push_byte(n.to_u8()); i += 3 }
+    }
+    let path = out.to_str() ?? ""
+    if path.starts_with("/") { path } else { "" }
+}
+/// The folders of all sessions, the new layout first. Nothing when a folder cannot be listed.
+priv fn grok_list(home: str) -> Option<Vec<MoreFound>> needs { std.sys.Fs } {
+    let out: Vec<MoreFound> = []
+    let places: Vec<(str, str, bool)> = [("$home/agent-host/sessions", "", false)]
+    let projects: Vec<std.sys.DirEntry> = []
+    match try std.sys.Fs.list("$home/sessions") { .Ok(x) => { projects = x }, .Err(e) => { if !(e.kind is .NotFound) { return .None } } }
+    for p in projects { if p.kind == .Dir && !p.name.starts_with(".") { places.push(("$home/sessions/${p.name}", grok_project(p.name), true)) } }
+    for (dir, folder, old) in places {
+        let all = match try std.sys.Fs.list(dir) { .Ok(x) => x, .Err(e) if e.kind is .NotFound => continue, .Err(_) => return .None }
+        for e in all {
+            if e.kind != .Dir || e.name.starts_with(".") { continue }
+            let at = "$dir/${e.name}"
+            let files: Vec<str> = ["$at/usage.json"]
+            if old { files.push("$at/signals.json"); files.push("$at/summary.json") }
+            let stat = more_stat(files, false) ?? continue
+            out.push(MoreFound { name: at, stat, id: e.name.clone(), folder: folder.clone(), old })
+        }
+    }
+    out.sort_by { a, b => if a.old != b.old { if a.old { .Greater } else { .Less } } else { a.name.cmp(b.name) } }
+    .Some(out)
+}
+priv fn grok_name(mut run: CostRun, name: str) -> u32 { run.model(CostName { whose: "grok", name: name.clone(), by: "grok" }) }
+priv fn grok_pack(mut run: CostRun, s: GrokSession) -> Vec<u8> {
+    let o = CostOut {}
+    o.s(s.parent)
+    o.flag(s.whole)
+    o.u(s.lost)
+    o.u(s.turns.len())
+    for t in s.turns {
+        o.h(std.f64.to_bits(t.at))
+        o.flag(t.short)
+        o.n(t.total)
+        o.u(t.models.len())
+        for m in t.models { o.u(grok_name(mut run, m).to_u64()) }
+        o.u(t.parts.len())
+        for p in t.parts { o.u(grok_name(mut run, p.model).to_u64()); for v in [p.input, p.cached, p.output, p.reasoning] { o.n(v) } }
+    }
+    o.b.into_vec()
+}
+priv fn grok_named(names: Vec<CostName>, i: u64) -> str { if i < names.len() { names[i].name.clone() } else { "unknown" } }
+priv fn grok_unpack(b: Vec<u8>, names: Vec<CostName>, id: str) -> Option<GrokSession> {
+    let c = CostIn { b: b.clone() }
+    let s = GrokSession { id: id.clone(), parent: c.s(), whole: c.flag(), lost: c.u() }
+    for _ in 0..c.size() {
+        let t = GrokTurn { at: std.f64.from_bits(c.h()), short: c.flag(), total: c.n() }
+        for _ in 0..c.size() { t.models.push(grok_named(names, c.u())) }
+        for _ in 0..c.size() { t.parts.push(GrokPart { model: grok_named(names, c.u()), input: c.n(), cached: c.n(), output: c.n(), reasoning: c.n() }) }
+        if c.bad { return .None }
+        s.turns.push(t)
+    }
+    if c.bad { .None } else { .Some(s) }
+}
+priv fn grok_logs(mut run: CostRun, mut book: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let found = grok_list(roots[0]) ?? { run.partial = true; return }
+    let order = more_logs(mut run, mut book, mut found)
+    run.begin()
+    for i in order {
+        if run.over() { run.partial = true; run.again = true; break }
+        run.read = true
+        let f = found[i].clone()
+        let r = grok_session(f.name, f.id, f.old, run.oldest)
+        let s = r.session.clone()
+        s.turns.retain { t => t.at >= run.oldest }
+        if !r.sure {
+            more_missed(mut run, mut book.logs[i], f.stat)
+            if book.logs[i].has_bytes() || s.turns.is_empty() { continue }
+            run.changed = true
+        }
+        book.logs[i].sessions = []
+        let _ = book.logs[i].session_of(mut run, f.id, f.folder)
+        let bytes = grok_pack(mut run, s)
+        book.logs[i].put_bytes(move bytes)
+        if r.sure { more_read(mut run, mut book.logs[i], f.stat) }
+    }
+    if run.changed { grok_book(mut run, mut book) }
+    book.partial = run.partial
+}
+priv fn grok_book(mut run: CostRun, mut book: CostBook) needs { std.sys.Fs } {
+    let .Ok(fd) = try cost_reader(run.file) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let places = book.join_sessions()
+    let all: Vec<GrokSession> = []
+    let where_from: Vec<u32> = []
+    let log_of: Vec<u64> = []
+    book.lost = 0
+    let at: Map<str, u64> = Map.new()
+    for i in 0..book.logs.len() {
+        book.logs[i].mates = 0
+        if places[i].is_empty() { continue }
+        let s = grok_unpack(book.logs[i].bytes(fd), run.models, book.logs[i].sessions[0].id) ?? { more_again(mut run, mut book.logs[i]); continue }
+        if s.turns.is_empty() { book.lost += s.lost; continue }
+        if at.lookup(s.id) is .Some(k) {
+            // An estimate says nothing about a session whose turns are known.
+            if s.whole && all[k].whole { grok_join(mut all[k], s) } else if s.whole { all[k] = s }
+            continue
+        }
+        at.insert(s.id.clone(), all.len())
+        all.push(s)
+        where_from.push(places[i][0])
+        log_of.push(i)
+    }
+    grok_once(mut all)
+    grok_fold(mut all)
+    let sums = CostSums {}
+    for i in 0..all.len() {
+        book.lost += all[i].lost
+        book.logs[log_of[i]].mates = all[i].twice
+        for t in all[i].turns {
+            if t.gone { continue }
+            if t.short { book.lost += 1 }
+            for x in grok_rows(mut run, t, where_from[i]) { sums.add(x) }
+        }
+    }
+    book.total = sums.list.clone()
+}
+/// The sums of a turn: one for each model, or one that can have no price.
+priv fn grok_rows(mut run: CostRun, t: GrokTurn, session: u32) -> Vec<CostRow> {
+    if t.total <= 0.0 { return [] }
+    let out: Vec<CostRow> = []
+    for p in t.parts {
+        let x = CostRow { session, model: grok_name(mut run, p.model), input: p.input, cached: p.cached, output: p.output, reasoning: p.reasoning, requests: 1.0 }.placed(t.at)
+        // xAI's higher price begins at 200,000 tokens, everybody else's after them.
+        x.band = cost_band(p.input + p.cached + 1.0)
+        out.push(x)
+    }
+    if out.is_empty() {
+        let name = if t.models.is_empty() { "unknown" } else { std.text.join(t.models, " + ") }
+        out.push(CostRow { session, model: grok_name(mut run, name), marks: COST_UNPRICED, input: t.total, requests: 1.0 }.placed(t.at))
+    }
+    out
+}
+
+// ---- Prices.
+
+/// xAI's list prices, from https://docs.grok.com/developers/pricing. The Grok CLI's own names end in "-build".
+priv fn grok_rate(model: str) -> Option<CostRate> {
+    let low = trim(model).lower()
+    let name = if low.ends_with("-build") { low[0..low.len() - 6].clone() } else { low }
+    let read = match name { "grok-4.5" => 0.3, "grok-4.6" | "grok-4.7" => 0.5, _ => return .None }
+    .Some(CostRate { input: 2.0, output: 6.0, read, over: 200000.0, input2: 4.0, output2: 12.0, read2: read * 2.0 })
+}
+/// Prices of the models in these logs, or nothing for the names of Codex and Claude Code.
+priv fn more_model(whose: str, model: str, list: CostPrices) -> Option<CostModel> {
+    match whose {
+        "grok" => .Some(CostModel { rate: grok_rate(model) })
+        "muse" => .Some(CostModel { rate: muse_rate(model) })
+        "antigravity" => {
+            for name in agy_price_names(model) {
+                if name.starts_with("google-vertex/") { return .Some(CostModel { rate: cost_listed(list, "google-vertex", name[14..name.len()].clone()) }) }
+                let m = cost_claude_model(name, list)
+                if m.rate.is_some() { return .Some(m) }
+            }
+            .Some(CostModel {})
+        }
+        _ => .None
+    }
+}

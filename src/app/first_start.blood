@@ -1,0 +1,182 @@
+namespace bloodbar
+
+// What a new install begins with, and which terminal opens for a sign-in.
+
+// What BloodBar writes by itself, before anybody chose or saw anything: remembered answers, sums of the session logs, the state of
+// updates, questions under way, the links that keep a check from opening a browser, and locks. The lock of config.json comes before the file. That of the saved keys is not here, so a saved key counts as use.
+priv fn by_itself(name: str) -> bool {
+    let of = if name.starts_with(".") && name.ends_with(".lock") && name.len() > 6 { name[1..name.len() - 5].clone() } else { name.clone() }
+    match of {
+        "state.json" | "shell.path" | "prices.txt" | "prices.tried" | "automatic-update.json" | "automatic-update.lock" | "widget-sync" | "no-browser" => true
+        "config.json" => of != name
+        _ => (of.starts_with("costs2-") && of.ends_with(".bin")) || of.starts_with("request-")
+    }
+}
+/// Whether nobody used a folder yet. Someone who never changed a setting has no config.json, but figures and history. A first start that
+/// was cut off, or a command that ran before it, leaves only what BloodBar writes by itself. Anything unknown counts as use.
+pub fn never_used(folder: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    match try std.sys.Fs.list(folder) {
+        .Ok(all) => all.all { x => by_itself(x.name) }
+        // Not there, or it cannot be read. Only the first one means that nobody used it.
+        .Err(_) => !(std.sys.Fs.exists(folder) ?? true)
+    }
+}
+
+// ---- The providers of a new install ----
+
+priv const LOOKED_FOR: [str; 4] = ["codex", "claude", "gemini", "antigravity"]
+/// The providers whose tool or app is here, in the usual order. The rules are CodexBar's. It only looks for files; of all programs, only
+/// the login shell may start, to say where it finds them.
+pub fn installed_in(at: Place, folders: Vec<str>, apps: Vec<str>, ask: AskShell) -> Vec<str> needs { Machine } {
+    let out: Vec<str> = []
+    for id in LOOKED_FOR {
+        let tool = if id == "antigravity" { "agy" } else { id.clone() }
+        let there = if look_for(at, tool, folders, apps, ask) is .Some(p) { can_run(p.path) } else { false }
+        if id == "claude" && !there { there = apps.any { a => std.sys.Fs.exists("$a/Claude.app") ?? false } }
+        // Without a sign-in Gemini's tool has no figures to show.
+        if id == "gemini" && there { there = std.sys.Fs.exists("${at.person()}/.gemini/oauth_creds.json") ?? false }
+        if there { out.push(id.clone()) }
+    }
+    out
+}
+priv fn installed_here(at: Place, ask: AskShell) -> Vec<str> needs { Machine } { installed_in(at, program_folders(at.person(), at.var("PATH")), app_folders(at), ask) }
+/// Turns on what was found, once. Codex stays when nothing was. Returns the new settings, or nothing when they could not be saved.
+pub fn begin_with(folder: str, found: Vec<str>) -> Option<Settings> needs { std.sys.Fs, std.sys.Clock } {
+    let held = hold_settings(folder)
+    defer free_settings(move held)
+    // Another copy of BloodBar may have been quicker.
+    if std.sys.Fs.exists("$folder/config.json") ?? true { return load_settings(folder) }
+    let s = Settings {}
+    if !found.is_empty() { s.providers = found.clone() }
+    if save_settings(folder, s) { .Some(s) } else { .None }
+}
+/// `BloodBar first-start`. After an update nothing happens here, because the folder is in use by then.
+pub fn first_start(at: Place) -> Option<Settings> needs { Machine } { if never_used(at.folder) { begin_with(at.folder, installed_here(at, .Daily)) } else { .None } }
+/// The search of a new install, as the loop of the menu sees it. It runs in a copy, because the login shell can take seconds.
+pub linear struct FirstSearch { due: bool, since: f64 = 0.0, child: Vec<std.sys.IoChild> }
+pub fn first_search(folder: str) -> FirstSearch needs { std.sys.Fs } { FirstSearch { due: never_used(folder), child: Vec.new_linear<std.sys.IoChild>() } }
+/// Whether the providers are not known yet. No refresh may run then: its figures would make the folder count as used.
+pub fn FirstSearch.open(w: FirstSearch) -> bool { w.due || w.child.len() > 0 }
+/// Call this when the icon shows. Only the first call does something.
+pub fn FirstSearch.shown(mut w: FirstSearch, program: str, at: Place, now: f64) needs { std.sys.Process } {
+    if !w.due { return }
+    w.due = false
+    w.since = now
+    if start_copy(program, at, ["first-start"]) is .Some(c) { w.child.push_linear(move c) }
+}
+/// Whether the search ended just now, or took too long.
+pub fn FirstSearch.ended(mut w: FirstSearch, now: f64) -> bool needs { std.sys.Process } {
+    let .Ok(c) = try w.child.pop_linear() else { return false }
+    let over = match try c.try_wait() { .Ok(.None) => now - w.since > 15000.0, _ => true }
+    if over { std.sys.IoChild.abort(move c) } else { w.child.push_linear(move c) }
+    over
+}
+pub fn FirstSearch.leave(move w: FirstSearch) needs { std.sys.Process } { let FirstSearch { child, .. } = move w; child.drain_with { move c => std.sys.IoChild.abort(move c) } }
+/// Looks again because the user asked for it.
+pub fn look_again(mut d: Desk) -> Step needs { DeskWork } { offer_found(mut d, installed_here(d.at, .ByHand)) }
+/// What to ask about, or a note that there is nothing new.
+pub fn offer_found(mut d: Desk, found: Vec<str>) -> Step {
+    let on = provider_groups(d.settings.providers)
+    let ids = found.filter { id => !on.contains(id) }
+    d.searched = if !ids.is_empty() { "" } else if found.is_empty() { "None of them was found." } else { "Already on: ${provider_names(found)}. Nothing else was found." }
+    if ids.is_empty() { .Done } else { .OfferFound { ids } }
+}
+pub fn provider_names(ids: Vec<str>) -> str {
+    let names = ids.map { id => provider_title(id) }
+    let n = names.len()
+    if n < 2 { std.text.join(names, "") } else { "${std.text.join(names.slice(0, n - 1), ", ")} and ${names[n - 1]}" }
+}
+pub fn found_alert(ids: Vec<str>) -> Obj needs { DeskKit } {
+    let alert = Kit.later(Cocoa.new_obj(Cocoa.alert()))
+    Cocoa.message(alert, ns("Turn on ${provider_names(ids)}?"))
+    Cocoa.info(alert, ns("Found on this Mac. BloodBar then checks the usage with the sign-ins that are already here."))
+    let _ = Cocoa.add_button(alert, ns("Turn On"))
+    let _ = Cocoa.add_button(alert, ns("Cancel"))
+    alert
+}
+
+// ---- The terminal for sign-ins ----
+
+// All of them open a script without AppleScript, for which macOS would ask whether BloodBar may control the app: iTerm, Ghostty and Warp
+// say in their documentation that they open script files, and Rex has a command for a new session.
+priv const TERMINALS: [str; 5] = ["Terminal", "iTerm", "Ghostty", "Warp", "Rex"]
+priv const REX: str = "Rex"
+/// The terminal apps in these folders, as pairs of name and what opens a script: the app, or for Rex its command line tool.
+pub fn terminals_in(apps: Vec<str>, rex: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for name in TERMINALS {
+        for f in apps {
+            if out.any({ x => x.0 == name }) || !(std.sys.Fs.exists("$f/$name.app") ?? false) { continue }
+            // Other programs have the name rex too.
+            if name != REX { out.push((name.clone(), "$f/$name.app")) } else if link_end(rex).contains("/com.superlogical.rex/") { out.push((name.clone(), rex.clone())) }
+        }
+    }
+    out
+}
+pub fn terminals_here(at: Place) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let rex = ""
+    for f in program_folders(at.person(), at.var("PATH")) { if rex.is_empty() && can_run("$f/rex") { rex = "$f/rex" } }
+    let apps = app_folders(at)
+    apps.push("/System/Applications/Utilities")
+    terminals_in(apps, rex)
+}
+pub fn choose_terminal(mut s: Settings, name: str) -> str {
+    if !name.is_empty() && name != s.terminal && !TERMINALS.any({ t => t == name }) { return "BloodBar cannot open this terminal." }
+    s.terminal = name.clone()
+    ""
+}
+/// Opens the script of a sign-in in the chosen app. When that is gone or refuses, macOS opens its own choice, as without one. The script
+/// must never run twice, and an app that refused can still be slow. So it gets another name first: whoever comes late finds no file.
+pub fn open_script(chosen: str, apps: Vec<(str, str)>, provider: str, script: str) -> bool needs { Hands, std.sys.Fs } {
+    for a in apps {
+        if a.0 != chosen { continue }
+        if Hands.open_in(a.0, a.1, "BloodBar: $provider sign-in", script) { return true }
+        let other = "${if script.ends_with(".command") { script[0..script.len() - 8].clone() } else { script.clone() }}-again.command"
+        // A script removes itself when it begins.
+        if (try std.sys.Fs.rename(script, other)) is .Err(e) { return e.kind is .NotFound }
+        if Hands.open(other) { return true }
+        let _ = try std.sys.Fs.rename(other, script)
+        return false
+    }
+    Hands.open(script)
+}
+/// The programs to run for that, one after the other.
+pub fn open_steps(terminal: str, how: str, title: str, script: str) -> Vec<Vec<str>> {
+    if terminal != REX { return [["/usr/bin/open", "-a", how.clone(), script.clone()]] }
+    [[how.clone(), "new", title.clone(), "--keep-open", "--shell=none", "--", "/bin/sh", script.clone()], ["/usr/bin/open", "-b", "com.superlogical.rex"]]
+}
+/// Whether the script was opened. Only the first program opens it. The next one brings the app to the front, so nothing depends on it.
+/// One that took too long may still open the script.
+pub fn run_steps(all: Vec<Vec<str>>) -> bool needs { std.sys.Process } {
+    for i in 0..all.len() {
+        let cmd = std.sys.command(all[i][0])
+        cmd.args = all[i].slice(1, all[i].len())
+        cmd.timeout_ns = 10000000000
+        let opened = match try std.sys.Process.run_status(cmd) { .Ok(out) => out.status is .Code(0), .Err(e) => e.kind is .TimedOut }
+        if i == 0 && !opened { return false }
+    }
+    true
+}
+priv fn terminal_note(name: str) -> str {
+    let more = match name {
+        "Ghostty" => " Ghostty itself asks before it runs a script."
+        "Rex" => " Rex gets a new session. Choose “BloodBar: … sign-in” in its list."
+        _ => ""
+    }
+    "For sign-ins with a command line tool. BloodBar opens a script there and does not control the app, so macOS needs no permission for it.$more"
+}
+
+/// General with the search for providers and the choice of the terminal.
+pub fn with_start_groups(p: DeskPage, d: Desk) -> DeskPage {
+    let out = p.clone()
+    let now = d.settings.terminal.clone()
+    let options: Vec<(str, str)> = [("", "The Mac’s default")]
+    for t in d.terminals { options.push((t.0.clone(), t.0.clone())) }
+    if !now.is_empty() && !options.any({ o => o.0 == now }) { options.push((now.clone(), "$now (not found)")) }
+    out.groups.push(DeskGroup { title: "Providers", lines: [
+        DeskLine { key: "find-installed", title: "Find installed providers", note: if d.searched.is_empty() { "Looks for ${provider_names(LOOKED_FOR.to_vec())} on this Mac, and asks before it turns one on." } else { d.searched.clone() }, control: .Buttons { list: [Press { key: "find-installed", title: "Look Now" }], busy: false } }
+        DeskLine { key: "terminal", title: "Terminal", note: terminal_note(now), control: .Choice { options, now } }
+    ] })
+    out
+}

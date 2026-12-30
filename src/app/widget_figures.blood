@@ -141,7 +141,7 @@ priv fn add_history(mut x: FigureWindow, l: Limit, tracks: Vec<Track>, title: st
         for p in past.slice(if past.len() > FIGURE_PAST { past.len() - FIGURE_PAST } else { 0 }, past.len()) { x.past.push([round(clamp(p.at / 60000.0, 0.0, 2000000000.0)).to_u64(), percent_of(p.used)]) }
         // While a longer limit blocks this window it ends with that one, and its own course says nothing about that time.
         if over || std.f64.abs((l.resetsAt ?? 0.0) - t.reset) > span / 4.0 { return }
-        for p in thinned(t.samples, FIGURE_POINTS) { x.points.push([round(clamp((p.at - t.reset + span) / span, 0.0, 1.0) * 1000.0).to_u64(), percent_of(p.used)]) }
+        for p in thinned(t.line(), FIGURE_POINTS) { x.points.push([round(clamp((p.at - t.reset + span) / span, 0.0, 1.0) * 1000.0).to_u64(), percent_of(p.used)]) }
         return
     }
 }
@@ -153,8 +153,8 @@ priv const NOT_KNOWN: str = "Not known"
 // In the words of the web page. When something is `missing` in it, the sum is too low, and a zero says nothing.
 priv fn cost_text(x: Option<f64>, missing: bool, code: str) -> str {
     let cost = x ?? return NOT_KNOWN.clone()
-    if missing && cost == 0.0 { return NOT_KNOWN.clone() }
-    let text = if missing { "over ${money_in(cost, code)}" } else { money_in(cost, code) }
+    if missing && under_cent(cost) { return NOT_KNOWN.clone() }
+    let text = if missing { short_cost(cost, code) } else { money_in(cost, code) }
     if std.f64.is_finite(cost) && text.len() <= MOST_TEXT { text } else { NOT_KNOWN.clone() }
 }
 // See aged_quota. A moment that has passed is no forecast, and neither is a window that had just started then.
@@ -165,7 +165,7 @@ priv fn aged_outlook(id: str, l: Limit, seen: f64, now: f64) -> str {
     if text == "start" && outlook_of(id, l, now) != "start" { "" } else { text }
 }
 // For an account without figures it has what the logs say, as the card does.
-priv fn figure_money(kind: str, r: Report) -> Option<FigureMoney> {
+priv fn figure_money(kind: str, r: Report, today: str) -> Option<FigureMoney> {
     let out = FigureMoney {}
     let own: Option<History> = .None
     if r.usage is .Some(u) {
@@ -182,14 +182,16 @@ priv fn figure_money(kind: str, r: Report) -> Option<FigureMoney> {
     let history = if logs { r.costs.clone() } else { own }
     // Without any log of the last days nobody knows whether there was nothing or whether it could not be read.
     if history.is_some() || kind == "codex" || kind == "claude" { out.sum = NOT_KNOWN.clone(); out.today = NOT_KNOWN.clone() }
-    if history is .Some(h) {
+    if history is .Some(all) {
+        let h = all.by_clock(today)
         if h.entries.len() > 0 && h.historyDays >= 1.0 && h.historyDays <= 366.0 {
             let c = board_costs(h, logs)
             let partial = logs && h.historyLabel == COSTS_SO_FAR
-            out.sum = cost_text(c.last30DaysUSD, partial || c.last30DaysIncompleteRequestCount.is_some() || c.last30DaysUnpricedRequestCount.is_some(), h.currency)
+            let short = partial || h.short == .Some(true)
+            out.sum = cost_text(c.last30DaysUSD, short || c.last30DaysIncompleteRequestCount.is_some() || c.last30DaysUnpricedRequestCount.is_some(), h.currency)
             out.days = .Some(h.historyDays.to_u64())
             if logs {
-                out.today = cost_text(c.todayUSD, partial || c.todayIncompleteRequestCount.is_some() || c.todayUnpricedRequestCount.is_some(), h.currency)
+                out.today = cost_text(c.todayUSD, short || c.todayIncompleteRequestCount.is_some() || c.todayUnpricedRequestCount.is_some(), h.currency)
                 out.day = h.windowEnd.clone()
                 out.listed = .Some(true)
                 // Figures that are kept after a failed check are older than the logs. A copy that broke down read neither.
@@ -201,11 +203,12 @@ priv fn figure_money(kind: str, r: Report) -> Option<FigureMoney> {
     if out.left.is_empty() && out.sum.is_empty() { .None } else { .Some(out) }
 }
 // As in the chart on the card, cost goes before tokens.
-priv fn figure_days(r: Report, amounts: bool) -> Option<FigureDays> {
+priv fn figure_days(r: Report, amounts: bool, today: str) -> Option<FigureDays> {
     let own: Option<History> = .None
     if r.usage is .Some(u) { own = u.costUsage.clone() }
     let logs = own.is_none()
-    let h = (if logs { r.costs.clone() } else { own }) ?? return .None
+    let all = (if logs { r.costs.clone() } else { own }) ?? return .None
+    let h = all.by_clock(today)
     if h.historyDays < 2.0 || h.historyDays > MOST_DAYS { return .None }
     let names = day_run("2000-01-01", h.windowEnd, h.historyDays.to_u64())
     let at: Map<str, u64> = Map.new()
@@ -247,14 +250,15 @@ priv fn figure_days(r: Report, amounts: bool) -> Option<FigureDays> {
 }
 /// What the widgets show: figures of the last week, and costs from the logs also without figures.
 pub fn widget_reports(folder: str, s: Settings, now: f64) -> Vec<Report> needs { std.sys.Fs } {
-    shown_reports(folder, s).filter { r => (r.usage.is_some() || r.costs.is_some()) && r.at <= now && now - r.at < 604800000.0 }
+    shown_reports(folder, s).filter { r => (r.usage.is_some() || r.costs.is_some()) && r.at <= now && now - r.at < 604800000.0 }.map { r => menu_usage(r) }
 }
-priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Vec<Track>, now: f64) -> FigureAccount {
+priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64) -> FigureAccount {
     let out = FigureAccount { id: public_id(w.id, .Redacted), provider: w.kind(), name: short_name(w.kind()), account: veil_of(s).account(w.id) }
     for r in reports {
         if r.provider != w.id { continue }
-        if s.widgetAmounts { out.money = figure_money(w.kind(), r) }
-        out.days = figure_days(r, s.widgetAmounts)
+        let today = mac_day(now, zone)
+        if s.widgetAmounts { out.money = figure_money(w.kind(), r, today) }
+        out.days = figure_days(r, s.widgetAmounts, today)
         let u = r.usage ?? continue
         out.at = .Some(r.seen().to_u64())
         let seen = least(r.seen(), now)
@@ -317,12 +321,13 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
     out
 }
 /// Every account that is on, in menu order, also one without figures yet. What does not fit is left out: histories first, those of the
-/// last accounts before the others, and then whole accounts, which `more` counts.
-pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64) -> Figures {
+/// last accounts before the others, and then whole accounts, which `more` counts. `zone` is the local time's distance from UTC in
+/// milliseconds.
+pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64 = 0.0) -> Figures {
     let order = ranked(s, reports, now)
     let whole: Vec<FigureAccount> = []
     for id in s.providers {
-        let a = figure_account(s, wiring(id) ?? continue, reports, history, now)
+        let a = figure_account(s, wiring(id) ?? continue, reports, history, now, zone)
         for i in 0..order.len() { if order[i].1.provider == id { a.rank = .Some(i) } }
         whole.push(a)
     }

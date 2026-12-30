@@ -808,6 +808,8 @@ priv fn codex_join(mut logs: Vec<CodexLog>) {
 /// How far the sums of a log reach, and the mark of the part before that.
 @derive(Copy)
 priv struct CodexReach { at: u64 = 0, mark: u64 = 0 }
+// Of a session that was read only in part, the sums can reach further than the place where reading stopped.
+priv fn codex_reach(f: CostLog) -> CodexReach { if f.mates > 0 { CodexReach { at: f.at, mark: f.mark } } else { CodexReach {} } }
 // The place, if the log still begins with that part; otherwise 0.
 priv fn CodexReach.holds(r: CodexReach, path: str, size: u64) -> u64 needs { std.sys.Fs } {
     if r.at == 0 || r.at > size { return 0 }
@@ -815,6 +817,21 @@ priv fn CodexReach.holds(r: CodexReach, path: str, size: u64) -> u64 needs { std
     let mark = cost_mark(fd, r.at)
     std.sys.Fs.close_quiet(move fd)
     if mark == r.mark { r.at } else { 0 }
+}
+// Whether a log that is gone was the beginning of this one, so that its sums can go on here.
+priv fn codex_begins(gone: CostLog, f: CostLog, size: u64) -> bool needs { std.sys.Fs } {
+    !gone.rows.is_empty() && codex_reach(gone).holds(f.name, size) > 0 && (f.rows.is_empty() || codex_reach(f).holds(f.name, size) > 0)
+}
+// The sums of both. They never have the same request, because they were counted together.
+priv fn codex_with(f: CostLog, gone: CostLog) -> CostLog {
+    let x = f.clone()
+    let sums = CostSums {}
+    for r in f.rows { sums.add(r) }
+    for r in gone.rows { sums.add(r) }
+    if f.rows.is_empty() || gone.at > f.at { x.at = gone.at; x.mark = gone.mark }
+    if f.rows.is_empty() { x.sessions = gone.sessions.clone(); x.mates = gone.mates }
+    x.rows = sums.list.clone()
+    x
 }
 // Marks new rows whose request was counted before: in another copy, or in the older form.
 priv fn codex_only_new(mut logs: Vec<CodexLog>) {
@@ -879,9 +896,9 @@ priv fn codex_recent(path: str, time_ms: f64, roots: Vec<str>, run: CostRun) -> 
 priv fn codex_size(path: str) -> u64 needs { std.sys.Fs } { if cost_stat(path) is .Some(s) { s.size } else { 0 } }
 // Files with the same key belong together.
 priv fn codex_key(f: CostLog) -> str { if f.session.is_empty() { "|${f.name}" } else { f.session.clone() } }
-// Takes over what an older BloodBar knew. Of a session whose logs are gone, whichever of the two caches has more tokens counts. Returns
-// the old sums of the logs that are still there, by name.
-priv fn codex_bring(mut run: CostRun, mut store: CostBook, b: CostBook) -> Map<str, CostLog> needs { std.sys.Fs } {
+// Takes over what an older BloodBar knew. Of a session whose logs are gone, whichever of the two caches has more tokens counts; `brought`
+// gets those that are now from the older one. Returns the old sums of the logs that are still there, by name.
+priv fn codex_bring(mut run: CostRun, mut store: CostBook, b: CostBook, mut brought: Set<str>) -> Map<str, CostLog> needs { std.sys.Fs } {
     let there: Map<str, CostLog> = Map.new()
     let gone: Vec<CostLog> = []
     let theirs: Map<str, f64> = Map.new()
@@ -889,7 +906,7 @@ priv fn codex_bring(mut run: CostRun, mut store: CostBook, b: CostBook) -> Map<s
         if f.rows.is_empty() { continue }
         let g = f.clone()
         for i in 0..g.rows.len() { g.rows[i].model = run.model(b.models[f.rows[i].model.to_u64()]) }
-        if cost_stat(f.name).is_some() { there.insert(f.name.clone(), CostLog { name: f.name.clone(), inode: f.inode, at: f.at, mark: f.mark, session: f.session.clone(), sessions: f.sessions.clone(), rows: g.rows.clone() }); continue }
+        if cost_stat(f.name).is_some() { there.insert(f.name.clone(), CostLog { name: f.name.clone(), inode: f.inode, at: f.at, mark: f.mark, mates: f.mates, session: f.session.clone(), sessions: f.sessions.clone(), rows: g.rows.clone() }); continue }
         if !codex_stays(f) { continue }
         theirs.insert(codex_key(f), (theirs.lookup(codex_key(f)) ?? 0.0) + cost_tokens(g.rows))
         gone.push(g)
@@ -901,11 +918,12 @@ priv fn codex_bring(mut run: CostRun, mut store: CostBook, b: CostBook) -> Map<s
         if past[past.len() - 1] { ours.insert(codex_key(f), (ours.lookup(codex_key(f)) ?? 0.0) + cost_tokens(f.rows)) }
     }
     for i in 0..past.len() { if past[i] { let key = codex_key(store.logs[i]); if (theirs.lookup(key) ?? 0.0) > (ours.lookup(key) ?? 0.0) { store.logs[i].rows = [] } } }
-    for g in gone { let key = codex_key(g); if (theirs.lookup(key) ?? 0.0) > (ours.lookup(key) ?? 0.0) { store.logs.push(g.clone()) } }
+    for g in gone { let key = codex_key(g); if (theirs.lookup(key) ?? 0.0) > (ours.lookup(key) ?? 0.0) { store.logs.push(g.clone()); let _ = brought.insert(key) } }
     there
 }
 priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, before: Option<CostBook>) needs { std.sys.Fs, std.sys.Clock } {
-    let told: Map<str, CostLog> = if before is .Some(b) { codex_bring(mut run, mut store, b) } else { Map.new() }
+    let brought: Set<str> = Set.new()
+    let told: Map<str, CostLog> = if before is .Some(b) { codex_bring(mut run, mut store, b, mut brought) } else { Map.new() }
     let kin = CodexKin {}
     // All folders, because an old session can go on at any time; a file costs one look at its size and date.
     for r in roots { cost_walk(r, 8, mut kin.paths) }
@@ -922,6 +940,7 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
     let old = std.mem.take(mut store.logs)
     let kept: u64 = 0
     let gone: Vec<CostLog> = []
+    let bare: Vec<CostLog> = []
     let ghosts: Map<str, Vec<u64>> = Map.new()
     let files: Vec<CostLog> = []
     let stats: Vec<CostStat> = []
@@ -930,6 +949,14 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
     for i in 0..old.len() {
         let f = cost_take(mut old, i)
         if !f.kept && cost_stat(f.name).is_some() { old[i] = f; continue }
+        // A log without any request that Codex compressed. Whoever looks for logs that were never read has to know this one.
+        if f.rows.is_empty() && f.done && cost_stat(f.name).is_none() && (std.sys.Fs.exists("${f.name}.zst") ?? false) && codex_recent(f.name, f.time.to_f64() / 1000000.0, roots, run) {
+            kept += 1
+            let g = f
+            if !g.kept { run.changed = true; g.kept = true; g.put_bytes([]) }
+            bare.push(g)
+            continue
+        }
         // Without a session's name, a log that is back is the only sign that these requests are counted elsewhere.
         if f.rows.is_empty() || !codex_stays(f) || (f.session.is_empty() && cost_stat(f.name).is_some()) { continue }
         if !codex_recent(f.name, f.time.to_f64() / 1000000.0, roots, run) { continue }
@@ -957,7 +984,7 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
     let groups: Map<str, Vec<u64>> = Map.new()
     for i in 0..files.len() {
         let was = files[i].session.clone()
-        if files[i].inode != stats[i].inode || files[i].size > stats[i].size { files[i].put_bytes([]); files[i].at = 0; files[i].done = false; files[i].session = "" }
+        if files[i].inode != stats[i].inode || files[i].size > stats[i].size { files[i].put_bytes([]); files[i].done = false; files[i].session = "" }
         // What an older version knew does not say which session this one continues.
         if told.contains(files[i].name) && !known.contains(files[i].name) { files[i].session = "" }
         let f = files[i].clone()
@@ -969,6 +996,8 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
             if !was.is_empty() && was != files[i].session { files[i].rows = []; files[i].at = 0 }
         }
         let id = files[i].session.clone()
+        // The older cache counted this log in full, and here its sums are those of a log that is gone.
+        if told.contains(files[i].name) && !known.contains(files[i].name) && ghosts.contains(id) && !brought.contains(id) { files[i].rows = []; files[i].at = 0; files[i].mates = 0 }
         if !heads[i].parent.is_empty() { let all = kin.children.lookup(heads[i].parent) ?? []; all.push(heads[i].at.clone()); kin.children.insert(heads[i].parent.clone(), all) }
         if !id.is_empty() && !kin.sessions.contains(id) { kin.sessions.insert(id.clone(), f.name.clone()) }
         let key = codex_key(files[i])
@@ -999,6 +1028,10 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
             if f.kin_size > 0 && !kin.doubtful.contains(f.kin) { if cost_stat(f.kin) is .Some(s) { if s.size != f.kin_size { need = true; files[i].put_bytes([]) } } }
         }
         if !need { continue }
+        // A log that was moved, unpacked or copied goes on from the sums of the one that is gone. Sums of two caches are never joined.
+        if past.len() > 0 && (!brought.contains(id) || group.all({ i => files[i].rows.is_empty() || !known.contains(files[i].name) })) {
+            for k in past { for i in group { if codex_begins(gone[k], files[i], stats[i].size) { files[i] = codex_with(files[i], gone[k]); gone[k].rows = [] } } }
+        }
         if run.stop || run.over() { run.stop = true; run.partial = true; continue }
         run.changed = true
         let logs: Vec<CodexLog> = []
@@ -1007,7 +1040,7 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
         for i in group {
             if run.stop { whole = false; break }
             let f = files[i].clone()
-            reach.push(CodexReach { at: f.at, mark: f.mark })
+            reach.push(codex_reach(f))
             if heads[i].session.is_empty() && (!f.has_bytes() || f.inode != stats[i].inode) { heads[i] = codex_look(f.name, stats[i].size, mut run) }
             logs.push(codex_read(mut f, stats[i], heads[i], mut run, mut kin, .None))
             if run.stop { whole = false }
@@ -1028,7 +1061,10 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
         // Read only in part, or without the session that they continue, the logs say less than before. The old sums and the new ones never
         // mix, or a request in two copies would count twice.
         let lost = logs.any({ l => l.lost })
-        let better = if whole { !lost || got >= had } else { got > had }
+        // When it is certain how far the old sums reach, what comes after them is added, however much that is.
+        let certain = whole && lost && had > 0.0
+        if certain { for n in 0..group.len() { let i = group[n]; if !files[i].rows.is_empty() && reach[n].holds(files[i].name, stats[i].size) == 0 { certain = false } } }
+        let better = if whole { !lost || (!certain && got >= had) } else { got > had }
         if !whole && better { for i in group { files[i].rows = [] } }
         for n in 0..logs.len() {
             let i = group[n]
@@ -1047,6 +1083,7 @@ priv fn codex_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befor
         for i in group { files[i].mates = if whole { group.len() + past.len() } else { 0 } }
     }
     for i in 0..gone.len() { if !gone[i].rows.is_empty() { files.push(cost_take(mut gone, i)) } }
+    for i in 0..bare.len() { let f = cost_take(mut bare, i); if !files.any({ x => x.name == f.name }) { files.push(f) } }
     store.logs = files
     store.partial = run.partial
     // A session can be read before the one that it continues was compared with kept sums. The next scan then works it out anew.

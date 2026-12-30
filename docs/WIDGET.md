@@ -5,16 +5,22 @@ The widget shows the quotas that need attention first: three in the small size, 
 ## How the figures get there
 
 1. After a refresh or a change of settings, the menu app starts `BloodBar widget-sync`, a short-lived copy of itself. There is never more than one.
-2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` to the App Group folder, and asks macOS to redraw the widget if something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
-3. `Contents/PlugIns/BloodBarWidget.appex` reads the file. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
+2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` and `figures.json` to the App Group folder, and asks macOS to redraw the widget if something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
+3. `Contents/PlugIns/BloodBarWidget.appex` reads `widget.json`. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
 macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
 
 ## What is shared
 
-`src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account, BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
+There are two files. Both are readable by the user only.
 
-Email addresses, organizations, account IDs, keys, balances, error messages and titles that came from a service are never in it. The file is readable by the user only. A copy that runs with `BLOODBAR_HOME` shares nothing.
+**`widget.json`** is for the widget with the most urgent quotas. `src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account, BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
+
+**`figures.json`** is the base for widgets that show one provider or a chart; no widget reads it yet. `src/app/widget_figures.blood` writes every account that is on, in menu order, with up to eight quotas each. Besides the same facts as above it has BloodBar's ID of the account, such as `claude@Work`, the length of each window, up to 60 points of how the current window was used, and the peaks of up to 30 windows before it. `widget/figures.json` is a complete example. The file has at most 256 KB. When that is not enough, the histories of the last accounts go first, and then whole accounts, which `more` counts.
+
+The two are separate so that a widget and an app of different versions get along: an older widget still finds its four lines in `widget.json`, and a newer one that finds no `figures.json` says that it waits for BloodBar. New keys must be optional, because each version ignores those it does not know and refuses a file that lacks one it needs.
+
+Email addresses, organizations, account IDs, keys, balances, error messages and titles that came from a service are never in either file. A title that a service or a person wrote is not in `figures.json` either. When an account has main windows, a further quota with such a title is left out. When it has none, the quota is there under a neutral name, and several of them have numbers: "Monthly", "Monthly 2". The quota that `widget.json` shows for an account is always in `figures.json` too. A copy that runs with `BLOODBAR_HOME` shares nothing.
 
 ## Signing
 

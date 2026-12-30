@@ -7,8 +7,10 @@ import WidgetKit
 @objc(BloodBarWidgetSync)
 final class WidgetSync: NSObject {
     /// 0 when the widget has these figures, 1 when they could not be written, 2 when this build may not share any.
-    @objc(publish:) static func publish(_ text: NSString) -> Int {
+    @objc(publish:figures:) static func publish(_ text: NSString, figures: NSString) -> Int {
         guard let copy = SharedCopy() else { return 2 }
+        // Before the redraw. When this one fails, the quotas still go out.
+        let whole = (try? copy.write(figures: Data((figures as String).utf8))) != nil
         guard let change = try? copy.write(Data((text as String).utf8)) else { return 1 }
         if change == .visible {
             WidgetCenter.shared.reloadTimelines(ofKind: "BloodBarQuotas")
@@ -20,6 +22,6 @@ final class WidgetSync: NSObject {
                 RunLoop.current.run(until: Date() + 0.05)
             }
         }
-        return 0
+        return whole ? 0 : 1
     }
 }

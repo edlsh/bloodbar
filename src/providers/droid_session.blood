@@ -1,0 +1,61 @@
+namespace bloodbar
+
+// Droid's browser session. An old cookie next to a good one makes Factory refuse both, so a refused session is tried again with less of it.
+
+priv const DROID_TOKENS: [str; 2] = ["access-token", "__recent_auth"]
+priv const DROID_SESSIONS: [str; 2] = ["session", "wos-session"]
+priv const DROID_LOGIN: [str; 5] = ["__Secure-next-auth.session-token", "next-auth.session-token", "__Secure-authjs.session-token", "authjs.session-token", "__Host-authjs.csrf-token"]
+
+/// The bearer token among the cookies: the first one with the form of a JWT, or else the first one at all.
+priv fn droid_token(header: str) -> str {
+    let token = cookie(header, "access-token")
+    for name in ["__Secure-next-auth.session-token", "next-auth.session-token", "__Secure-authjs.session-token", "authjs.session-token", "session"] {
+        let other = cookie(header, name)
+        if !token.contains(".") && (other.contains(".") || (token.is_empty() && name != "session")) { token = other }
+    }
+    token
+}
+/// The cookies with these names, or all others. A long cookie is split into "name.0", "name.1" and so on.
+priv fn droid_cookies(header: str, names: [str], with: bool) -> str {
+    let out: Vec<str> = []
+    for part in header.split(";") {
+        let p = trim(part)
+        if p.is_empty() { continue }
+        let own = p[0..p.find("=") ?? p.len()].clone()
+        let listed = false
+        for n in names { if own == n || has(r"^\.[0-9]+$", if own.starts_with(n) { own[n.len()..own.len()].clone() } else { "" }) { listed = true } }
+        if listed == with { out.push(p) }
+    }
+    std.text.join(out, "; ")
+}
+/// What to try after a refusal, as cookies and bearer token, in CodexBar's order.
+pub fn droid_retries(header: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let fresh = droid_cookies(header, DROID_TOKENS, false)
+    let seen: Vec<str> = ["$header\n${droid_token(header)}"]
+    for (cookies, bearer) in [
+        (header.clone(), false), (fresh.clone(), true), (droid_cookies(header, DROID_SESSIONS, false), true)
+        (droid_cookies(fresh, DROID_SESSIONS, false), true), (droid_cookies(header, DROID_LOGIN, true), true)
+    ] {
+        let token = if bearer { droid_token(cookies) } else { "" }
+        let key = "$cookies\n$token"
+        if cookies.is_empty() || seen.contains(key) { continue }
+        seen.push(key)
+        out.push((cookies.clone(), token))
+    }
+    out
+}
+priv fn droid_refused(f: Failure) -> bool { f.kind == "authentication-expired" || f.message.starts_with("Factory API error: HTTP 409") }
+/// The figures of one browser session from one server.
+priv fn droid_session(ctx: Ctx, base: str, header: str) -> Snapshot needs { Net } fails { Failure } {
+    let last = missing("")
+    match try factory_one(ctx, base, header, droid_token(header)) { .Ok(s) => return s, .Err(f) => { if !droid_refused(f) { fail f }; last = f.clone() } }
+    for (cookies, token) in droid_retries(header) {
+        // One request tells whether this works, before the others follow.
+        match try factory_get(ctx, "$base/api/app/auth/me", cookies, token, true) {
+            .Ok(_) => match try factory_one(ctx, base, cookies, token) { .Ok(s) => return s, .Err(f) => { if !droid_refused(f) { fail f }; if f.kind == "authentication-expired" { last = f.clone() } } }
+            .Err(f) => { if !droid_refused(f) { fail f }; if f.kind == "authentication-expired" { last = f.clone() } }
+        }
+    }
+    fail last
+}

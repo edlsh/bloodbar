@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/page.test.mjs
+node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
 node tools/generate.mjs --all
 git diff --exit-code -- src/app/wiring_data.blood src/app/looks_data.blood src/providers/registry.blood
 blood check

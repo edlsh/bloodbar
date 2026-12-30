@@ -231,7 +231,8 @@ or stop the others from refreshing.
 
 The tile shows the account you chose last, and any other one that runs out early.
 
-For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and **Automatic** tries the key first.
+For Droid, Command Code, Venice and Xiaomi MiMo, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
+**Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
 
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
 dashboard.

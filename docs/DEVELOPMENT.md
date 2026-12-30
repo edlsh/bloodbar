@@ -75,6 +75,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 
@@ -112,9 +113,9 @@ loads these files; the short-lived copies do. `cost_book.blood` has the format, 
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 
-When a log is deleted, its sums stay (`CostLog.kept`). The same requests in another log count once: Claude's are recognized by the hash
+When a log is deleted, its sums stay for up to `COST_KEPT_DAYS` (`CostLog.kept`). The same requests in another log count once: Claude's are recognized by the hash
 of each answer, Codex' by session, where whichever has more tokens counts. When `CODEX_HOME` or `CLAUDE_CONFIG_DIR` names a folder other
-than the usual one, that folder has a file of its own, so always get its name from `cost_source`.
+than the usual one, that folder has a file of its own, so `cost_open` only takes what `cost_source` returns.
 
 ## The quota feed
 

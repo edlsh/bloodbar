@@ -168,7 +168,7 @@ brew install --cask edlsh/tap/bloodbar
 
 This installs the app and the `bloodbar` command. Then open BloodBar from Applications.
 
-Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
+Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball, or the one with `linux-musl` in its name for Alpine, and follow the [Linux guide](docs/LINUX.md).
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.

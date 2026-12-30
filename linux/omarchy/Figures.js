@@ -13,15 +13,15 @@ function read(text, code) {
 
 function percent(quota) { return Math.max(0, Math.min(100, Number(quota.percent) || 0)); }
 
-// The first providers with one figure each. 0 shows all of them.
+// The first providers with one figure each, or "–" for old ones. 0 shows all of them.
 function segments(data, most) {
     if (!data) return [];
     var limit = Number(most);
     if (!(limit >= 0)) limit = 2;
     return (limit > 0 ? data.providers.slice(0, limit) : data.providers).map(function(row) {
         var first = row.quotas[0];
-        return {name: row.name, icon: row.icon || "", text: first ? first.figure.replace(/ (left|used)$/, "") : row.summary,
-            warn: row.quotas.some(function(quota) { return quota.warn; })};
+        return {name: row.name, icon: row.icon || "", text: first && !row.old ? first.figure.replace(/ (left|used)$/, "") : row.summary,
+            warn: !row.old && row.quotas.some(function(quota) { return quota.warn; })};
     });
 }
 
@@ -43,8 +43,20 @@ function state(data) {
     return data.providers.length ? "" : "Turn on a provider in Settings.";
 }
 
+// What is wrong with a provider or its figures, or nothing.
+function standing(row, now) {
+    if (!row.old) return row.note;
+    var seen = new Date(row.seen || row.at), today = new Date(now);
+    var time = [seen.getHours(), seen.getMinutes()].map(function(n) { return (n < 10 ? "0" : "") + n; }).join(":");
+    var day = seen.toDateString() === today.toDateString() ? "" : seen.toDateString().split(" ").slice(1, 3).join(" ") + " ";
+    return (row.note ? row.note + " · " : "") + "Figures from " + day + time;
+}
+
+// The figure of a provider without quotas. "!" only means that there is none, and the note says why.
+function alone(row) { return row.quotas.length || (row.figure === "!" && row.note) ? "" : row.figure; }
+
 function line(quota) {
     return quota.figure + (quota.reset === "due" ? " · reset due" : quota.reset ? " · resets in " + quota.reset : "");
 }
 
-if (typeof module !== "undefined") module.exports = {read, percent, segments, hidden, label, state, line};
+if (typeof module !== "undefined") module.exports = {read, percent, segments, hidden, label, state, standing, alone, line};

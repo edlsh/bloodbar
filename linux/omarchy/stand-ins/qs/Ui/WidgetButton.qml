@@ -16,5 +16,5 @@ Item {
     signal pressed(int button)
     implicitWidth: fixedWidth > 0 ? fixedWidth : vertical ? 28 : label.implicitWidth + scaledHorizontalMargin * 2
     implicitHeight: 26
-    Text { id: label; objectName: "label"; anchors.centerIn: parent; visible: root.labelVisible; text: root.text; color: root.foreground; font.family: root.fontFamily; font.pixelSize: root.fontSize }
+    Text { id: label; objectName: "label"; anchors.centerIn: parent; visible: root.labelVisible; text: root.text; textFormat: Text.PlainText; color: root.foreground; font.family: root.fontFamily; font.pixelSize: root.fontSize }
 }

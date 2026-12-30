@@ -21,9 +21,9 @@ Item {
         }
         function figures(more) {
             return JSON.stringify(Object.assign({version: 1, busy: false, failed: false, providers: [
-                {id: "codex", name: "Codex", icon: "codex", summary: "76% left", note: "", quotas: [quota("Session", 24), quota("Weekly", 60, {warn: true, reset: "4d 9h", forecast: "Runs out in 3d 18h, 14h 21m early"})]},
-                {id: "claude", name: "Claude", icon: "claude", summary: "38% left", note: "", quotas: [quota("Session", 62), quota("Weekly", 31)]},
-                {id: "exa", name: "Exa", icon: "no-such-icon", summary: "$7.00", note: "", quotas: []}]}, more || {}));
+                {id: "codex", name: "Codex", icon: "codex", figure: "76% left", summary: "76% left", note: "", old: false, quotas: [quota("Session", 24), quota("Weekly", 60, {warn: true, reset: "4d 9h", forecast: "Runs out in 3d 18h, 14h 21m early"})]},
+                {id: "claude", name: "Claude", icon: "claude", figure: "38% left", summary: "38% left", note: "", old: false, quotas: [quota("Session", 62), quota("Weekly", 31)]},
+                {id: "exa", name: "Exa", icon: "no-such-icon", figure: "$7.00", summary: "$7.00", note: "", old: false, quotas: []}]}, more || {}));
         }
         function all(item, found) {
             found = found || [];
@@ -58,6 +58,8 @@ Item {
             reader().answer(figures(), 0);
             var button = findChild(one, "button");
             compare(words(button), ["76%", "38%", "+1"]);
+            // Codex has a quota that runs low.
+            compare(all(button).filter(x => x.text === "76%" || x.text === "38%").map(x => Qt.colorEqual(x.color, "#e5343d")), [true, false]);
             tryVerify(() => button.width > 60 || button.implicitWidth > 60);
             button.pressed(Qt.LeftButton);
             compare(one.opened, true);
@@ -78,6 +80,45 @@ Item {
             one.open();
             press("Settings");
             compare(Quickshell.started[1], ["/home/invented/.local/bin/bloodbar", "settings"]);
+        }
+        function test_old_figures() {
+            var data = JSON.parse(figures());
+            Object.assign(data.providers[0], {old: true, summary: "–", note: "Not reachable", at: Date.now()});
+            reader().answer(JSON.stringify(data), 0);
+            compare(words(findChild(one, "button")), ["–", "38%", "+1"]);
+            verify(!all(findChild(one, "button")).some(x => x.text === "–" && Qt.colorEqual(x.color, "#e5343d")));
+            one.open();
+            verify(words(findChild(one, "page")).some(x => /^Not reachable · Figures from \d\d:\d\d$/.test(x)));
+        }
+        function test_names_are_plain_text_and_stand_in_for_a_logo() {
+            var data = JSON.parse(figures());
+            var name = "<b>Exa</b><img src='https://example.com/x.png'>";
+            data.providers = [Object.assign(data.providers[2], {name: name, note: name, quotas: [quota(name, 10, {forecast: name})]})];
+            reader().answer(JSON.stringify(data), 0);
+            one.open();
+            compare(words(findChild(one, "button")), [name, "90%"]);
+            compare(words(findChild(one, "page")).filter(x => x === name).length, 3);
+            var texts = all(one).filter(x => x.textFormat !== undefined);
+            verify(texts.length > 5);
+            for (var x of texts) compare(x.textFormat, Text.PlainText, x.text);
+        }
+        function test_keys() {
+            reader().answer(figures(), 0);
+            one.open();
+            all(one).filter(x => x.focusTarget !== undefined)[0].focusTarget.forceActiveFocus();
+            keyClick(Qt.Key_R);
+            compare(Quickshell.started, [["/home/invented/.local/bin/bloodbar", "window", "refresh"]]);
+            compare(one.opened, true);
+            keyClick(Qt.Key_Escape);
+            compare(one.opened, false);
+        }
+        function test_asks_rarely_while_closed() {
+            function pauses() { return Array.from(one.data).filter(x => x.repeat === true && x.running).map(x => x.interval); }
+            compare(pauses(), [30000]);
+            one.open();
+            compare(pauses(), [5000]);
+            one.close();
+            compare(pauses(), [30000]);
         }
         function test_own_choices_and_a_bar_at_the_side() {
             one.settings = {providers: 1, program: "/opt/other/bloodbar"};

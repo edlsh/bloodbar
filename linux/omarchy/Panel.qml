@@ -113,7 +113,8 @@ Panel {
                                 Mark { icon: provider.modelData.icon; name: ""; tint: Color.foreground; anchors.verticalCenter: parent.verticalCenter }
                                 Text { text: provider.modelData.name; textFormat: Text.PlainText; color: Color.foreground; font.family: Style.font.family; font.pixelSize: Style.font.title; font.bold: true }
                             }
-                            Words { text: provider.modelData.quotas.length ? provider.modelData.note : provider.modelData.note || provider.modelData.summary; visible: text !== "" }
+                            Words { text: Figures.alone(provider.modelData); visible: text !== "" }
+                            Words { text: Figures.standing(provider.modelData, Date.now()); visible: text !== "" }
                             Repeater {
                                 model: provider.modelData.quotas
                                 Column {

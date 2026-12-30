@@ -2,7 +2,11 @@
 # Tries the static build on Alpine, as a user without any sign-in. Runs inside Alpine: alpine.sh ARCHIVE
 set -eu
 [ -f /etc/alpine-release ]
-apk add --no-cache bash curl jq python3 sqlite >/dev/null
+# Exactly what the guide names, so that a missing one shows here. Only this check needs jq.
+guide=$(sed -n 's/.*`apk add \([^`]*\)`.*/\1/p' "$(dirname "$0")/../../docs/LINUX.md")
+[ -n "$guide" ]
+# shellcheck disable=SC2086
+apk add --no-cache $guide jq >/dev/null
 archive=$(realpath "$1")
 adduser -D tester
 cat >/tmp/try.sh <<'END'
@@ -11,6 +15,12 @@ cd "$HOME"
 tar xzf "$1"
 bash BloodBar/install.sh
 PATH="$HOME/.local/bin:$PATH"
+test -f .local/share/applications/sh.edl.bloodbar.desktop
+# A program for another C library asks for a loader that is not here. It must not take the place of the one that works.
+cp -R BloodBar other
+printf '#!/lib/ld-linux-of-glibc.so\n' >other/bloodbar
+if bash other/install.sh >said 2>&1; then echo "Installed a program that does not run" >&2; exit 1; fi
+grep -q 'nothing was installed. .*linux-musl' said
 bloodbar --version | grep -q '^BloodBar [0-9]'
 bloodbar providers --json | jq -e 'any(.[]; .provider == "codex" and .enabled)' >/dev/null
 bloodbar disable --provider codex

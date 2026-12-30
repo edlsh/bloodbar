@@ -8,17 +8,16 @@ A quota that will run out before its reset says when, such as "Runs out in 1h, 3
 
 **Small Window** in the tray menu opens a small window with the quotas of all providers. Some panels also open it with a middle click on the icon. Escape closes it.
 
-**Show quotas in the tray icon** under Settings, General draws the first two quotas of the first provider as two bars in the tray icon. A bar is red when the quota runs low or ends early, and grey when the last check failed. This is off until you turn it on, and needs `python3-gi-cairo`.
+**Show quotas in the tray icon** under Settings, General draws the first two quotas of the first provider as two bars in the tray icon. A bar is red when the quota runs low or ends early, and grey when its figures are older than 30 minutes or the last check of the provider failed. The text beside the icon is then “–”. This is off until you turn it on, and needs `python3-gi-cairo`.
 
 ## Install on Ubuntu 24.04
 
-Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd64. Check it with `sha256sum -c BloodBar-<version>-linux-<arch>.tar.gz.sha256` in the directory containing both downloads. Extract the archive and run `bash BloodBar/install.sh`. This copies the program under your XDG data folder, creates a desktop launcher and links `~/.local/bin/bloodbar`. Add that directory to your PATH.
+Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd64. Check it with `sha256sum -c BloodBar-<version>-linux-<arch>.tar.gz.sha256` in the directory containing both downloads. Extract the archive, install the packages below and run `bash BloodBar/install.sh`. It changes nothing when the program can't run on your system. Otherwise it copies the program under your XDG data folder, creates a desktop launcher and links `~/.local/bin/bloodbar`. Add that directory to your PATH. `bloodbar menu` opens the window.
 
 ```sh
-sudo apt install curl ca-certificates libsecret-1-0 sqlite3
+sudo apt install curl ca-certificates libsecret-1-0 python3 sqlite3
 # For the desktop:
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
-bloodbar menu
 ```
 
 **Settings** opens with the general ones: how often to refresh, whether percentages show what is left or used, extra usage, service incidents and notifications. Pick a provider to turn it on or off, to save its keys, or to move it up or down. The first one is also the figure in the tray. For a terminal-only install:
@@ -37,7 +36,7 @@ The list of providers is shared; sign-in support differs. Linux does not read Ma
 
 ## Alpine and other musl systems
 
-Choose the archive with `linux-musl` in its name. Its program is one static file that needs no C library of the system. Install it as above, after `apk add bash curl sqlite`, with Node 22 or newer for plugins.
+Choose the archive with `linux-musl` in its name. Its program is one static file that needs no C library of the system. Install it as above, after `apk add bash curl python3 sqlite`. Plugins need Node 22 or newer.
 
 This build cannot save keys, because the desktop keyring's library cannot be part of a static program. Set a provider's environment variable or use the sign-in of its own tool. `bloodbar key set` names the variable and never writes the key to a file. Added accounts of providers that need a key do not work in this build.
 
@@ -45,7 +44,7 @@ This build cannot save keys, because the desktop keyring's library cannot be par
 
 BloodBar has a panel for the bar of Omarchy 4. Install it with `bash BloodBar/install.sh --omarchy`, then turn it on with `omarchy plugin enable edlsh.bloodbar`. The installer copies the panel to `~/.config/omarchy/plugins/edlsh.bloodbar` and changes none of Omarchy's own settings.
 
-The bar shows what is left for the first two providers in your order, and how many more there are. A figure is red when one of the provider's quotas runs low or ends early. A click opens all quotas with their reset times. A middle click checks again. In the panel, R also checks again and Escape closes it. The panel only shows what BloodBar's window knows and never asks a provider itself, so BloodBar has to run; **Start BloodBar** in the panel starts it, and so does **Start at login** below.
+The bar shows what is left for the first two providers in your order, and how many more there are. A figure is red when one of the provider's quotas runs low or ends early, and “–” when it is older than 30 minutes or the last check of the provider failed. A click opens all quotas with their reset times. A middle click checks again. In the panel, R also checks again and Escape closes it. The panel only shows what BloodBar's window knows and never asks a provider itself, so BloodBar has to run; **Start BloodBar** in the panel starts it, and so does **Start at login** below.
 
 In the widget's entry in `~/.config/omarchy/shell.json`, `providers` sets how many providers the bar shows (0 for all) and `program` is the path of another `bloodbar`. Remove the panel with `omarchy plugin remove edlsh.bloodbar`.
 
@@ -67,7 +66,7 @@ While BloodBar runs, a script or a panel of the same user can ask it:
 
 The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
 
-`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `summary`, `note`, `at` (when it was checked), `seen` (when the figures were noted, or 0 if that was during the check) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+`figures` has `version` (now 1), `busy` during a check, `failed` when BloodBar itself could not check, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `figure` (its most important one), `summary` (the same, or “–” when it is old), `note` (what is wrong), `at` (when the figures were checked), `seen` (when they were noted, or 0 if that was during the check), `old` (older than 30 minutes, or from before a check that failed) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
 
 ## Build
 

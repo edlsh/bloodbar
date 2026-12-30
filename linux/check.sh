@@ -36,6 +36,11 @@ secret-tool lookup application BloodBar | jq -e 'all(..; .!="replaced")'
 "$cli" source --provider claude --set statusline
 echo '{"rate_limits":{"five_hour":{"used_percentage":20}}}' | "$cli" claude-statusline
 "$cli" desktop-data --set refresh | jq -e 'any(.rows[]; .id=="claude" and .quotas[0].percent==80)'
+mkdir "$HOME/window"
+BLOODBAR_HOME="$HOME/window/settings" timeout 180 python3 -I "$(dirname "$0")/check_window.py" "$HOME/.local/share/bloodbar" "$HOME/window" 2>"$HOME/window/log" || {
+    cat "$HOME/window/log" >&2; exit 1
+}
+if grep -E 'Traceback|CRITICAL|ERROR' "$HOME/window/log"; then exit 1; fi
 # Exercise the desktop through the installed symlink, with no live providers enabled.
 "$cli" menu >"$HOME/desktop.log" 2>&1 &
 pid=$!

@@ -6,6 +6,7 @@ usage() {
 usage: tools/widget.sh build APP ARCH VERSION BUILD   put the widget into APP, signed for this Mac only; then sign APP
        tools/widget.sh sign APP IDENTITY TEAM         sign the widget and APP with a Developer ID
        tools/widget.sh verify APP TEAM                check a signed APP and its widget
+       tools/widget.sh choices APP                    fail unless macOS can offer the choices of APP's widgets
        tools/widget.sh test                           test the shared copy
        tools/widget.sh preview DIR                    draw the widget from invented figures
 TEXT
@@ -52,6 +53,35 @@ entitlements() { # FILE GROUP, then a further key
 PLIST
     plutil -lint "$1" >/dev/null
 }
+# What macOS must know about the choices in a widget before it starts one. Only Xcode has the program that writes this.
+INTENTS='["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider"]'
+choices() { # APPEX ARCH, after compile wrote $temp/choices.swiftconstvalues
+    local out=$1/Contents/Resources tool sdk
+    if ! tool=$(xcrun --find appintentsmetadataprocessor 2>/dev/null); then
+        echo "widget: without Xcode, the widgets of this build offer no choice of accounts" >&2
+        return 0
+    fi
+    sdk=$(xcrun --sdk macosx --show-sdk-path)
+    mkdir -p "$out"
+    printf '%s\n' "$source"/{Data,Figures,Choices,View,Widget}.swift > "$temp/sources"
+    echo "$temp/choices.swiftconstvalues" > "$temp/values"
+    "$tool" --toolchain-dir "$(dirname "$(dirname "$(dirname "$tool")")")" --module-name BloodBarWidget --sdk-root "$sdk" \
+        --xcode-version "$(xcodebuild -version | awk '/^Build version/ {print $3}')" --platform-family macOS --deployment-target "$min" \
+        --target-triple "$2-apple-macos$min" --bundle-identifier "$id.widget" --source-file-list "$temp/sources" --swift-const-vals-list "$temp/values" \
+        --binary-file "$1/Contents/MacOS/BloodBarWidget" --compile-time-extraction --deployment-aware-processing --force --output "$out"
+    offers "$1"
+}
+offers() { # APPEX: fails unless macOS can find every choice
+    local missing
+    missing=$(python3 -I - "$1/Contents/Resources/Metadata.appintents/extract.actionsdata" 2>/dev/null <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+want = {"actions": ["ChooseAccount", "ChooseProvider", "TurnPage"], "entities": ["AccountChoice", "ProviderChoice"], "queries": ["AccountChoices", "ProviderChoices"]}
+print(" ".join(name for kind, names in want.items() for name in names if name not in data[kind]))
+PY
+    ) || fail "the widget has no data about its choices, so nobody could choose an account or provider in it. Build it with Xcode."
+    [[ -z $missing ]] || fail "the widget's data about its choices lacks $missing, so nobody could use them. See choices() in tools/widget.sh."
+}
 SANDBOX='<key>com.apple.security.app-sandbox</key><true/>'
 value() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist"; }
 # The widget must be the app's own: same version, same processor, same oldest macOS.
@@ -76,6 +106,7 @@ verify() {
     [[ $team =~ ^[A-Z0-9]{10}$ ]] || fail "not a team ID: $team"
     group="$team.$id"
     matches "$app"
+    offers "$app/$appex"
     # Exactly these: a further entitlement, such as one for debuggers, is a mistake.
     want="{\"com.apple.security.application-groups\": [\"$group\"]}"
     [[ $(entitled "$app") == "$want" ]] || fail "the app has other entitlements than its App Group"
@@ -103,11 +134,14 @@ build:4)
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $build =~ ^[0-9]+$ ]] || fail "not a version and build number: $version $build"
     rm -rf "${app:?}/$appex" "${app:?}/$sync"
     mkdir -p "$app/$appex/Contents/MacOS" "$app/$sync/Contents/MacOS"
+    echo "$INTENTS" > "$temp/intents.json"
     # An extension starts in Foundation, which then finds the code marked @main.
     compile "$app/$appex/Contents/MacOS/BloodBarWidget" "$arch" -parse-as-library -application-extension -module-name BloodBarWidget \
-        -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip "$source"/{Data,View,Widget}.swift
+        -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip -emit-const-values-path "$temp/choices.swiftconstvalues" \
+        -Xfrontend -const-gather-protocols-file -Xfrontend "$temp/intents.json" "$source"/{Data,Figures,Choices,View,Widget}.swift
+    choices "$app/$appex" "$arch"
     compile "$app/$sync/Contents/MacOS/BloodBarWidgetSync" "$arch" -parse-as-library -emit-library -module-name BloodBarWidgetSync \
-        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Sync}.swift
+        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Figures,Sync}.swift
     strip -x "$app/$appex/Contents/MacOS/BloodBarWidget" "$app/$sync/Contents/MacOS/BloodBarWidgetSync" 2>/dev/null
     plist "$app/$appex/Contents/Info.plist" "$id.widget" BloodBarWidget 'XPC!' "$version" "$build" \
         '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict>'
@@ -122,6 +156,7 @@ sign:3)
     app=$1 identity=$2 team=$3
     [[ $team =~ ^[A-Z0-9]{10}$ ]] || fail "not a team ID: $team"
     matches "$app"
+    offers "$app/$appex"
     # macOS lets an App Group that starts with the signing team in without a provisioning profile.
     entitlements "$temp/app.plist" "$team.$id"
     entitlements "$temp/widget.plist" "$team.$id" "$SANDBOX"
@@ -132,14 +167,15 @@ sign:3)
     verify "$app" "$team"
     ;;
 verify:2) verify "$@" ;;
+choices:1) offers "$1/$appex" ;;
 test:0)
-    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Tests}.swift
-    "$temp/tests" "$source/sample.json"
+    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Tests}.swift
+    "$temp/tests" "$source/sample.json" "$source/figures.json"
     ;;
 preview:1)
     mkdir -p "$1"
-    compile "$temp/preview" "$(uname -m)" -parse-as-library "$source"/{Data,View,Preview}.swift
-    "$temp/preview" "$source/sample.json" "$1"
+    compile "$temp/preview" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Preview}.swift
+    "$temp/preview" "$source/sample.json" "$1" "$source/figures.json"
     ;;
 *) usage ;;
 esac

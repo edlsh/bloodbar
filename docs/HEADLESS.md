@@ -7,7 +7,8 @@ allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some pro
 program, which may renew its own sign-in. BloodBar keeps small facts, such as when a service allows the next question, in
 `state.json`, and scanned costs, in its settings folder. AWS charges for the spending of Bedrock, so these commands reuse an
 answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one. A request that a time limit cut off counts as
-paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer.
+paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer. While AWS
+answers none of them, calls with a limit show no spending and ask again after six hours.
 
 ## `bloodbar cards`
 

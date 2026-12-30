@@ -8,8 +8,6 @@ priv const CLAUDE_VERTEX: u8 = 4    // served by Google's cloud, so not a part o
 priv const CLAUDE_SERVICE: [str; 10] = ["provider", "platform", "backend", "api_provider", "apiprovider", "api_type", "apitype", "source", "vendor", "client"]
 priv const CLAUDE_SKIPPED: [str; 5] = ["build", "DerivedData", "node_modules", "outputs", "target"]
 priv const CLAUDE_SIDE: u8 = 2
-// The tier of such estimates in the sums, where they are only counted. Claude's own requests have no tiers.
-priv const CLAUDE_LEFT_OUT: u8 = 3
 
 priv fn claude_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
     let custom = ""
@@ -71,7 +69,7 @@ priv fn claude_kind(b: [u8], from: u64, to: u64) -> u8 {
 
 /// One answer. `key` is 0 when the log does not say which one it is, and then it is always counted.
 @derive(Copy)
-priv struct ClaudeRow { key: u64, marks: u8, sum: CostSum }
+priv struct ClaudeRow { key: u64, marks: u8, sum: CostRow }
 
 priv fn claude_filled(s: str) -> bool { !trim(s).is_empty() }
 // CodexBar looks for these marks in every key of the record, tool arguments included; so does this.
@@ -109,7 +107,13 @@ priv fn claude_vertex(b: [u8], s: CostSpan, deep: u64) -> bool {
     }
     false
 }
-priv fn claude_row(b: [u8], mut run: CostRun) -> Option<ClaudeRow> {
+// Answers that do not name their session belong to the one that the log is named after.
+priv fn claude_session(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() { let k = parts.len() - 1 - i; if k > 1 && parts[k] == "subagents" { return parts[k - 1].clone() } }
+    cost_log_name(path)
+}
+priv fn claude_row(b: [u8], mut run: CostRun, mut f: CostLog, usual: str) -> Option<ClaudeRow> needs { std.sys.Fs } {
     // Messages are long, so their fields and the record's are found in one pass each.
     let start = cost_gap(b, 0, b.len)
     let fields = CostSpan { from: start, to: b.len }.members(b)
@@ -119,9 +123,8 @@ priv fn claude_row(b: [u8], mut run: CostRun) -> Option<ClaudeRow> {
     if !u.is_object(b) || !cost_of_key(fields, b, "type").is(b, "\"assistant\"") || !cost_of_key(parts, b, "model").is_text(b) { return .None }
     if !cost_closed(b, fields) { return .None }
     let at = cost_time(b, cost_of_key(fields, b, "timestamp")) ?? return .None
-    let day = run.zone.day(at)
-    if day < run.since - 1 { return .None }
-    let sum = CostSum { day, input: u.get(b, "input_tokens").count(b), cached: u.get(b, "cache_read_input_tokens").count(b), written: u.get(b, "cache_creation_input_tokens").count(b), output: u.get(b, "output_tokens").count(b), requests: 1.0 }
+    if at < run.oldest { return .None }
+    let sum = CostRow { input: u.get(b, "input_tokens").count(b), cached: u.get(b, "cache_read_input_tokens").count(b), written: u.get(b, "cache_creation_input_tokens").count(b), output: u.get(b, "output_tokens").count(b), requests: 1.0 }
     if sum.input + sum.cached + sum.written + sum.output <= 0.0 { return .None }
     // An hour-long cache write costs more; numbers that contradict each other count as short ones.
     if sum.written > 0.0 { sum.hour = clamp(u.get(b, "cache_creation").get(b, "ephemeral_1h_input_tokens").num(b) ?? 0.0, 0.0, sum.written) }
@@ -136,16 +139,16 @@ priv fn claude_row(b: [u8], mut run: CostRun) -> Option<ClaudeRow> {
     let request = asked.text(b)
     let vertex = name.contains("_vrtx_") || cost_of_key(fields, b, "requestId").text(b).contains("_vrtx_") || (model.starts_with("claude-") && model.contains("@")) || (claude_hint(b) && claude_vertex(b, CostSpan { from: start, to: b.len }, 0))
     if vertex { marks = marks | CLAUDE_VERTEX }
+    let session = ""
+    for s in [cost_of_key(fields, b, "sessionId"), cost_of_key(fields, b, "session_id"), cost_of_key(fields, b, "metadata").get(b, "sessionId"), cost_of_key(parts, b, "metadata").get(b, "sessionId")] { if session.is_empty() { session = s.text(b) } }
     let key: u64 = 0
     if id.is_text(b) && asked.is_text(b) {
         let scope: u64 = if claude_filled(name) && claude_filled(request) { 0 } else if vertex { 2 } else { 1 }
         key = cost_mix(cost_mix(cost_mix(11, cost_hash(name)), cost_hash(request)), scope)
-    } else if claude_filled(name) {
-        let session = ""
-        for s in [cost_of_key(fields, b, "sessionId"), cost_of_key(fields, b, "session_id"), cost_of_key(fields, b, "metadata").get(b, "sessionId"), cost_of_key(parts, b, "metadata").get(b, "sessionId")] { if session.is_empty() { session = s.text(b) } }
-        if claude_filled(session) { key = cost_mix(cost_mix(cost_mix(13, cost_hash(session)), cost_hash(name)), if vertex { 1 } else { 0 }) }
-    }
-    sum.model = run.name(cost_claude_name(model))
+    } else if claude_filled(name) && claude_filled(session) { key = cost_mix(cost_mix(cost_mix(13, cost_hash(session)), cost_hash(name)), if vertex { 1 } else { 0 }) }
+    let own = trim(session)
+    sum.session = f.session_of(mut run, if own.is_empty() { usual } else { own }, cost_of_key(fields, b, "cwd").text(b))
+    sum.model = run.model(CostName { whose: "claude", name: cost_claude_name(model), by: if vertex { "vertex" } else { "claude" } })
     .Some(ClaudeRow { key, marks, sum: sum.placed(at) })
 }
 
@@ -154,18 +157,16 @@ priv fn claude_pack(rows: Vec<ClaudeRow>) -> Vec<u8> {
     for r in rows {
         o.h(r.key)
         o.b.push_byte(r.marks)
-        o.i(r.sum.day)
+        o.u(r.sum.slot.to_u64())
+        o.u(r.sum.session.to_u64())
         o.u(r.sum.model.to_u64())
-        o.b.push_byte((r.sum.band << 3) | r.sum.era)
+        o.b.push_byte(r.sum.band)
         for v in [r.sum.input, r.sum.cached, r.sum.written, r.sum.hour, r.sum.output] { o.u(v.to_u64()) }
     }
     o.b.into_vec()
 }
 priv fn claude_next(mut c: CostIn) -> ClaudeRow {
-    let r = ClaudeRow { key: c.h(), marks: c.byte(), sum: CostSum { day: c.i(), model: c.u().to_u32(), requests: 1.0 } }
-    let k = c.byte()
-    r.sum.band = (k >> 3) & 7
-    r.sum.era = k & 7
+    let r = ClaudeRow { key: c.h(), marks: c.byte(), sum: CostRow { slot: c.u().to_i64(), session: c.place(), model: c.place(), band: c.byte(), requests: 1.0 } }
     r.sum.input = c.u().to_f64()
     r.sum.cached = c.u().to_f64()
     r.sum.written = c.u().to_f64()
@@ -174,8 +175,8 @@ priv fn claude_next(mut c: CostIn) -> ClaudeRow {
     r
 }
 
-priv fn claude_read(mut f: CostFile, stat: CostStat, mut run: CostRun) needs { std.sys.Fs, std.sys.Clock } {
-    let .Ok(fd) = try std.sys.Fs.open(f.path, .Read) else { return }
+priv fn claude_read(mut f: CostLog, stat: CostStat, mut run: CostRun) needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Fs.open(f.name, .Read) else { return }
     let rows: Vec<ClaudeRow> = []
     let places: Map<u64, u64> = Map.new()
     let at: u64 = 0
@@ -183,12 +184,13 @@ priv fn claude_read(mut f: CostFile, stat: CostStat, mut run: CostRun) needs { s
         at = f.at
         let c = CostIn { b: std.mem.take(mut f.blob) }
         while c.at < c.b.len() && !c.bad { let r = claude_next(mut c); if r.key != 0 { places.insert(r.key, rows.len()) }; rows.push(r) }
-    }
+    } else { f.sessions = [] }
     run.read = true
+    let usual = claude_session(f.name)
     let l = cost_lines(COST_CLAUDE, at, stat.size)
     while l.next(fd, mut run, true) {
         if l.cut { continue }
-        let r = claude_row(l.view(), mut run) ?? continue
+        let r = claude_row(l.view(), mut run, mut f, usual) ?? continue
         // The last complete record of an answer has its final numbers.
         if r.key != 0 { if places.lookup(r.key) is .Some(i) { if (r.marks & CLAUDE_BROKEN) == 0 || (rows[i].marks & CLAUDE_BROKEN) != 0 { rows[i] = r }; continue }; places.insert(r.key, rows.len()) }
         rows.push(r)
@@ -203,53 +205,62 @@ priv fn claude_read(mut f: CostFile, stat: CostStat, mut run: CostRun) needs { s
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn claude_sum(r: ClaudeRow) -> CostSum { if (r.marks & CLAUDE_BROKEN) == 0 { r.sum } else { CostSum { day: r.sum.day, model: r.sum.model, tier: CLAUDE_LEFT_OUT, requests: 1.0 } } }
+// Of a request that never finished, only that it was there.
+priv fn claude_sum(r: ClaudeRow, places: Vec<u32>) -> CostRow {
+    let x = if (r.marks & CLAUDE_BROKEN) == 0 { r.sum } else { CostRow { slot: r.sum.slot, model: r.sum.model, marks: COST_UNFINISHED, requests: 1.0 } }
+    x.session = places[r.sum.session.to_u64()]
+    x
+}
 @derive(Copy)
-priv struct ClaudeBest { rank: u8, out: bool, sum: CostSum }
+priv struct ClaudeBest { rank: u8, sum: CostRow }
 // Adds up all files. Of copies in several files the main conversation's wins, then the first path.
-priv fn claude_total(store: CostStore, names: u64) -> Vec<CostSum> {
+priv fn claude_total(mut store: CostBook, models: u64) -> Vec<CostRow> {
     let sums = CostSums {}
+    let places = store.join_sessions()
     let keys: Vec<u64> = []
-    for f in store.files { let c = CostIn { b: f.blob.clone() }; while c.at < c.b.len() && !c.bad { let r = claude_next(mut c); if r.key != 0 { keys.push(r.key) } } }
+    for f in store.logs { let c = CostIn { b: f.blob.clone() }; while c.at < c.b.len() && !c.bad { let r = claude_next(mut c); if r.key != 0 { keys.push(r.key) } } }
     keys.sort()
     // Nearly every answer exists once, so only the names that repeat are kept.
     let twice: Set<u64> = Set.new()
     for i in 1..keys.len() { if keys[i] == keys[i - 1] { let _ = twice.insert(keys[i]) } }
     keys = []
     let best: Map<u64, ClaudeBest> = Map.new()
-    for f in store.files {
-        let sub: u8 = if f.path.contains("/subagents/") { 1 } else { 0 }
+    for i in 0..store.logs.len() {
+        let f = store.logs[i].clone()
+        let sub: u8 = if f.name.contains("/subagents/") { 1 } else { 0 }
         let c = CostIn { b: f.blob.clone() }
         while c.at < c.b.len() && !c.bad {
             let r = claude_next(mut c)
-            if c.bad || r.sum.model.to_u64() >= names || r.sum.band > 5 || r.sum.era > 5 { break }
-            if r.key == 0 || !twice.contains(r.key) { if (r.marks & CLAUDE_VERTEX) == 0 { sums.add(claude_sum(r)) }; continue }
+            if c.bad || r.sum.model.to_u64() >= models || r.sum.session.to_u64() >= places[i].len() { break }
+            if r.key == 0 || !twice.contains(r.key) { sums.add(claude_sum(r, places[i])); continue }
             let rank = (r.marks & CLAUDE_BROKEN) * 4 + (r.marks & CLAUDE_SIDE) + sub
             if best.lookup(r.key) is .Some(b) { if rank >= b.rank { continue } }
-            best.insert(r.key, ClaudeBest { rank, out: (r.marks & CLAUDE_VERTEX) != 0, sum: claude_sum(r) })
+            best.insert(r.key, ClaudeBest { rank, sum: claude_sum(r, places[i]) })
         }
     }
-    best.for_each { _, b => if !b.out { sums.add(b.sum) } }
+    best.for_each { _, b => sums.add(b.sum) }
     sums.list.clone()
 }
 
-priv fn claude_scan(mut run: CostRun, mut store: CostStore, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    // For a longer period every log is read again, because earlier answers were left out. Its old sums count until then.
+    if run.oldest < store.from { for i in 0..store.logs.len() { store.logs[i].at = 0; store.logs[i].done = false } }
     let paths: Vec<str> = []
     for r in roots { if r.ends_with(".jsonl") { paths.push(r.clone()) } else { cost_walk(r, 32, mut paths) } }
     paths.sort()
     let known: Map<str, u64> = Map.new()
-    for i in 0..store.files.len() { known.insert(store.files[i].path.clone(), i) }
-    let files: Vec<CostFile> = []
+    for i in 0..store.logs.len() { known.insert(store.logs[i].name.clone(), i) }
+    let files: Vec<CostLog> = []
     let stats: Vec<CostStat> = []
     let kept: u64 = 0
     for i in 0..paths.len() {
         if i > 0 && paths[i] == paths[i - 1] { continue }
         let stat = cost_stat(paths[i]) ?? continue
         if stat.size == 0 || stat.time.to_f64() / 1000000.0 < run.oldest { continue }
-        if known.lookup(paths[i]) is .Some(k) { kept += 1; files.push(std.mem.replace(mut store.files[k], CostFile { path: "" })) } else { files.push(CostFile { path: paths[i].clone() }) }
+        if known.lookup(paths[i]) is .Some(k) { kept += 1; files.push(std.mem.replace(mut store.logs[k], CostLog { name: "" })) } else { files.push(CostLog { name: paths[i].clone() }) }
         stats.push(stat)
     }
-    let fresh = kept != store.files.len()
+    let fresh = kept != store.logs.len()
     // Newest first, so today's numbers are there even when the time runs out.
     let order: Vec<u64> = []
     for i in 0..files.len() { if !files[i].same(stats[i]) { order.push(i) } }
@@ -260,11 +271,11 @@ priv fn claude_scan(mut run: CostRun, mut store: CostStore, roots: Vec<str>) nee
         claude_read(mut files[i], stats[i], mut run)
         fresh = true
     }
-    store.files = files
+    store.logs = files
     run.partial = run.stop
     if fresh || store.partial != run.partial {
         run.changed = true
         store.partial = run.partial
-        store.total = claude_total(store, run.names.len())
+        store.total = claude_total(mut store, run.models.len())
     }
 }

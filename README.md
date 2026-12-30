@@ -335,6 +335,8 @@ After you installed something, **Refresh Now** and **Check Now** ask again. The 
 | `claude` | `CLAUDE_CLI_PATH` | Error |
 | `codex` | `CODEX_CLI_PATH` | The search goes on |
 | `aws` | `AWS_CLI_PATH` | The search goes on |
+| `hermes` | `HERMES_CLI_PATH`. For Google AI Ultra, OMP is then not asked. | The search goes on |
+| `omp` | `OMP_CLI_PATH`. For Google AI Ultra, Hermes Agent is then not asked. | Error |
 
 Settings counts before the variable, and a choice is for all accounts. Apps opened from Finder usually don't get variables that you set
 in your shell's files. During a check, a tool gets no program that opens a browser, so no sign-in page appears by itself.

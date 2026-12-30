@@ -49,7 +49,10 @@ pub fn NoticeLog.is_new(mut log: NoticeLog, r: Report, account: str, x: Topic, l
 /// It is not so any more, so it can be told again. Figures without a name that still say it are then somebody else's.
 pub fn NoticeLog.forget(mut log: NoticeLog, r: Report, account: str, x: Topic) {
     log.more.retain { t => !t.on(r, x) || t.account != account }
+    let stood = log.more.map { t => t.on(r, x) && !account.is_empty() && t.taken == account }
     let _ = others_told(mut log.more, account, log.last.lookup(r.provider) ?? "", { t => t.on(r, x) }, { _ => true })
+    // One that has kept this account quiet does not do so for the next one as well.
+    for i in 0..stood.len() { if stood[i] { log.more[i].taken = account.clone() } }
 }
 
 priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, mut out: Vec<Notice>) {
@@ -85,27 +88,46 @@ priv fn window_restarted(old: Limit, new: Limit, span: f64, at: f64) -> bool {
     if next <= end || ends_alike(next, end, span) { return false }
     passed || (new.usedPercent <= 5.0 && new.usedPercent < old.usedPercent)
 }
-priv fn reset_news(mut log: NoticeLog, before: Vec<Report>, r: Report, u: Snapshot, w: Wiring, account: str, said: Vec<Notice>, now: f64, mut out: Vec<Notice>) {
-    for b in before {
-        if b.provider != r.provider || b.at == r.at || b.outdates(r, now) || changed_hands(b, r) { continue }
-        let old = b.usage ?? continue
-        let lanes: Vec<str> = []
-        // The notice that an empty session is back says the same.
-        if said.any({ n => n.title == back_title(w.name) }) { lanes.push(SESSION.clone()) }
-        for x in warned_windows(r, u) {
-            // One that comes back in small steps never starts again.
-            if in_steps(w.kind(), x.window) { continue }
-            let span = window_span(x.window, x.lane)
-            for y in warned_windows(b, old) {
-                if y.name != x.name || y.window.windowMinutes != x.window.windowMinutes || !window_restarted(y.window, x.window, span, r.at) { continue }
-                let topic = Topic { name: "$TELL_RESET/${x.name}", end: x.window.resetsAt ?? r.at + span, span }
-                // The limits of models start again together with the week.
-                if !log.is_new(r, account, topic, 0) || lanes.contains(x.lane) { continue }
-                lanes.push(x.lane.clone())
-                out.push(Notice { title: "${w.name}: ${x.title} has started again", words: "${percent_text(x.window.usedPercent, false)} left." })
-            }
+/// A window at an earlier check. `who` is a mark of the account, "" when the figures named nobody. `held` means that it was used up and
+/// stopped the session.
+@derive(std.Json)
+pub struct SeenWindow { provider: str, who: str = "", window: str, was: Limit, held: bool = false }
+// Keeps the windows of this check for the next one of the same account. One that this answer leaves out stays as it was.
+priv fn NoticeLog.remember(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring) {
+    let who = whose_mark(r)
+    // Somebody else is named. Figures without a name can have been either's.
+    if !who.is_empty() && log.seen.any({ t => t.provider == r.provider && !t.who.is_empty() && t.who != who }) { log.seen.retain { t => t.provider != r.provider } }
+    let all = warned_windows(r, u)
+    let gone = all.map { x => x.name.clone() }
+    // While a longer window stops this one, its share and end say nothing.
+    for i in 0..3 { if stopping_limit(w, u, i, r.at).is_some() { gone.push("${i + 1}") } }
+    log.seen.retain { t => t.provider != r.provider || t.who != who || !gone.contains(t.window) }
+    let stopped_one = blocked_slot(w.kind(), u, 0, r.at)
+    for x in all { log.seen.push(SeenWindow { provider: r.provider.clone(), who: who.clone(), window: x.name.clone(), was: Limit { usedPercent: x.window.usedPercent, windowMinutes: x.window.windowMinutes, resetsAt: x.window.resetsAt }, held: stopped_one && x.window.usedPercent >= 100.0 }) }
+}
+// A check that failed or named nobody can come between the two that show it, so each account is compared with its own last check.
+priv fn reset_news(mut log: NoticeLog, before: Vec<Report>, r: Report, u: Snapshot, w: Wiring, account: str, said: Vec<Notice>, s: Settings, now: f64, mut out: Vec<Notice>) {
+    // Nothing is noted yet when these notices were only just turned on.
+    if !log.seen.any({ t => t.provider == r.provider }) { for b in before { if b.provider == r.provider && b.at != r.at && !b.outdates(r, now) { if b.usage is .Some(old) { log.remember(b, old, w) } } } }
+    let who = whose_mark(r)
+    // The notice that a session is back says the same about the session, and about the longer window that had stopped it.
+    let back = said.any({ n => n.title == back_title(w.name) })
+    let lanes: Vec<str> = if back { [SESSION.clone()] } else { [] }
+    for x in warned_windows(r, u) {
+        // One that comes back in small steps never starts again.
+        if in_steps(w.kind(), x.window) { continue }
+        let span = window_span(x.window, x.lane)
+        for y in log.seen.clone() {
+            if y.provider != r.provider || y.who != who || y.window != x.name || y.was.windowMinutes != x.window.windowMinutes || !window_restarted(y.was, x.window, span, r.at) { continue }
+            let topic = Topic { name: "$TELL_RESET/${x.name}", end: x.window.resetsAt ?? r.at + span, span }
+            // The limits of models start again together with the week.
+            if !log.is_new(r, account, topic, 0) || lanes.contains(x.lane) { continue }
+            lanes.push(x.lane.clone())
+            if back && y.held { continue }
+            out.push(Notice { title: "${w.name}: ${told_title(x, s)} has started again", words: "${percent_text(x.window.usedPercent, false)} left." })
         }
     }
+    log.remember(r, u, w)
 }
 // The hours before an end at which it is told: the last of `stages` that has begun, which go from many hours to few.
 priv fn stage_of(rest: f64, stages: Vec<u64>) -> Option<u64> {
@@ -129,14 +151,14 @@ priv fn saved_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, accoun
     let count: u64 = 0
     let first = std.f64.INFINITY
     for d in u.details {
-        let seen: Vec<str> = []
+        let fresh: Vec<f64> = []
         for end in d.ends {
             let hours = stage_of(end - now, [72, 24, 1]) ?? continue
-            let name = "$TELL_SAVED/${fixed(end, 0)}"
-            // Several can end at the same moment.
-            if !seen.contains(name) {
-                if !log.is_new(r, account, Topic { name: name.clone(), end }, hours) { continue }
-                seen.push(name.clone())
+            // Several can end at the same moment, which one source gives to the second and another one more exactly.
+            let topic = Topic { name: TELL_SAVED, end, span: 8.0 * 60000.0 }
+            if !fresh.any({ x => ends_alike(x, end, topic.span) }) {
+                if !log.is_new(r, account, topic, hours) { continue }
+                fresh.push(end)
             }
             count += 1
             first = least(first, end)
@@ -170,6 +192,7 @@ priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, s
     let out: Vec<Notice> = []
     for id in log.last.keys() { if !s.providers.contains(id) { let _ = log.last.remove(id) } }
     log.more.retain { t => s.providers.contains(t.provider) && tells(s, t.window.split("/")[0]) && (t.reset == 0.0 || t.reset > now) }
+    log.seen.retain { t => s.providers.contains(t.provider) && tells(s, TELL_RESET) }
     for r in after {
         if !s.providers.contains(r.provider) || now - r.asked() > 900000.0 || r.asked() - now > AHEAD { continue }
         let w = wiring(r.provider) ?? continue
@@ -178,7 +201,7 @@ priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, s
         let u = r.usage ?? continue
         let account = account_mark(w.kind(), u)
         if tells(s, TELL_PACE) { pace_news(mut log, r, u, w, account, mut out) }
-        if tells(s, TELL_RESET) { reset_news(mut log, before, r, u, w, account, said, now, mut out) }
+        if tells(s, TELL_RESET) { reset_news(mut log, before, r, u, w, account, said, s, now, mut out) }
         if tells(s, TELL_UNUSED) { unused_news(mut log, r, u, w, account, now, mut out) }
         if tells(s, TELL_SAVED) { saved_news(mut log, r, u, w, account, now, mut out) }
         if !account.is_empty() { log.last.insert(r.provider.clone(), account) }

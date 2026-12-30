@@ -75,6 +75,18 @@ def check(cli, home):
     assert "7%" in cards and "80%" not in cards, cards
     assert "Its added accounts: My Work." in run("guard", "--provider", "claude", "--account", "Ghost", expected=64)
     assert "only for usage" in run("disable", "--provider", "claude", "--account", "My Work", expected=64)
+    # Another name to show. Both names work, and the ID stays.
+    run("account", "rename", "--provider", "claude@My Work", "--name", "Office")
+    for name in ("office", "My Work"):
+        cards = run("cards", "--provider", "claude", "--source", "statusline", "--account", name, "--no-cost")
+        assert "Claude (Office)" in cards and "My Work" not in cards, cards
+    named = {x["provider"]: x["name"] for x in json.loads(run("providers", "--json"))}
+    assert named["claude@My Work"] == "Claude (Office)"
+    assert "Give the new name with --name" in run("account", "rename", "--provider", "claude@My Work", expected=1)
+    assert {x["provider"]: x["name"] for x in json.loads(run("providers", "--json"))}["claude@My Work"] == "Claude (Office)"
+    assert "already an account" in run("account", "rename", "--provider", "claude@My Work", "--name", "main", expected=1)
+    assert "main account" in run("account", "rename", "--provider", "claude@My Work", "--name", "Main account", expected=1)
+    run("account", "rename", "--provider", "claude@My Work", "--name", "")
     for args in (["disable", "--provider", "claude"], ["allow", "--provider", "claude", "--name", "x"], ["cost"]):
         assert "--all-accounts is only for" in run(*args, "--all-accounts", expected=64)
     # Other names, also in lists: where one command takes several providers, and where it takes one.

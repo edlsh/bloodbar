@@ -1,10 +1,10 @@
 namespace bloodbar
 
 priv const LINUX_NOW: f64 = 1798468215000.0
-priv fn setup_of(s: Settings) -> DesktopSetup fails { std.json.Bad } { std.json.decode<DesktopSetup>(desktop_choices(s))? }
+priv fn setup_of(s: Settings) -> DesktopSetup fails { std.json.Bad } { std.json.decode<DesktopSetup>(desktop_setup(s))? }
 priv fn on_places(s: DesktopSetup) -> str {
     let out: Vec<str> = []
-    for p in s.providers { if p.on { out.push("${p.id} ${p.place}/${p.places}") } }
+    for p in s.providers { if p.on { out.push("${p.id} ${p.place ?? 0}/${p.places ?? 0}") } }
     std.text.join(out, ", ")
 }
 
@@ -17,7 +17,7 @@ test "the Linux window lists the providers that are on in their order and moves 
         let first = setup_of(load_settings(folder) ?? Settings {})?
         assert on_places(first) == "zai 1/3, claude 2/3, claude@Work 2/3, codex 3/3"
         // The others follow, without a place.
-        assert first.providers.len() > 100 && first.providers[4].place == 0 && !first.providers[4].on
+        assert first.providers.len() > 100 && first.providers[4].place.is_none() && !first.providers[4].on
         assert first.providers.any { p => p.id == "zai@Old" && !p.on }
         assert desktop_change(folder, "up/claude@Work", "") == ""
         assert on_places(setup_of(load_settings(folder) ?? Settings {})?) == "claude 1/3, claude@Work 1/3, zai 2/3, codex 3/3"
@@ -94,4 +94,59 @@ test "the summary to copy from the Linux window has quotas, resets and forecasts
     let f = linux_frame(Settings { providers: ["exa", "claude", "codex"] })
     assert f.text == "Exa\nSign-in needed\nChecked 1h ago\n\nClaude\nSession: 50% left, resets in 4h. Runs out in 1h, 3h early\nWeekly: 75% left, resets in 3d 12h\n\nCodex\nWaiting…"
     assert linux_frame(Settings { providers: [] }).text.is_empty()
+}
+
+priv fn linux_row(r: Report, s: Settings) -> DesktopRow {
+    let f = desktop_frame(Settings { providers: [r.provider.clone()], accounts: s.accounts.clone(), incidents: s.incidents }, [r.clone()], LINUX_NOW)
+    f.rows[0].clone()
+}
+priv fn linux_notes(r: DesktopRow) -> str { std.text.join(r.details.map { p => "${p.title}: ${p.note}" }, "|") }
+test "the Linux window leaves out workspaces, also in an error, and says why an added account failed" {
+    let s = Settings { accounts: ["codex@Work"] }
+    for id in ["codex", "codex@Work"] {
+        let r = Report { provider: id.clone(), at: LINUX_NOW, kind: "permission-denied", error: "This sign-in no longer has the chosen workspace “Example Org”. Choose another one in BloodBar's Settings." }
+        let row = linux_row(r, s)
+        assert row.id == id && linux_notes(row) == "No access: This sign-in no longer has the chosen workspace. Choose another one in BloodBar's Settings."
+    }
+    let spaces = linux_row(Report { provider: "claudeapi", at: LINUX_NOW, usage: .Some(Snapshot { details: [section(SPACES_TITLE, [row("Rocket Team", "$$9.00")]), section("Spend", [row("Today", "$$9.00")])] }) }, s)
+    assert spaces.details.map({ p => p.title.clone() }) == ["Spend"] && !std.json.encode(spaces).contains("Rocket")
+}
+test "no email address gets into the Linux window through a plan, a quota, a cut figure or an incident" {
+    let mail = "firstname.lastname@example.com"
+    let s = Settings {}
+    let named = linux_row(Report { provider: "claude", at: LINUX_NOW, trouble: .Some(Trouble { level: "minor", words: "Slow for $mail" }), usage: .Some(Snapshot {
+        primary: .Some(Limit { usedPercent: 20.0, title: .Some("Seat of $mail") }), identity: .Some(Identity { loginMethod: .Some("Plan of $mail") })
+    }) }, s)
+    assert named.quotas[0].label == "Seat of redacted@example.com" && named.details[0].rows[0].value == "Plan of redacted@example.com" && named.note == "Slow for redacted@example.com"
+    // The figure is cut to a few characters, which must not leave the name without its "@".
+    let cut = Report { provider: "aixy", at: LINUX_NOW, usage: .Some(Snapshot { details: [section("Aixy key", [row("Key", mail)])] }) }
+    assert linux_row(cut, s).summary == "redacted@example"
+    let f = desktop_frame(Settings { providers: ["aixy"] }, [cut], LINUX_NOW)
+    assert f.text == "Aixy\nredacted@example" && !std.json.encode(f).contains("firstname") && !std.json.encode(named).contains("firstname")
+}
+test "the Linux window shows an incident only while incidents are on" {
+    let r = Report { provider: "claude", at: LINUX_NOW, trouble: .Some(Trouble { level: "major", words: "Partial outage" }), usage: .Some(Snapshot { primary: linux_limit(5.0, 300.0, 14400000.0) }) }
+    assert linux_row(r, Settings {}).note == "Partial outage" && linux_row(r, Settings { incidents: false }).note.is_empty()
+}
+
+test "a window of an earlier version still gets the list of providers it knows" {
+    let text = desktop_choices(Settings { providers: ["claude", "codex"] })
+    let all = std.json.decode<Vec<Choice>>(text)?
+    assert all.map({ c => c.id.clone() }).slice(0, provider_ids().len()) == provider_ids() && all.filter({ c => c.on }).len() == 2
+    assert text.starts_with("[{\"id\":\"") && !text.contains("\"place") && !text.contains("general")
+}
+test "a change in the Linux window waits for another program that is saving" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar linux lock")?
+        defer t.close_quiet()
+        assert save_settings(t.path(), Settings {})
+        let held = hold_settings(t.path())
+        assert held.is_some()
+        let start = std.sys.Clock.now()
+        assert desktop_change(t.path(), "notify", "off") == ""
+        // It goes ahead after two seconds, as every change does.
+        let waited = std.sys.Clock.now() - start
+        free_settings(move held)
+        assert waited > 1500000000
+    }
 }

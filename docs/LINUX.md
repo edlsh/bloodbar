@@ -2,7 +2,7 @@
 
 The CLI and providers are compiled from the same Blood source as the Mac app. The desktop is a GTK 3 window with a tray menu on systems with an AppIndicator host. If the panel has no tray, the window works on its own. The desktop uses the CLI to ask up to six providers at once. It shows quotas, resets, spending and alerts, and can turn providers on and off, save keys and add accounts.
 
-A quota that will run out before its reset says when, such as "Runs out in 1h, 3h early". **Details** below a provider has its plan, further limits and other figures of the service, and the reason when a check failed. **Copy Summary** puts all quotas on the clipboard as text. Neither says who is signed in; email addresses in a service's texts lose their names.
+A quota that will run out before its reset says when, such as "Runs out in 1h, 3h early". **Details** below a provider has its plan, further limits and other figures of the service, and the reason when a check failed. **Copy Summary** puts all quotas on the clipboard as text. Both leave out the email address, organization, account and workspace of the sign-in, by the same rule as the [redacted dashboard](HEADLESS.md). Other names that a service lists with its figures stay, such as those of keys, projects or gateways, Muse's team or Amp's workspaces. So do the names that you gave added accounts. Look at the text before you share it. The window itself also lists the accounts of claude-swap and tcr by the names these programs use, which can be email addresses.
 
 ## Install on Ubuntu 24.04
 

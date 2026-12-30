@@ -364,7 +364,7 @@ class Desktop(Gtk.Application):
         self.window.present()
         self.choices_revision += 1
         revision = self.choices_revision
-        self.run_cli(["desktop-choices"], lambda ok, data:
+        self.run_cli(["desktop-setup"], lambda ok, data:
                      self.choices(ok, data) if revision == self.choices_revision else None)
 
     def choices(self, ok, setup):
@@ -467,7 +467,7 @@ class Desktop(Gtk.Application):
         active = Gtk.CheckButton(label="Show in BloodBar", active=p["on"])
         active.connect("toggled", lambda toggle: save(["enable" if toggle.get_active() else "disable"]))
         detail.add(active)
-        if p["place"]:
+        if p.get("place"):
             line = box()
             line.pack_start(label(f"Place {p['place']} of {p['places']}"), True, True, 0)
             for name, way, able in [("Move Up", "up", p["place"] > 1), ("Move Down", "down", p["place"] < p["places"])]:

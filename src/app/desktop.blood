@@ -1,13 +1,14 @@
 namespace bloodbar
 
-// The Linux view gets labels, usage, totals and a few general settings, never keys or sign-in material. Email addresses in what a
-// service reports lose their names.
+// The Linux view gets labels, usage, totals and a few general settings, never keys or sign-in material. What a service reports goes
+// through shown_report first, so the window follows the same rule as the redacted dashboard.
 // Asking for this frame is cheap; only an explicit refresh starts provider jobs.
 @derive(std.Json)
 priv struct Choice {
     id: str, name: str, on: bool, source: str, modes: Vec<str>, keys: Vec<str> = []
-    // Where the provider is in the list, with all its accounts, and how many there are. 0 for one that is off.
-    place: u64 = 0, places: u64 = 0
+    // Where the provider is in the list, with all its accounts, and how many there are. Missing for one that is off.
+    @std.Json(omit_empty) place: Option<u64> = .None
+    @std.Json(omit_empty) places: Option<u64> = .None
 }
 // A general setting: a switch, "on" or "off", when there are no options. Options are pairs of value and title.
 @derive(std.Json)
@@ -29,19 +30,29 @@ priv fn desktop_general(s: Settings) -> Vec<DesktopLine> {
     ]
 }
 priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
-/// The settings that the window can change: the general ones, then the providers that are on in their order, then the others.
+priv fn choice_of(id: str, s: Settings) -> Option<Choice> {
+    let w = wiring(id) ?? return .None
+    let c = Choice { id: id.clone(), name: w.name.clone(), on: s.providers.contains(id), source: s.modes.lookup(id) ?? "auto", modes: w.modes.clone() }
+    for f in w.fields { if f.open() && f.secret { c.keys.push(f.name.clone()) } }
+    .Some(c)
+}
+/// The providers as windows up to 0.10 read them. One that stays open during an installation goes on asking for this.
 pub fn desktop_choices(s: Settings) -> str {
+    let choices: Vec<Choice> = []
+    for kind in provider_ids() { for id in accounts_of(kind, s) { if choice_of(id, s) is .Some(c) { choices.push(c.clone()) } } }
+    std.json.encode(choices)
+}
+/// The settings that the window can change: the general ones, then the providers that are on in their order, then the others.
+pub fn desktop_setup(s: Settings) -> str {
     let ids = s.providers.clone()
     for kind in provider_ids() { for id in accounts_of(kind, s) { if !ids.contains(id) { ids.push(id.clone()) } } }
     let groups = provider_groups(s.providers)
     let choices: Vec<Choice> = []
     for id in ids {
-        let w = wiring(id) ?? continue
-        let c = Choice { id: id.clone(), name: w.name, on: s.providers.contains(id), source: s.modes.lookup(id) ?? "auto", modes: w.modes }
-        for f in w.fields { if f.open() && f.secret { c.keys.push(f.name.clone()) } }
+        let c = choice_of(id, s) ?? continue
         if c.on {
-            c.places = groups.len()
-            for i in 0..groups.len() { if groups[i] == kind_of(id) { c.place = i + 1 } }
+            c.places = .Some(groups.len())
+            for i in 0..groups.len() { if groups[i] == kind_of(id) { c.place = .Some(i + 1) } }
         }
         choices.push(c)
     }
@@ -93,6 +104,15 @@ priv struct DesktopFrame {
     // All of it as plain text, for the clipboard.
     text: str = ""
 }
+/// A report without who is signed in: no email, organization, account or workspace of the sign-in. An added account keeps the reason
+/// of a failure, which hide_report leaves out for programs that may not know the user's accounts.
+priv fn shown_report(r: Report) -> Report {
+    let main = r.clone()
+    main.provider = kind_of(r.provider)
+    let out = hide_report(main, .Redacted)
+    out.provider = r.provider.clone()
+    out
+}
 priv fn shown_share(l: Limit, show_used: bool) -> f64 { clamp(if show_used { l.usedPercent } else { 100.0 - l.usedPercent }, 0.0, 100.0) }
 priv fn joined(parts: Vec<str>) -> str { std.text.join(parts.filter { p => !p.is_empty() }, " · ") }
 /// What the window shows below a provider's quotas when the user opens it.
@@ -101,44 +121,44 @@ priv fn desktop_details(r: Report, w: Wiring, now: f64, show_used: bool) -> Vec<
     if !r.error.is_empty() {
         let next = if r.retry is .Some(t) { if t > now { " Next try ${countdown(t - now)}." } else { "" } } else { "" }
         let old = if r.usage.is_some() { " These figures are from ${age(now - r.at)}." } else { "" }
-        out.push(DesktopPart { title: trouble_word(r.kind), note: "${redact_emails(r.error)}$old$next" })
+        out.push(DesktopPart { title: trouble_word(r.kind), note: "${r.error}$old$next" })
     }
     let .Some(u) = r.usage else { return out }
     let plan = DesktopPart {}
-    if u.identity is .Some(i) { if i.loginMethod is .Some(name) { plan.rows.push(DesktopFact { label: "Plan", value: redact_emails(name) }) } }
+    if u.identity is .Some(i) { if i.loginMethod is .Some(name) { plan.rows.push(DesktopFact { label: "Plan", value: name.clone() }) } }
     if u.subscriptionRenewsAt is .Some(t) { if t > now { plan.rows.push(DesktopFact { label: "Renews", value: countdown(t - now) }) } }
     if u.cost is .Some(c) {
         let title = c.period ?? "Spend"
         let line = cost_line(c)
-        plan.rows.push(DesktopFact { label: redact_emails(title), value: redact_emails(trim(line[title.len()..line.len()])) })
+        plan.rows.push(DesktopFact { label: title.clone(), value: trim(line[title.len()..line.len()]) })
     }
     if plan.rows.len() > 0 { out.push(plan) }
     let limits = DesktopPart { title: "Limits" }
     let main = u.primary.is_some() || u.secondary.is_some() || u.tertiary.is_some()
     for q in quotas(w, u, now) {
         let lasts = if q.pace is .Some(_) { if q.late { "" } else { "Lasts until reset" } } else { "" }
-        let value = joined([redact_emails(q.limit.resetDescription ?? ""), lasts])
-        if !value.is_empty() { limits.rows.push(DesktopFact { label: redact_emails(q.label), value }) }
+        let value = joined([q.limit.resetDescription.clone() ?? "", lasts])
+        if !value.is_empty() { limits.rows.push(DesktopFact { label: q.label.clone(), value }) }
     }
     for e in u.extraWindows {
-        if !e.usageKnown { limits.rows.push(DesktopFact { label: redact_emails(e.title), value: redact_emails(e.window.resetDescription ?? "Unavailable") }); continue }
+        if !e.usageKnown { limits.rows.push(DesktopFact { label: e.title.clone(), value: e.window.resetDescription.clone() ?? "Unavailable" }); continue }
         // Without main windows these are above already.
         if !main { continue }
         let q = quota_of(w.kind(), e.window, e.title, now)
-        limits.rows.push(DesktopFact { label: redact_emails(q.label), value: joined([q.figure(show_used), q.rest(now)]), more: joined([redact_emails(e.window.resetDescription ?? ""), q.forecast()]), share: .Some(shown_share(q.limit, show_used) / 100.0), warn: q.late })
+        limits.rows.push(DesktopFact { label: q.label.clone(), value: joined([q.figure(show_used), q.rest(now)]), more: joined([e.window.resetDescription.clone() ?? "", q.forecast()]), share: .Some(shown_share(q.limit, show_used) / 100.0), warn: q.late })
     }
     if limits.rows.len() > 0 { out.push(limits) }
     for d in u.details {
-        let part = DesktopPart { title: redact_emails(d.title ?? "") }
+        let part = DesktopPart { title: d.title.clone() ?? "" }
         for x in d.rows {
             let bad = x.severity == .Some("critical") || x.severity == .Some("error")
-            part.rows.push(DesktopFact { label: redact_emails(x.label), value: redact_emails(x.value), more: redact_emails(x.secondaryValue ?? ""), share: x.progress, warn: bad })
+            part.rows.push(DesktopFact { label: x.label.clone(), value: x.value.clone(), more: x.secondaryValue.clone() ?? "", share: x.progress, warn: bad })
         }
         if part.rows.len() > 0 { out.push(part) }
     }
     out
 }
-/// The quotas as text, without anything that says who is signed in but the names that the user gave accounts.
+/// The quotas as text for the clipboard. The names that the user gave accounts stay.
 priv fn desktop_text(rows: Vec<DesktopRow>, now: f64) -> str {
     let out: Vec<str> = []
     for r in rows {
@@ -161,19 +181,21 @@ priv fn desktop_frame(s: Settings, reports: Vec<Report>, now: f64) -> DesktopFra
     for id in s.providers {
         let w = wiring(id) ?? continue
         let row = DesktopRow { id: id.clone(), name: w.name.clone(), icon: look(id).icon.clone(), summary: "Waiting…" }
-        for r in reports {
-            if r.provider != id { continue }
+        for whole in reports {
+            if whole.provider != id { continue }
+            // Before anything is cut to size: half an email address would no longer be recognized.
+            let r = shown_report(whole)
             row.at = r.at
-            row.summary = redact_emails(headline(r, now, s.showUsed))
+            row.summary = headline(r, now, s.showUsed)
             row.spending = spent_lately([id.clone()], reports)
             row.details = desktop_details(r, w, now, s.showUsed)
             if !r.kind.is_empty() { row.note = trouble_word(r.kind) }
             if s.incidents { if r.trouble is .Some(t) { row.note = redact_emails(t.words) } }
-            for d in switcher_sections(with_switchers(r, s), now, s.showUsed) { row.managed.push(d.title.clone() ?? ""); for x in d.rows { row.managed.push("${x.label}: ${x.value}") } }
+            for d in switcher_sections(with_switchers(whole, s), now, s.showUsed) { row.managed.push(d.title.clone() ?? ""); for x in d.rows { row.managed.push("${x.label}: ${x.value}") } }
             if r.usage is .Some(u) {
                 for q in quotas(w, u, now) {
                     if (q.limit.resetsAt ?? std.f64.INFINITY) <= now { continue }
-                    row.quotas.push(DesktopQuota { label: redact_emails(q.label), percent: shown_share(q.limit, s.showUsed), figure: q.figure(s.showUsed), reset: q.rest(now), warn: q.late, forecast: q.forecast() })
+                    row.quotas.push(DesktopQuota { label: q.label.clone(), percent: shown_share(q.limit, s.showUsed), figure: q.figure(s.showUsed), reset: q.rest(now), warn: q.late, forecast: q.forecast() })
                 }
                 if row.quotas.len() > 0 { row.summary = row.quotas[0].figure.clone() }
                 else if u.primary.is_some() { row.summary = "Waiting for reset" }

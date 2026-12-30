@@ -1,27 +1,12 @@
 namespace bloodbar
 
-// Agents on other computers. A short-lived copy of this program asks them through the user's own SSH, so the menu never waits
-// for a network. BloodBar has to be installed there, too. Only names of folders and sessions come back, and nothing is saved.
+// Agents on other computers. A short-lived copy of this program asks them through the user's own SSH, see ssh.blood, so the menu never
+// waits for a network. BloodBar has to be installed there, too. Only names of folders and sessions come back, and nothing is saved.
 
-/// What one computer said. `typed` when the user named it, and not only Tailscale. A computer that is `held` is not asked again
-/// by itself: a program that keeps the user's SSH keys may show a question for each try.
+/// What one computer said. `typed` when the user named it, and not only Tailscale. One that is `held` waits for the user, and one whose
+/// connection `broke` is asked again after a longer pause, see AskAgain.
 @derive(std.Json)
-pub struct HostAgents { host: str, typed: bool = true, problem: str = "", held: bool = false, agents: Vec<Agent> = [] }
-
-pub const HOSTS_MOST: u64 = 32
-/// Whether this can only be the name of a computer for ssh, never one of its options.
-pub fn is_host(name: str) -> bool { name.len() <= 255 && has(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(@[A-Za-z0-9_][A-Za-z0-9._:-]*)?$", name) }
-/// The computers in a text with commas or spaces, or why it cannot be used.
-pub fn hosts_in(text: str) -> (Vec<str>, str) {
-    let out: Vec<str> = []
-    for x in squeeze(text.replace(",", " ")).split(" ") {
-        if x.is_empty() || out.contains(x) { continue }
-        if !is_host(x) { return ([], "“${first_chars(x, 40)}” is not a name for ssh. Ports and other options belong in ~/.ssh/config.") }
-        out.push(x.clone())
-    }
-    if out.len() > HOSTS_MOST { return ([], "There is room for $HOSTS_MOST computers.") }
-    (out, "")
-}
+pub struct HostAgents { host: str, typed: bool = true, problem: str = "", held: bool = false, broke: bool = false, agents: Vec<Agent> = [] }
 
 // ---- Tailscale
 
@@ -65,49 +50,17 @@ pub fn tailscale_tool(folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
 // Programs for macOS, for one or several processors, and for Linux.
 priv const PROGRAM_STARTS: [u64; 4] = [0xCFFAEDFE, 0xCAFEBABE, 0xCAFEBABF, 0x7F454C46]
 
-// ---- SSH
+// ---- The question
 
-/// The first ssh that can run. An own one, such as Homebrew's, comes before macOS's, as in a terminal. The login shell is not asked.
-pub fn ssh_tool(folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
-    for f in folders { if can_run("$f/ssh") { return .Some("$f/ssh") } }
-    .None
-}
-/// Never asks, never trusts a new or changed computer, opens nothing that the user's settings may open, and leaves no connection
-/// behind. Everything else is as the user set it up.
-pub fn ssh_words(host: str) -> Vec<str> {
-    let out: Vec<str> = ["-T"]
-    for x in ["BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ConnectTimeout=5", "ConnectionAttempts=1", "ControlMaster=no", "ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RemoteCommand=none", "LogLevel=ERROR"] { out.push("-o"); out.push(x.clone()) }
-    out.push("--")
-    out.push(host.clone())
-    out.push(REMOTE_LOOK.clone())
-    out
-}
-// Fixed text, so nothing from here can become a command there. The shell of the other user may be any, so sh reads it.
-priv const REMOTE_LOOK: str = "exec sh -c 'for p in bloodbar \"$$HOME/.local/bin/bloodbar\" /opt/homebrew/bin/bloodbar /usr/local/bin/bloodbar /Applications/BloodBar.app/Contents/MacOS/BloodBar; do command -v \"$$p\" >/dev/null 2>&1 && exec \"$$p\" sessions --json-v2; done; exit 127'"
-
-/// Why there is no list, and whether another try by itself could bother the user.
-pub fn ssh_trouble(host: str, code: u8, said: str, late: bool) -> (str, bool) {
-    if late { return ("No answer in time", true) }
-    if code == 127 { return ("BloodBar is not installed there", false) }
-    if code != 255 { return ("Its BloodBar gave no list", false) }
-    let low = said.lower()
-    if low.contains("identification has changed") { return ("Its host key has changed", true) }
-    if low.contains("host key") { return ("Not known to SSH yet. Run once: ssh $host", true) }
-    if low.contains("permission denied") || low.contains("authentication failures") { return ("It did not accept your SSH key", true) }
-    if low.contains("could not resolve") { return ("Name not found", false) }
-    for x in ["timed out", "no route", "refused", "unreachable", "is down"] { if low.contains(x) { return ("Not reachable", false) } }
-    ("SSH did not connect", true)
-}
 /// The agents in the answer of another computer. Nothing in it is trusted: only known words and short lines of text count.
 pub fn agents_from(text: str, host: str, names: bool, now: f64) -> Option<Vec<Agent>> {
-    // Start-up files may print something first.
+    // Start-up files may print something before it, and others after it.
     let line = ""
-    for x in text.split("\n") { if x.starts_with("[") { line = x.clone() } }
+    for x in text.split("\n") { if x.starts_with("[") { if (try std.json.Doc.parse(x)) is .Ok(d) { if J.of(d).is_list() { line = x.clone() } } } }
     let .Ok(d) = try std.json.Doc.parse(line) else { return .None }
-    if !J.of(d).is_list() { return .None }
     let out: Vec<Agent> = []
     for j in J.of(d).list() {
-        if out.len() == 100 { break }
+        if out.len() == AGENTS_THERE { break }
         let provider = j.get("provider").str() ?? ""
         if provider != "codex" && provider != "claude" && provider != "pi" { continue }
         let source = j.get("source").str() ?? ""
@@ -127,63 +80,18 @@ pub fn agents_from(text: str, host: str, names: bool, now: f64) -> Option<Vec<Ag
     .Some(out)
 }
 
-priv linear struct HostCall { child: std.sys.IoChild, host: str, typed: bool, out: std.bytes.Bytes, err: std.bytes.Bytes, open: bool = true, over: bool = false }
-priv const VISIT_ROOM: u64 = 1048576
-// Reads both ends in turns. False when nothing more comes, or too much did.
-priv fn HostCall.read(mut v: HostCall) -> bool {
-    if v.open { v.open = match try v.child.read_stdout_within(mut v.out, 5000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut } }
-    let more = match try v.child.read_stderr_within(mut v.err, 1000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
-    if v.out.len() > VISIT_ROOM || v.err.len() > VISIT_ROOM { v.over = true; return false }
-    v.open || more
-}
-/// Asks all computers at once and waits at most `limit` nanoseconds. `ssh` is the program.
-pub fn visit(ssh: str, at: Place, hosts: Vec<(str, bool)>, names: bool, limit: u64, now: f64) -> Vec<HostAgents> needs { std.sys.Process, std.sys.Clock } {
-    let done: Vec<HostAgents> = []
-    let open = Vec.new_linear<HostCall>()
-    let env: Vec<str> = []
-    for e in at.env { if !e.starts_with("SSH_ASKPASS") { env.push(e.clone()) } }
-    // Without these, ssh could still open a window with a question.
-    env.push("SSH_ASKPASS=")
-    env.push("SSH_ASKPASS_REQUIRE=never")
-    for (host, typed) in hosts {
-        if !is_host(host) || done.len() + open.len() == HOSTS_MOST { continue }
-        let cmd = std.sys.command(ssh)
-        cmd.args = ssh_words(host)
-        cmd.env = .Some(env.clone())
-        // In the group of this copy, so that they end with it.
-        match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }) {
-            .Ok(c) => open.push_linear(HostCall { child: move c, host: host.clone(), typed, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
-            .Err(_) => done.push(HostAgents { host: host.clone(), typed, problem: "SSH could not be started" })
-        }
+priv const AGENTS_THERE: u64 = 100
+/// The agents of all these computers, as the user listed them. `ssh` is the program. Nothing when the user stopped this one.
+pub fn visit(ssh: str, at: Place, hosts: Vec<(str, bool)>, names: bool, limit: u64, now: f64) -> Option<Vec<HostAgents>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let got = ask_over_ssh(ssh, at, program_folders(at.person(), at.var("PATH")), hosts.map { x => x.0.clone() }, bloodbar_there("sessions --json-v2"), limit) ?? return .None
+    let out: Vec<HostAgents> = []
+    for x in got {
+        let one = HostAgents { host: x.host.clone(), problem: x.problem.clone(), held: x.again == .User, broke: x.again == .Later }
+        for (host, typed) in hosts { if host == x.host { one.typed = typed; break } }
+        if x.problem.is_empty() { if agents_from(x.out, x.host, names, now) is .Some(all) { one.agents = all.clone() } else { one.problem = "Its BloodBar gave no answer" } }
+        out.push(one)
     }
-    let until = std.sys.Clock.now() + limit
-    while open.len() > 0 {
-        let left = Vec.new_linear<HostCall>()
-        open.drain_with { move v =>
-            let late = std.sys.Clock.now() >= until
-            if !late && v.read() { left.push_linear(move v) } else {
-                let HostCall { child, host, typed, out, err, over, .. } = move v
-                let one = HostAgents { host: host.clone(), typed }
-                if late || over {
-                    std.sys.IoChild.abort(move child)
-                    let (why, held) = if over { ("Its BloodBar gave no list", false) } else { ssh_trouble(host, 255, "", true) }
-                    one.problem = why
-                    one.held = held
-                } else {
-                    let code: u8 = match try std.sys.IoChild.close_exit(move child) { .Ok(.Code(x)) => x, _ => 255 }
-                    let all: Option<Vec<Agent>> = if code == 0 { agents_from(out.to_str() ?? "", host, names, now) } else { .None }
-                    if all is .Some(x) { one.agents = x.clone() } else { let (why, held) = ssh_trouble(host, code, err.to_str() ?? "", false); one.problem = why; one.held = held }
-                }
-                done.push(one)
-            }
-        }
-        open = move left
-    }
-    open.drain_with { move v => let HostCall { child, .. } = move v; std.sys.IoChild.abort(move child) }
-    // As the user listed them, then those of Tailscale.
-    let sorted: Vec<HostAgents> = []
-    for (host, _) in hosts { for x in done { if x.host == host { sorted.push(x.clone()) } } }
-    sorted
+    .Some(out)
 }
 /// The computers to ask: those that the user named, then those that Tailscale found. A name counts once.
 pub fn hosts_to_ask(typed: Vec<str>, found: Vec<str>, held: Vec<str>) -> Vec<(str, bool)> {
@@ -199,7 +107,7 @@ pub fn hosts_to_ask(typed: Vec<str>, found: Vec<str>, held: Vec<str>) -> Vec<(st
 }
 priv const VISIT_LIMIT: u64 = 12000000000
 /// `bloodbar sessions --remote [--json] [--skip NAMES]`. The menu runs this, too.
-pub fn remote_command(args: Vec<str>, at: Place, s: Settings) -> u8 needs { Machine, std.sys.Stdio } {
+pub fn remote_command(args: Vec<str>, at: Place, s: Settings) -> u8 needs { Machine, std.sys.Signals, std.sys.Stdio } {
     let json = false
     let held: Vec<str> = []
     let i: u64 = 1
@@ -210,13 +118,16 @@ pub fn remote_command(args: Vec<str>, at: Place, s: Settings) -> u8 needs { Mach
     let found: Vec<str> = []
     let folders = program_folders(at.person(), at.var("PATH"))
     if s.agentTailscale {
-        if tailscale_tool(folders) is .Some(path) { let r = run_found(at, Program { path, folders: folders.clone() }, ["status", "--json"], 5, 8388608); if r.code == 0 { found = tailscale_hosts(r.out) } }
+        if tailscale_tool(folders) is .Some(path) { if check_command(at, Program { path, folders: folders.clone() }, ["status", "--json"], 5) is .Some(cmd) {
+            let r = run_apart([cmd], 5000000000, 8388608) ?? return 130
+            if r[0].end == (ApartEnd.Code { code: 0 }) { found = tailscale_hosts(r[0].out) }
+        } }
     }
     let hosts = hosts_to_ask(s.agentHosts, found, held)
     let all: Vec<HostAgents> = []
     if hosts.len() > 0 {
         let .Some(ssh) = ssh_tool(folders) else { std.sys.Stdio.eprintln("ssh was not found."); return 1 }
-        all = visit(ssh, at, hosts, s.agentNames, VISIT_LIMIT, now_ms())
+        all = visit(ssh, at, hosts, s.agentNames, VISIT_LIMIT, now_ms()) ?? return 130
     }
     if json { say(std.json.encode(all)); return 0 }
     if all.is_empty() { say("No other computers. Name them in Settings › Menu Bar & Menu.") }
@@ -230,11 +141,26 @@ pub fn remote_command(args: Vec<str>, at: Place, s: Settings) -> u8 needs { Mach
 pub fn HostAgents.lines(h: HostAgents, now: f64) -> Vec<str> { if !h.problem.is_empty() { [h.problem.clone()] } else if h.agents.is_empty() { ["None running"] } else { h.agents.map { a => a.line(now) } } }
 
 /// Asks the other computers from time to time, with at most one copy at work.
-pub linear struct RemoteWatch { due: f64 = 0.0, since: f64 = 0.0, how: str = "", child: Vec<std.sys.IoChild>, text: std.bytes.Bytes }
+pub linear struct RemoteWatch { due: f64 = 0.0, since: f64 = 0.0, how: str = "", child: Vec<std.sys.IoChild>, text: std.bytes.Bytes
+    // The computers that the last look left out, and how often and when the connection to one broke.
+    skipped: Vec<str> = [], broken: Map<str, (u64, f64)> = Map.new()
+}
 pub fn first_remote() -> RemoteWatch { RemoteWatch { child: Vec.new_linear<std.sys.IoChild>(), text: std.bytes.Bytes.new() } }
 pub fn RemoteWatch.busy(w: RemoteWatch) -> bool { w.child.len() > 0 }
 /// Every minute while the menu is in use, every ten minutes otherwise and while the Mac saves power.
-pub fn remote_pause(opened: f64, now: f64) -> f64 needs { Power } { if now - opened < 3600000.0 && !Power.saving() { 60000.0 } else { 600000.0 } }
+pub fn remote_pause(opened: f64, now: f64) -> f64 needs { Power } { if now >= opened && now - opened < 3600000.0 && !Power.saving() { 60000.0 } else { 600000.0 } }
+/// How long a computer is left alone after its connection broke this many times in a row: 2 minutes, then twice as long each time, and
+/// an hour at most.
+pub fn broken_pause(times: u64) -> f64 {
+    let out = 60000.0
+    for _ in 0..times { if out < 3600000.0 { out = least(out * 2.0, 3600000.0) } }
+    out
+}
+priv fn RemoteWatch.rests(w: RemoteWatch, host: str, now: f64) -> bool {
+    let (times, at) = w.broken.lookup(host) ?? return false
+    // Before that time only after the clock was set back.
+    now >= at && now - at < broken_pause(times)
+}
 /// One step of the menu's loop. True when the menu has to be drawn again. `wished` is a click on Refresh: all are asked.
 pub fn RemoteWatch.step(mut w: RemoteWatch, mut state: State, wished: bool, opened: f64, now: f64, start: (Vec<str>) -> Option<std.sys.IoChild>) -> bool needs { Power, std.sys.Process } {
     let s = state.settings.clone()
@@ -246,35 +172,48 @@ pub fn RemoteWatch.step(mut w: RemoteWatch, mut state: State, wished: bool, open
         w.stop()
         w.how = how
         w.due = 0.0
+        w.broken = Map.new()
         news = state.hosts.len() > 0
         state.hosts = []
     }
     if !on { return news }
-    if wished { w.due = 0.0; for i in 0..state.hosts.len() { state.hosts[i].held = false } }
+    if wished { w.due = 0.0; w.broken = Map.new(); for i in 0..state.hosts.len() { state.hosts[i].held = false } }
     if (try w.child.pop_linear()) is .Ok(c) {
         let more = match try c.read_stdout_within(mut w.text, 1000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
-        if more && now - w.since < 60000.0 && w.text.len() < 33554432 { w.child.push_linear(move c); return news }
-        std.sys.IoChild.abort(move c)
+        if more && now >= w.since && now - w.since < 60000.0 && w.text.len() < 33554432 { w.child.push_linear(move c); return news }
+        end_apart(move c)
         let fresh = if more { [] } else { std.json.decode<Vec<HostAgents>>(trim(w.text.to_str() ?? "")) ?? [] }
         w.text = std.bytes.Bytes.new()
-        let next = state.hosts.filter { h => h.held }
-        for h in fresh { next.retain { x => x.host != h.host }; next.push(h.clone()) }
+        let skipped = w.skipped.clone()
+        let all = state.hosts.filter { h => skipped.contains(h.host) }
+        for h in fresh {
+            if h.broke { w.broken.insert(h.host.clone(), ((w.broken.lookup(h.host) ?? (0, 0.0)).0 + 1, now)) } else { let _ = w.broken.remove(h.host) }
+            all.retain { x => x.host != h.host }
+            all.push(h.clone())
+        }
+        // As the user listed them, whoever was asked last.
+        let next: Vec<HostAgents> = []
+        for name in s.agentHosts { for h in all { if h.host == name { next.push(h.clone()) } } }
+        for h in all { if !s.agentHosts.contains(h.host) { next.push(h.clone()) } }
         if std.json.encode(next) != std.json.encode(state.hosts) { state.hosts = next; news = true }
         return news
     }
-    if now < w.due { return news }
+    // Earlier than the last look means that the clock was set back.
+    if now >= w.since && now < w.due { return news }
     w.due = now + remote_pause(opened, now)
     w.since = now
-    let held: Vec<str> = []
-    for h in state.hosts { if h.held { held.push(h.host.clone()) } }
-    if start(held) is .Some(c) { w.child.push_linear(move c) }
+    w.skipped = []
+    for h in state.hosts { if h.held || w.rests(h.host, now) { w.skipped.push(h.host.clone()) } }
+    let skipped = w.skipped.clone()
+    if !s.agentTailscale && s.agentHosts.filter({ x => !skipped.contains(x) }).is_empty() { return news }
+    if start(skipped) is .Some(c) { w.child.push_linear(move c) }
     news
 }
 pub fn RemoteWatch.stop(mut w: RemoteWatch) needs { std.sys.Process } {
-    while (try w.child.pop_linear()) is .Ok(c) { std.sys.IoChild.abort(move c) }
+    while (try w.child.pop_linear()) is .Ok(c) { end_apart(move c) }
     w.text = std.bytes.Bytes.new()
 }
-pub fn RemoteWatch.leave(move w: RemoteWatch) needs { std.sys.Process } { let RemoteWatch { child, .. } = move w; child.drain_with { move c => std.sys.IoChild.abort(move c) } }
+pub fn RemoteWatch.leave(move w: RemoteWatch) needs { std.sys.Process } { let RemoteWatch { child, .. } = move w; child.drain_with { move c => end_apart(move c) } }
 /// The copy that asks.
 pub fn start_remote(program: str, at: Place, held: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let cmd = std.sys.command(program)

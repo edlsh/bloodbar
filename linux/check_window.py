@@ -299,9 +299,15 @@ def checks():
         field.activate()
         until("an answer", lambda: settled() and shown("Session: warn at") and shown("whole numbers from 1 to 99") == (kept == [50, 20]))
         assert saved()["warnSessionAt"] == kept, saved()["warnSessionAt"]
+    # The Save button beside a field saves the same as Return.
+    field = [x for x in under(app.prefs) if isinstance(x, Gtk.Entry) and x.get_placeholder_text() == "50, 20"][0]
+    field.set_text("35, 15")
+    [save] = [x for x in field.get_parent().get_children() if isinstance(x, Gtk.Button) and x.get_label() == "Save"]
+    save.clicked()
+    until("a saved list", lambda: settled() and shown("Session: warn at") and saved()["warnSessionAt"] == [35, 15])
     app.settings("claude")
     until("the warnings of Claude", lambda: shown("As in General") or any(
-        isinstance(x, Gtk.ComboBoxText) and x.get_active_text() == "As in General (70, 10)" for x in under(app.prefs)))
+        isinstance(x, Gtk.ComboBoxText) and x.get_active_text() == "As in General (35, 15)" for x in under(app.prefs)))
     [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText) and x.get_active_id() == "general"][0].set_active_id("off")
     until("no warnings for Claude's session", lambda: settled() and saved()["warnOwn"] == {"claude/session": []})
     app.settings()

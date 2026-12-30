@@ -152,6 +152,16 @@ loads these files; the short-lived copies do. `cost_book.blood` has the format, 
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 
+When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days (`CostLog.kept`). The same requests in another
+log count once: Claude's are recognized by the hash of each answer, Codex' by session, where whichever has more tokens counts. When a
+continued Codex session goes on after the log that it continues is gone, what is new is added to its old sum. When `CODEX_HOME` or
+`CLAUDE_CONFIG_DIR` names a folder other than the usual one, that folder has a file of its own, so `cost_open` only takes what
+`cost_source` returns.
+
+Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

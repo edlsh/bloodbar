@@ -200,6 +200,10 @@ struct Tests {
         check("says how old a chart is and still which quota it shows", said(ended, later: 7199).age == nil && said(ended, later: 7199).corner == "Session"
             && said(ended, later: 7200).age == "From \(QuotaView.moment(checked, now: checked + 7200))" && said(ended, later: 7200).corner == "Session · From \(QuotaView.moment(checked, now: checked + 7200))")
 
+        let soon = window(80, gone: 0.4, "short")
+        check("promises no moment that has passed", said(soon, later: 599).outlook(soon, checked).0.hasPrefix("Runs out") && said(soon, later: 599).course(soon, checked)?.ahead != nil
+            && said(soon, later: 600).outlook(soon, checked).0.isEmpty && said(soon, later: 600).course(soon, checked)?.ahead == nil && said(soon, later: 600).course(soon, checked)?.line.count == 3 && said(soon, later: 599).moments.contains(checked + 600))
+
         // The points of the example window reach 99, which counts as its highest use.
         ended.points = [[200, 10], [380, 80]]
         let running = said(ended, .past).past(ended)
@@ -385,6 +389,13 @@ struct Tests {
         check("redraws everything when the figures are gone", WidgetData.redrawn(quotas: .unseen, written: nil, from: on, to: nil, large: true).count == 8 && WidgetData.redrawn(quotas: .unseen, written: nil, from: on, to: on, large: true).isEmpty)
 
         func says(_ e: QuotaEntry) -> String { switch e.state { case .off: "off"; case .unlisted: "unlisted"; default: "figures" } }
+        // The accounts of a full list changed, so the missing one may be on after all.
+        for p in [Placed(kind: "BloodBarAccount", size: .small, choice: .account("gone")), Placed(kind: "BloodBarBurnDown", size: .medium, choice: .quota("gone|Weekly")), Placed(kind: "BloodBarAmount", size: .small, choice: .amount("gone", .left))] {
+            var before = old, after = old
+            after.more = 3
+            (before.amounts, after.amounts) = (true, true)
+            check("redraws \(p.kind) when an account that was off may only have no room", redrawn([p], after, from: before) == [p.kind] && redrawn([p], before, from: before).isEmpty)
+        }
         let off = QuotaEntry(date: date, state: .off).words, unlisted = QuotaEntry(date: date, state: .unlisted).words
         check("has other words for an account that is off than for one that had no room", off.0 == "Turned off" && unlisted.0 == "Not in the list" && off.1 != unlisted.1)
         var full = old

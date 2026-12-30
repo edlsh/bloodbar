@@ -3,7 +3,8 @@ import SwiftUI
 import WidgetKit
 
 // What the user can choose in a widget. The lists come from figures.json, so they have exactly the accounts that are on.
-// macOS stores only the ID. The name is read again each time, and a choice stays when its account is turned off for a while.
+// The name is read again each time, because a choice that macOS saved may still hold an old one. That is an assumption, which only a
+// signed build can confirm. A choice stays when its account is turned off for a while.
 
 extension Figures {
     static func shared() -> Figures? { SharedCopy()?.figures() }

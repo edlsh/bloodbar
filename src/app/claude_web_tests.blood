@@ -210,6 +210,29 @@ test "BloodBar leaves claude.ai alone for as long as it asks, and one profile's 
     }
 }
 
+test "only a proper ID of an organization gets into an address" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude web")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for odd in ["../account", "$WEB_HOME/../account", "$WEB_HOME?x=1", "$WEB_HOME#x", "$WEB_HOME/usage", "@elsewhere.test/", "%2e%2e", "home", "", "$WEB_HOME x", "0a0a0a0a 1111 4111 8111 0a0a0a0a0a0a"] {
+            for want in ["", odd.clone()] {
+                let _ = try std.sys.Fs.remove("$f/state.json")
+                // It would answer to anything below that address.
+                let replies: Vec<CaseReply> = [src_answer("/usage", 200, "{${web_used(99)}}"), src_answer("api/organizations", 200, "[${web_org(odd, "Odd", "chat")}]")]
+                let .Err(e) = web_ask(f, [SITE_ADA.clone()], want, replies, 0.0) else { assert false; return }
+                assert e.kind == "permission-denied"
+                for x in sent_lines(f) { assert x.starts_with("GET https://claude.ai/api/organizations | ") || x.starts_with("GET https://claude.ai/api/account | ") }
+            }
+        }
+        // Next to a proper one it is left out, also from the choices.
+        let both = web_ada()
+        for i in 0..both.len() { if both[i].matches == "$SITE_ADA api/organizations" { both[i].body = "[${web_org("../account", "Odd", "chat")},${web_org(WEB_HOME, "Home", "chat")}]" } }
+        assert web_who(web_ask(f, [SITE_ADA.clone()], "", both, 0.0)?).0 == "$WEB_ADA/$WEB_HOME" && claude_web_kept(f).orgs.map { x => x.name.clone() } == ["Home"]
+        assert !file_text("$f/sent.txt").contains("..")
+    }
+}
+
 test "an answer that cannot be read is an error, and never shows another organization" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar claude web")?
@@ -454,6 +477,13 @@ test "the organization is picked from a list that only the browser as the source
             let key = "pick/claude/$CLAUDE_ORG"
             assert line_of(desk_page(d, WEB_NOW), key).is_none() && line_of(desk_page(d, WEB_NOW), "cookies/claude").is_none()
             assert set_mode(mut d.settings, wiring("claude") ?? Wiring { id: "", name: "", labels: [] }, "web") && save_settings(f, d.settings)
+            // The advice above speaks of the browser then, and of Claude Code otherwise.
+            for (mode, says, not) in [("web", "claude.ai", "Keychain"), ("auto", "Claude Code", "claude.ai"), ("oauth", "Claude Code", "claude.ai")] {
+                let other = d.settings.clone()
+                assert set_mode(mut other, wiring("claude") ?? Wiring { id: "", name: "", labels: [] }, mode)
+                let how = (line_of(desk_page(Desk { settings: other, at: place.clone(), pane: "claude" }, WEB_NOW), "how") ?? DeskLine { title: "" }).note
+                assert how.contains(says) && !how.contains(not)
+            }
             let line = line_of(desk_page(d, WEB_NOW), key) ?? DeskLine { title: "" }
             assert line.control is .Choice { options, now } && options.len() == 1 && now.is_empty() && line.note.contains("after the next check")
             let home = web_ask(f, [SITE_ADA.clone()], "", web_ada(), 0.0)?
@@ -528,6 +558,54 @@ test "claude.ai's plan names the seat of a team, and never another organization'
         assert claude_seat(tier, billing, seat) == plan
         let d = std.json.Doc.parse("{\"uuid\":\"$WEB_ADA\",\"email_address\":\"ada@x.test\",\"memberships\":[{\"seat_tier\":\"$seat\",\"organization\":{\"uuid\":\"$WEB_HOME\",\"rate_limit_tier\":\"$tier\",\"billing_type\":\"$billing\"}}]}")?
         assert claude_member(J.of(d), WEB_HOME).plan == plan && claude_member(J.of(d), WEB_FIRM).plan.is_empty() && claude_member(J.of(d), WEB_FIRM).email == "ada@x.test"
+    }
+}
+
+test "the prepaid balance reads the same everywhere, with and without a monthly limit" {
+    let .Some(w) = wiring("claude") else { assert false; return }
+    provide { std.sys.Host, Ruler.Even } {
+        for (cap, amount, shown) in [(false, "1234", "$$12.34"), (true, "1234", "$$12.34"), (false, "0", "$$0.00"), (true, "0", "$$0.00")] {
+            let u = Snapshot { primary: .Some(Limit { usedPercent: 20.0, windowMinutes: .Some(300.0), resetsAt: .Some(WEB_NOW + 7200000.0) }), cost: if cap { .Some(Cost { used: 7.0, limit: 50.0, period: .Some("Monthly cap") }) } else { .None } }
+            let d = std.json.Doc.parse("{\"amount\":$amount,\"currency\":\"USD\"}")?
+            claude_prepaid(mut u, J.of(d))
+            let r = Report { provider: "claude", at: WEB_NOW, source: CLAUDE_WEB.clone(), usage: .Some(u.clone()) }
+            let s = Settings { providers: ["claude"], barText: true, barParts: ["balance"] }
+            // The command line, as lines and as a card.
+            let lines = lines_for(r, w, WEB_NOW, false)
+            let said = lines.main.filter { x => x.starts_with(CLAUDE_BALANCE) }
+            assert if cap { said.is_empty() && lines.more[0].rows[0].value == shown } else { said == ["$CLAUDE_BALANCE  $shown left"] }
+            assert lines.main.contains("Monthly cap  $$7.00 of $$50.00") == cap
+            let rows: Vec<str> = []
+            for x in (sheet(r, WEB_NOW) ?? return assert false).rows { rows.push("${x.0}: ${trim(x.1)}") }
+            assert rows.contains(if cap { "$CLAUDE_BALANCE: $shown" } else { "$CLAUDE_BALANCE: $shown left" })
+            // The menu bar, Settings, the menu and the Linux window.
+            assert bar_text(r, s, WEB_NOW) == "80% · $shown"
+            let d = Desk { settings: s.clone(), at: Place { home: "/h", folder: "/h/none" }, reports: [r.clone()], pane: "claude" }
+            let all = "\n"
+            for l in all_lines(desk_page(d, WEB_NOW)) { if l.control is .Value { text } { all.push("${l.title}: $text\n") } }
+            for x in menu_scenes(["claude"], [r.clone()], [], WEB_NOW, s, false)[0].items { if x.shape is .Words { text, .. } { all.push("$text\n") } }
+            // Settings shows the first three figures only, so next to a limit the balance is not among them.
+            assert all.contains("\n$CLAUDE_BALANCE: $shown left\n") == !cap
+            let window: Vec<str> = []
+            for p in desktop_details(r, w, WEB_NOW, false) { for f in p.rows { window.push("${f.label}: ${f.value}"); all.push("${f.label}: ${f.value}\n") } }
+            assert window.contains(if cap { "$CLAUDE_BALANCE: $shown" } else { "$CLAUDE_BALANCE: $shown left" })
+            assert all.contains(CLAUDE_BALANCE) && all.contains(shown) && !all.contains("$$0.00 ·") && !all.contains("$$0.00  ·") && (amount == "0" || !all.contains("$$0.00"))
+            // The web page, also for somebody who may see the least.
+            for sight in [Sight.Full, .Redacted, .Hidden] {
+                let c = board(s, ["claude"], [r.clone()], BoardOptions { sight }, WEB_NOW).providers[0].credits.clone() ?? BoardCredits { remaining: -1.0, unit: "" }
+                assert currency(c.remaining, "USD") == shown && c.unit == "USD"
+            }
+        }
+        // Another currency than the limit's is not taken for the limit's.
+        let u = Snapshot { cost: .Some(Cost { used: 7.0, limit: 50.0, period: .Some("Monthly cap") }) }
+        let d = std.json.Doc.parse("{\"amount\":1234,\"currency\":\"EUR\"}")?
+        claude_prepaid(mut u, J.of(d))
+        assert u.details[0].rows[0].value == currency(12.34, "EUR") && claude_balance(u).is_none()
+        // Nor is another line with an amount taken for the balance.
+        let other = row("Something else", "$$5.00")
+        other.usageValue = .Some(5.0)
+        u.details = [Section { rows: [other] }]
+        assert claude_balance(u).is_none()
     }
 }
 

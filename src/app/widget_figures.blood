@@ -42,6 +42,23 @@ pub struct FigureMoney {
     // When the logs were read, if that is not the time of the account's figures. One that is signed out may have none.
     @std.Json(omit_empty) at: Option<u64> = .None
 }
+// What each day used, for the chart in History. It is in dollars or another currency only while "Amounts in widgets" is on.
+@derive(std.Json)
+pub struct FigureDays {
+    // The last day, such as "2026-12-28", and one bar for each day up to it, in percent of the highest.
+    end: str
+    bars: Vec<u64>
+    // "cost" or "tokens", and the highest day in words.
+    unit: str
+    peak: str
+    // Places in `bars`: days of which something is missing, and days of which nothing is known. Those have a bar of 0.
+    @std.Json(omit_empty) low: Vec<u64> = []
+    @std.Json(omit_empty) unknown: Vec<u64> = []
+    // As in FigureMoney.
+    @std.Json(omit_empty) partial: Option<bool> = .None
+    @std.Json(omit_empty) listed: Option<bool> = .None
+    @std.Json(omit_empty) at: Option<u64> = .None
+}
 @derive(std.Json)
 pub struct FigureAccount {
     // BloodBar's own. macOS keeps the one that a widget remembers, so it never holds the name of an account, and it does not change
@@ -58,6 +75,7 @@ pub struct FigureAccount {
     @std.Json(omit_empty) first: Option<u64> = .None
     windows: Vec<FigureWindow> = []
     @std.Json(omit_empty) money: Option<FigureMoney> = .None
+    @std.Json(omit_empty) days: Option<FigureDays> = .None
 }
 @derive(std.Json)
 pub struct Figures { version: u64 = 1, showUsed: bool, more: u64 = 0, @std.Json(omit_empty) amounts: Option<bool> = .None, accounts: Vec<FigureAccount> = [] }
@@ -132,6 +150,7 @@ priv fn add_history(mut x: FigureWindow, l: Limit, tracks: Vec<Track>, title: st
 }
 // A widget refuses a longer text, and with it the whole file.
 priv const MOST_TEXT: u64 = 40
+priv const MOST_DAYS: f64 = 62.0
 // Also in widget/Amount.swift, which prefers an account with a known amount.
 priv const NOT_KNOWN: str = "Not known"
 // In the words of the web page. When something is `missing` in it, the sum is too low, and a zero says nothing.
@@ -177,6 +196,51 @@ priv fn figure_money(kind: str, r: Report) -> Option<FigureMoney> {
     }
     if out.left.is_empty() && out.sum.is_empty() { .None } else { .Some(out) }
 }
+// As in the chart on the card, cost goes before tokens.
+priv fn figure_days(r: Report, amounts: bool) -> Option<FigureDays> {
+    let own: Option<History> = .None
+    if r.usage is .Some(u) { own = u.costUsage.clone() }
+    let logs = own.is_none()
+    let h = (if logs { r.costs.clone() } else { own }) ?? return .None
+    if h.historyDays < 2.0 || h.historyDays > MOST_DAYS { return .None }
+    let names = day_run("2000-01-01", h.windowEnd, h.historyDays.to_u64())
+    let at: Map<str, u64> = Map.new()
+    for i in 0..names.len() { at.insert(names[i].clone(), i) }
+    let costs: Vec<f64> = Vec.filled(names.len(), 0.0)
+    let tokens = costs.clone()
+    let unpriced: Vec<u64> = Vec.filled(names.len(), 0)
+    let unfinished = unpriced.clone()
+    for e in h.entries {
+        // Some services report months or other labels.
+        let i = at.lookup(e.date) ?? return .None
+        costs[i] += e.cost
+        tokens[i] += entry_tokens(e)
+        unpriced[i] += e.unpricedRequestCount ?? 0
+        unfinished[i] += e.incompleteRequestCount ?? 0
+    }
+    let paid = amounts && costs.any { x => x > 0.0 }
+    let values = if paid { costs } else { tokens }
+    let top = 0.0
+    let highest: u64 = 0
+    for i in 0..values.len() { if values[i] > top { top = values[i]; highest = i } }
+    if top <= 0.0 || !std.f64.is_finite(top) { return .None }
+    let partial = logs && h.historyLabel == COSTS_SO_FAR
+    let out = FigureDays { end: h.windowEnd.clone(), bars: [], unit: if paid { "cost" } else { "tokens" }, peak: "" }
+    for i in 0..values.len() {
+        // Tokens of a request without a price are known. Those of one that never finished are not.
+        let missing = partial || unfinished[i] > 0 || (paid && unpriced[i] > 0)
+        // Even the smallest use is not nothing.
+        out.bars.push(if values[i] > 0.0 { most(1.0, round(values[i] / top * 100.0)).to_u64() } else { 0 })
+        if missing { if values[i] > 0.0 { out.low.push(i) } else { out.unknown.push(i) } }
+    }
+    let text = if paid { money_in(top, h.currency) } else { "${tally_text(top)} tokens" }
+    out.peak = if out.low.contains(highest) { "over $text" } else { text }
+    if out.peak.len() > MOST_TEXT { return .None }
+    if partial { out.partial = .Some(true) }
+    if paid && logs { out.listed = .Some(true) }
+    if r.usage.is_none() { out.at = .Some(r.at.to_u64()) } else if logs && r.kind != "transport" { if r.tried is .Some(t) { out.at = .Some(t.to_u64()) } }
+    .Some(out)
+}
 /// What the widgets show: figures of the last week, and costs from the logs also without figures.
 pub fn widget_reports(folder: str, s: Settings, now: f64) -> Vec<Report> needs { std.sys.Fs } {
     shown_reports(folder, s).filter { r => (r.usage.is_some() || r.costs.is_some()) && r.at <= now && now - r.at < 604800000.0 }
@@ -186,6 +250,7 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
     for r in reports {
         if r.provider != w.id { continue }
         if s.widgetAmounts { out.money = figure_money(w.kind(), r) }
+        out.days = figure_days(r, s.widgetAmounts)
         let u = r.usage ?? continue
         out.at = .Some(r.seen().to_u64())
         let all = widget_quotas(w, u, now)
@@ -262,6 +327,7 @@ pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64)
     for a in whole {
         let bare = a.clone()
         for i in 0..bare.windows.len() { bare.windows[i].points = []; bare.windows[i].past = [] }
+        bare.days = .None
         let n = std.json.encode(bare).len() + 1
         if size + n > FIGURES_ROOM { break }
         size += n

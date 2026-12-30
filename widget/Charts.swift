@@ -32,7 +32,7 @@ extension Figures {
         var seen = Set<String>()
         return accounts.flatMap { a in a.windows.filter { $0.minutes != nil }.map { "\(a.id)|\($0.label)" } }.filter { seen.insert($0).inserted }
     }
-    fileprivate func parts(of id: String) -> (FigureAccount, String)? {
+    func parts(of id: String) -> (FigureAccount, String)? {
         let parts = id.split(separator: "|", maxSplits: 1).map(String.init)
         guard parts.count == 2, let a = account(parts[0]) else { return nil }
         return (a, parts[1])
@@ -73,6 +73,7 @@ struct ChartEntry: TimelineEntry {
     enum Kind { case burn, two, past }
     enum State {
         case chart(windows: [FigureWindow], checked: Date, showUsed: Bool)
+        case days(FigureDays, checked: Date)
         /// Said in the words of the other widgets.
         case other(QuotaEntry.State)
     }
@@ -105,6 +106,7 @@ struct ChartEntry: TimelineEntry {
 
     /// When the picture changes by itself before the file is read again.
     var moments: [Date] {
+        if case .days(_, let checked) = state { return dayMoments(checked) }
         guard case .chart(let windows, let checked, _) = state else { return [date] }
         let all = windows.compactMap(\.reset) + windows.compactMap { Burn($0, checked: checked)?.empty } + [checked + WidgetData.stale]
         return [date] + Set(all.filter { $0 > date && $0 < date + WidgetData.reread }).sorted()
@@ -116,9 +118,15 @@ extension ChartEntry {
     private func moment(_ t: Date) -> String { QuotaView.moment(t, now: date) }
     func isOver(_ w: FigureWindow) -> Bool { w.reset.map { $0 <= date } ?? false }
     /// How old the figures are, once they are too old to pass for current.
-    var age: String? { if case .chart(_, let checked, _) = state { QuotaView.age(checked, now: date) } else { nil } }
+    var age: String? {
+        switch state {
+        case .chart(_, let checked, _), .days(_, let checked): QuotaView.age(checked, now: date)
+        case .other: nil
+        }
+    }
     /// The line next to the account: which quota it is, and how old. Two quotas have their names in the chart.
     var corner: String {
+        if case .days(let d, _) = state { return [d.title, age].compactMap { $0 }.joined(separator: " · ") }
         guard case .chart(let windows, _, _) = state else { return "" }
         return [kind == .two ? nil : windows[0].label, age].compactMap { $0 }.joined(separator: " · ")
     }
@@ -168,24 +176,27 @@ struct ChartView: View {
     var body: some View {
         switch entry.state {
         case .other(let state): QuotaView(entry: QuotaEntry(date: entry.date, state: state, title: entry.title), size: size)
+        case .days(let d, _): framed { DaysChart(label: d.title, days: entry.look(d)) }
         case .chart(let windows, let checked, let showUsed):
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text(entry.title ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 0)
-                    Text(entry.corner).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+            framed {
+                switch entry.kind {
+                case .burn: burn(windows[0], checked, showUsed)
+                case .two: VStack(spacing: 8) { ForEach(windows.indices, id: \.self) { row(windows[$0], checked, showUsed) } }
+                case .past: past(windows[0])
                 }
-                Group {
-                    switch entry.kind {
-                    case .burn: burn(windows[0], checked, showUsed)
-                    case .two: VStack(spacing: 8) { ForEach(windows.indices, id: \.self) { row(windows[$0], checked, showUsed) } }
-                    case .past: past(windows[0])
-                    }
-                }
-                .opacity(entry.age == nil ? 1 : 0.6)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+    }
+    private func framed(@ViewBuilder _ chart: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(entry.title ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Text(entry.corner).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+            }
+            chart().opacity(entry.age == nil ? 1 : 0.6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func number(_ w: FigureWindow, _ showUsed: Bool, _ size: CGFloat) -> some View {

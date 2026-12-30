@@ -103,6 +103,12 @@ struct OneChart: AppIntentTimelineProvider {
     func timeline(for choice: ChooseQuota, in context: Context) async -> Timeline<ChartEntry> { BloodBarWidget.timeline(now(choice)) }
     private func now(_ choice: ChooseQuota) -> ChartEntry { chart(kind) { .quota(choice.quota?.id, kind, in: $0, date: $1) } }
 }
+struct PastUse: AppIntentTimelineProvider {
+    func placeholder(in context: Context) -> ChartEntry { Sample.chart(.past) }
+    func snapshot(for choice: ChooseHistory, in context: Context) async -> ChartEntry { context.isPreview && choice.history == nil ? Sample.chart(.past) : now(choice) }
+    func timeline(for choice: ChooseHistory, in context: Context) async -> Timeline<ChartEntry> { BloodBarWidget.timeline(now(choice)) }
+    private func now(_ choice: ChooseHistory) -> ChartEntry { chart(.past) { .past(choice.history?.id, in: $0, date: $1) } }
+}
 struct TwoCharts: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> ChartEntry { Sample.chart(.two) }
     func snapshot(for choice: ChooseAccount, in context: Context) async -> ChartEntry { context.isPreview && choice.account == nil ? Sample.chart(.two) : now(choice) }
@@ -193,9 +199,9 @@ struct TwoBurnDownsWidget: Widget {
 }
 struct HistoryWidget: Widget {
     var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: "BloodBarHistory", intent: ChooseQuota.self, provider: OneChart(kind: .past)) { ChartWidgetView(entry: $0) }
+        AppIntentConfiguration(kind: "BloodBarHistory", intent: ChooseHistory.self, provider: PastUse()) { ChartWidgetView(entry: $0) }
             .configurationDisplayName("History")
-            .description("How much of a quota you used each time.")
+            .description("How much of a quota you used each time, or what each day used.")
             .supportedFamilies([.systemMedium, .systemLarge])
     }
 }

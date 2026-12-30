@@ -1,0 +1,141 @@
+namespace bloodbar
+
+// Renewing Augment's browser session, by hand and now and then. The sessions and the site are invented.
+
+priv const AUG_MINUTE: f64 = 60000.0
+priv fn aug_site(status: u64, body: str) -> Vec<CaseReply> {
+    [src_answer("/api/auth/session", status, body), src_answer("/api/credits", if status == 401 { 401 } else { 200 }, "{\"usageUnitsAvailable\":100,\"usageUnitsConsumedThisBillingCycle\":25,\"usageUnitsRemaining\":75}")]
+}
+priv struct AugTry { minutes: f64 = 0.0, alive: str = "on", mode: str = "auto", header: str = "_session=one; theme=dark", site: Vec<CaseReply> = aug_site(200, "{\"user\":{\"id\":\"u\"}}"), cli: str = "" }
+/// One check that many minutes later. Returns the result and how often the site was asked about the session.
+priv fn AugTry.at(c: AugTry, folder: str) -> (Result<Snapshot, Failure>, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let tools: Vec<CaseHeader> = if c.cli.is_empty() { [] } else { [CaseHeader { name: "auggie account status", value: c.cli.clone() }] }
+    let sessions: Vec<Session> = if c.header.is_empty() { [] } else { [Session { id: "Chrome/Default/app.augmentcode.com", header: c.header.clone() }] }
+    let r = provide { Http.Sourced(folder, c.site), Tool.Fixed([], tools), Memory.File(folder, "") } { try run_provider("augment", SRC_NOW + c.minutes * AUG_MINUTE, "UTC", set_of([(AUGMENT_ALIVE, c.alive.clone()), ("SOURCE_MODE", c.mode.clone())]), sessions) }
+    let n: u64 = 0
+    for line in file_text("$folder/sent.txt").lines() { assert line.starts_with("GET https://app.augmentcode.com/api/"); if line.contains("/api/auth/session") { n += 1 } }
+    (r, n)
+}
+priv fn aug_wish(folder: str) needs { std.sys.Fs, std.sys.Clock } { provide { Memory.File(folder, "") } { wish_renewal() } }
+priv const AUG_CLI: str = "Max Plan 1,000 credits / month\n750 remaining · 250 / 1,000 credits used\n"
+
+test "Augment's session is left alone until the user turns that on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar augment")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert (desk_need(wiring("augment"))?.fields.filter { x => x.name == AUGMENT_ALIVE })[0].default == "off"
+        for (alive, mode) in [("", "auto"), ("off", "auto"), ("on", "cli")] {
+            let (r, n) = AugTry { alive: alive.clone(), mode: mode.clone() }.at(f)
+            assert r.is_ok() && n == 0
+        }
+        // Other cookies of the site are no session.
+        assert AugTry { header: "_ga=1", cli: AUG_CLI }.at(f).1 == 0 && AugTry { header: "", cli: AUG_CLI }.at(f).1 == 0
+    }
+}
+test "Augment's session is renewed every half hour at most" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar augment")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for (minutes, times) in [(0.0f64, 1u64), (5.0, 0), (29.0, 0), (31.0, 1), (35.0, 0), (62.0, 1)] {
+            let (r, n) = AugTry { minutes }.at(f)
+            assert r.is_ok() && n == times
+        }
+        // A clock that was set back does not stop it.
+        assert AugTry { minutes: -600.0 }.at(f).1 == 1
+        // The state holds no cookie.
+        assert !file_text("$f/state.json").contains("one") && !file_text("$f/state.json").contains("_session")
+    }
+}
+test "Refresh Session asks at once, once, and also when the setting is off" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar augment")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert AugTry {}.at(f).1 == 1
+        aug_wish(f)
+        assert AugTry { minutes: 1.0 }.at(f).1 == 1 && AugTry { minutes: 2.0 }.at(f).1 == 0
+        aug_wish(f)
+        assert AugTry { minutes: 3.0, alive: "" }.at(f).1 == 1 && AugTry { minutes: 4.0, alive: "" }.at(f).1 == 0
+        // The wish of one account does not count for another.
+        provide { Memory.File(f, "Work") } { wish_renewal() }
+        assert AugTry { minutes: 5.0, alive: "" }.at(f).1 == 0
+    }
+}
+test "a session that has ended is told, and given up after three tries until the user signs in or asks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar augment")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let gone = AugTry { site: aug_site(401, "{}"), cli: AUG_CLI }
+        for (minutes, times) in [(0.0f64, 1u64), (31.0, 1), (62.0, 1), (93.0, 0), (400.0, 0)] {
+            let (r, n) = AugTry { minutes, ..gone.clone() }.at(f)
+            // The figures of the command line tool stay.
+            let s = r?
+            assert n == times && row_of(s, "Status") == "Ended. Sign in again." && s.primary.is_some()
+        }
+        // Another session is a new sign-in and does not wait.
+        let (new, n) = AugTry { minutes: 401.0, header: "_session=two", cli: AUG_CLI }.at(f)
+        assert n == 1 && row_of(new?, "Status").is_empty()
+        // It does not wait either when the last look, a minute ago, still found the old one refused.
+        let _ = AugTry { minutes: 440.0, ..gone.clone() }.at(f)
+        let (soon, once) = AugTry { minutes: 441.0, header: "_session=three", cli: AUG_CLI }.at(f)
+        assert once == 1 && row_of(soon?, "Status").is_empty()
+        // Refusals of the old session do not count for the new one, which gets its own three tries.
+        let next = AugTry { header: "_session=four", ..gone.clone() }
+        for m in [0.0f64, 31.0] { let _ = AugTry { minutes: 1000.0 + m, ..gone.clone() }.at(f) }
+        for (m, times) in [(62.0f64, 1u64), (93.0, 1), (124.0, 1), (155.0, 0)] { assert AugTry { minutes: 1000.0 + m, ..next.clone() }.at(f).1 == times }
+        for m in [0.0f64, 31.0, 62.0] { let _ = AugTry { minutes: 500.0 + m, ..gone.clone() }.at(f) }
+        aug_wish(f)
+        assert AugTry { minutes: 563.0, ..gone.clone() }.at(f).1 == 1
+    }
+}
+test "only a refusal counts as an ended Augment session" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar augment")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for (i, status, body) in [(0u64, 503u64, ""), (1, 404, "{}"), (2, 200, "<html>"), (3, 200, "{}"), (4, 200, "{\"user\":null}")] {
+            let (r, n) = AugTry { minutes: i.to_f64() * 31.0, site: aug_site(status, body), cli: AUG_CLI }.at(f)
+            assert n == 1 && row_of(r?, "Status").is_empty()
+            // The other two addresses are tried as well.
+            let sent = file_text("$f/sent.txt")
+            assert sent.contains("/api/session |") && sent.contains("/api/user |")
+        }
+        // One address that knows the session is enough, whatever the first one said.
+        let mixed: Vec<CaseReply> = [src_answer("/api/auth/session", 401, "{}"), src_answer("/api/session", 200, "{\"email\":\"a@x.test\"}")]
+        let (r, _) = AugTry { minutes: 200.0, site: mixed, cli: AUG_CLI }.at(f)
+        assert row_of(r?, "Status").is_empty() && !file_text("$f/sent.txt").contains("/api/user")
+        // An answer that points elsewhere is not followed.
+        let away = CaseReply { headers: [CaseHeader { name: "location", value: "https://evil.example/" }], ..src_answer("/api/", 302, "") }
+        let _ = AugTry { minutes: 300.0, site: [away], cli: AUG_CLI }.at(f)
+        assert !file_text("$f/sent.txt").contains("evil.example")
+    }
+}
+test "Refresh Session is in the menus of Augment only, and starts one check" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar augment")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["augment", "claude"] })
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: f.clone(), folder: f.clone() }, "/test/BloodBar", "augment", DESK_NOW)
+            assert row_actions(d, "augment", []).any({ a => a.key == "renew/augment" && a.title == "Refresh Session" && a.enabled })
+            assert !row_actions(d, "claude", []).any({ a => a.key.starts_with("renew/") })
+            let line = desk_need(line_of(desk_page(d, DESK_NOW), "flag/augment/$AUGMENT_ALIVE"))?
+            assert line.control is .Switch { on } && !on && line.note.contains("30 minutes")
+            let step = perform(mut d, desk_need(wanted("renew/augment", false, ""))?, "")
+            assert step is .Ask { id, approval } && id == "augment" && approval.is_empty() && d.asking == "augment"
+            assert AugTry { alive: "" }.at(f).1 == 1
+            // Not while another check runs, for another provider, or with a source that has no session.
+            assert perform(mut d, .Renew { id: "augment" }, "") is .Done
+            d.asking = ""
+            assert perform(mut d, .Renew { id: "claude" }, "") is .Done
+            assert set_mode(mut d.settings, desk_need(wiring("augment"))?, "cli")
+            assert perform(mut d, .Renew { id: "augment" }, "") is .Done && !row_actions(d, "augment", []).any({ a => a.key.starts_with("renew/") })
+            assert AugTry { minutes: 1.0, alive: "" }.at(f).1 == 0
+        }
+    }
+}

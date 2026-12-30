@@ -39,6 +39,9 @@ The verification needs Apple's Command Line Tools. Checks pause in Low Power Mod
 tried again after six hours, and Settings shows why it failed. An account that may not change Applications gets that reason
 before anything is downloaded.
 
+Checks and downloads go through [your proxy](../README.md#behind-a-proxy) if there is one. BloodBar doesn't look for updates when it
+can't read which proxy to use.
+
 ## What the menu says
 
 The bottom line of the menu stays as it is until there is something to say.

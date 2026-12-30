@@ -128,7 +128,7 @@ priv fn opencodego_web(ctx: Ctx) -> OpencodegoUse needs { Net } fails { Failure 
 
 // --- what OpenCode keeps on this Mac ---
 
-/// What a query prints, or the reason it did not run: "missing", "no table" or "failed".
+/// What a query prints, or the reason it did not run: "missing", "no table", "locked", "damaged" or "failed".
 priv fn opencodego_query(path: str, sql: str, limit: u64) -> (str, str) needs { Tool } {
     let run = Tool.run("/usr/bin/sqlite3", ["-readonly", "-batch", path.clone(), ".timeout 250", sql.clone()], 20, limit)
     if run.code != 0 && run.err.contains("unable to open") {
@@ -137,7 +137,9 @@ priv fn opencodego_query(path: str, sql: str, limit: u64) -> (str, str) needs { 
         if !trim(Tool.run("/bin/ls", ["-d", "$path-wal", "$path-shm"], 5, 4096).out).is_empty() { return ("", "failed") }
         run = Tool.run("/usr/bin/sqlite3", ["-readonly", "-batch", "file:${encode(path).replace("%2F", "/")}?immutable=1", sql.clone()], 20, limit)
     }
-    if run.code == 0 { (run.out.clone(), "") } else { ("", if run.err.contains("no such table") { "no table" } else { "failed" }) }
+    if run.code == 0 { return (run.out.clone(), "") }
+    for (words, problem) in [("no such table", "no table"), ("is locked", "locked"), ("not a database", "damaged"), ("malformed", "damaged")] { if run.err.contains(words) { return ("", problem.clone()) } }
+    ("", "failed")
 }
 priv const OPENCODEGO_MESSAGES: str = r#"SELECT id AS messageID, CAST(COALESCE(json_extract(data, '$.time.created'), time_created) AS INTEGER) AS createdMs, CAST(json_extract(data, '$.cost') AS REAL) AS cost,
   json_type(data, '$.cost') IN ('integer', 'real') AS hasCost, json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens, json_extract(data, '$.tokens.input', '$.tokens.output', '$.tokens.reasoning', '$.tokens.cache.read', '$.tokens.cache.write') AS counts,
@@ -274,7 +276,13 @@ priv fn opencodego_cli(ctx: Ctx) -> str needs { Tool } fails { Failure } {
     let path = if name.is_empty() { "$folder/opencode.db" } else if name.starts_with("/") { name } else { "$folder/$name" }
     let sql = "SELECT json_object('id', integration_id, 'text', typeof(value) = 'text', 'value', value) FROM credential WHERE active = 1 AND integration_id IN ('opencode-go', 'opencode') ORDER BY integration_id = 'opencode-go' DESC LIMIT 2"
     let (out, problem) = opencodego_query(path, sql, 262144)
-    if problem == "failed" { fail bad }
+    // None of these says anything about the sign-in, so a new one would not help.
+    match problem {
+        "locked" => fail down("Another program is using OpenCode's database. BloodBar tries again at the next check.")
+        "damaged" => fail api("OpenCode's database is damaged, so BloodBar cannot read the sign-in in it. Add an API key in BloodBar, or sign in at opencode.ai in your browser.")
+        "failed" => fail api("BloodBar could not read OpenCode's database. Add an API key in BloodBar, or sign in at opencode.ai in your browser.")
+        _ => ()
+    }
     if problem.is_empty() {
         let lines = trim(out).split("\n")
         if lines[0].is_empty() { return "" }
@@ -316,45 +324,47 @@ priv fn opencodego_result(u: OpencodegoUse, now: f64, estimated: bool) -> Snapsh
 }
 priv fn opencodego_keyed(ctx: Ctx, explicit: bool) -> Snapshot needs { Net } fails { Failure } {
     let key = ctx.setting("OPENCODE_API_KEY")
-    if key.is_empty() && !explicit { key = opencodego_cli(ctx)? }
+    let way = "api"
+    if key.is_empty() && !explicit { key = opencodego_cli(ctx)?; way = "cli" }
     if key.is_empty() { fail missing("Set OPENCODE_API_KEY, or sign in at opencode.ai.") }
-    opencodego_result(OpencodegoUse { quota: .Some(opencodego_api(ctx, key)?) }, ctx.now, false)
+    opencodego_result(OpencodegoUse { quota: .Some(opencodego_api(ctx, key)?) }, ctx.now, false).by(way)
 }
 // Real numbers replace the estimate; the balance is added to either.
 priv fn opencodego_mixed(ctx: Ctx, local: OpencodeQuota) -> Snapshot needs { Net } {
     let key = ctx.setting("OPENCODE_API_KEY")
     let use = OpencodegoUse {}
+    let way = "api"
     if !key.is_empty() { if (try opencodego_api(ctx, key)) is .Ok(q) { use.quota = .Some(q) } }
-    if (try opencodego_web(ctx)) is .Ok(web) { if use.quota.is_none() { use.quota = web.quota }; use.zen = web.zen }
+    if (try opencodego_web(ctx)) is .Ok(web) { if use.quota.is_none() && web.quota.is_some() { use.quota = web.quota; way = "web" }; use.zen = web.zen }
     if use.quota.is_none() && use.zen.is_none() && key.is_empty() {
         let token = opencodego_cli(ctx) ?? ""
-        if !token.is_empty() { if (try opencodego_api(ctx, token)) is .Ok(q) { use.quota = .Some(q) } }
+        if !token.is_empty() { if (try opencodego_api(ctx, token)) is .Ok(q) { use.quota = .Some(q); way = "cli" } }
     }
-    if use.quota.is_some() { return opencodego_result(use, ctx.now, false) }
+    if use.quota.is_some() { return opencodego_result(use, ctx.now, false).by(way) }
     use.quota = .Some(local.clone())
-    opencodego_result(use, ctx.now, true)
+    opencodego_result(use, ctx.now, true).by("local")
 }
 pub fn opencodego(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     let manual = ctx.setting("COOKIE_MODE") == "manual"
     let explicit = manual || !ctx.setting("OPENCODE_GO_WORKSPACE_ID").is_empty()
-    if mode == "web" { return opencodego_result(opencodego_web(ctx)?, ctx.now, false) }
+    if mode == "web" { return opencodego_result(opencodego_web(ctx)?, ctx.now, false).by("web") }
     if mode == "api" { return opencodego_keyed(ctx, explicit)? }
     if explicit {
         // A chosen account is never swapped for another one on this Mac, unless its session is gone.
         match try opencodego_web(ctx) {
-            .Ok(u) => return opencodego_result(u, ctx.now, false)
+            .Ok(u) => return opencodego_result(u, ctx.now, false).by("web")
             .Err(f) => { if manual || (f.kind != "authentication-expired" && f.kind != "missing-credential") { fail f } }
         }
     }
     if opencodego_local(ctx) is .Some(x) { let out = opencodego_mixed(ctx, x.quota); out.costUsage = x.spent.clone(); return out }
     if !ctx.setting("OPENCODE_API_KEY").is_empty() {
         match try opencodego_keyed(ctx, explicit) { .Ok(out) => return out, .Err(f) => { if explicit { fail f } } }
-        return opencodego_result(opencodego_web(ctx)?, ctx.now, false)
+        return opencodego_result(opencodego_web(ctx)?, ctx.now, false).by("web")
     }
     if !explicit {
         match try opencodego_web(ctx) {
-            .Ok(u) => return opencodego_result(u, ctx.now, false)
+            .Ok(u) => return opencodego_result(u, ctx.now, false).by("web")
             .Err(f) => { if f.kind != "authentication-expired" && f.kind != "missing-credential" { fail f } }
         }
     }

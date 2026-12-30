@@ -48,6 +48,14 @@ echo '{"rate_limits":{"five_hour":{"used_percentage":20}}}' | "$cli" claude-stat
 # With a reset time, each check adds to the history that the charts show.
 printf '{"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":%s}}}' "$(($(date +%s) + 7200))" | "$cli" claude-statusline
 "$cli" desktop-data --set refresh | jq -e 'any(.rows[]; .id=="claude" and any(.charts[]; .kind=="window" and .points[0].value==80))'
+# A warning comes once, and only when the user wants one.
+"$cli" desktop-data --set refresh | jq -e '.notices == []'
+"$cli" desktop-change --name warn --value on
+"$cli" desktop-change --name warn-at/session --value "85, 20"
+"$cli" desktop-data | jq -e '.notices == []'
+"$cli" desktop-data --set refresh | jq -e '.notices | length == 1 and .[0][0] == "Claude: Session is running low" and (.[0][1] | contains("80% left. You wanted a warning at 85%."))'
+"$cli" desktop-data --set refresh | jq -e '.notices == []'
+"$cli" desktop-change --name warn --value off
 mkdir "$HOME/window"
 BLOODBAR_HOME="$HOME/window/settings" timeout 180 python3 -I "$(dirname "$0")/check_window.py" "$HOME/.local/share/bloodbar" "$HOME/window" 2>"$HOME/window/log" || {
     cat "$HOME/window/log" >&2; exit 1

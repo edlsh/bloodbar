@@ -232,6 +232,12 @@ The tile shows the account you chose last, and any other one that runs out early
 For Droid, Command Code, Venice and Xiaomi MiMo, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
 **Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
 
+Muse Code: when macOS does not let BloodBar read Muse's sign-in, **Automatic** asks the installed `muse` for its usage instead.
+**Command line tool** always does that, and **OAuth sign-in** never does.
+
+Gemini CLI: **Use another Google account** signs in in an empty folder first. The present account is replaced only when the new
+sign-in is complete, so cancelling changes nothing.
+
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
 dashboard.
 

@@ -97,6 +97,8 @@ The chart icon shows it over time.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
 Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings.
+Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes that for free only with a
+local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't

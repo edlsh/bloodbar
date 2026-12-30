@@ -35,6 +35,7 @@ const joined = new Set(["factory", "mistral", "notion"]);
 const routeRules = {
   sakana: { needs: "SAKANA_COOKIE" },
   mimo: { needs: "MIMO_API_KEY" },
+  groq: { needs: "GROQ_API_KEY", next: true },
   "vercel-budget": { needs: "VERCEL_ACCESS_TOKEN" },
   "qwencloud-team": { next: true },
 };

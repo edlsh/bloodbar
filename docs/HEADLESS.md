@@ -1,6 +1,6 @@
-# Cards, dashboard and serve
+# Cards, costs, dashboard and serve
 
-Three commands show quotas without the menu. They read the same settings and ask the same providers as the app.
+Four commands show quotas and costs without the menu. They read the same settings and ask the same providers as the app.
 
 They change no settings and no sign-ins, and never open a Keychain prompt. An item that needs approval shows as an error until you
 allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
@@ -29,6 +29,37 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 `BLOODBAR_CARDS_ENHANCED=1` or `0` turns 24-bit colours on or off. Emails are shown in full.
 
 Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
+
+## `bloodbar cost`
+
+Adds up the session logs of Codex and Claude on this computer, at list prices. Without the flags below it shows the last 30 days, and its
+JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
+
+| Flag | Meaning |
+| --- | --- |
+| `--provider codex\|claude\|both` | One of them, both, or an account such as `codex@Work`. Otherwise those that are on. |
+| `--days N` | The last 1 to 365 days, today included. |
+| `--period month-to-date\|all` | This month so far, or everything that the logs still have. |
+| `--breakdown` | A line per day as well. |
+| `--group-by project\|session` | A line per project, or per session. Only this shows names of folders or session IDs. |
+| `--json`, `--pretty` | JSON, and with line breaks. |
+| `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
+
+With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
+`projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
+`totalTokens` counts each token once. `lastActivity` is exact to the quarter hour. The project "Not known" has costs that an older
+BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` and `sources[]`. `--summary-only` prints CodexBar's summary, version 1.
+
+- **When a price is missing,** the text says "no known price", or "over $4.00" for a sum of which only a part is known.
+- **A cost that is not known is `null`,** never 0. `unpricedRequestCount` has the requests without a known price; their tokens count.
+  `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
+- **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
+  `historyGaps`: `unfinished-scan` (run it again), `missing-logs` (a session continues one that is gone, or an account's folder is a link),
+  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many) and `deleted-logs`
+  (always with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log that BloodBar is not
+  allowed to read is left out without a word.
+
+Exit code: 0, 1 for a wrong value, 64 for an unknown flag.
 
 ## `bloodbar dashboard`
 

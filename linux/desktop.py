@@ -99,7 +99,7 @@ def taken(row):
     """When the figures are from, in the time of this computer."""
     seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
     day = "" if seen.date() == datetime.now().date() else "%d %b "
-    return seen.strftime(("Figures from " if row["seen"] or row["old"] else "Checked ") + day + "%H:%M")
+    return seen.strftime(("Figures from " if row["seen"] or row["old"] or row["kept"] else "Checked ") + day + "%H:%M")
 
 
 def draw_tray(path, quotas, accent, old):
@@ -255,7 +255,7 @@ class Desktop(Gtk.Application):
         """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
         frame = self.frame or {"rows": [], "text": ""}
         return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
-                "providers": [{key: row[key] for key in ("id", "name", "icon", "figure", "summary", "note", "at", "seen", "old", "quotas")}
+                "providers": [{key: row[key] for key in ("id", "name", "icon", "figure", "summary", "note", "at", "seen", "old", "kept", "quotas")}
                               for row in frame["rows"]]}
 
     def build(self):
@@ -366,18 +366,22 @@ class Desktop(Gtk.Application):
         def done(ok, frame):
             self.loading = False
             self.reload.set_sensitive(True)
-            self.failed = not (ok and frame)
+            works = bool(ok and frame)
+            # Reading what is known already does not make up for a check that failed.
+            if live or not works:
+                self.failed = not works
             if live:
                 self.asked = clock()
-            if not self.failed:
+            if works:
                 self.frame = frame
             for row in self.frame["rows"] if self.failed and self.frame else []:
-                if row["oldAt"]:
+                row["kept"] = row["old"] or bool(row["oldAt"])
+                if row["oldAt"] and row["oldAt"] / 1000 <= time.time():
                     row.update(old=True, summary="–")
             # Before anything is drawn, so that a mistake there cannot end the checks. A redraw in between does not put off the next one.
-            self.due = self.asked + (300 if self.failed else frame["seconds"])
+            self.due = self.asked + (frame["seconds"] if works else 300)
             self.plan()
-            for title, body in [] if self.failed else frame["notices"]:
+            for title, body in frame["notices"] if works else []:
                 notice = Gio.Notification.new(title)
                 notice.set_body(body)
                 self.send_notification(None, notice)
@@ -386,7 +390,7 @@ class Desktop(Gtk.Application):
                     self.draw_frame()
                 if self.failed:
                     self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
-                else:
+                if works:
                     self.serve_feed(frame["feed"])
             finally:
                 queued, self.queued = self.queued, None
@@ -533,9 +537,9 @@ class Desktop(Gtk.Application):
         path, words = ROOT / "icon.png", "BloodBar"
         if quotas:
             try:
-                path = self.quota_icon(quotas, rows[0]["old"])
+                path = self.quota_icon(quotas, rows[0]["old"] or rows[0]["kept"])
                 words = rows[0]["name"] + ": " + ", ".join(f"{q['label']} {q['figure']}" for q in quotas)
-                if rows[0]["old"]:
+                if rows[0]["old"] or rows[0]["kept"]:
                     words += ". " + self.standing(rows[0])
             except OSError:
                 pass  # No room or no folder for a picture. BloodBar's own icon is better than an old one.
@@ -562,7 +566,7 @@ class Desktop(Gtk.Application):
 
     def standing(self, row):
         """What is wrong with a provider or its figures, or nothing."""
-        return " · ".join(x for x in (row["note"], taken(row) if row["old"] else "") if x)
+        return " · ".join(x for x in (row["note"], taken(row) if row["old"] or row["kept"] else "") if x)
 
     def open_small(self):
         if not self.small:

@@ -2,6 +2,7 @@
 
 The window talks to the real program, except that a live refresh is only noted: no provider is asked.
 """
+import errno
 import importlib.util
 import json
 import os
@@ -29,7 +30,7 @@ asked = scratch / "asked"
 asked.write_text("")
 standin = scratch / "bloodbar"
 signed = scratch / "signed"
-# While this file exists, every check fails.
+# While this file exists, every check fails, and with "all" in it also reading what is known.
 broken = scratch / "broken"
 # While this one exists, this build cannot save keys.
 keyless = scratch / "keyless"
@@ -38,6 +39,7 @@ if [[ $1 = login || $1 = logout ]]; then printf '%s\\n' "$BLOODBAR_HOME" "$@" >'
 if [[ $1 = desktop-setup && -e '{keyless}' ]]; then
     '{root}/bloodbar' desktop-setup | jq '.providers |= map(.keys = [] | .keyless = "No keys in this build.")'; exit
 fi
+[[ $1 != desktop-data || $(cat '{broken}' 2>/dev/null) != all ]] || exit 1
 if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1; fi
 exec '{root}/bloodbar' "$@"
 """)
@@ -321,6 +323,8 @@ def checks():
         assert app.tray.get_icon_desc() == "Exa: Spend 30% used", app.tray.get_icon_desc()
         first = app.tray.get_icon()
         assert stat.S_IMODE(os.stat(os.path.dirname(first)).st_mode) == 0o700
+        # An earlier run could not clean up.
+        assert os.listdir(os.path.dirname(first)) == [os.path.basename(first)]
         # One bar: 30 percent of its 56 points are filled.
         assert [bar_at(first, x) for x in (6, 18, 24, 58)] == [True, True, False, False]
         # Claude first: two bars, and the first one warns.
@@ -340,14 +344,32 @@ def checks():
         until("a failed check", lambda: settled() and app.failed)
         grey = app.tray.get_icon()
         assert grey != second and not bar_at(grey, 10, 18) and not os.path.exists(first) and os.path.exists(second), grey
-        assert app.tray.get_label() == "–" and re.search(r"25% used. Figures from \d\d:\d\d$", app.tray.get_icon_desc()), app.tray.get_icon_desc()
+        assert app.tray.get_label() == "50% used" and re.search(r"25% used. Figures from \d\d:\d\d$", app.tray.get_icon_desc()), app.tray.get_icon_desc()
+        app.load(False)
+        until("another drawing", settled)
+        assert app.failed and app.tray.get_icon() == grey
+        # Even if BloodBar never works again, the figure is gone from the tray after 30 minutes.
+        broken.write_text("all")
+        app.frame["rows"][0]["oldAt"] = time.time() * 1000 - 1
+        app.tick()
+        until("no figure", lambda: settled() and app.tray.get_label() == "–")
+        assert app.failed and app.tray.get_icon() == grey
         broken.unlink()
         app.refresh()
         until("a check that works again", lambda: settled() and not app.failed)
         assert app.tray.get_icon() == second and bar_at(second, 10, 18) and app.tray.get_label() == "50% used"
-        # The provider can't be reached, although BloodBar itself works.
+        # The provider can't be reached, although BloodBar itself works. The figure from before stays, until it is old.
         good = (settings / "reports.json").read_text()
         reports = json.loads(good)
+        reports[0].update(at=time.time() * 1000 - 120000, tried=now, kind="network-failure", error="No answer.")
+        (settings / "reports.json").write_text(json.dumps(reports))
+        app.refresh()
+        until("kept figures", lambda: settled() and app.frame["rows"][0]["kept"])
+        assert not app.failed and app.tray.get_icon() == grey and app.tray.get_label() == "50% used"
+        assert "Not reachable · Figures from" in app.tray.get_icon_desc(), app.tray.get_icon_desc()
+        assert app.tray.get_menu().get_children()[2].get_label() == "Claude   50% used"
+        [claude, _] = json.loads(script("window", "figures")[1])["providers"]
+        assert (claude["old"], claude["kept"], claude["summary"]) == (False, True, "50% used")
         reports[0].update(at=now - 5 * hour, tried=now, kind="network-failure", error="No answer.")
         (settings / "reports.json").write_text(json.dumps(reports))
         app.refresh()
@@ -361,7 +383,7 @@ def checks():
         assert any(re.fullmatch(r"Not reachable · Figures from (\d\d \w+ )?\d\d:\d\d", x) for x in texts(app.small)), texts(app.small)
         app.small.close()
         [claude, _] = json.loads(script("window", "figures")[1])["providers"]
-        assert (claude["old"], claude["summary"], claude["figure"]) == (True, "–", "50% used")
+        assert (claude["old"], claude["kept"], claude["summary"], claude["figure"]) == (True, True, "–", "50% used")
         (settings / "reports.json").write_text(good)
         # Without a folder for the pictures, or without room in it, BloodBar goes on and shows its own icon.
         folder = os.path.dirname(first)
@@ -375,8 +397,19 @@ def checks():
         until("no picture", lambda: settled() and app.tray.get_icon() == own)
         assert app.timer and app.tray.get_icon_desc() == "BloodBar"
         os.unlink(folder)
+        # The disk is full in the middle of a picture.
+        write = Path.write_bytes
+
+        def half(path, data):
+            write(path, data[:len(data) // 2])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        Path.write_bytes = half
+        app.refresh()
+        until("no half picture", lambda: settled() and app.tray.get_icon() == own)
+        Path.write_bytes = write
         app.refresh()
         until("a picture again", lambda: settled() and app.tray.get_icon() == second)
+        assert bar_at(second, 10, 18) and bar_at(second, 14, 42)
         app.settings()
         until("the page again", lambda: shown("Percentages show"))
         press(app.prefs, "Show quotas in the tray icon", Gtk.CheckButton)
@@ -442,6 +475,13 @@ def checks():
     app.due = desktop.clock()
     app.tick()
     until("the next check", lambda: settled() and asked.read_text().split() == ["refresh"])
+    # An hour asleep: only this clock goes on.
+    awake = time.clock_gettime
+    time.clock_gettime = lambda which: awake(which) + (3600 if which == time.CLOCK_BOOTTIME else 0)
+    GLib.source_remove(app.timer)
+    app.tick()
+    until("the check after an hour asleep", lambda: settled() and asked.read_text().split() == ["refresh", "refresh"])
+    time.clock_gettime = awake
 
     # The small window, from a script as from the tray. It follows a refresh, and closing it leaves BloodBar running.
     asked.write_text("")
@@ -524,9 +564,13 @@ def run():
     return False
 
 
+left = Path(os.environ["XDG_RUNTIME_DIR"], "bloodbar-tray")
+left.mkdir()
+(left / "left.png").touch()
 app = desktop.Desktop()
 GLib.timeout_add(50, run)
 app.run(["bloodbar", "window", "background"])
 if failure:
     raise failure[0]
+assert not app.tray or not left.exists(), "The pictures of the tray are still there"
 print("Window checks passed")

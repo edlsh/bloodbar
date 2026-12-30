@@ -142,3 +142,111 @@ test "after the clock was set back, the next check is not hours away" {
         assert went_back(mut clock, AT + 2.0 * MIN - 1000.0) == 0.0
     }
 }
+
+test "a single failed check stays quiet, a second one and one by hand do not" {
+    let fine = checked("codex", AT, AT + 200.0 * MIN)
+    let list: Vec<Report> = [fine.clone()]
+    merge(mut list, [unreached("codex", AT + 5.0 * MIN)], AT + 5.0 * MIN)
+    // The figures stay with their age, and the check counts as made.
+    assert list[0].error.is_empty() && list[0].kind.is_empty() && list[0].at == AT && list[0].asked() == AT + 5.0 * MIN && list[0].missed == "network-failure"
+    merge(mut list, [unreached("codex", AT + 10.0 * MIN)], AT + 10.0 * MIN)
+    assert list[0].error == "offline" && list[0].usage.is_some() && list[0].missed.is_empty()
+    merge(mut list, [unreached("codex", AT + 15.0 * MIN)], AT + 15.0 * MIN)
+    assert list[0].error == "offline"
+    // Good figures begin anew.
+    merge(mut list, [checked("codex", AT + 20.0 * MIN, AT + 200.0 * MIN)], AT + 20.0 * MIN)
+    merge(mut list, [unreached("codex", AT + 25.0 * MIN)], AT + 25.0 * MIN)
+    assert list[0].error.is_empty() && list[0].at == AT + 20.0 * MIN
+    let by_hand = unreached("codex", AT + 5.0 * MIN)
+    by_hand.hand = .Some(true)
+    let clicked: Vec<Report> = [fine.clone()]
+    merge(mut clicked, [by_hand], AT + 5.0 * MIN)
+    assert clicked[0].error == "offline"
+    // Without figures there is nothing else to show, and a sign-in that has ended does not come back by itself.
+    let empty: Vec<Report> = [Report { provider: "codex", at: AT }]
+    merge(mut empty, [unreached("codex", AT + MIN)], AT + MIN)
+    assert empty[0].error == "offline"
+    let claude: Vec<Report> = [checked("claude", AT, AT + 200.0 * MIN)]
+    merge(mut claude, [Report { provider: "claude", at: AT + MIN, kind: "authentication-expired", error: "ended" }], AT + MIN)
+    assert claude[0].error == "ended" && claude[0].usage.is_some()
+    // A limit is quiet too, and the service is still asked again when it allows that.
+    let limit_one: Vec<Report> = [fine]
+    merge(mut limit_one, [Report { provider: "codex", at: AT + MIN, kind: "rate-limited", error: "Wait", retry: .Some(AT + 9.0 * MIN) }], AT + MIN)
+    assert limit_one[0].error.is_empty() && next_retry(limit_one, ["codex"], AT + MIN, AT + 60.0 * MIN) == .Some(("codex", AT + 9.0 * MIN + 5000.0))
+}
+test "a check by hand that breaks down says so" {
+    provide { std.sys.Host } {
+        for by_hand in [true, false] {
+            let jobs = Vec.new_linear<Job>()
+            let queue: Vec<str> = ["codex"]
+            let out: Vec<Report> = []
+            let start = std.sys.Clock.now()
+            while out.is_empty() && std.sys.Clock.now() - start < 20000000000 { jobs = step_jobs(move jobs, mut queue, mut out, "/usr/bin/true", Place { home: "/", folder: "/" }, AT, by_hand) }
+            stop_jobs(move jobs)
+            assert out.len() == 1 && out[0].hand.is_some() == by_hand
+        }
+    }
+}
+test "a service's status from a clock that was ahead is asked for again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar status")?
+        defer t.close_quiet()
+        let bad = reply_to("status.json", "{\"status\":{\"indicator\":\"major\",\"description\":\"Words\"}}")
+        let calm = reply_to("status.json", "{\"status\":{\"indicator\":\"none\",\"description\":\"\"}}")
+        provide { Memory.File(t.path(), "") } {
+            let ahead = provide { Http.Script([bad.clone()], "") } { service_status("codex", AT + 300.0 * MIN) }
+            let now = provide { Http.Script([calm.clone()], "") } { service_status("codex", AT) }
+            // Kept for ten minutes as before.
+            let kept = provide { Http.Script([bad], "") } { service_status("codex", AT + 9.0 * MIN) }
+            assert ahead.1.is_some() && now.0 && now.1.is_none() && kept.0 && kept.1.is_none()
+        }
+    }
+}
+test "the usage chart goes on after the clock was ahead" {
+    let end = AT + 280.0 * MIN
+    let all: Vec<Track> = []
+    note_reports(mut all, [checked("codex", AT, end)])
+    note_reports(mut all, [checked("codex", AT + 200.0 * MIN, end)])
+    let now = AT + 10.0 * MIN
+    drop_ahead(mut all, now)
+    note_reports(mut all, [checked("codex", now, end)])
+    assert all.len() == 1 && all[0].samples.len() == 2 && all[0].samples[0].at == AT && all[0].samples[1].at == now
+}
+test "the menu follows a click on Switch until Claude is asked again" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar rounds")?
+        defer t.close_quiet()
+        let (at, s) = switch_home(t.path(), "while [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'")?
+        assert save_settings(at.folder, s)
+        let state = some_state(s, [])
+        let r = Rounds { opened: AT, asked: AT, due: AT + 60.0 * MIN }
+        let swap = first_work(mut state, at.folder, AT)
+        let idle = r.rests(swap, 0)
+        let pressed = r.press(mut swap, mut state, .Swap { wish: to_ben() }, at, AT)
+        // It works: the menu says so, a restart waits, and nobody is asked.
+        let first = r.next(mut swap, mut state, at.folder, 0, AT)
+        let busy = state.swap.clone()
+        let resting = r.rests(swap, 0)
+        let early = r.queue.clone()
+        // Nothing may leave this test early while claude-swap works.
+        let released = (try std.sys.write_text("${t.path()}/go", "")).is_ok()
+        let ended = false
+        let until = std.sys.Clock.now() + 8000000000
+        // Somebody else is still being asked when it ends.
+        while !ended && std.sys.Clock.now() < until { ended = r.next(mut swap, mut state, at.folder, 1, AT) }
+        let waiting = r.queue.clone()
+        r.by_hand = true
+        let _ = r.next(mut swap, mut state, at.folder, 0, AT)
+        let after = r.rests(swap, 0)
+        let next_one = r.queue.clone()
+        r.queue = []
+        let others = r.rests(swap, 1)
+        let free = r.rests(swap, 0)
+        SwapWork.leave(move swap)
+        assert idle && pressed && !first && busy.busy && busy.words.contains("switching to ben@example.com") && !resting && early.is_empty()
+        assert released && ended && !state.swap.busy && state.swap.words == "Claude Code now uses ben@example.com."
+        // Then only Claude, and not as a check by hand, which could cost money.
+        assert waiting.is_empty() && next_one == ["claude"] && !after && !r.by_hand && !others && free
+        assert switch_calls(t.path()) == "3 --switch-to 2 --json []\n"
+    }
+}

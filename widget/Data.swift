@@ -14,7 +14,22 @@ struct WidgetItem: Codable, Equatable {
     var at: Double
     var resetsAt: Double?
 
+    /// The figure of an account that has none.
+    static let unknown = "–"
+
     var reset: Date? { resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+    var seen: Date { Date(timeIntervalSince1970: at / 1000) }
+    func isStale(_ now: Date) -> Bool { now >= seen + WidgetData.stale }
+}
+
+extension WidgetData {
+    init(items: [WidgetItem]) { version = 1; showUsed = false; more = 0; self.items = items }
+
+    /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
+    /// does not count here, so a change of one account also redraws the widgets of the others.
+    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, large: Bool) -> [String] {
+        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch"] : [])
+    }
 }
 
 struct WidgetData: Codable, Equatable {
@@ -46,19 +61,15 @@ struct WidgetData: Codable, Equatable {
         return timeless(self) == timeless(other)
     }
 
-    /// The oldest check shown, once it is too old to pass for current.
-    func staleSince(_ now: Date) -> Date? {
-        guard let oldest = items.map(\.at).min() else { return nil }
-        let at = Date(timeIntervalSince1970: oldest / 1000)
-        return now >= at + Self.stale ? at : nil
-    }
+    /// The oldest of the first `count` figures, once it is too old to pass for current.
+    func staleSince(_ now: Date, first count: Int = mostItems) -> Date? { items.prefix(count).filter { $0.isStale(now) }.map(\.seen).min() }
     static let stale: TimeInterval = 2 * 3600
     static let reread: TimeInterval = 1800
 
     /// When the picture changes by itself before the file is read again.
     func moments(from now: Date) -> [Date] {
         var all = items.compactMap(\.reset)
-        if let oldest = items.map(\.at).min() { all.append(Date(timeIntervalSince1970: oldest / 1000) + Self.stale) }
+        all += items.map { $0.seen + Self.stale }
         return [now] + Set(all.filter { $0 > now && $0 < now + Self.reread }).sorted()
     }
 }
@@ -82,19 +93,25 @@ struct SharedCopy {
         self.folder = folder
     }
 
-    func read() -> WidgetData? {
+    func read() -> WidgetData? { contents(of: file, most: WidgetData.mostBytes).flatMap(WidgetData.init(text:)) }
+
+    func contents(of file: URL, most: Int) -> Data? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        return (try? handle.read(upToCount: WidgetData.mostBytes + 1)).flatMap(WidgetData.init(text:))
+        return try? handle.read(upToCount: most + 1)
+    }
+
+    func replace(_ file: URL, with text: Data) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try text.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     func write(_ text: Data) throws -> Change {
         guard let new = WidgetData(text: text) else { throw CocoaError(.coderInvalidValue) }
         let old = read()
         if old == new { return .none }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try text.write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try replace(file, with: text)
         return old.map(new.looksLike) == true ? .unseen : .visible
     }
 }

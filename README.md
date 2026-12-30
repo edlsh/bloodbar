@@ -108,6 +108,14 @@ company set for you.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
+**Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
+organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
+Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
+you typed in Settings.
+It is off at first.
+
+**Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
+
 **Made for scripts.** Everything as JSON, and `bloodbar guard` stops a job before a quota runs dry.
 
 <br clear="right">
@@ -118,7 +126,9 @@ company set for you.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Desktop widget.** The [small and medium widgets](docs/WIDGET.md) show the three or four quotas that need attention first. The widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add your balance, or what you spent of a budget. Until you change something, the menu bar stays as it is.
+
+**Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
 <p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>
 
@@ -227,7 +237,14 @@ or stop the others from refreshing.
 
 The tile shows the account you chose last, and any other one that runs out early.
 
-For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and **Automatic** tries the key first.
+For Droid, Command Code, Venice and Xiaomi MiMo, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
+**Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
+
+In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies. It uses
+that token last, when no other browser sign-in works.
+
+For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
+the other region, so that your key isn't sent there.
 
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
 dashboard.
@@ -254,10 +271,50 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   The command line tool and an access token only know their own workspace.
 - **Use another app's sign-in** is off by default and for the main account only. When Codex has no sign-in in `~/.codex`,
   BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
-- BloodBar looks for the Codex program at `CODEX_CLI_PATH`, in the usual folders, inside the ChatGPT and Codex apps, and last in
-  your login shell's `PATH`. It starts that shell at most once a day, or when you check by hand.
 - When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
   check at most.
+
+</details>
+
+<details>
+<summary><strong>Antigravity: agy and its status line</strong></summary>
+
+- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. **Command line tool** and
+  **Status line** use only the one.
+- When `agy` fails, BloodBar says whether time was up, the network failed, the account is not eligible, or `agy` is signed out. It never
+  shows `agy`'s own words, because they can hold addresses of your account. For anything else, `agy usage` in a terminal tells more.
+- `agy` cannot use a check to update itself.
+- Figures from the status line are as old as `agy`'s last message with a quota, and BloodBar shows that age. A message without a quota
+  changes nothing. `bloodbar guard` doesn't count on figures older than 15 minutes.
+- **Weekly limit reached** next to the five hours means that they can't be used before the week starts again.
+
+</details>
+
+<details>
+<summary><strong>Where BloodBar looks for command line tools</strong></summary>
+
+Some providers need an installed tool, such as `codex`, `agy`, `grok` or `gcloud`. BloodBar looks in this order:
+
+1. The program that you chose yourself.
+2. The folders in its own `PATH` and the usual ones, such as `~/.local/bin` and `/opt/homebrew/bin`. Also `~/.grok/bin` for Grok, and
+   `~/.claude/local` and `~/.claude/bin` for Claude Code.
+3. Inside apps: ChatGPT and Codex for `codex`, Gemini for `agy`.
+4. The `PATH` of your login shell, for example for tools installed with nvm.
+
+BloodBar starts that shell only when a tool of a provider that is on is found nowhere else. One answer counts for all tools for a day.
+After you installed something, **Refresh Now** and **Check Now** ask again. The shell runs its start-up files and gets three seconds.
+
+| Tool | Choose it in | If the chosen program can't run |
+| --- | --- | --- |
+| `agy` | **Settings → Antigravity → Options**, or `ANTIGRAVITY_CLI_PATH` | Error |
+| `grok` | **Settings → Grok → Options**, or `GROK_CLI_PATH` | Error |
+| `claude` | `CLAUDE_CLI_PATH` | Error |
+| `codex` | `CODEX_CLI_PATH` | The search goes on |
+| `aws` | `AWS_CLI_PATH` | The search goes on |
+
+Settings counts before the variable, and a choice is for all accounts. Apps opened from Finder usually don't get variables that you set
+in your shell's files. During a check, a tool gets no program that opens a browser, so no sign-in page appears by itself.
+**Sign In…** can open one.
 
 </details>
 
@@ -371,13 +428,13 @@ bloodbar usage --provider factory@Work
 bloodbar profiles                                    # available Mac browser profiles
 bloodbar cards --brief                               # compact terminal table
 bloodbar dashboard --identity none --pretty          # JSON snapshot without identities
-bloodbar sessions --json-v2                          # local Codex, Claude, Pi and OMP processes
+bloodbar sessions                                    # running Codex, Claude, Pi and OMP agents, working or waiting
 bloodbar hooks list                                  # local event rules, disabled by default
 bloodbar plugins list                                # local JavaScript and TypeScript providers
 bloodbar help
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. The same goes for Kimi’s monthly total.
+`bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or Kimi’s monthly total. `--json` then names it in `blockedBy`, with `blockedUntil` if that is known. `remainingPercent` stays what the service said.
 
 **Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
@@ -393,7 +450,7 @@ bloodbar help
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` lists local agents and can activate their Mac app | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app | Remote SSH hosts and richer session metadata |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

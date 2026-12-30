@@ -36,6 +36,8 @@ pub struct Report {
 }
 /// When the service was last asked for what this says.
 pub fn Report.asked(r: Report) -> f64 { r.tried ?? r.at }
+/// When the figures were true, which is earlier when another program only noted them for BloodBar.
+pub fn Report.seen(r: Report) -> f64 { if r.usage is .Some(u) { u.seenAt ?? r.at } else { r.at } }
 /// A kept time further ahead of now than this comes from a clock that was wrong.
 pub const AHEAD: f64 = 60000.0
 /// Whether this kept report is from a later check than `r`, which then arrives late. A kept time that is still to come does not
@@ -85,11 +87,13 @@ priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str) -> str {
         "missing-credential" if locked => if std.os.target_os() == 0u8 { "Unlock your desktop keyring, then refresh." } else { ACCESS_HINT }
         "missing-credential" if !hint.is_empty() => hint.clone()
         // A new sign-in would not help here, but another source does.
-        "missing-credential" if w.kind() == "codex" && f.message.contains("as the source") => f.message.clone()
+        "missing-credential" if f.message.contains("as the source") => f.message.clone()
         "missing-credential" if !w.sign_in.is_empty() => w.sign_in.clone()
         "rate-limited" if w.kind() == "claude" => "Anthropic limits how often a sign-in may ask for its usage, and other apps with the same sign-in count too. BloodBar asks again by itself."
         // The services' advice names commands, which would sign in the main account.
         "authentication-expired" | "missing-credential" if w.added() && f.message.contains("`") => "${if f.kind == "missing-credential" { "Not signed in." } else { "The sign-in has ended." }} Open ${w.name} in BloodBar's Settings and choose Sign In."
+        // In a terminal the command would say something about the main account.
+        "api-failure" if w.added() && f.message.contains(" Run `") => f.message[0..f.message.find(" Run `") ?? 0].clone()
         _ => f.message.clone()
     }
 }
@@ -110,8 +114,15 @@ pub fn cost_activity(c: CostReport, today: str) -> Vec<f64> {
 pub fn cost_history(c: CostReport, today: str) -> Option<History> {
     let shown = day_run("2000-01-01", today, 30)
     let out = History { historyDays: 30.0, historyLabel: if c.partial { "Last 30 days so far" } else { "Last 30 days" }, windowEnd: today.clone() }
-    for d in c.days { if shown.contains(d.day) { out.entries.push(Entry { date: d.day.clone(), model: .Some(d.model.clone()), inputTokens: d.input + d.cached + d.written, outputTokens: d.output, requests: d.requests, cost: d.cost ?? 0.0 }) } }
+    for d in c.days { if shown.contains(d.day) { out.entries.push(Entry { date: d.day.clone(), model: .Some(d.model.clone()), inputTokens: d.input + d.cached + d.written, outputTokens: d.output, requests: d.requests, cost: d.cost ?? 0.0, incompleteRequestCount: some_count(d.left_out.to_u64()), unpricedRequestCount: some_count(d.unpriced.to_u64()) }) } }
     if out.entries.len() == 0 { .None } else { .Some(out) }
+}
+/// What the logs add up to, for people to read. An entry that only counts requests which never finished has no day or model to show: it
+/// would stretch a chart to an old day and add lines of $0.00. The snapshot and the JSON keep it.
+pub fn shown_costs(r: Report) -> Option<History> {
+    let h = r.costs.clone() ?? return .None
+    h.entries.retain { e => e.cost != 0.0 || e.inputTokens + e.outputTokens > 0.0 || e.requests > 0.0 }
+    if h.entries.is_empty() { .None } else { .Some(h) }
 }
 /// Brings the public price list up to date, at most once a day. Without it the built-in prices apply, which miss new models.
 priv fn refresh_prices(folder: str) needs { Http, std.sys.Fs, std.sys.Clock } {
@@ -156,8 +167,13 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
     let r = resolve(w, s, at, approval)
     if w.kind() == "claudeapi" && r.shell.contains(ADMIN_KEY) { out.turn.push("|${key_mark(r.get(ADMIN_KEY))}") }
     if by_hand { r.put("BY_HAND", "1") }
-    let api_only = w.kind() == "factory" && r.get("SOURCE_MODE") == "api"
-    let found = if r.refused.is_none() && !api_only { find_sessions(w, s, mut r, at, mut keys) } else { Found {} }
+    // Neither another program nor another source takes the place of the one that the user chose.
+    let mode = r.get("SOURCE_MODE")
+    if (w.kind() == "antigravity" || w.kind() == "grok") && (mode == "auto" || mode == "cli" || mode.is_empty()) && r.refused.is_none() {
+        let words = lost_words(at, if w.kind() == "grok" { "grok" } else { "agy" }, s)
+        if !words.is_empty() { r.refused = .Some(api(words)) }
+    }
+    let found = if r.refused.is_none() && !key_first(w.kind(), r) { find_sessions(w, s, mut r, at, mut keys) } else { Found {} }
     out.approvals = r.items.clone()
     for item in r.older { out.approvals.push(item.clone()) }
     // A value that must not be used stops everything: no key or cookie leaves this Mac.
@@ -167,10 +183,11 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
     for route in chosen_routes(w, s.modes.lookup(id) ?? "auto", r) {
         match try run_route(route.id, single, out.at, r, found.sessions) {
             .Ok(x) => {
-                out.hint = missing_hint(w, s, r, found, x)
+                out.hint = missing_hint(w, s, r, found, x, cookies_on(w, s))
+                // A browser that is still locked can have better figures than these.
+                if !mimo_stands_in(x) { out.approvals = r.older.clone() }
                 out.usage = .Some(x)
                 out.source = route.id.clone()
-                out.approvals = r.older.clone()
                 if id == "codex" { out.lender = Memory.recall(OTHER_KEY) }
                 return out
             }
@@ -186,7 +203,7 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
     out.kind = f.kind.clone()
     out.owner = f.owner.clone()
     if f.retry is .Some(seconds) { out.retry = .Some(out.at + seconds * 1000.0) }
-    out.error = explain(f, w, r.locked, found.hint)
+    out.error = explain(f, w, r.locked, if found.hint.is_empty() { key_hint(w.kind(), r.get("SOURCE_MODE")) } else { found.hint })
     out
 }
 
@@ -243,17 +260,17 @@ pub fn lines_for(r: Report, w: Wiring, now: f64, show_used: bool) -> Lines {
     let who: Vec<str> = []
     if u.identity is .Some(i) { for x in [plan_of(w.kind(), u), i.organization.clone(), i.email.clone()] { if x is .Some(s) { who.push(s.clone()) } } }
     if who.len() > 0 { out.main.push(std.text.join(who, "  ·  ")) }
-    if u.subscriptionRenewsAt is .Some(t) { if t > now { out.main.push("Renews ${countdown(t - now)}") } }
+    if u.subscriptionRenewsAt is .Some(t) { if t > now { out.main.push("Renews ${countdown(t - now)}") } } else if u.subscriptionExpiresAt is .Some(t) { out.main.push(if t > now { "Ends ${countdown(t - now)}" } else { "Ended ${age(now - t)}" }) }
     if out.main.len() == 0 { out.main.push("No usage reported") }
     if !r.hint.is_empty() { out.main.push(r.hint.clone()) }
-    if now - r.at > 900000.0 { out.main.push("Last updated ${age(now - r.at)}") }
+    if now - r.seen() > 900000.0 { out.main.push("Last updated ${age(now - r.seen())}") }
     out
 }
 
 /// The menu bar text: the tightest of the main windows, or the first amount of money.
 pub fn headline(r: Report, now: f64, show_used: bool) -> str {
     let .Some(u) = r.usage else { return "!" }
-    if now - r.at > 1800000.0 { return "–" }
+    if now - r.seen() > 1800000.0 { return "–" }
     let slots = main_windows(kind_of(r.provider), u, now)
     for s in slots {
         let .Some(w) = s else { continue }
@@ -274,18 +291,42 @@ pub struct Decision {
     decision: str = "unknown"
     exitCode: u8 = 69
     unavailableReason: Option<str> = .None
+    // The longer window that is used up, by its title, and when this one can be used again, if that is known.
+    @std.Json(omit_empty) blockedBy: Option<str> = .None
+    @std.Json(omit_empty) blockedUntil: Option<str> = .None
+}
+/// What `bloodbar guard` prints for people.
+pub fn guard_line(d: Decision, now: f64) -> str {
+    let out = "${d.provider} ${d.window}: ${d.decision}"
+    if d.blockedBy is .Some(name) {
+        out.push(" (${plain_line(name)} is used up")
+        if d.blockedUntil is .Some(t) { if parse_date(t, 0.0) is .Some(end) { out.push(", available again ${countdown(end - now)}") } }
+        out.push(")")
+    }
+    out
 }
 /// Whether enough quota is left to start work. Anything uncertain is "unknown", never "ok".
 pub fn guard_quota(r: Report, window: str, minimum: f64, fail_open: bool, now: f64) -> Decision {
     let d = Decision { provider: r.provider.clone(), window: window.clone(), minimumRemainingPercent: minimum, exitCode: if fail_open { 0 } else { 69 }, unavailableReason: .Some("fetch-failed") }
     let .Some(u) = r.usage else { return d }
     d.unavailableReason = .Some("window-unavailable")
-    if now - r.at > 900000.0 || r.at - now > 60000.0 { return d }
+    if now - r.seen() > 900000.0 || r.at - now > 60000.0 { return d }
     let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
-    for s in slots {
-        let .Some(w) = s else { continue }
+    for i in 0..3 {
+        let .Some(w) = slots[i] else { continue }
         if (w.windowMinutes == .Some(10080.0)) != (window == "weekly") { continue }
-        if (w.resetsAt ?? std.f64.INFINITY) <= now { return d }
+        let over = (w.resetsAt ?? std.f64.INFINITY) <= now
+        // As in the menu: whatever is left of this window, a used-up longer one stops the work.
+        if stopping_limit(wiring(r.provider) ?? return d, u, i, now) is .Some((name, until)) {
+            if !over { d.remainingPercent = .Some(clamp(100.0 - w.usedPercent, 0.0, 100.0)) }
+            d.decision = "blocked"
+            d.exitCode = 1
+            d.unavailableReason = .None
+            d.blockedBy = .Some(name)
+            if until is .Some(t) { d.blockedUntil = .Some(iso(t)) }
+            return d
+        }
+        if over { return d }
         let left = clamp(100.0 - w.usedPercent, 0.0, 100.0)
         d.remainingPercent = .Some(left)
         d.decision = if left >= minimum { "ok" } else { "blocked" }

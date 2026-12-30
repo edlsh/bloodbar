@@ -3,7 +3,8 @@ namespace bloodbar
 // What the desktop widget may see, and the short-lived copy that hands it over. The widget cannot read BloodBar's folder:
 // macOS gives both a shared one. See docs/WIDGET.md.
 
-/// One line of the widget. All words but an added account's name are BloodBar's own, so a service cannot put any here.
+/// One line of the widget. All words but the name of an added account, which the user can hide, are BloodBar's own, so a service
+/// cannot put any here.
 @derive(std.Json)
 pub struct WidgetItem {
     name: str
@@ -22,55 +23,59 @@ pub struct WidgetData { version: u64 = 1, showUsed: bool, more: u64 = 0, items: 
 priv const WIDGET_MOST: u64 = 4
 
 // Titles and periods that came from a service are left out.
-priv fn plain(l: Limit) -> Limit { Limit { usedPercent: l.usedPercent, windowMinutes: l.windowMinutes, resetsAt: l.resetsAt } }
-// The window that matters most.
-priv fn widget_quota(w: Wiring, u: Snapshot, now: f64) -> Option<Need> {
-    let all: Vec<Need> = []
+pub fn plain(l: Limit) -> Limit { Limit { usedPercent: l.usedPercent, windowMinutes: l.windowMinutes, resetsAt: l.resetsAt } }
+/// The account's quotas in BloodBar's own words, each with the title that its history has.
+pub fn widget_quotas(w: Wiring, u: Snapshot, now: f64) -> Vec<(Need, str)> {
+    let all: Vec<(Need, str)> = []
     let names = window_labels(w, u, now)
     let slots = main_windows(w.kind(), u, now)
-    for i in 0..3 { if slots[i] is .Some(l) { all.push(quota_of(w.kind(), plain(l), names[i], now)) } }
-    mark_blocked(mut all, w.kind(), u, now)
-    if all.is_empty() { for e in u.extraWindows { if e.usageKnown { all.push(quota_of(w.kind(), plain(e.window), "", now)) } } }
-    if all.is_empty() { if u.cost is .Some(c) { if c.limit > 0.0 { all.push(quota_of(w.kind(), Limit { usedPercent: pct(c.used, c.limit), resetsAt: c.resetsAt }, "Spend", now)) } } }
-    first_quota(all, now)
+    for i in 0..3 { if slots[i] is .Some(l) { let q = quota_of(w.kind(), plain(l), names[i], now); q.blocked = blocked_slot(w.kind(), u, i, now); all.push((q, window_title(l, names[i]))) } }
+    if all.is_empty() { for e in extra_windows(w.kind(), u, now) { if e.usageKnown { all.push((quota_of(w.kind(), plain(e.window), "", now), e.title.clone())) } } }
+    if all.is_empty() { if u.cost is .Some(c) { if c.limit > 0.0 { all.push((quota_of(w.kind(), Limit { usedPercent: pct(c.used, c.limit), resetsAt: c.resetsAt }, "Spend", now), "")) } } }
+    all
 }
-/// The enabled accounts with a quota: the most urgent first, those that need no attention in menu order.
-pub fn widget_data(s: Settings, reports: Vec<Report>, now: f64) -> WidgetData {
-    let urgent: Vec<(Need, WidgetItem)> = []
-    let calm: Vec<WidgetItem> = []
+// Services that count down give a slightly different moment every time.
+pub fn whole_minute(t: Option<f64>) -> Option<u64> { if t is .Some(x) { .Some(round(x / 60000.0).to_u64() * 60000) } else { .None } }
+/// The enabled accounts with a quota, and which one matters most: the most urgent first, those that need no attention in menu order.
+pub fn ranked(s: Settings, reports: Vec<Report>, now: f64) -> Vec<(Need, Report)> {
+    let urgent: Vec<(Need, Report)> = []
+    let calm: Vec<(Need, Report)> = []
     for id in s.providers {
         let w = wiring(id) ?? continue
         for r in reports {
             if r.provider != id { continue }
-            let q = widget_quota(w, r.usage ?? continue, now) ?? continue
-            let who = account_of(id)
-            let name = short_name(w.kind())
-            // Services that count down give a slightly different moment every time.
-            let reset: Option<u64> = .None
-            if q.limit.resetsAt is .Some(t) { reset = .Some(round(t / 60000.0).to_u64() * 60000) }
-            let item = WidgetItem {
-                name: if who.is_empty() { name } else { "$name · $who" }, label: q.label.clone()
-                figure: percent_text(q.limit.usedPercent, s.showUsed), used: round(clamp(q.limit.usedPercent, 0.0, 100.0)).to_u64()
-                late: q.late, at: r.at.to_u64(), resetsAt: reset
-            }
-            if !q.late { calm.push(item); continue }
+            let q = first_quota(widget_quotas(w, r.usage ?? continue, now).map { x => x.0.clone() }, now) ?? continue
+            if !q.late { calm.push((q, r.clone())); continue }
             let i: u64 = 0
             while i < urgent.len() && !before(q, urgent[i].0) { i += 1 }
-            let _ = try urgent.insert(i, (q.clone(), item))
+            let _ = try urgent.insert(i, (q.clone(), r.clone()))
         }
     }
-    let all: Vec<WidgetItem> = []
-    for x in urgent { all.push(x.1.clone()) }
-    for x in calm { all.push(x.clone()) }
-    let n = all.len()
-    let shown = if n > WIDGET_MOST { WIDGET_MOST } else { n }
-    WidgetData { showUsed: s.showUsed, more: n - shown, items: all.slice(0, shown) }
+    for x in calm { urgent.push(x.clone()) }
+    urgent
+}
+pub fn widget_data(s: Settings, reports: Vec<Report>, now: f64) -> WidgetData {
+    let all = ranked(s, reports, now)
+    let veil = veil_of(s)
+    let out = WidgetData { showUsed: s.showUsed }
+    for (q, r) in all {
+        if out.items.len() == WIDGET_MOST { break }
+        let who = veil.account(r.provider)
+        let name = short_name(kind_of(r.provider))
+        out.items.push(WidgetItem {
+            name: if who.is_empty() { name } else { "$name · $who" }, label: q.label.clone()
+            figure: percent_text(q.limit.usedPercent, s.showUsed), used: round(clamp(q.limit.usedPercent, 0.0, 100.0)).to_u64()
+            late: q.late, at: r.seen().to_u64(), resetsAt: whole_minute(q.limit.resetsAt)
+        })
+    }
+    out.more = all.len() - out.items.len()
+    out
 }
 
 /// This build is not signed for sharing, so asking again is of no use.
 pub const WIDGET_REFUSED: u8 = 2
 pub extern service Widgets {
-    @objc("publish:") fn publish(cls: Obj, text: Obj) -> i64
+    @objc("publish:figures:") fn publish(cls: Obj, text: Obj, figures: Obj) -> i64
 }
 priv fn app_contents(program: str) -> str { if program.ends_with("/Contents/MacOS/BloodBar") { program[0..program.len() - 15].clone() } else { "" } }
 /// Whether this app has the widget. A copy with settings elsewhere must not show its invented figures there.
@@ -78,13 +83,32 @@ pub fn has_widget(program: str, at: Place) -> bool needs { std.sys.Fs } {
     let contents = app_contents(program)
     !contents.is_empty() && at.var("BLOODBAR_HOME").is_empty() && (std.sys.Fs.exists("$contents/PlugIns/BloodBarWidget.appex") ?? false)
 }
+/// Runs one copy at a time, each with the settings as they are when its turn comes. So one that started before a change of the
+/// settings cannot write over what a later one wrote.
+@inline
+pub fn in_turn(folder: str, wait: std.time.Duration, work: Settings -> u8) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(lock) = try std.sys.Fs.lock_path_within("$folder/widget-sync", wait) else { return 1 }
+    defer std.sys.Fs.Lock.release(move lock)
+    work(load_settings(folder) ?? return 1)
+}
+/// For the settings window: hands the figures over now. The menu does so too, but it can take half a minute to notice a change,
+/// and then it waits for a refresh. Until then the desktop would show names that the user just hid.
+pub fn share_now(mut copies: Vec<std.sys.IoChild>, mut d: Desk) needs { std.sys.Fs, std.sys.Process } {
+    if (try copies.pop_linear()) is .Ok(c) { if (try c.try_wait()) is .Ok(.None) { copies.push_linear(move c) } else { std.sys.IoChild.abort(move c) } }
+    if !d.share { return }
+    d.share = false
+    if has_widget(d.program, d.at) { if start_copy(d.program, d.at, ["widget-sync"]) is .Some(c) { copies.push_linear(move c) } }
+}
 /// `BloodBar widget-sync`, started by the menu app after a refresh. Only this copy loads WidgetKit.
-pub fn widget_sync(program: str, at: Place, s: Settings) -> u8 needs { Cocoa, Notices, Widgets, std.sys.Fs, std.sys.Clock } {
+pub fn widget_sync(program: str, at: Place) -> u8 needs { Cocoa, Notices, Widgets, std.sys.Fs, std.sys.Clock } {
     if !has_widget(program, at) { return 1 }
     let pool = Cocoa.pool()
     defer Cocoa.drain(pool)
     let bundle = Notices.bundle(Notices.bundles(), ns("${app_contents(program)}/PlugIns/BloodBarWidgetSync.bundle")) ?? return 1
     let cls = Notices.class_in(bundle, ns("BloodBarWidgetSync")) ?? return 1
-    let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
-    match Widgets.publish(cls, ns(std.json.encode(widget_data(s, kept_reports(at.folder, s, now), now)))) { 0 => 0, 2 => WIDGET_REFUSED, _ => 1 }
+    in_turn(at.folder, std.time.seconds(15)) { s =>
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let reports = kept_reports(at.folder, s, now)
+        match Widgets.publish(cls, ns(std.json.encode(widget_data(s, reports, now))), ns(std.json.encode(figures(s, reports, load_history(at.folder), now)))) { 0 => 0, 2 => WIDGET_REFUSED, _ => 1 }
+    }
 }

@@ -1,0 +1,80 @@
+namespace bloodbar
+
+// Which project a session belongs to: the folder it ran in, and that folder's main repository, so that all worktrees of a repository
+// count as one project. The rules are CodexBar's.
+
+/// The folder as a session names it, tidied up. "" for one that is not absolute.
+pub fn cost_folder_name(raw: str, home: str) -> str {
+    let s = trim(raw)
+    if s == "~" || s.starts_with("~/") { s = "$home${s[1..s.len()]}" }
+    if s.starts_with("/") && s.len() <= 4096 { std.path.normalize(s) } else { "" }
+}
+// macOS asks the user before a program may look into these, so BloodBar does not even ask whether they exist.
+priv const COST_GUARDED: [str; 7] = ["desktop", "documents", "downloads", "library/mobile documents", "library/cloudstorage", "library/containers", "library/group containers"]
+priv fn cost_guarded(path: str, home: str) -> bool {
+    if std.os.target_os() != 1u8 { return false }
+    let p = path.lower()
+    if p.starts_with("/system/volumes/data/") { p = p[20..p.len()].clone() }
+    if p == "/volumes" || p.starts_with("/volumes/") { return true }
+    let homes: Vec<str> = [home.lower()]
+    // An added account has a home of its own, and the user's is still guarded.
+    if p.starts_with("/users/") { homes.push(p[0..seek(p, "/", 7) ?? p.len()].clone()) }
+    for h in homes { for g in COST_GUARDED { if p == "$h/$g" || p.starts_with("$h/$g/") { return true } } }
+    false
+}
+// Where a path leads without passing a guarded place, and whether that is a folder. Each link on the way is read, never followed blindly.
+priv fn cost_reach(raw: str, home: str, links: u64) -> Option<(str, std.sys.FileKind)> needs { std.sys.Fs } {
+    let path = std.path.normalize(raw)
+    if !path.starts_with("/") || links == 0 || cost_guarded(path, home) { return .None }
+    let parts = path[1..path.len()].clone().split("/")
+    let at = ""
+    let kind: std.sys.FileKind = .Dir
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        let parent = if at.is_empty() { "/" } else { at.clone() }
+        at = "$at/${parts[i]}"
+        if cost_guarded(at, home) { return .None }
+        let .Ok(s) = try std.sys.Fs.lstat(at) else { return .None }
+        kind = s.kind
+        if kind == .Symlink {
+            let .Ok(to) = try std.sys.Fs.read_link(at) else { return .None }
+            let rest = std.text.join(parts.slice(i + 1, parts.len()), "/")
+            return cost_reach("${if to.starts_with("/") { to } else { "$parent/$to" }}/$rest", home, links - 1)
+        }
+        if i + 1 < parts.len() && kind != .Dir { return .None }
+    }
+    .Some((path, kind))
+}
+priv fn cost_root(path: str) -> str {
+    if path.contains("/.codex/worktrees/") || path.ends_with("/.codex/worktrees") || path == "/private/tmp" || path.starts_with("/private/tmp/") { return "" }
+    if path.starts_with("/private/var/") { path[8..path.len()].clone() } else { path.clone() }
+}
+/// The main repository of a folder, or "" when there is none or it cannot be told.
+pub fn cost_repo(folder: str, home: str) -> str needs { std.sys.Fs } {
+    let (dir, kind) = cost_reach(folder, home, 32) ?? return ""
+    if kind != .Dir { return "" }
+    while dir != "/" {
+        if (try std.sys.Fs.lstat("$dir/.git")) is .Ok(s) {
+            if s.kind == .Dir { return cost_root(dir) }
+            if s.kind != .File { return "" }
+            // A worktree has a file there that names a folder inside the main repository. That folder is not visited.
+            let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/.git", 65536) else { return "" }
+            let text = b.to_str() ?? ""
+            if !text.starts_with("gitdir: ") { return "" }
+            let to = trim(text[8..text.len()])
+            let full = std.path.normalize(if to.starts_with("/") { to } else { "$dir/$to" })
+            let cut = std.bytes.rfind(full, "/.git/worktrees/") ?? return ""
+            return cost_root(full[0..cut].clone())
+        }
+        dir = std.path.parent(dir) ?? return ""
+    }
+    ""
+}
+/// The same, looked up once in a scan.
+pub fn CostRun.repo(mut r: CostRun, folder: str) -> str needs { std.sys.Fs } {
+    if folder.is_empty() { return "" }
+    if r.repos.lookup(folder) is .Some(x) { return x }
+    let x = cost_repo(folder, r.home)
+    r.repos.insert(folder.clone(), x.clone())
+    x
+}

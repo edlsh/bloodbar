@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -62,9 +63,13 @@ class Desktop(Gtk.Application):
         self.window = self.tray = self.feed = self.timer = None
         self.choices_revision = 0
         self.loading = False
-        self.recheck = False
+        # What to do after the load that is running: None, "draw" or "ask".
+        self.queued = None
+        self.asked = 0
         self.by_hand = False
         self.focus_id = ""
+        self.problem = ""
+        self.opened = set()
         self.frame = None
         self.processes = set()
 
@@ -72,7 +77,8 @@ class Desktop(Gtk.Application):
         args = request.get_arguments()[1:]
         if self.window is None:
             self.build()
-            self.refresh(False)
+            self.load(False)
+            self.refresh()
         if args and args[0] == "settings":
             self.settings(args[1] if len(args) > 1 else "")
         else:
@@ -86,11 +92,13 @@ class Desktop(Gtk.Application):
         style = Gtk.CssProvider()
         style.load_from_data(b"""
             .bloodbar-provider { font-weight: 600; font-size: 1.1em; }
+            .bloodbar-heading { font-weight: 600; }
             .bloodbar-secondary { opacity: .72; }
             .bloodbar-mark { background: #303033; border-radius: 5px; padding: 4px; }
             .bloodbar-limit trough, .bloodbar-limit progress { min-height: 5px; border-radius: 3px; }
-            .bloodbar-warning progress { background: #e5343d; border-color: #e5343d; }
+            .bloodbar-warning progress, progressbar.bloodbar-warning > trough > progress { background: #e5343d; border-color: #e5343d; }
             .bloodbar-warning label { font-weight: bold; }
+            .bloodbar-early { color: #e5343d; }
         """)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -106,7 +114,12 @@ class Desktop(Gtk.Application):
         self.usage = box(True)
         page = box(True)
         page.set_border_width(12)
-        page.pack_start(self.status, False, False, 0)
+        head = box()
+        head.pack_start(self.status, True, True, 0)
+        self.copy = button("Copy Summary", self.copy_summary)
+        self.copy.set_sensitive(False)
+        head.add(self.copy)
+        page.pack_start(head, False, False, 0)
         page.pack_start(scroll(self.usage), True, True, 0)
         self.stack.add_named(page, "usage")
         self.prefs = box(True)
@@ -157,13 +170,19 @@ class Desktop(Gtk.Application):
         self.by_hand = True
         self.refresh()
 
-    def refresh(self, live=True):
+    def refresh(self):
+        self.load(True)
+
+    def load(self, live):
+        """Draws what is known. Only a live load asks the providers."""
         if self.loading:
-            self.recheck |= live
+            if live or not self.queued:
+                self.queued = "ask" if live else "draw"
             return
         self.loading = True
         self.reload.set_sensitive(False)
-        self.status.set_text("Refreshing…" if live else "Loading…")
+        if live:
+            self.status.set_text("Refreshing…")
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = None
@@ -171,6 +190,8 @@ class Desktop(Gtk.Application):
         def done(ok, frame):
             self.loading = False
             self.reload.set_sensitive(True)
+            if live:
+                self.asked = time.monotonic()
             if ok and frame:
                 self.frame = frame
                 self.draw_frame()
@@ -181,15 +202,22 @@ class Desktop(Gtk.Application):
                     self.send_notification(None, notice)
             else:
                 self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
-            if self.recheck or (ok and not live):
-                self.recheck = False
-                self.refresh()
+            queued, self.queued = self.queued, None
+            if queued:
+                self.load(queued == "ask")
             else:
-                self.timer = GLib.timeout_add_seconds(frame["seconds"] if ok and frame else 300, self.tick)
+                # A redraw in between does not put off the next check.
+                pause = frame["seconds"] if ok and frame else 300
+                left = self.asked + pause - time.monotonic()
+                self.timer = GLib.timeout_add_seconds(max(1, int(left)), self.tick)
 
         how = "fresh" if self.by_hand else "refresh"
         self.by_hand &= not live
         self.run_cli(["desktop-data"] + (["--set", how] if live else []), done)
+
+    def copy_summary(self):
+        if self.frame and self.frame["text"]:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(self.frame["text"], -1)
 
     def tick(self):
         self.timer = None
@@ -206,6 +234,7 @@ class Desktop(Gtk.Application):
     def draw_frame(self):
         clear(self.usage)
         rows = self.frame["rows"]
+        self.copy.set_sensitive(bool(self.frame["text"]))
         totals = self.frame.get("spending")
         self.status.set_text(spend(totals) if totals else ("Usage" if rows else "Enable a provider in Settings."))
         for row in rows:
@@ -227,7 +256,9 @@ class Desktop(Gtk.Application):
             provider.get_style_context().add_class("bloodbar-provider")
             title.pack_start(provider, True, True, 0)
             if row["at"]:
-                when = label(datetime.fromtimestamp(row["at"] / 1000).strftime("Checked %H:%M"))
+                seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
+                day = "" if seen.date() == datetime.now().date() else "%d %b "
+                when = label(seen.strftime(("Figures from " if row["seen"] else "Checked ") + day + "%H:%M"))
                 when.get_style_context().add_class("bloodbar-secondary")
                 title.add(when)
             title.add(button("Configure", lambda ident=row["id"]: self.settings(ident)))
@@ -251,6 +282,11 @@ class Desktop(Gtk.Application):
                 figure.set_size_request(146, -1)
                 line.add(figure)
                 content.add(line)
+                if q["forecast"]:
+                    early = label(q["forecast"])
+                    early.set_margin_start(118)
+                    early.get_style_context().add_class("bloodbar-early")
+                    content.add(early)
             if row.get("spending"):
                 costs = label(spend(row["spending"]))
                 costs.get_style_context().add_class("bloodbar-secondary")
@@ -261,6 +297,8 @@ class Desktop(Gtk.Application):
                 content.add(line)
             if row["note"]:
                 content.add(label(row["note"]))
+            if row["details"]:
+                content.add(self.details(row))
             panel = Gtk.Frame()
             panel.add(content)
             self.usage.add(panel)
@@ -269,13 +307,48 @@ class Desktop(Gtk.Application):
             menu = Gtk.Menu()
             for name, action in [("Usage & Spend", self.present_usage), *[
                 (row["name"] + "   " + row["summary"], lambda ident=row["id"]: self.settings(ident)) for row in rows
-            ], ("Refresh", self.refresh_by_hand), ("Settings", self.settings), ("Quit", self.quit)]:
+            ], ("Refresh", self.refresh_by_hand), ("Copy Summary", self.copy_summary), ("Settings", self.settings), ("Quit", self.quit)]:
                 item = Gtk.MenuItem(label=name)
                 item.connect("activate", lambda _, run=action: run())
                 menu.append(item)
             menu.show_all()
             self.tray.set_menu(menu)
             self.tray.set_label(rows[0]["summary"] if rows else "", "")
+
+    def details(self, row):
+        fold = Gtk.Expander(label="Details", expanded=row["id"] in self.opened)
+        fold.connect("notify::expanded", lambda *_: (
+            self.opened.add if fold.get_expanded() else self.opened.discard)(row["id"]))
+        page = box(True, 4)
+        page.set_margin_start(14)
+        fold.add(page)
+        for part in row["details"]:
+            if part["title"]:
+                title = label(part["title"])
+                title.set_margin_top(6)
+                title.get_style_context().add_class("bloodbar-heading")
+                page.add(title)
+            if part["note"]:
+                page.add(label(part["note"]))
+            for fact in part["rows"]:
+                line = box(gap=12)
+                line.pack_start(label(fact["label"]), True, True, 0)
+                value = label(fact["value"], 1)
+                if fact["warn"]:
+                    value.get_style_context().add_class("bloodbar-early")
+                line.pack_start(value, True, True, 0)
+                page.add(line)
+                if fact.get("share") is not None:
+                    bar = Gtk.ProgressBar(fraction=fact["share"])
+                    bar.get_style_context().add_class("bloodbar-limit")
+                    if fact["warn"]:
+                        bar.get_style_context().add_class("bloodbar-warning")
+                    page.add(bar)
+                if fact["more"]:
+                    more = label(fact["more"])
+                    more.get_style_context().add_class("bloodbar-secondary")
+                    page.add(more)
+        return fold
 
     def present_usage(self):
         self.stack.set_visible_child_name("usage")
@@ -293,12 +366,12 @@ class Desktop(Gtk.Application):
         self.window.present()
         self.choices_revision += 1
         revision = self.choices_revision
-        self.run_cli(["desktop-choices"], lambda ok, data:
+        self.run_cli(["desktop-setup"], lambda ok, data:
                      self.choices(ok, data) if revision == self.choices_revision else None)
 
-    def choices(self, ok, choices):
+    def choices(self, ok, setup):
         clear(self.prefs)
-        if not ok or not choices:
+        if not ok or not setup:
             self.prefs.add(label("Could not read the provider list."))
             self.prefs.show_all()
             return
@@ -317,24 +390,69 @@ class Desktop(Gtk.Application):
         body.pack_start(scroll(detail), True, True, 0)
         self.prefs.pack_start(body, True, True, 0)
         focus = None
-        for p in sorted(choices, key=lambda x: (not x["on"], x["name"].casefold())):
+        # Those that are on come first, in the user's order.
+        providers = sorted(setup["providers"], key=lambda x: (not x["on"], "" if x["on"] else x["name"].casefold()))
+        for p in [{"id": "general", "name": "General", "lines": setup["general"]}, *providers]:
             row = Gtk.ListBoxRow()
             row.provider = p
             row.set_border_width(5)
-            row.add(label(("● " if p["on"] else "○ ") + p["name"]))
+            row.add(label(p["name"] if "lines" in p else ("● " if p["on"] else "○ ") + p["name"]))
             listing.add(row)
             if p["id"] == self.focus_id:
                 focus = row
-        listing.connect("row-selected", lambda _, row: self.configure(detail, row.provider) if row else None)
+        listing.connect("row-selected", lambda _, row: self.show_choice(detail, row.provider) if row else None)
         self.prefs.show_all()
         listing.select_row(focus or listing.get_row_at_index(0))
 
-    def configure(self, detail, p):
+    def show_choice(self, detail, p):
         clear(detail)
-        ident = p["id"]
         detail.add(label(p["name"]))
-        message = label("")
+        message = label(self.problem)
+        self.problem = ""
         detail.add(message)
+        if "lines" in p:
+            self.general(detail, p["lines"])
+        else:
+            self.configure(detail, p, message)
+        detail.show_all()
+
+    def change(self, detail, page, key, text="", ask=False):
+        """Saves one setting, then shows what is in the file. `ask` also gets new figures from the providers."""
+        detail.set_sensitive(False)
+
+        def done(ok, _):
+            self.problem = "" if ok else "Not saved. Check the configuration with bloodbar providers."
+            self.settings(page)
+            if ok:
+                self.load(ask)
+        self.run_cli(["desktop-change", "--name", key, "--value", text], done)
+
+    def general(self, detail, lines):
+        for line in lines:
+            key = line["key"]
+            if line["options"]:
+                control = Gtk.ComboBoxText()
+                for value, title in line["options"]:
+                    control.append(value, title)
+                control.set_active_id(line["now"])
+                control.connect("changed", lambda sel, k=key: self.change(detail, "general", k, sel.get_active_id()))
+                title = label(line["title"])
+                title.set_mnemonic_widget(control)
+                detail.add(title)
+            else:
+                control = Gtk.CheckButton(label=line["title"], active=line["now"] == "on")
+                # Only these change what the providers are asked. Without incidents there is nothing new to ask.
+                control.connect("toggled", lambda sel, k=key: self.change(
+                    detail, "general", k, "on" if sel.get_active() else "off",
+                    k == "extra" or (k == "incidents" and sel.get_active())))
+            detail.add(control)
+            note = label(line["note"])
+            note.set_margin_bottom(8)
+            note.get_style_context().add_class("bloodbar-secondary")
+            detail.add(note)
+
+    def configure(self, detail, p, message):
+        ident = p["id"]
 
         def save(args, data=None):
             detail.set_sensitive(False)
@@ -351,6 +469,14 @@ class Desktop(Gtk.Application):
         active = Gtk.CheckButton(label="Show in BloodBar", active=p["on"])
         active.connect("toggled", lambda toggle: save(["enable" if toggle.get_active() else "disable"]))
         detail.add(active)
+        if p.get("place"):
+            line = box()
+            line.pack_start(label(f"Place {p['place']} of {p['places']}"), True, True, 0)
+            for name, way, able in [("Move Up", "up", p["place"] > 1), ("Move Down", "down", p["place"] < p["places"])]:
+                move = button(name, lambda w=way: self.change(detail, ident, f"{w}/{ident}"))
+                move.set_sensitive(able)
+                line.add(move)
+            detail.add(line)
         if p["modes"]:
             detail.add(label("Source"))
             source = Gtk.ComboBoxText()
@@ -374,7 +500,6 @@ class Desktop(Gtk.Application):
             name = Gtk.Entry(placeholder_text="New account name")
             detail.add(name)
             detail.add(button("Add account", lambda: save(["account", "add", "--name", name.get_text()])))
-        detail.show_all()
 
     def do_shutdown(self):
         if self.feed:

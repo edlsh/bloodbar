@@ -1,0 +1,123 @@
+// Runs the script of the web page against invented answers and a stand-in for the browser's document. It shows what the page writes, not
+// how it looks.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const source = readFileSync(new URL("../src/app/serve_page.blood", import.meta.url), "utf8");
+const script = /PAGE_JS: str = r#"([\s\S]*?)"#/.exec(source)[1];
+
+class Style { setProperty(k, v) { this[k] = v; } }
+class Element {
+  constructor(tag) { Object.assign(this, { tag, children: [], attributes: {}, style: new Style(), listeners: {}, className: "", id: "", own: "", value: "", hidden: false }); }
+  get classList() { return { add: (c) => { this.className = (this.className + " " + c).trim(); } }; }
+  get textContent() { return this.own + this.children.map((c) => c.textContent).join(""); }
+  set textContent(t) { this.own = String(t); this.children = []; }
+  set innerHTML(_) { throw new Error("The page must write text, never HTML."); }
+  get firstChild() { return this.children[0]; }
+  get lastChild() { return this.children.at(-1); }
+  setAttribute(k, v) { if (k === "class") this.className = v; else this.attributes[k] = String(v); }
+  append(...all) { this.children.push(...all); }
+  replaceChildren(...all) { this.children = all; }
+  addEventListener(name, f) { this.listeners[name] = f; }
+  focus() { this.page.activeElement = this; }
+  *all() { for (const c of this.children) { yield c; yield* c.all(); } }
+  querySelectorAll(tag) { return [...this.all()].filter((x) => x.tag === tag); }
+}
+
+/** Opens the page with these rows as the server's answers. */
+async function open(rows) {
+  const fixed = Object.fromEntries(["note", "mode", "again", "out", "door", "token", "rows"].map((id) => [id, Object.assign(new Element("div"), { id })]));
+  const page = {
+    hidden: false, activeElement: null, addEventListener() {},
+    createElement: (tag) => Object.assign(new Element(tag), { page }), createElementNS: (_, tag) => Object.assign(new Element(tag), { page }),
+    getElementById: (id) => fixed[id] ?? [...fixed.rows.all()].find((x) => x.id === id) ?? null,
+  };
+  const store = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k) }; };
+  const asked = [];
+  const session = store();
+  session.setItem("bloodbar.dashboardToken", "invented");
+  vm.runInNewContext(script, {
+    document: page, sessionStorage: session, localStorage: store(), setTimeout: () => 0, clearTimeout() {},
+    fetch: async (path) => {
+      asked.push(path);
+      const id = new URLSearchParams(path.split("?")[1]).get("provider");
+      const some = id ? rows.filter((r) => r.id === id) : rows.map(({ id, name, display }) => ({ id, name, display }));
+      return { ok: true, json: async () => ({ host: {}, staleAfterSeconds: 180, providers: structuredClone(some) }) };
+    },
+  });
+  const settle = async () => { for (let i = 0; i < 200 && !/^Updated/.test(fixed.note.textContent); i++) await new Promise((r) => setImmediate(r)); assert.match(fixed.note.textContent, /^Updated/); };
+  await settle();
+  return { asked, cards: () => fixed.rows.children, again: async () => { fixed.again.listeners.click(); await settle(); }, page };
+}
+const row = (id, more) => ({ id, name: id, display: { accentColor: "#49A3B0", sortKey: 0 }, windows: [], ...more });
+const icon = (card) => card.children[0].children[0].style.maskImage;
+
+test("each card shows its provider's icon, also for an added account", async () => {
+  const { cards } = await open([row("codex"), row("codex@1a2b3c4d5e6f")]);
+  assert.deepEqual(cards().map(icon), ['url("/icons/codex.png")', 'url("/icons/codex.png")']);
+});
+
+test("an icon that would vanish in one appearance takes the text's colour there", async () => {
+  const { cards } = await open([["a", "#FFFFFF"], ["b", "#111111"], ["c", "#CC7C5E"]].map(([id, accentColor], sortKey) => row(id, { display: { accentColor, sortKey } })));
+  assert.deepEqual(cards().map((c) => c.className), ["pale", "deep", ""]);
+});
+
+test("a colour or an ID from the server cannot become a style of its own", async () => {
+  const odd = 'a") b/../c';
+  const { cards } = await open([["codex", "red;background:url(//other.example)"], ["claude", "#49A3B0;"], [odd, "#49A3B0"]].map(([id, accentColor], sortKey) => row(id, { display: { accentColor, sortKey } })));
+  assert.deepEqual(cards().map((c) => c.style["--accent"]), [undefined, undefined, "#49A3B0"]);
+  assert.equal(icon(cards()[2]), 'url("/icons/a%22)%20b%2F..%2Fc.png")');
+});
+
+test("the chart has every day, and says which costs leave requests out and why", async () => {
+  const daily = [{ date: "2026-12-26", costUSD: 0 }, { date: "2026-12-27", costUSD: null, unpricedRequestCount: 1 }, { date: "2026-12-28", costUSD: 4, unpricedRequestCount: 1200, incompleteRequestCount: 1 }, { date: "2026-12-29", costUSD: 2 }];
+  const { cards, asked } = await open([row("claude", { cost: { todayUSD: 2, last30DaysUSD: 6, last30DaysUnpricedRequestCount: 1201, last30DaysIncompleteRequestCount: 1, daily } })]);
+  const days = cards()[0].querySelectorAll("g");
+  assert.equal(days.length, 4);
+  const said = days.map((g) => g.querySelectorAll("title")[0].textContent);
+  assert.match(said[0], /: \$0\.00$/);
+  assert.match(said[1], /: cost not known\. Not counted: 1 request without a known price\.$/);
+  assert.match(said[2], /: \$4\.00\. Not counted: 1,200 requests without a known price and 1 request that never finished\.$/);
+  assert.deepEqual(days.map((g) => g.querySelectorAll("rect").filter((x) => x.className === "gap").length), [0, 1, 1, 0]);
+  // The dearest day is the highest, and half of it is half as high.
+  const high = days.map((g) => g.querySelectorAll("rect").filter((x) => !x.className && !("fill-opacity" in x.attributes)).map((x) => +x.attributes.height)[0] ?? 0);
+  assert.deepEqual(high, [0, 0, 38, 19]);
+  const text = cards()[0].textContent;
+  assert.ok(text.includes("Today$2.00") && text.includes("Last 30 daysover $6.00") && text.includes("Not counted: 1,201 requests without a known price and 1 request that never finished."));
+  assert.ok(asked.every((p) => p.startsWith("/dashboard/v1/snapshot")), "the costs must not need another scan");
+});
+
+test("costs that are not known are not shown as zero", async () => {
+  const { cards } = await open([row("codex", { cost: { todayUSD: null, last30DaysUSD: null, todayUnpricedRequestCount: 3, last30DaysUnpricedRequestCount: 3, daily: [{ date: "2026-12-29", costUSD: null, unpricedRequestCount: 3 }] } })]);
+  assert.ok(cards()[0].textContent.includes("Todaynot knownLast 30 daysnot known") && cards()[0].querySelectorAll("svg").length === 0);
+});
+
+test("details are there on request, as text, and stay open when the page paints again", async () => {
+  const pluginDetails = [{ title: "Details", rows: [{ label: "Rate limit", value: "20 a minute", amount: null }] }, { title: "Models", rows: [{ label: "<b>x</b>", value: null, amount: 1204 }] }];
+  const web = await open([row("openrouter", { pluginDetails })]);
+  const box = () => web.cards()[0].querySelectorAll("details")[0];
+  assert.equal(box().open, false);
+  assert.equal(box().textContent, "DetailsRate limit20 a minuteModels<b>x</b>1,204");
+  box().open = true;
+  web.page.activeElement = box().firstChild;
+  const before = box();
+  await web.again();
+  assert.notEqual(box(), before);
+  assert.ok(box().open && web.page.activeElement === box().firstChild);
+  box().open = false;
+  await web.again();
+  assert.equal(box().open, false);
+});
+
+test("a window that a used-up longer one blocks has nothing left, until that one starts again", async () => {
+  const later = (hours) => new Date(Date.now() + hours * 3600000 + 60000).toISOString();
+  const windows = [{ kind: "session", label: "Session", usedPercent: 20, remainingPercent: 80, resetAt: later(2), blocked: true, blockedUntil: later(50) }, { kind: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0, resetAt: later(50) }];
+  const { cards } = await open([row("codex", { windows }), row("claude", { windows: [{ ...windows[0], blocked: undefined, blockedUntil: undefined }] }), row("kimi", { windows: [{ ...windows[0], blockedUntil: undefined }] })]);
+  const [blocked, free, unknown] = cards().map((c) => c.textContent);
+  assert.ok(blocked.includes("Session0% leftResets in 2d 2h") && !blocked.includes("80%"));
+  assert.ok(free.includes("Session80% leftResets in 2h"));
+  // Nobody knows when, so it does not name the wrong time.
+  assert.ok(unknown.includes("Session0% left") && !unknown.includes("Resets"));
+});

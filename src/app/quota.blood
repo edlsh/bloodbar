@@ -39,9 +39,22 @@ priv fn blocking(kind: str) -> u64 {
     }
 }
 priv fn used_up(w: Limit, now: f64) -> bool { w.usedPercent >= 100.0 && (w.resetsAt ?? std.f64.INFINITY) > now }
+// Kimi's month is shared by all its features. Once it is used up, Kimi Code stops too, whatever its own windows say.
+priv const MONTH_POOL: str = "kimi-monthly"
+priv fn month_blocks(kind: str, own: Limit, u: Snapshot, now: f64) -> Option<Limit> {
+    if kind != "kimi" { return .None }
+    for e in u.extraWindows {
+        if e.id != MONTH_POOL || !e.usageKnown || !used_up(e.window, now) || (e.window.windowMinutes ?? 0.0) <= (own.windowMinutes ?? 300.0) { continue }
+        let out = stopped(own, [e.window.clone()], now)
+        out.resetDescription = .Some("Blocked by monthly limit")
+        return .Some(out)
+    }
+    .None
+}
 /// The first window while a longer one is used up: nothing is left of it either, until all of them have started again.
 pub fn blocked_window(kind: str, u: Snapshot, now: f64) -> Option<Limit> {
     let own = u.primary.clone() ?? return .None
+    if month_blocks(kind, own, u, now) is .Some(x) { return .Some(x) }
     let n = blocking(kind)
     let holds: Vec<Limit> = []
     for (w, rank) in [(u.secondary.clone(), 1u64), (u.tertiary.clone(), 2)] {
@@ -49,7 +62,11 @@ pub fn blocked_window(kind: str, u: Snapshot, now: f64) -> Option<Limit> {
         // Without a length the first window is a session.
         if rank <= n && (x.windowMinutes ?? 0.0) > (own.windowMinutes ?? 300.0) && used_up(x, now) { holds.push(x.clone()) }
     }
-    if holds.is_empty() { return .None }
+    if holds.is_empty() { .None } else { .Some(stopped(own, holds, now)) }
+}
+// A window that nothing is left of until these have started again.
+priv fn stopped(own: Limit, longer: Vec<Limit>, now: f64) -> Limit {
+    let holds = longer.clone()
     if used_up(own, now) { holds.push(own.clone()) }
     let out = own.clone()
     out.usedPercent = most(100.0, own.usedPercent)
@@ -57,28 +74,41 @@ pub fn blocked_window(kind: str, u: Snapshot, now: f64) -> Option<Limit> {
     for x in holds { if out.resetsAt is .Some(t) { out.resetsAt = if x.resetsAt is .Some(end) { .Some(most(t, end)) } else { .None } } }
     // One without a known end may still say something about it.
     if out.resetsAt.is_none() && holds.len() == 1 && holds[0].resetDescription.is_some() { out.resetDescription = holds[0].resetDescription.clone() }
-    .Some(out)
+    out
 }
 /// The three main windows as they are shown. History, hooks and JSON have what the service said.
 pub fn main_windows(kind: str, u: Snapshot, now: f64) -> Vec<Option<Limit>> {
     let first = blocked_window(kind, u, now)
-    [if first.is_some() { first } else { u.primary.clone() }, u.secondary.clone(), u.tertiary.clone()]
+    let second: Option<Limit> = if u.secondary is .Some(x) { month_blocks(kind, x, u, now) } else { .None }
+    [if first.is_some() { first } else { u.primary.clone() }, if second.is_some() { second } else { u.secondary.clone() }, u.tertiary.clone()]
+}
+/// The same for the windows after them.
+pub fn extra_windows(kind: str, u: Snapshot, now: f64) -> Vec<Extra> {
+    let out = u.extraWindows.clone()
+    for i in 0..out.len() { if out[i].usageKnown { if month_blocks(kind, out[i].window, u, now) is .Some(x) { out[i].window = x } } }
+    out
 }
 
 // `blocked` means that a longer window is the reason, which therefore leads.
 pub struct Need { label: str, limit: Limit, pace: Option<Pace>, late: bool, blocked: bool = false }
 pub fn quota_of(id: str, l: Limit, label: str, now: f64) -> Need {
-    let pace = pace_of(id, l, now)
+    // One that refills in steps never starts again as a whole.
+    let pace: Option<Pace> = if (l.nextRegenPercent ?? 0.0) > 0.0 { .None } else { pace_of(id, l, now) }
     Need { label: window_title(l, label), limit: l.clone(), late: nearly_empty(l, now) || (if pace is .Some(p) { p.early } else { false }), pace }
+}
+/// Whether a longer window blocks this one of the three main windows.
+pub fn blocked_slot(kind: str, u: Snapshot, slot: u64, now: f64) -> bool {
+    if slot == 0 { return blocked_window(kind, u, now).is_some() }
+    if slot > 1 { return false }
+    month_blocks(kind, u.secondary.clone() ?? return false, u, now).is_some()
 }
 /// The account's windows in the provider's order. A spending limit stands in when there are none.
 pub fn quotas(w: Wiring, u: Snapshot, now: f64) -> Vec<Need> {
     let out: Vec<Need> = []
     let names = window_labels(w, u, now)
     let slots = main_windows(w.kind(), u, now)
-    for i in 0..3 { if slots[i] is .Some(l) { out.push(quota_of(w.kind(), l, names[i], now)) } }
-    if blocked_window(w.kind(), u, now).is_some() { out[0].blocked = true }
-    if out.is_empty() { for e in u.extraWindows { if e.usageKnown { out.push(quota_of(w.kind(), e.window, e.title, now)) } } }
+    for i in 0..3 { if slots[i] is .Some(l) { let q = quota_of(w.kind(), with_refill(l, u), names[i], now); q.blocked = blocked_slot(w.kind(), u, i, now); out.push(q) } }
+    if out.is_empty() { for e in extra_windows(w.kind(), u, now) { if e.usageKnown { out.push(quota_of(w.kind(), e.window, e.title, now)) } } }
     if out.is_empty() { if u.cost is .Some(c) { if c.limit > 0.0 { out.push(quota_of(w.kind(), Limit { usedPercent: pct(c.used, c.limit), resetsAt: c.resetsAt }, c.period ?? "Spend", now)) } } }
     out
 }

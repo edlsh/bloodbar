@@ -1,0 +1,59 @@
+namespace bloodbar
+
+// Droid's access token from Safari's local storage. WebKit names each site's folder by a hash, so BloodBar goes straight to Droid's
+// and learns nothing about other sites. The refresh token next to it stays unread: using it would sign Safari out.
+
+/// WebKit's name for the folder of a site: the hash of its address and the store's own salt.
+pub fn webkit_folder(origin: str, salt: [u8]) -> str {
+    let all = std.bytes.of_str(origin)
+    for b in salt { all.push(b) }
+    let sum = std.crypto.sha256(all)
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(sum.len(), .UrlNoPad), 0)
+    let _ = std.enc.base64_encode_into(sum, .UrlNoPad, mut out)
+    std.text.from_utf8(out) ?? ""
+}
+// WebKit writes UTF-16 without a mark.
+priv fn webkit_text(kind: str, hex: str) -> str {
+    let d = cookie_hex(hex)
+    if kind != "blob" { return std.text.from_utf8(d) ?? "" }
+    let marked: Vec<u8> = [0]
+    for b in d { marked.push(b) }
+    level_text(marked) ?? ""
+}
+// Whether Safari's files are open to BloodBar anyway. Its cookies are read first, so this never leads to a new question from macOS.
+priv fn safari_open(inside: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open("$inside/Cookies/Cookies.binarycookies", .ReadNonBlockNoFollow) else { return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+/// What Droid keeps in Safari, one entry per profile and site. The profiles have the names that cookies.blood gives them.
+pub fn safari_storage(home: str, need: StorageNeed) -> Vec<StorageEntry> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<StorageEntry> = []
+    let inside = "$home/Library/Containers/com.apple.Safari/Data/Library"
+    // With another browser's profile chosen, not even Safari's cookies are looked at.
+    if !need.profiles.one.is_empty() && !need.profiles.one.starts_with("Safari/") { return out }
+    if !home.starts_with("/") || !safari_open(inside) { return out }
+    let refused = false
+    let stores: Vec<(str, str)> = [("Default", "$inside/WebKit/WebsiteData/Default")]
+    for root in ["$inside/WebKit/WebsiteDataStore", "$home/Library/WebKit/WebsiteDataStore"] { for name in cookie_folders(root, mut refused) { stores.push((name.clone(), "$root/$name/Origins")) } }
+    for (profile, store) in stores {
+        if !need.profiles.allows("Safari", profile) { continue }
+        let .Ok(salt) = try std.sys.Fs.read_regular_bounded_nofollow("$store/salt", 64) else { continue }
+        if salt.len() != 8 { continue }
+        for origin in need.origins {
+            let name = webkit_folder(origin, salt.view_of())
+            let path = "$store/$name/$name/LocalStorage/localstorage.sqlite3"
+            let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+            if !(st.kind is .File) { continue }
+            let one = StorageEntry { browser: "Safari", profile: profile.clone(), origin: origin.clone() }
+            for key in need.keys {
+                let rows = cookie_query(path, "SELECT typeof(value), hex(value) FROM ItemTable WHERE key = '$key' AND length(value) < 65536 LIMIT 1") ?? continue
+                if rows.len() != 1 { continue }
+                let f = rows[0].split("|")
+                if f.len() == 2 { one.items.push(StorageItem { key: key.clone(), value: webkit_text(f[0], f[1]) }) }
+            }
+            if one.items.len() > 0 { out.push(one) }
+        }
+    }
+    out
+}

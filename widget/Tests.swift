@@ -23,21 +23,30 @@ struct Tests {
         check("refuses a long file", WidgetData(text: text + Data(repeating: 32, count: WidgetData.mostBytes)) == nil)
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bloodbar-widget-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let copy = SharedCopy(folder: folder)
-        check("has nothing before the first copy", copy.read() == nil)
-        check("asks for a redraw at first", try copy.write(text) == .visible && copy.read() == sample)
-        check("leaves the same figures alone", try copy.write(text) == .none)
-        let later = changed("\"at\":1798468215000", "\"at\":1798468515000")
-        check("keeps a newer time without a redraw", try copy.write(later) == .unseen && copy.read()?.items[0].at == 1798468515000)
-        check("asks for a redraw when a figure changes", try copy.write(changed("\"used\":31", "\"used\":42")) == .visible)
-        check("keeps the last good copy", (try? copy.write(Data("{}".utf8))) == nil && copy.read()?.items[1].used == 42)
-        let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("widget.json").path)[.posixPermissions] as? Int
-        check("is readable by this user only", mode == 0o600)
+        do {
+            // Not at the end of main, which exit() never reaches.
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let copy = SharedCopy(folder: folder)
+            check("has nothing before the first copy", copy.read() == nil)
+            check("asks for a redraw at first", try copy.write(text) == .visible && copy.read() == sample)
+            check("leaves the same figures alone", try copy.write(text) == .none)
+            let later = changed("\"at\":1798468215000", "\"at\":1798468515000")
+            check("keeps a newer time without a redraw", try copy.write(later) == .unseen && copy.read()?.items[0].at == 1798468515000)
+            check("asks for a redraw when a figure changes", try copy.write(changed("\"used\":31", "\"used\":42")) == .visible)
+            check("keeps the last good copy", (try? copy.write(Data("{}".utf8))) == nil && copy.read()?.items[1].used == 42)
+            let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("widget.json").path)[.posixPermissions] as? Int
+            check("is readable by this user only", mode == 0o600)
+        }
+        check("leaves no folder behind", !FileManager.default.fileExists(atPath: folder.path))
 
         try figures(sample: text)
 
         check("is current for two hours", sample.staleSince(checked + 7199) == nil && sample.staleSince(checked + 7200) == checked)
+        // Another program can have noted a figure long before BloodBar read it.
+        let mixed = changed("\"used\":0,\"late\":false,\"at\":1798468215000", "\"used\":0,\"late\":false,\"at\":1798457415000")
+        let one = WidgetData(text: mixed)!
+        check("tells one old figure from the others", one.items.map { $0.isStale(checked) } == [false, false, false, true] && one.staleSince(checked) == checked - 10800)
+        check("does not date a figure that has no room", one.staleSince(checked, first: 3) == nil)
         // Claude's window resets 5385 seconds after the check, and the figures turn old at 7200.
         check("redraws at a reset", sample.moments(from: checked + 5000) == [checked + 5000, checked + 5385])
         check("redraws when the figures turn old", sample.moments(from: checked + 6000) == [checked + 6000, checked + 7200])
@@ -79,7 +88,7 @@ struct Tests {
         check("lets only this user read the figures", mode == 0o600)
 
         check("redraws only the kinds of widgets that can show a change", WidgetData.redrawn(quotas: .visible, figures: .none, large: false) == ["BloodBarQuotas"]
-            && WidgetData.redrawn(quotas: .unseen, figures: .visible, large: false) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch"]
+            && WidgetData.redrawn(quotas: .unseen, figures: .visible, large: false) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"]
             && WidgetData.redrawn(quotas: .unseen, figures: .visible, large: true).first == "BloodBarQuotas" && WidgetData.redrawn(quotas: .unseen, figures: .unseen, large: true).isEmpty)
 
         // What each widget shows for a choice.
@@ -131,6 +140,216 @@ struct Tests {
         check("does not remember what is no account", copy.page() == work.id)
         let rights = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("page.txt").path)[.posixPermissions] as? Int
         check("lets only this user read which account is shown", rights == 0o600)
-        check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is off" && ProviderChoice.name("factory", in: all) == "Droid")
+        // The user turned amounts off, and the new file cannot be written.
+        let rich = changed("\"more\":0,", "\"more\":0,\"amounts\":true,")
+        _ = try copy.write(figures: rich)
+        check("keeps the last amounts while they are on", (try? copy.write(figures: changed("\"more\":0,", "\"more\":-1,\"amounts\":true,"))) == nil && copy.figures()?.amounts == true)
+        check("removes amounts that are turned off when the new figures are refused", (try? copy.write(figures: changed("\"more\":0,", "\"more\":-1,"))) == nil && copy.figures() == nil)
+        // As on a full disk: no file of this program may grow beyond 100 bytes for a moment.
+        func full(_ work: () -> Bool) -> Bool {
+            signal(SIGXFSZ, SIG_IGN)
+            var usual = rlimit()
+            getrlimit(RLIMIT_FSIZE, &usual)
+            var small = rlimit(rlim_cur: 100, rlim_max: usual.rlim_max)
+            setrlimit(RLIMIT_FSIZE, &small)
+            defer { setrlimit(RLIMIT_FSIZE, &usual) }
+            return work()
+        }
+        _ = try copy.write(figures: rich)
+        let isGone = full { (try? copy.write(figures: text)) == nil && copy.figures() == nil }
+        _ = try copy.write(figures: text)
+        let isKept = full { (try? copy.write(figures: changed("\"used\":10,", "\"used\":11,"))) == nil && copy.figures() == all }
+        check("removes amounts that are turned off when the disk is full, and otherwise keeps the last figures", isGone && isKept)
+        _ = try copy.write(figures: text)
+        try charts(all, now)
+        amounts(all)
+        placed(all)
+        check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is not in the list" && ProviderChoice.name("factory", in: all) == "Droid")
+    }
+
+    static func charts(_ all: Figures, _ now: Date) throws {
+        let work = all.accounts[1]
+        let checked = Date(timeIntervalSince1970: work.at! / 1000)
+        func labels(_ e: ChartEntry) -> [String] { if case .chart(let w, _, _) = e.state { w.map(\.label) } else { [] } }
+        func isOff(_ e: ChartEntry) -> Bool { if case .other(.off) = e.state { true } else { false } }
+
+        // A window of 100 minutes makes the numbers easy: 40 minutes are over.
+        func window(_ used: Int, gone: Double, minutes: Int = 100, _ forecast: String? = nil, by longer: String? = nil, own: Int? = nil) -> FigureWindow {
+            FigureWindow(label: "Session", figure: "\(100 - used)%", used: used, late: false, minutes: minutes, resetsAt: (checked.timeIntervalSince1970 + Double(minutes) * 60 * (1 - gone)) * 1000,
+                         forecast: forecast, blockedBy: longer, own: own, points: [[200, 10], [900, 99]])
+        }
+        let fast = Burn(window(80, gone: 0.4, "short"), checked: checked)!
+        check("draws the course from the start through the points to the check", fast.line.map(\.used) == [0, 10, 80] && fast.line[1].time == 0.2 && abs(fast.line[2].time - 0.4) < 1e-9)
+        check("says when a fast quota runs out", abs((fast.empty ?? checked).timeIntervalSince(checked) - 600) < 1e-6 && abs((fast.ahead?.time ?? 0) - 0.5) < 1e-9 && fast.ahead?.used == 100)
+        let slow = Burn(window(20, gone: 0.4, "lasts"), checked: checked)!
+        check("shows how much a slow quota will use until its reset", slow.empty == nil && slow.ahead?.time == 1 && abs((slow.ahead?.used ?? 0) - 50) < 1e-9)
+        // What the widget says, `later` seconds after the check.
+        func said(_ w: FigureWindow, _ kind: ChartEntry.Kind = .burn, later: Double = 60) -> ChartEntry { ChartEntry(date: checked + later, kind: kind, state: .chart(windows: [w], checked: checked, showUsed: false), title: "Claude") }
+        check("foretells only what BloodBar does", Burn(window(80, gone: 0.4), checked: checked)!.ahead == nil && said(window(80, gone: 0.4)).outlook(window(80, gone: 0.4), checked).0.isEmpty
+            && Burn(window(80, gone: 0.4, "later word"), checked: checked)!.ahead == nil)
+        check("draws no line ahead while it says that the window just started", Burn(window(20, gone: 0.046, "start"), checked: checked)!.ahead == nil && Burn(window(20, gone: 0.046, "start"), checked: checked)!.empty == nil
+            && said(window(20, gone: 0.046, "start")).outlook(window(20, gone: 0.046, "start"), checked).0 == "Just started")
+        check("leads to the reset when it says that the quota lasts", said(window(41, gone: 0.4, "lasts")).outlook(window(41, gone: 0.4, "lasts"), checked).0 == "Lasts until reset" && Burn(window(41, gone: 0.4, "lasts"), checked: checked)!.ahead == .init(time: 1, used: 100))
+        check("says that a quota is used up only when nothing is left", said(window(99, gone: 0.4)).outlook(window(99, gone: 0.4), checked).0.isEmpty && said(window(100, gone: 0.4)).outlook(window(100, gone: 0.4), checked).0 == "Used up")
+        let held = window(100, gone: 0.4, by: "Weekly", own: 20)
+        check("draws no course for a window that a longer one blocks, whenever it ends", Burn(held, checked: checked) == nil && said(held).outlook(held, checked).0 == "Blocked by Weekly" && Burn(window(100, gone: -3), checked: checked) == nil)
+        var ended = window(94, gone: 0.4, "short")
+        ended.past = [[1000, 100], [1100, 35]]
+        check("does not show the old figure after the reset", said(ended, later: 3599).figure(ended) == "6%" && said(ended, later: 3600).figure(ended) == "–" && said(ended, later: 3600).outlook(ended, checked).0 == "Reset")
+        check("says how old a chart is and still which quota it shows", said(ended, later: 7199).age == nil && said(ended, later: 7199).corner == "Session"
+            && said(ended, later: 7200).age == "From \(QuotaView.moment(checked, now: checked + 7200))" && said(ended, later: 7200).corner == "Session · From \(QuotaView.moment(checked, now: checked + 7200))")
+
+        var red = window(91, gone: 0.4, "lasts")
+        let calm = said(red).spoken(red, checked, false)
+        red.late = true
+        check("speaks the red sign like the other widgets, and only while it is there", calm.hasPrefix("9% left, Lasts until reset, Resets ") && said(red).spoken(red, checked, false).hasPrefix("9% left, needs attention, Lasts until reset, Resets ")
+            && said(red, later: 3600).spoken(red, checked, false) == "Reset, New figure not known yet")
+        check("has no course after the reset", said(red, later: 3599).course(red, checked) != nil && said(red, later: 3600).course(red, checked) == nil)
+        let soon = window(80, gone: 0.4, "short")
+        check("promises no moment that has passed", said(soon, later: 599).outlook(soon, checked).0.hasPrefix("Runs out") && said(soon, later: 599).course(soon, checked)?.ahead != nil
+            && said(soon, later: 600).outlook(soon, checked).0.isEmpty && said(soon, later: 600).course(soon, checked)?.ahead == nil && said(soon, later: 600).course(soon, checked)?.line.count == 3 && said(soon, later: 599).moments.contains(checked + 600))
+
+        // The points of the example window reach 99, which counts as its highest use.
+        ended.points = [[200, 10], [380, 80]]
+        let running = said(ended, .past).past(ended)
+        check("shows the present window last and says which one it is", running.bars == [100, 35, 94] && running.isLast && running.now == "Now 94%" && running.full == 1 && running.spoken == "100%, 35%, now 94%")
+        let over = said(ended, .past, later: 3600).past(ended)
+        check("keeps a window that just ended", over.bars == [100, 35, 94] && !over.isLast && over.now.isEmpty && over.spoken == "100%, 35%, 94%")
+        var known = ended
+        known.past = [[1000, 100], [Int((checked.timeIntervalSince1970 + 3600) / 60), 94]]
+        check("does not show a window twice that BloodBar counts as over", said(known, .past, later: 3600).past(known).bars == [100, 94])
+        var stopped = held
+        (stopped.past, stopped.points) = ([[1000, 40]], nil)
+        check("shows what a blocked window itself has used, and what blocks it", said(stopped, .past).past(stopped).bars == [40, 20] && said(stopped, .past).past(stopped).now == "Now 20% · blocked by Weekly" && said(stopped, .past).past(stopped).full == 0)
+        stopped.own = nil
+        check("leaves a blocked window out when its own use is not known", said(stopped, .past).past(stopped).bars == [40] && said(stopped, .past).past(stopped).now == "Blocked by Weekly")
+
+        check("offers every quota with a length for a chart", all.timed == ["\(work.id)|Session", "\(work.id)|Weekly", "\(work.id)|Daily Routines", "codex|Session", "codex|Weekly", "factory|Weekly"])
+        check("names a quota with its account", QuotaChoice.name("\(work.id)|Weekly", in: all) == "Claude · Work: Weekly" && QuotaChoice.name("gone|Weekly", in: all) == "Quota that is not in the list")
+        let chosen = ChartEntry.quota("codex|Weekly", .burn, in: all, date: now)
+        check("draws the chosen quota", chosen.title == "Codex" && labels(chosen) == ["Weekly"])
+        check("draws the most important quota of the first account without a choice", labels(.quota(nil, .burn, in: all, date: now)) == ["Session"] && ChartEntry.quota(nil, .burn, in: all, date: now).title == "Claude · Work")
+        check("draws no other quota when the chosen account is off", isOff(.quota("gone|Weekly", .past, in: all, date: now)) && isOff(.two("gone", in: all, date: now)))
+        check("has no chart for a quota that the account does not have now", { if case .other(.noChart) = ChartEntry.quota("codex|Monthly", .burn, in: all, date: now).state { true } else { false } }())
+        let both = ChartEntry.two(work.id, in: all, date: now)
+        check("draws the short and the long quota together", labels(both) == ["Session", "Weekly"] && labels(.two(nil, in: all, date: now)) == ["Session", "Weekly"])
+        check("redraws a chart at the reset", ChartEntry(date: checked + 5000, kind: .two, state: both.state).moments.contains(checked + 5385))
+    }
+
+    static func amounts(_ all: Figures) {
+        let checked = Date(timeIntervalSince1970: all.accounts[1].at! / 1000)
+        var days = Calendar(identifier: .gregorian)
+        days.timeZone = TimeZone(identifier: "UTC")!
+        func text(_ e: AmountEntry) -> String { if case .amount(let t, let about, _) = e.state { "\(t ?? "nothing") | \(about)" } else { "" } }
+        func isOff(_ e: AmountEntry) -> Bool { if case .switchedOff = e.state { true } else { false } }
+        var rich = all
+        rich.amounts = true
+        rich.accounts[2].money = FigureMoney(today: "$1.25", sum: "$80.00", days: 30, listed: true)
+        rich.accounts[3].money = FigureMoney(left: "$42.18")
+        func says(_ e: AmountEntry) -> String { if case .other(let state) = e.state { QuotaEntry(date: checked, state: state).words.0 } else { "" } }
+        check("shows no amount until the user allows it", isOff(.amount("openrouter", .left, in: all, date: checked, calendar: days)))
+        check("shows the balance", text(.amount("openrouter", .left, in: rich, date: checked, calendar: days)) == "$42.18 | Balance" && AmountEntry.amount(nil, .left, in: rich, date: checked, calendar: days).title == "OpenRouter")
+        check("shows what today and the last days cost, and that nobody is billed for it", text(.amount("codex", .today, in: rich, date: checked, calendar: days)) == "$1.25 | Today · list prices, not billed"
+            && text(.amount("codex", .sum, in: rich, date: checked, calendar: days)) == "$80.00 | Last 30 days · list prices, not billed")
+        check("says when a provider does not report an amount", text(.amount("codex", .left, in: rich, date: checked, calendar: days)).hasPrefix("nothing"))
+        let midnight = days.date(byAdding: .day, value: 1, to: days.startOfDay(for: checked))!
+        check("does not show yesterday's cost as today's", text(.amount("codex", .today, in: rich, date: midnight, calendar: days)) == "– | Today · not checked yet"
+            && text(.amount("codex", .sum, in: rich, date: midnight, calendar: days)).hasPrefix("$80.00"))
+        check("redraws an amount at midnight", AmountEntry.moments(from: midnight - 60, checked: nil, calendar: days) == [midnight - 60, midnight])
+        check("says how old an amount is", AmountEntry.amount("openrouter", .left, in: rich, date: checked + 7199, calendar: days).age == nil
+            && AmountEntry.amount("openrouter", .left, in: rich, date: checked + 7200, calendar: days).age == "From \(QuotaView.moment(checked, now: checked + 7200))")
+        // Signed out, but the logs of this Mac still say what was spent.
+        var alone = rich
+        alone.accounts[2].at = nil
+        alone.accounts[2].windows = []
+        alone.accounts[2].money = FigureMoney(left: FigureMoney.notKnown, today: "over $1.25", day: "2026-12-28", sum: "over $80.00", days: 30, listed: true, partial: true, at: checked.timeIntervalSince1970 * 1000)
+        check("shows the costs of an account that is signed out", text(.amount("codex", .today, in: alone, date: checked, calendar: days)) == "over $1.25 | Today · list prices, not billed" && text(.amount("codex", .left, in: alone, date: checked, calendar: days)) == "Not known | Balance")
+        check("says when not all logs were read yet", text(.amount("codex", .sum, in: alone, date: checked, calendar: days)) == "over $80.00 | Last 30 days so far · list prices, not billed")
+        check("starts with an account whose balance is known", AmountEntry.amount(nil, .left, in: alone, date: checked, calendar: days).title == "OpenRouter")
+        check("says that an account without any figures has no amount yet", says(.amount("claude", .left, in: rich, date: checked)) == "No amount" && says(.amount("gone", .left, in: rich, date: checked)) == "Turned off")
+        check("goes by the day of the costs, not by the time of the check", text(.amount("codex", .today, in: alone, date: midnight, calendar: days)) == "– | Today · not checked yet")
+        check("redraws only the Amount widget when an amount changes", rich.looksLike(all) && !rich.costsLike(all) && WidgetData.redrawn(quotas: .none, figures: .unseen, money: true, large: true) == ["BloodBarAmount"])
+    }
+
+    /// Which widgets on the desktop a change redraws.
+    static func placed(_ old: Figures) {
+        let date = Date(timeIntervalSince1970: old.accounts[1].at! / 1000 + 60)
+        let work = old.accounts[1].id
+        let kinds = WidgetData.redrawn(quotas: .visible, figures: .visible, money: true, large: true)
+        func redrawn(_ all: [Placed], _ new: Figures, quotas: Bool = false, from: Figures?, page: String? = nil) -> [String] {
+            Placed.redrawn(all, possible: kinds, quotas: quotas, from: from, to: new, page: page, date: date)
+        }
+        func each(_ id: String, _ provider: String, _ quota: String) -> [Placed] {
+            [Placed(kind: "BloodBarAccount", size: .small, choice: .account(id)), Placed(kind: "BloodBarAccounts", size: .medium, choice: .provider(provider)), Placed(kind: "BloodBarSwitch", size: .small, choice: .none),
+             Placed(kind: "BloodBarBurnDown", size: .medium, choice: .quota("\(id)|\(quota)")), Placed(kind: "BloodBarTwoBurnDowns", size: .medium, choice: .account(id)), Placed(kind: "BloodBarHistory", size: .medium, choice: .quota("\(id)|\(quota)"))]
+        }
+        let claude = each(work, "claude", "Weekly"), codex = each("codex", "codex", "Weekly")
+        var new = old
+        new.accounts[2].windows[1].used = 32
+        new.accounts[2].windows[1].figure = "68%"
+        check("does not redraw the widgets of other accounts", redrawn(claude, new, from: old, page: work).isEmpty)
+        check("redraws every widget of the account that changed", redrawn(codex, new, from: old, page: "codex") == ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"])
+        check("redraws a kind once when one of its widgets changed", redrawn(claude + codex, new, from: old, page: work) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"])
+        check("redraws only the chart of the quota that changed", redrawn(each("codex", "codex", "Session"), new, from: old, page: work) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarTwoBurnDowns"])
+        check("redraws a widget whose choice macOS does not tell", redrawn([Placed(kind: "BloodBarAccount", size: .small, choice: .unknown)], new, from: old) == ["BloodBarAccount"])
+        check("redraws everything after the first figures", redrawn(claude, old, from: nil).count == 6)
+        let sizes = [Placed(kind: "BloodBarQuotas", size: .small, choice: .none)], large = [Placed(kind: "BloodBarQuotas", size: .large, choice: .none)]
+        check("redraws the first widget by the file that it reads", redrawn(sizes, new, from: old).isEmpty && redrawn(sizes, old, quotas: true, from: old) == ["BloodBarQuotas"] && redrawn(large, new, from: old) == ["BloodBarQuotas"])
+        var later = old
+        for i in later.accounts.indices { later.accounts[i].at = later.accounts[i].at.map { $0 + 300000 } }
+        later.accounts[1].windows[0].points = [[1, 1]]
+        check("redraws nothing for a newer time or a new point", redrawn(claude + codex + large, later, from: old, page: work).isEmpty)
+        var used = old
+        used.showUsed = true
+        check("redraws every widget but History, which always shows it, when they should show what is used", redrawn(claude + large, used, from: old, page: work) == ["BloodBarQuotas", "BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns"])
+        var fewer = old
+        fewer.accounts.removeLast()
+        check("redraws only the Switcher when an account goes that no other widget shows", redrawn(claude, fewer, from: old, page: work) == ["BloodBarSwitch"])
+        var rich = old
+        rich.amounts = true
+        rich.accounts[3].money = FigureMoney(left: "$42.18")
+        var richer = rich
+        richer.accounts[3].money = FigureMoney(left: "$41.00")
+        func amount(_ id: String, _ kind: AmountKind) -> [Placed] { [Placed(kind: "BloodBarAmount", size: .small, choice: .amount(id, kind))] }
+        check("redraws an amount only when it is the one that changed", redrawn(amount("openrouter", .left), richer, from: rich) == ["BloodBarAmount"]
+            && redrawn(amount("openrouter", .today), richer, from: rich).isEmpty && redrawn(amount("codex", .left), richer, from: rich).isEmpty && redrawn(claude, richer, from: rich, page: work).isEmpty)
+
+        // Turning amounts on or off, also while no account has one, and the accounts themselves.
+        var on = old
+        on.amounts = true
+        check("notices that amounts were turned on while no account has one", !on.costsLike(old) && WidgetData.redrawn(quotas: .none, written: .unseen, from: old, to: on, large: true) == ["BloodBarAmount"] && redrawn(amount("codex", .left), on, from: old) == ["BloodBarAmount"])
+        var less = on
+        less.accounts.removeAll { $0.id == "kimi" }
+        check("notices that an account without any amount was turned off", !less.costsLike(on) && redrawn(amount("kimi", .left), less, from: on) == ["BloodBarAmount"] && redrawn(amount("codex", .left), less, from: on).isEmpty)
+        check("does not count accounts while amounts are off", fewer.costsLike(old))
+        // The first check of a new day, with the same amount as the day before.
+        var dayOne = on, dayTwo = on
+        dayOne.accounts[2].money = FigureMoney(today: "$0.00", day: "2026-12-28", sum: "$80.00", days: 30, listed: true)
+        dayTwo.accounts[2].money = FigureMoney(today: "$0.00", day: "2026-12-29", sum: "$80.00", days: 30, listed: true)
+        let morning = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 9))!
+        check("redraws the cost of today on a new day with the same amount", !dayTwo.costsLike(dayOne)
+            && Placed.redrawn(amount("codex", .today), possible: ["BloodBarAmount"], quotas: false, from: dayOne, to: dayTwo, page: nil, date: morning) == ["BloodBarAmount"]
+            && Placed.redrawn(amount("codex", .sum), possible: ["BloodBarAmount"], quotas: false, from: dayOne, to: dayTwo, page: nil, date: morning).isEmpty)
+        var moved = old
+        moved.accounts[2].windows[1].resetsAt! += 60000
+        check("does not redraw History when only the reset moved by a minute", redrawn(codex, moved, from: old, page: work) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarBurnDown", "BloodBarTwoBurnDowns"])
+        moved.accounts[2].windows[1].past = [[29000000, 40]]
+        check("redraws History when a window is over", redrawn(codex, moved, from: old, page: work).last == "BloodBarHistory")
+        check("redraws everything when the figures are gone", WidgetData.redrawn(quotas: .unseen, written: nil, from: on, to: nil, large: true).count == 8 && WidgetData.redrawn(quotas: .unseen, written: nil, from: on, to: on, large: true).isEmpty)
+
+        func says(_ e: QuotaEntry) -> String { switch e.state { case .off: "off"; case .unlisted: "unlisted"; default: "figures" } }
+        // The accounts of a full list changed, so the missing one may be on after all.
+        for p in [Placed(kind: "BloodBarAccount", size: .small, choice: .account("gone")), Placed(kind: "BloodBarBurnDown", size: .medium, choice: .quota("gone|Weekly")), Placed(kind: "BloodBarAmount", size: .small, choice: .amount("gone", .left))] {
+            var before = old, after = old
+            after.more = 3
+            (before.amounts, after.amounts) = (true, true)
+            check("redraws \(p.kind) when an account that was off may only have no room", redrawn([p], after, from: before) == [p.kind] && redrawn([p], before, from: before).isEmpty)
+        }
+        let off = QuotaEntry(date: date, state: .off).words, unlisted = QuotaEntry(date: date, state: .unlisted).words
+        check("has other words for an account that is off than for one that had no room", off.0 == "Turned off" && unlisted.0 == "Not in the list" && off.1 != unlisted.1)
+        var full = old
+        full.more = 3
+        check("does not say that an account is off when it may only have no room", says(.account("gone", in: old, size: .small, date: date)) == "off" && says(.account("gone", in: full, size: .small, date: date)) == "unlisted"
+            && says(.provider("gone", in: full, size: .medium, date: date)) == "unlisted" && says(.account("codex", in: full, size: .small, date: date)) == "figures")
     }
 }

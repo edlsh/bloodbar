@@ -30,12 +30,14 @@ exe = root.replace('\\', '\\\\')
 for c in '"$`':
     exe = exe.replace(c, '\\' + c)
 exe = exe.replace('%', '%%').replace('\\', '\\\\')
+# GLib looks for the program before it turns "%%" into "%", so it refuses a launcher whose program has a percent sign in its path.
+shell = r'/bin/sh -c "exec \\"\\$0\\" \\"\\$@\\"" ' if '%' in root else ''
 icon = root.replace('\\', '\\\\')
 pathlib.Path(desktop).write_text(f"""[Desktop Entry]
 Type=Application
 Name=BloodBar
 Comment=AI usage, spending and reset times
-Exec="{exe}/bloodbar" menu
+Exec={shell}"{exe}/bloodbar" menu
 Icon={icon}/icon.png
 Terminal=false
 Categories=Utility;

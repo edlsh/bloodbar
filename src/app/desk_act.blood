@@ -16,6 +16,23 @@ pub service Hands {
     /// Registers or removes the login item. Returns what macOS said against it, or "".
     fn set_login(on: bool) -> str
     fn login_items()
+    /// Whether a file belongs to the user, is no link, and nobody else may change it.
+    fn mine(path: str) -> bool
+    /// Where macOS lets BloodBar raise windows of other apps. With `ask` it asks the user if that is nowhere, but since
+    /// macOS 27.3 it may show no question.
+    fn may_raise(ask: bool) -> Reach
+}
+/// Where nothing can be opened, such as a sign-in in a terminal on Linux.
+pub layer Hands.Nothing: Hands {
+    fn open(_what: str) -> bool { false }
+    fn launch(_app: str, _args: Vec<str>) -> bool { false }
+    fn keep(_account: str, _value: str) -> bool { false }
+    fn forget(_account: str) -> bool { false }
+    fn login() -> i64 { 0 }
+    fn set_login(_on: bool) -> str { "" }
+    fn login_items() {}
+    fn mine(_path: str) -> bool { false }
+    fn may_raise(_ask: bool) -> Reach { .Nowhere }
 }
 pub bundle DeskWork = { Hands, Keys, std.sys.Fs, std.sys.Clock, std.sys.Process }
 
@@ -28,6 +45,8 @@ pub enum Step {
     Confirm
     // Asks before an account goes.
     ConfirmDrop { id: str }
+    // Asks before the hooks may run.
+    ConfirmHooks { digest: str }
     // Puts the keyboard in the field for a new account.
     NameAccount
     Find
@@ -40,17 +59,22 @@ priv fn edit(mut d: Desk, c: Change) -> bool needs { std.sys.Fs, std.sys.Clock }
     defer free_settings(move held)
     let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return false }
     let before = std.json.encode(s)
+    let (order, by_name) = (s.providers.clone(), s.listByName)
     if c is .Value { id, name, .. } { hold_region(mut s, id, name, d.at) }
     let problem = apply_change(mut s, c)
     if c is .Value { id, name, text } {
         let key = "value/${secret_name(id, name)}"
         let _ = d.refused.remove(key)
         if !problem.is_empty() { d.refused.insert(key, (text.clone(), problem.clone())) }
+    } else if c is .WarnAt { lane, id, text } {
+        let _ = d.refused.remove(warn_field(id, lane))
+        if !problem.is_empty() { d.refused.insert(warn_field(id, lane), (text.clone(), problem.clone())) }
     } else { d.note = problem.clone() }
     if !problem.is_empty() { return false }
     if std.json.encode(s) != before && !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return false }
-    if s.hidePersonal != d.settings.hidePersonal { d.share = true }
+    if s.hidePersonal != d.settings.hidePersonal || s.widgetAmounts != d.settings.widgetAmounts { d.share = true }
     d.settings = s
+    note_order(mut d, c, order, by_name)
     d.reports.retain { r => in_space(r, d.settings) }
     true
 }
@@ -81,9 +105,9 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
                 .Shift { id, up } => Change.Shift { id: shown_id(d, id), up }
                 other => other
             }
-            if edit(mut d, c) { if c is .Value { name, .. } { if name == FOLDER || name == GITHUB_CLIENT || name == "GROK_HOME" { look_up(mut d) } } }
+            if edit(mut d, c) { if c is .Value { name, .. } { if name == FOLDER || name == GITHUB_CLIENT || name == "GROK_HOME" { look_up(mut d) } }; if c is .AgentWindow(on) { d.reach = if on { Hands.may_raise(true) } else { .Nowhere } } }
         }
-        .Pane(key) => { d.adding = false; if key != d.pane && (!key.contains("@") || is_known(key, d.settings)) { d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
+        .Pane(key) => { d.adding = false; if key != d.pane && (!key.contains("@") || is_known(key, d.settings)) { leave_page(mut d); d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
         .Search(text) => { d.search = text.clone() }
         .Check(id) => {
             let one = shown_id(d, id)
@@ -109,6 +133,10 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
         .Usage(id) => {
             let url = usage_page(wiring(id) ?? return .Done, d.settings, d.at, d.report(id))
             if !allowed_url(url) || !Hands.open(url) { d.note = "macOS did not open the page." }
+        }
+        .Keys(id) => {
+            let url = new_key_page(wiring(id) ?? return .Done, d.settings, d.at)
+            if !url.starts_with("https://") || !Hands.open(url) { d.note = "macOS did not open the page." }
         }
         .KeyPage(id) => { if !Hands.open(key_page(wiring(id) ?? return .Done, d.settings, d.at)) { d.note = "macOS did not open the page." } }
         .File(id) => { d.note = open_sign_in_file(wiring(id) ?? return .Done, d.settings, d.at) }
@@ -157,7 +185,8 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             if d.waiting == id && d.waiting_way == way { d.waiting = ""; return .Done }
             let .Some(latest) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
             d.note = start_sign_in(d.at, d.program, latest, id, way)
-            if !d.note.is_empty() { return .Done }
+            // The account that is signed in now would end the waiting at once.
+            if !d.note.is_empty() || way == SWITCH { return .Done }
             if way == "web" || way == "app" {
                 let .Some(s) = save_login(d.at.folder, id, way) else { d.note = "Could not save the sign-in choice."; return .Done }
                 d.settings = s
@@ -176,6 +205,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             if problem.is_empty() && !save_settings(d.at.folder, s) { problem = "BloodBar could not save the settings." }
             if !problem.is_empty() { d.refused.insert(key, ("", problem)); return .Done }
             d.settings = s
+            leave_page(mut d)
             d.pane = "$kind@${trim(secret)}"
             d.adding = false
             d.note = ""
@@ -213,8 +243,17 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             d.login = Hands.login()
         }
         .LoginItems => Hands.login_items()
+        .Hooks(on) => {
+            if !on { stop_hooks(mut d) } else if hooks_as_shown(mut d) && !d.hooks.list.enabled && !d.hooks.digest.is_empty() { return .ConfirmHooks { digest: d.hooks.digest.clone() } }
+        }
+        .AllowHooks(digest) => allow_hooks(mut d, digest)
+        .Hook { mark, change, key } => edit_hook(mut d, mark, change, key)
+        .AddHook(mark) => add_hook(mut d, mark, secret)
+        .Accessibility => { if !Hands.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { d.note = "macOS did not open System Settings." } }
         .Find => return .Find
         .Close => return .Close
+        .UndoOrder => { if order_back(d) is .Some(c) { let _ = edit(mut d, c) } }
+        .Turn(back) => turn_page(mut d, back)
     }
     .Done
 }
@@ -227,6 +266,7 @@ pub fn look_up(mut d: Desk) needs { DeskWork } {
     if wiring(d.pane) is .Some(w) {
         d.file = sign_in_file(w, d.settings, d.at)
         d.ways = sign_ins_here(w, d.at, d.settings)
+        if w.kind() == "jetbrains" { d.ides = found_ides(d.at.home) }
         if by_browser(w) { d.profiles = browser_profiles(d.at.home, ["/Applications", "${d.at.home}/Applications"]) }
         for f in w.fields {
             if !f.secret || !f.open() { continue }
@@ -236,7 +276,9 @@ pub fn look_up(mut d: Desk) needs { DeskWork } {
     }
     look_spaces(mut d)
     if d.pane == "general" { d.login = Hands.login() }
+    if d.pane == "menu" && d.settings.agentWindow { d.reach = Hands.may_raise(false) }
     if d.pane == "advanced" { d.link = link_state(d.at.home, d.program) }
+    if d.pane == "hooks" { d.hooks = read_hooks(d.at.folder) }
 }
 /// What the last check of the shown Codex account found: the workspaces, whose sign-in it is, and maybe the command line tool.
 pub fn look_spaces(mut d: Desk) needs { DeskWork } {
@@ -255,12 +297,15 @@ pub fn reread(mut d: Desk, now: f64) -> bool needs { DeskWork } {
     if load_settings(d.at.folder) is .Some(s) { if std.json.encode(s) != std.json.encode(d.settings) { d.settings = s; news = true } }
     // The account that shows may have been removed on the command line.
     if d.pane.contains("@") && !is_known(d.pane, d.settings) { d.pane = kind_of(d.pane); news = true }
+    // The user may just have given or taken it in System Settings.
+    if d.pane == "menu" && d.settings.agentWindow && Hands.may_raise(false) != d.reach { news = true }
     if news {
         d.reports.retain { r => is_known(r.provider, d.settings) && in_space(r, d.settings) }
         look_up(mut d)
     }
     for r in desk_reports(d.at.folder, now) { if is_known(r.provider, d.settings) && in_space(r, d.settings) && put_report(mut d.reports, r, now) { news = true } }
     if news { look_spaces(mut d) }
+    if d.pane == "hooks" { let was = d.hooks.clone(); d.hooks = read_hooks(d.at.folder); if was.digest != d.hooks.digest || was.bad != d.hooks.bad || was.stale != d.hooks.stale || was.list.enabled != d.hooks.list.enabled || was.broken != d.hooks.broken { news = true } }
     news
 }
 /// What the automatic checks know. A failure is on the row of the update; anything else that did not work is below the choice.

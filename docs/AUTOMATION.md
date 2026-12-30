@@ -7,7 +7,19 @@ bloodbar sessions --json-v2 --pretty
 bloodbar sessions focus ID
 ```
 
-Lists your live Codex, Claude Code, Pi and OMP command-line processes. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app, not a specific terminal tab. Projects come from working directories. JSON can contain full paths: keep it private. No transcripts or process environments are read. This is local discovery, not a measure of turn activity or a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app, not a specific terminal tab. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+
+`source` is `cli`, `desktopApp` or `ide`. Codex runs the sessions of its app and of editors in one process, so BloodBar lists the logs that this process has open and that changed in the last 30 minutes. `pid` is then the shared process.
+
+`state` is `active` for an agent that works and `idle` for one that waits:
+
+- Claude Code says so itself in `sessions/PID.json` in its folder. BloodBar uses that file when it is there and its start time shows that this process wrote it.
+- Otherwise an agent works if its log changed in the last two minutes. A long command without output can look like waiting.
+- With several agents of one kind in one folder, BloodBar does not guess whose log is whose. An agent that does not say itself what it does then has `state` `active` and no `lastActivityAt`, and the menu and the table say `running`. The same goes for Codex terminals that let one shared process do the work; its sessions in that folder are then not listed apart from the terminals.
+
+BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It does not read what was said, and it stores nothing from these files.
+
+To see the agents in the menu, turn on **Settings › Menu Bar & Menu › Show running agents**. It starts switched off, and BloodBar then never looks for agents by itself. While it is on, BloodBar looks every 30 seconds. A click on an agent brings its app to the front.
 
 ## Hooks
 

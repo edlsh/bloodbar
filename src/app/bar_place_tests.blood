@@ -1,0 +1,185 @@
+namespace bloodbar
+
+priv const PLACE_NOW: f64 = 1798468215000.0
+priv fn place_change(mut s: Settings, key: str, on: bool) -> str { if (wanted(key, on, "")) is .Some(.Edit(c)) { apply_change(mut s, c) } else { "no such control" } }
+priv fn names_of(s: Settings) -> Vec<str> { status_groups(s).map { g => bar_name(g, s) } }
+priv fn place_report(id: str) -> Report { Report { provider: id.clone(), at: PLACE_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 20.0, windowMinutes: .Some(300.0), resetsAt: .Some(PLACE_NOW + 7200000.0) }) }) } }
+
+test "an icon keeps its name when the order changes, so macOS finds its place again" {
+    let s = Settings { providers: ["codex", "claude", "cursor"] }
+    assert names_of(s) == ["bloodbar"]
+    s.separateIcons = true
+    assert names_of(s) == ["bloodbar-codex", "bloodbar-claude", "bloodbar-cursor"]
+    let _ = apply_change(mut s, .First { id: "cursor" })
+    assert names_of(s) == ["bloodbar-cursor", "bloodbar-codex", "bloodbar-claude"]
+    let _ = apply_change(mut s, .Enable { id: "codex", on: false })
+    assert names_of(s) == ["bloodbar-cursor", "bloodbar-claude"]
+}
+test "the first start with names takes over the place from before, once" {
+    // The combined icon was the first item without a name.
+    assert first_place("bloodbar", 0, true, "", { n => if n == "Item-0" { .Some(412.0) } else { .None } }) == .Some(412.0)
+    assert first_place("bloodbar-claude", 1, true, "", { n => if n == "Item-1" { .Some(300.0) } else { .None } }) == .Some(300.0)
+    // Later the numbered places stay saved, but a provider that is added then does not get one.
+    assert first_place("bloodbar-claude", 1, false, "", { n => if n == "Item-1" { .Some(300.0) } else { .None } }).is_none() && first_place("bloodbar", 0, false, "", { n => if n == "Item-0" { .Some(412.0) } else { .None } }).is_none()
+    // A place of its own wins, and nothing is made up.
+    assert first_place("bloodbar", 0, true, "", { n => .Some(if n == "bloodbar" { 99.0 } else { 412.0 }) }).is_none()
+    assert first_place("bloodbar", 0, true, "", { _ => .None }).is_none()
+    // Turning on separate icons begins where the combined one was. The others have no place yet.
+    assert first_place("bloodbar-codex", 0, false, "", { n => if n == "bloodbar" { .Some(250.0) } else { .None } }) == .Some(250.0)
+    assert first_place("bloodbar-claude", 1, true, "", { n => if n == "bloodbar" { .Some(250.0) } else { .None } }).is_none()
+    for bad in [0.0f64, -5.0, std.f64.INFINITY] { assert first_place("bloodbar", 0, true, "", { n => if n == "Item-0" { .Some(bad) } else { .None } }).is_none() }
+}
+priv fn two_places(n: str) -> Option<f64> { if n == "bloodbar-codex" { .Some(250.0) } else if n == "bloodbar-claude" { .Some(200.0) } else { .None } }
+test "one icon again begins where the first separate one was" {
+    assert first_place("bloodbar", 0, false, "bloodbar-codex", { n => two_places(n) }) == .Some(250.0)
+    // Not at a start, when there was no item before, and not when it has a place of its own.
+    assert first_place("bloodbar", 0, false, "", { n => two_places(n) }).is_none()
+    assert first_place("bloodbar", 0, false, "bloodbar-codex", { n => .Some(if n == "bloodbar" { 99.0 } else { 250.0 }) }).is_none()
+    // A provider that comes to the front does not push another one away.
+    assert first_place("bloodbar-cursor", 0, false, "bloodbar-codex", { n => two_places(n) }).is_none()
+}
+test "the saved name of an icon doesn't tell what an account is called, and goes away with it" {
+    let s = Settings { providers: ["codex", "codex@Ada Lovelace", "codex@Work"], accounts: ["codex@Ada Lovelace", "codex@Work"], separateIcons: true, barApart: ["codex"] }
+    let names = names_of(s)
+    assert names.len() == 3 && names[0] == "bloodbar-codex" && names[1] != names[2]
+    for i in 1..3 { assert has("^bloodbar-codex-[0-9a-f]{16}$", names[i]) }
+    // Another way to make it would cost everybody the places of these icons.
+    assert names[2] == "bloodbar-codex-59e2c009f4fc7e4c"
+    // The same after another start and in another order.
+    s.providers = ["codex@Work", "codex@Ada Lovelace", "codex"]
+    assert names_of(s) == [names[2].clone(), names[1].clone(), names[0].clone()]
+    let now = s.clone()
+    remove_account(mut now, "codex@Ada Lovelace")
+    assert gone_items(s, now) == [names[1].clone()] && gone_items(now, now).is_empty()
+    // Turning something off keeps its place, and the main account always does.
+    let off = s.clone()
+    off.providers = []
+    assert gone_items(s, off).is_empty() && place_key(names[1]).starts_with("NSStatusItem Preferred Position bloodbar-codex-")
+}
+// What macOS and BloodBar keep about the items, also for the next start, and what BloodBar wanted since this one.
+priv struct Shelf { hidden: Vec<str> = [], mine: Vec<str> = [], wanted: Map<str, bool> = Map.new() }
+priv fn note_name(mut list: Vec<str>, name: str, on: bool) { list.retain { x => x != name }; if on { list.push(name.clone()) } }
+priv fn redraw_items(mut k: Shelf, s: Settings) {
+    let names = names_of(s)
+    for name in names {
+        let shows = !bar_hidden(s)
+        let t = icon_turn(k.wanted.lookup(name), shows, !k.hidden.contains(name), k.mine.contains(name))
+        if t.tell is .Some(yes) { note_name(mut k.hidden, name, !yes) }
+        note_name(mut k.mine, name, t.mine)
+        k.wanted.insert(name.clone(), shows)
+    }
+    // An item that goes away is a new one the next time.
+    for name in ["bloodbar", "bloodbar-codex", "bloodbar-claude"] { if !names.contains(name) { let _ = k.wanted.remove(name) } }
+}
+priv fn start_again(mut k: Shelf, s: Settings) { k.wanted = Map.new(); redraw_items(mut k, s) }
+test "an icon that BloodBar hid itself comes back, also after another start" {
+    let s = Settings { providers: ["codex"], barHide: true }
+    let none = Settings { providers: [], barHide: true }
+    let k = Shelf {}
+    start_again(mut k, s)
+    assert k.hidden.is_empty() && k.mine.is_empty()
+    for restarts in [false, true] {
+        redraw_items(mut k, none)
+        redraw_items(mut k, none)
+        assert k.hidden == ["bloodbar"]
+        // It ends, and a provider is turned on before it starts again.
+        if restarts { start_again(mut k, none); assert k.hidden == ["bloodbar"]; start_again(mut k, s) } else { redraw_items(mut k, s) }
+        assert k.hidden.is_empty() && k.mine.is_empty()
+    }
+    // With an icon for each provider the combined one comes back when it is needed again.
+    redraw_items(mut k, none)
+    let each = Settings { providers: ["codex", "claude"], barHide: true, separateIcons: true }
+    start_again(mut k, each)
+    assert k.hidden == ["bloodbar"] && names_of(each) == ["bloodbar-codex", "bloodbar-claude"]
+    start_again(mut k, s)
+    assert k.hidden.is_empty()
+    // The same when the user wants the icon back without a provider.
+    redraw_items(mut k, none)
+    start_again(mut k, Settings { providers: [] })
+    assert k.hidden.is_empty() && k.mine.is_empty()
+}
+test "an icon that the user hid in the system settings stays hidden" {
+    let s = Settings { providers: ["codex"], barHide: true }
+    let none = Settings { providers: [], barHide: true }
+    let k = Shelf { hidden: ["bloodbar"] }
+    start_again(mut k, s)
+    redraw_items(mut k, s)
+    assert k.hidden == ["bloodbar"] && k.mine.is_empty()
+    // Also when BloodBar had a reason of its own meanwhile.
+    for restarts in [false, true] {
+        if restarts { start_again(mut k, none); start_again(mut k, s) } else { redraw_items(mut k, none); redraw_items(mut k, s) }
+        assert k.hidden == ["bloodbar"] && k.mine.is_empty()
+    }
+    // Hidden by the user after BloodBar brought it back.
+    k = Shelf {}
+    start_again(mut k, none)
+    redraw_items(mut k, s)
+    k.hidden = ["bloodbar"]
+    redraw_items(mut k, s)
+    start_again(mut k, s)
+    assert k.hidden == ["bloodbar"]
+    // And one that the user shows although no provider is on isn't hidden at every redraw.
+    k = Shelf {}
+    start_again(mut k, none)
+    k.hidden = []
+    redraw_items(mut k, none)
+    assert k.hidden.is_empty()
+}
+test "opening the app again leads to Settings whenever no icon can be seen" {
+    // Hidden, not allowed in the menu bar, and none at all.
+    assert no_way_in([(false, false)]) && no_way_in([(true, false)]) && no_way_in([(false, true), (true, false)]) && no_way_in([])
+    assert !no_way_in([(true, true)]) && !no_way_in([(false, false), (true, true)])
+}
+test "each account of a provider can have an icon, which names it" {
+    let s = Settings { providers: ["codex", "claude", "codex@Work"], accounts: ["codex@Work"], separateIcons: true, barText: true }
+    let work = place_report("codex@Work")
+    assert status_groups(s) == [["codex", "codex@Work"], ["claude"]] && bar_text(work, s, PLACE_NOW, Habit {}) == "80%"
+    assert icon_note(s, "codex", "first/codex").ends_with("Choose the account from its menu.")
+    assert place_change(mut s, "bar-apart/codex", true) == ""
+    assert icon_note(s, "codex", "first/codex") == "Each account of this provider has its own icon." && icon_note(s, "claude", "first/claude").ends_with("Choose the account from its menu.")
+    assert status_groups(s) == [["codex"], ["codex@Work"], ["claude"]] && names_of(s).len() == 3 && names_of(s)[0] == "bloodbar-codex" && names_of(s)[1].starts_with("bloodbar-codex-") && names_of(s)[2] == "bloodbar-claude"
+    // Two icons look alike, so their text has the name, also without a percentage.
+    assert bar_text(work, s, PLACE_NOW, Habit {}) == "Work 80%" && bar_text(place_report("codex"), s, PLACE_NOW, Habit {}) == "Codex 80%" && bar_text(place_report("claude"), s, PLACE_NOW, Habit {}) == "80%"
+    s.barText = false
+    assert bar_text(work, s, PLACE_NOW, Habit {}) == "Work"
+    // One account alone needs no name, and one icon for everything none either.
+    set_enabled(mut s, "codex@Work", false)
+    assert bar_text(place_report("codex"), s, PLACE_NOW, Habit {}) == ""
+    set_enabled(mut s, "codex@Work", true)
+    s.separateIcons = false
+    assert status_groups(s).len() == 1 && bar_text(work, s, PLACE_NOW, Habit {}) == ""
+    // Settings offers it only where there are several accounts.
+    assert bar_apart_line(s, "codex").is_some() && bar_apart_line(s, "claude").is_none()
+    assert !place_change(mut s, "bar-apart/nothing", true).is_empty()
+}
+test "without a provider the icon goes only when the user wants that" {
+    let s = Settings { providers: [] }
+    assert !bar_hidden(s)
+    assert place_change(mut s, "bar-look/hide", true) == "" && bar_hidden(s)
+    set_enabled(mut s, "codex", true)
+    assert !bar_hidden(s)
+}
+test "opening the app again is noticed once" {
+    provide { std.sys.Host, Cocoa, Canvas, Knock } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let app = Cocoa.shared(Cocoa.application())
+        let door = front_door(app) ?? return assert false
+        assert !was_reopened(door)
+        // As macOS calls it.
+        assert Knock.reopen(door, app, false)
+        assert was_reopened(door) && !was_reopened(door)
+        Knock.no_delegate(app, .None)
+        Cocoa.release(door)
+    }
+}
+extern service Knock {
+    @objc("applicationShouldHandleReopen:hasVisibleWindows:") fn reopen(door: Obj, app: Obj, windows: bool) -> bool
+    @objc("setDelegate:") fn no_delegate(app: Obj, nothing: Option<Obj>)
+}
+// Without macOS: a test that saves a preference writes it into the real home folder, also from the sandbox of tools/test.sh.
+test "a place that macOS forgets with the item comes back, and one that the user changed stays" {
+    assert place_after(.Some(321.0), .None) == .Some(321.0)
+    assert place_after(.Some(321.0), .Some(555.0)).is_none()
+    assert place_after(.None, .None).is_none() && place_after(.Some(-4.0), .None).is_none()
+}

@@ -22,6 +22,8 @@ struct Preview {
         ]
         let all = Figures(text: try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3])))!
         for scheme in [ColorScheme.light, .dark] { try choices(all, now, scheme, out) }
+        for scheme in [ColorScheme.light, .dark] { try charts(all, now, scheme, out) }
+        for scheme in [ColorScheme.light, .dark] { try amounts(all, now, scheme, out) }
         for scheme in [ColorScheme.light, .dark] {
             // The sizes macOS gives a widget, with its usual margins.
             let sheet = Grid(horizontalSpacing: 16, verticalSpacing: 16) {
@@ -84,5 +86,92 @@ struct Preview {
         renderer.scale = 2
         guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
         try png.write(to: out.appendingPathComponent("widget-choices-\(scheme == .dark ? "dark" : "light").png"))
+    }
+
+    /// The widgets with a chart.
+    @MainActor static func charts(_ all: Figures, _ now: Date, _ scheme: ColorScheme, _ out: URL) throws {
+        // The example file has a use that goes down again, to test the points. A real one only grows.
+        var all = all
+        all.accounts[1].windows[1].points = [[40, 4], [120, 15], [210, 22], [300, 38]]
+        var long = all
+        // Twelve weeks that are over, and one that lasts.
+        long.accounts[2].windows[1].past = [62, 80, 45, 100, 71, 38, 90, 55, 100, 76, 64, 83].enumerated().map { [Int(now.timeIntervalSince1970 / 60) - (12 - $0.offset) * 10080, $0.element] }
+        long.accounts[2].windows[1].points = [[60, 3], [150, 8], [230, 21], [330, 24]]
+        var blocked = all
+        blocked.accounts[1].windows[0].resetsAt = blocked.accounts[1].windows[1].resetsAt
+        blocked.accounts[1].windows[0].used = 100
+        blocked.accounts[1].windows[0].figure = "0%"
+        blocked.accounts[1].windows[0].blockedBy = "Weekly"
+        blocked.accounts[1].windows[0].own = 20
+        blocked.accounts[1].windows[0].points = nil
+        blocked.accounts[1].windows[0].forecast = nil
+        blocked.accounts[1].windows[1].used = 100
+        blocked.accounts[1].windows[1].figure = "0%"
+        blocked.accounts[1].windows[1].forecast = nil
+        // The first minutes of a session, in which much was used at once.
+        var early = all
+        early.accounts[1].windows[0] = FigureWindow(label: "Session", figure: "80%", used: 20, late: false, minutes: 300, resetsAt: (now.timeIntervalSince1970 + 286 * 60) * 1000, forecast: "start", points: [[20, 8]])
+        func tile(_ e: ChartEntry, _ size: QuotaSize = .medium) -> some View {
+            ChartView(entry: e, size: size).padding(16).frame(width: 329, height: size == .large ? 345 : 155)
+                .background(scheme == .dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 20))
+        }
+        let sheet = HStack(alignment: .top, spacing: 16) {
+            VStack(spacing: 16) {
+                tile(.quota("\(all.accounts[1].id)|Session", .burn, in: all, date: now))
+                tile(.quota("codex|Weekly", .burn, in: long, date: now))
+                tile(.quota("\(all.accounts[1].id)|Weekly", .burn, in: all, date: now + 3 * 3600))
+            }
+            VStack(spacing: 16) {
+                tile(.two(all.accounts[1].id, in: all, date: now))
+                tile(.two(all.accounts[1].id, in: blocked, date: now))
+                tile(.quota("kimi|Spend", .burn, in: all, date: now))
+            }
+            VStack(spacing: 16) {
+                tile(.quota("codex|Weekly", .past, in: long, date: now))
+                tile(.quota("\(all.accounts[1].id)|Session", .past, in: all, date: now))
+                tile(.quota("factory|Weekly", .past, in: all, date: now))
+            }
+            VStack(spacing: 16) {
+                tile(.quota("codex|Weekly", .past, in: long, date: now), .large)
+                tile(.quota("\(all.accounts[1].id)|Session", .burn, in: early, date: now))
+            }
+            VStack(spacing: 16) {
+                tile(.quota("\(all.accounts[1].id)|Session", .past, in: blocked, date: now))
+                tile(.quota("\(all.accounts[1].id)|Session", .past, in: all, date: now + 95 * 60))
+                tile(.quota("\(all.accounts[1].id)|Session", .burn, in: all, date: now + 95 * 60))
+            }
+        }
+        .padding(16).background(Color(white: scheme == .dark ? 0.3 : 0.8)).environment(\.colorScheme, scheme)
+        let renderer = ImageRenderer(content: sheet)
+        renderer.scale = 2
+        guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
+        try png.write(to: out.appendingPathComponent("widget-charts-\(scheme == .dark ? "dark" : "light").png"))
+    }
+
+    /// The widget with one amount.
+    @MainActor static func amounts(_ all: Figures, _ now: Date, _ scheme: ColorScheme, _ out: URL) throws {
+        var rich = all
+        rich.amounts = true
+        rich.accounts[2].money = FigureMoney(left: "1,234,567.89 credits", today: "$1.25", sum: "over $1,280.40", days: 30, listed: true)
+        rich.accounts[3].money = FigureMoney(left: "$42.18")
+        let states: [AmountEntry] = [
+            .amount("openrouter", .left, in: rich, date: now), .amount("codex", .today, in: rich, date: now), .amount("codex", .sum, in: rich, date: now), .amount("codex", .left, in: rich, date: now),
+            .amount("openrouter", .today, in: rich, date: now), .amount("codex", .today, in: rich, date: now + 86400), .amount("gone", .left, in: rich, date: now), .amount("openrouter", .left, in: all, date: now),
+        ]
+        let sheet = Grid(horizontalSpacing: 16, verticalSpacing: 16) {
+            ForEach([0, 4], id: \.self) { start in
+                GridRow {
+                    ForEach(start..<start + 4, id: \.self) { i in
+                        AmountView(entry: states[i]).padding(16).frame(width: 155, height: 155)
+                            .background(scheme == .dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 20))
+                    }
+                }
+            }
+        }
+        .padding(16).background(Color(white: scheme == .dark ? 0.3 : 0.8)).environment(\.colorScheme, scheme)
+        let renderer = ImageRenderer(content: sheet)
+        renderer.scale = 2
+        guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
+        try png.write(to: out.appendingPathComponent("widget-amounts-\(scheme == .dark ? "dark" : "light").png"))
     }
 }

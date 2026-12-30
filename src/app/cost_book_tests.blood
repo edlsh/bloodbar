@@ -4,7 +4,7 @@ namespace bloodbar
 
 priv const NOV9_15: f64 = 1794236400000.0   // 2026-11-09 15:00 UTC
 
-priv fn book_of(d: str, source: str) -> CostBook needs { std.sys.Fs } { cost_open("$d/data", source) ?? CostBook { source: "missing" } }
+priv fn book_of(d: str, source: str) -> CostBook needs { std.sys.Fs } { cost_open("$d/data", CostSource { name: source.clone() }) ?? CostBook { source: "missing" } }
 priv fn book_ask(by: Vec<CostBy>, zone: str) -> CostAsk needs { std.sys.Fs } { CostAsk { by: by.clone(), zone: cost_zone(zone) } }
 priv fn book_mode(path: str) -> u16 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { s.mode % 512 } else { 0 } }
 
@@ -35,8 +35,8 @@ test "Codex: worktrees of a repository are one project, and hours follow the tim
         // In Kolkata an hour begins at half past: 20:31 and 20:50 there, then 21:50.
         assert cost_table(b, NONE, book_ask([.Hour], "Asia/Kolkata")).map({ l => "${show_num(l.hour - NOV9_15)}=${show_num(l.input)}" }) == ["-1800000=137", "1800000=200"]
         assert cost_table(b, NONE, book_ask([.Day], "Pacific/Auckland")).map({ l => l.day.clone() }) == ["2026-11-10"]
-        assert book_mode(cost_path("$d/data", "codex")) == 384
-        assert std.bytes.rfind(std.sys.Fs.read(cost_path("$d/data", "codex"))?, "SECRET").is_none()
+        assert book_mode(cost_path("$d/data", CostSource { name: "codex" })) == 384
+        assert std.bytes.rfind(std.sys.Fs.read(cost_path("$d/data", CostSource { name: "codex" }))?, "SECRET").is_none()
     }
 }
 
@@ -98,36 +98,41 @@ test "a stated cost, also of $0, stays apart from list prices, and what can have
         sums.add(CostRow { marks: COST_DAILY, slot: 20766 * 96, input: 5.0, requests: 1.0 })
         assert sums.list.len() == 5
         // A log can have any name, and its bytes come back as they were.
-        let b = CostBook { source: "xyz", models: [CostName { whose: "codex", name: "gpt-5.5", by: "litellm" }], logs: [CostLog { name: "database#7", kept: true, sessions: [CostSession { id: "seven", folder: "/w" }], rows: sums.list.clone(), blob: [1, 2, 3] }] }
-        cost_save(cost_path("$d/data", "xyz"), ["/root"], mut b)?
-        let again = cost_load(cost_path("$d/data", "xyz"), ["/root"]) ?? CostBook {}
-        assert again.logs[0].name == "database#7" && again.logs[0].kept && again.logs[0].blob == [1, 2, 3] && again.logs[0].rows.len() == 5 && again.logs[0].sessions[0].folder == "/w"
-        assert cost_load(cost_path("$d/data", "xyz"), ["/other"]).is_none()
+        let b = CostBook { source: "xyz", models: [CostName { whose: "codex", name: "gpt-5.5", by: "litellm" }], logs: [CostLog { name: "database#7", kept: true, sessions: [CostSession { id: "seven", folder: "/w" }], rows: sums.list.clone(), fresh_bytes: [1, 2, 3] }] }
+        cost_save(cost_path("$d/data", CostSource { name: "xyz" }), mut b)?
+        let again = cost_load(cost_path("$d/data", CostSource { name: "xyz" })) ?? CostBook {}
+        let fd = cost_reader(cost_path("$d/data", CostSource { name: "xyz" }))?
+        let bytes = again.logs[0].bytes(fd)
+        std.sys.Fs.close_quiet(move fd)
+        assert again.logs[0].name == "database#7" && again.logs[0].kept && bytes == [1, 2, 3] && again.logs[0].rows.len() == 5 && again.logs[0].sessions[0].folder == "/w"
         let all = cost_table([book_of(d, "xyz")], NONE, book_ask([.Hour, .Speed], "UTC"))
         // Standard: $0.50 at the list price, $0.07 and $0 as stated. Fast: 2.5 times the list price.
         assert all.len() == 2 && near(all[0].cost, 1.25) && near(all[1].cost, 0.57) && all[1].requests == 4.0 && all[1].unpriced == 1.0
         for zone in ["Pacific/Auckland", "America/New_York"] { let days = cost_table([book_of(d, "xyz")], NONE, book_ask([.Day], zone)); assert days[0].day == "2026-11-09" && days[0].input >= 5.0 }
         // One wrong bit in the first part, or in its length.
-        let good = std.sys.Fs.read(cost_path("$d/data", "xyz"))?
+        let good = std.sys.Fs.read(cost_path("$d/data", CostSource { name: "xyz" }))?
         for i in 0..COST_FRONT + cost_number(good, 16) + 8 {
-            if i % 11 != 0 && i != 16 { continue }
+            // Bytes 24 to 31 are the length of the second part, which nobody needs here.
+            if (i % 11 != 0 && i != 16) || (i >= 24 && i < COST_FRONT) { continue }
             let raw = good.clone()
             raw[i] = raw[i] ^ 1
-            std.sys.Fs.write_atomic(cost_path("$d/data", "xyz"), raw)?
-            assert cost_open("$d/data", "xyz").is_none()
+            std.sys.Fs.write_atomic(cost_path("$d/data", CostSource { name: "xyz" }), raw)?
+            assert cost_open("$d/data", CostSource { name: "xyz" }).is_none()
         }
     }
 }
 
 // ---- The cache of BloodBar 0.11, written as that version did.
-priv struct OldSum { day: i64, model: u64, kind: u8 = 0, input: i64 }
+// `real`: the log is still there, and that version read all of it.
+@derive(Copy)
+priv struct OldSum { day: i64, model: u64, kind: u8 = 0, input: i64, real: bool = false }
 priv fn book_old_sum(mut o: CostOut, x: OldSum) {
     o.i(x.day)
     o.u(x.model)
     o.b.push_byte(x.kind)
     for v in [x.input, 0, 0, 0, 0, 0, 1] { o.i(v) }
 }
-priv fn book_before(path: str, sign: str, names: Vec<str>, total: Vec<OldSum>, logs: Vec<(str, OldSum)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn book_before(path: str, sign: str, names: Vec<str>, total: Vec<OldSum>, logs: Vec<(str, str, OldSum)>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let o = CostOut {}
     o.s("bloodbar costs 1")
     o.s(sign)
@@ -139,21 +144,30 @@ priv fn book_before(path: str, sign: str, names: Vec<str>, total: Vec<OldSum>, l
     o.u(total.len())
     for x in total { book_old_sum(mut o, x) }
     o.u(logs.len())
-    for (name, x) in logs {
+    for (name, session, x) in logs {
         o.s(name)
-        o.u(10)
-        o.i(5)
-        o.h(1)
-        o.u(10)
-        o.h(2)
+        let stat = CostStat { size: 10, time: 1794236400000000000, inode: 1 }
+        let mark: u64 = 2
+        if x.real {
+            stat = cost_stat(name) ?? stat
+            let fd = std.sys.Fs.open(name, .Read)?
+            mark = cost_mark(fd, stat.size)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        o.u(stat.size)
+        o.i(stat.time)
+        o.h(stat.inode)
+        o.u(stat.size)
+        o.h(mark)
         o.flag(true)
-        o.s("old")
+        o.s(session)
         o.u(1)
         o.s("")
         o.s("")
         o.u(0)
-        o.u(1)
-        book_old_sum(mut o, x)
+        // Of two copies only one has the sums.
+        o.u(if x.input > 0 { 1 } else { 0 })
+        if x.input > 0 { book_old_sum(mut o, x) }
         o.u(0)
     }
     o.h(std.hash.xxh64(o.b, 1))
@@ -172,15 +186,15 @@ test "the sums of an older BloodBar stay in view until the logs were read, and c
         costs_put("$packed.zst", ["packed"])?
         let path = "$d/data/costs-codex.bin"
         // Day 20766 is 2026-11-09. One request of the packed log was Fast, 200000 tokens long: tier 1, band 1.
-        book_before(path, "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [(cx_file(roots[0].replace("/.codex/sessions", ""), "a"), OldSum { day: 20766, model: 0, input: 100 }), (packed, OldSum { day: 20765, model: 0, kind: 72, input: 200000 }), ("${roots[0]}/deleted.jsonl", OldSum { day: 20765, model: 0, input: 9 })])?
+        book_before(path, "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [(cx_file(roots[0].replace("/.codex/sessions", ""), "a"), "a", OldSum { day: 20766, model: 0, input: 100 }), (packed, "old", OldSum { day: 20765, model: 0, kind: 72, input: 200000 }), ("${roots[0]}/deleted.jsonl", "gone", OldSum { day: 20765, model: 0, input: 9 })])?
         let before = std.sys.Fs.read(path)?
         // Nothing was read yet, so the old sums show as they were.
         assert costs_days(costs_run("codex", d, NOV10, NY, 30, 0.0)) == "2026-11-08=200009 2026-11-09=100"
-        // $5 x 0.2 x 2.5 for the packed one. The deleted one is gone, as in an older BloodBar.
-        for _ in 0..2 { assert costs_text(costs_ask("codex", d)) == "2026-11-08 gpt-5.5 200000 0 0 0 1 2.500000; 2026-11-09 gpt-5.5 100 0 0 0 1 0.000500" }
+        // $5 x 0.2 x 2.5 for the packed one, and 9 tokens of the deleted one.
+        for _ in 0..2 { assert costs_text(costs_ask("codex", d)) == "2026-11-08 gpt-5.5 200009 0 0 0 2 2.500045; 2026-11-09 gpt-5.5 100 0 0 0 1 0.000500" }
         assert std.sys.Fs.read(path)? == before
         // Sums made from other folders say nothing here.
-        assert cost_old("$d/data", "codex", "codex", ["/other"]).is_none() && cost_old("$d/data", "codex", "codex", roots).is_some()
+        assert cost_old("$d/data", "codex", "codex", ["/other"], cost_places("codex", "/other", [])).is_none() && cost_old("$d/data", "codex", "codex", roots, cost_places("codex", d, [])).is_some()
         // Claude's old sums give way as soon as the logs were read.
         book_before("$d/data/costs-claude.bin", "claude|$NY|${std.text.join(claude_roots(d, []), "|")}", ["claude-haiku-4-5"], [OldSum { day: 20766, model: 0, input: 55 }], [])?
         assert costs_days(costs_run("claude", d, NOV10, NY, 30, 0.0)) == "2026-11-09=55"
@@ -196,9 +210,9 @@ test "clearing forgets the sums of all sources and accounts, but nothing else, a
         costs_put("$d/.claude/projects/p/one.jsonl", [cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [5, 0, 0, 0], "")])?
         assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
         for name in ["costs2-codex@Work.bin", "costs-codex.bin", "costs-claude@Home.bin", "prices.txt", "config.json", "costs-notes.txt", ".costs2-claude.bin.blood-tmp-1-2", ".costs2-codex@Gone.bin.blood-tmp-3-4", ".costs-codex.bin.blood-tmp-5-6"] { std.sys.write_text("$d/data/$name", "x")? }
-        let lock = std.sys.Fs.lock_path(cost_path("$d/data", "claude"))?
-        assert clear_costs_within("$d/data", 0).contains("Try again")
-        assert cost_open("$d/data", "claude").is_some()
+        let lock = std.sys.Fs.lock_path(cost_path("$d/data", CostSource { name: "claude" }))?
+        assert forget_costs("$d/data", "", 0).contains("Try again")
+        assert cost_open("$d/data", CostSource { name: "claude" }).is_some()
         std.sys.Fs.Lock.release(move lock)
         assert clear_costs("$d/data").is_empty()
         let left: Vec<str> = []
@@ -207,6 +221,260 @@ test "clearing forgets the sums of all sources and accounts, but nothing else, a
         assert left == ["config.json", "costs-notes.txt", "prices.txt"]
         assert clear_costs("$d/nowhere").is_empty()
         assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
+    }
+}
+
+// ---- Logs that are gone.
+
+test "Claude: the sums of a deleted log stay, and nothing counts twice when its answers turn up elsewhere" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5"
+        let one = "$d/.claude/projects/p/s1.jsonl"
+        // The last two do not say which answer they are, and look alike.
+        let nameless = cl(at, "", "", m, [7, 0, 0, 0], "")
+        let lines: Vec<str> = [cl(at, "m1", "q1", m, [100, 0, 0, 0], ",\"cwd\":\"/work/one\""), cl(at, "m2", "q2", m, [20, 0, 0, 0], ""), nameless.clone(), nameless.clone()]
+        costs_put(one, lines)?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=134"
+        // Moved to another folder, as when a project is renamed.
+        let two = "$d/.claude/projects/q/s1.jsonl"
+        std.sys.Fs.make_dir_all("$d/.claude/projects/q")?
+        std.sys.Fs.rename(one, two)?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=134" }
+        std.sys.Fs.remove(two)?
+        for _ in 0..3 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=134" }
+        // Its project is still known.
+        assert cost_table([book_of(d, "claude")], NONE, book_ask([.Project], "UTC"))[0].project == "/work/one"
+        // A continued session has a copy of one answer, and a new one.
+        costs_put("$d/.claude/projects/p/s2.jsonl", [cl(at, "m1", "q1", m, [100, 0, 0, 0], ""), cl(at, "m3", "q3", m, [3000, 0, 0, 0], "")])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=3134" }
+        // Both are gone, then the first one is restored under another name.
+        std.sys.Fs.remove("$d/.claude/projects/p/s2.jsonl")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=3134"
+        costs_put("$d/.claude/projects/p/restored.jsonl", lines)?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=3134" }
+        // Without time to read, a new log changes nothing.
+        costs_put("$d/.claude/projects/p/s4.jsonl", [cl(at, "m4", "q4", m, [40000, 0, 0, 0], "")])?
+        assert costs_days(costs_run("claude", d, NOV10, NY, 30, 0.0)) == "2026-11-09=3134"
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=43134"
+    }
+}
+
+test "Codex: the sums of a deleted log stay until the same session turns up with as much" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ",\"cwd\":\"/work/one\""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0]), cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0])]
+        costs_put(cx_file(d, "a"), lines)?
+        // It continues "a" and has 300 of its tokens in its own total.
+        costs_put(cx_file(d, "b"), [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [350, 0, 0, 0], [50, 0, 0, 0])])?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=350"
+        // Codex moves a log when its session is archived.
+        let archived = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-a.jsonl"
+        std.sys.Fs.make_dir_all("$d/.codex/archived_sessions")?
+        std.sys.Fs.rename(cx_file(d, "a"), archived)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=350" }
+        std.sys.Fs.remove(archived)?
+        for _ in 0..3 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=350" && r.note.is_empty() }
+        assert cost_table([book_of(d, "codex")], NONE, book_ask([.Project], "UTC")).map({ l => "${l.project}=${show_num(l.input)}" }) == ["/work/one=300", "=50"]
+        // Only the beginning of it turns up: the kept sums say more.
+        costs_put(cx_file(d, "a"), lines.slice(0, 3))?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=350" }
+        // It goes on, and now the log says more.
+        costs_put(archived, lines)?
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        let more = lines.clone()
+        more.push(cx_count("2026-11-09T15:03:00.000Z", [1300, 0, 0, 0], [1000, 0, 0, 0]))
+        costs_put(archived, more)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=1350" }
+    }
+}
+
+priv fn book_there(d: str, env: Vec<Header>) -> str needs { std.sys.Fs, std.sys.Clock } { costs_days(cost_scan("claude", "", d, "$d/data", env, NOV10, NY, 30, 60000.0)) }
+test "kept sums show only for the folder that they came from" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let line = cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [5, 0, 0, 0], "")
+        costs_put("$d/.claude/projects/p/one.jsonl", [line.clone()])?
+        costs_put("$d/other/projects/p/two.jsonl", [cl("2026-11-09T15:00:00.000Z", "m2", "q2", "claude-haiku-4-5", [70, 0, 0, 0], "")])?
+        let there: Vec<Header> = [header("CLAUDE_CONFIG_DIR", "$d/other")]
+        assert book_there(d, []) == "2026-11-09=5" && book_there(d, there) == "2026-11-09=70"
+        std.sys.Fs.remove("$d/.claude/projects/p/one.jsonl")?
+        std.sys.Fs.remove("$d/other/projects/p/two.jsonl")?
+        for _ in 0..2 { assert book_there(d, []) == "2026-11-09=5" && book_there(d, there) == "2026-11-09=70" }
+        // The usual folder needs no name of its own, whoever names it.
+        assert cost_source("codex", "", "/h", "/f", [header("CODEX_HOME", "/h/.codex")]).name == "codex" && cost_source("codex", "", "/h", "/f", []).name == "codex"
+        assert cost_source("claude", "Work", "/f/accounts/claude@Work", "/f", [header("CLAUDE_CONFIG_DIR", "/f/accounts/claude@Work/.claude")]).name == "claude@Work"
+        // An account whose folder the user chose, and then changed.
+        let a = cost_source("codex", "Work", "/x", "/f", [header("CODEX_HOME", "/x/.codex")]).name
+        assert a.starts_with("codex@Work#") && a != cost_source("codex", "Work", "/y", "/f", [header("CODEX_HOME", "/y/.codex")]).name
+    }
+}
+
+test "a removed account takes its sums along, and no other's" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        for name in ["costs2-codex@Work.bin", "costs2-codex@Work#12.bin", "costs-codex@Work.bin", "costs2-codex@Work 2.bin", "costs2-codex.bin", "costs2-claude@Work.bin", ".costs2-codex@Work.bin.blood-tmp-1-2", ".costs2-codex.bin.blood-tmp-3-4"] { std.sys.write_text("$d/$name", "x")? }
+        std.sys.Fs.make_dir_all("$d/accounts/codex@Work")?
+        assert drop_own_folder(d, "codex@Work")
+        let left: Vec<str> = []
+        for e in std.sys.Fs.list(d)? { if e.name.ends_with(".bin") || e.name.contains(".blood-tmp-") { left.push(e.name.clone()) } }
+        left.sort()
+        assert left == [".costs2-codex.bin.blood-tmp-3-4", "costs2-claude@Work.bin", "costs2-codex.bin", "costs2-codex@Work 2.bin"]
+    }
+}
+
+priv fn book_in(provider: str, d: str, base: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let env: Vec<Header> = if base.is_empty() { [] } else { [header(if provider == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }, base)] }
+    costs_days(cost_scan(provider, "", d, "$d/data", env, NOV10, NY, 30, 60000.0))
+}
+priv fn book_chat(id: str, n: i64) -> Vec<str> { [cx_meta("2026-11-09T15:00:00.000Z", id, ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [n, 0, 0, 0], [n, 0, 0, 0])] }
+test "switching between the usual folder and another one loses and doubles nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        // "both" is in both folders, as after copying one of them.
+        costs_put(cx_file(d, "a"), book_chat("a", 100))?
+        costs_put(cx_file(d, "both"), book_chat("both", 5))?
+        costs_put(cx_file("$d/two", "b"), book_chat("b", 7000))?
+        costs_put(cx_file("$d/two", "both"), book_chat("both", 5))?
+        let other = "$d/two/.codex"
+        for _ in 0..3 { assert book_in("codex", d, "") == "2026-11-09=105" && book_in("codex", d, other) == "2026-11-09=7005" }
+        // Coming back reads and writes nothing.
+        let stamps: Vec<u64> = []
+        for e in std.sys.Fs.list("$d/data")? { if e.name.ends_with(".bin") { stamps.push(std.sys.Fs.stat("$d/data/${e.name}")?.inode) } }
+        assert stamps.len() == 2 && book_in("codex", d, "") == "2026-11-09=105" && book_in("codex", d, other) == "2026-11-09=7005"
+        for e in std.sys.Fs.list("$d/data")? { if e.name.ends_with(".bin") { assert stamps.contains(std.sys.Fs.stat("$d/data/${e.name}")?.inode) } }
+        // Logs of one folder are deleted while the other one is in use.
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        std.sys.Fs.remove(cx_file(d, "both"))?
+        for _ in 0..2 { assert book_in("codex", d, other) == "2026-11-09=7005" && book_in("codex", d, "") == "2026-11-09=105" }
+        std.sys.Fs.remove(cx_file("$d/two", "b"))?
+        for _ in 0..2 { assert book_in("codex", d, "") == "2026-11-09=105" && book_in("codex", d, other) == "2026-11-09=7005" }
+    }
+}
+
+test "a variable that names the usual folder shows the same as none, also after logs were deleted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5"
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl(at, "m1", "q1", m, [5, 0, 0, 0], "")])?
+        costs_put("$d/.config/claude/projects/p/two.jsonl", [cl(at, "m2", "q2", m, [70, 0, 0, 0], "")])?
+        costs_put(cx_file(d, "a"), [cx_meta(at, "a", ""), cx_turn(at, "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])])?
+        std.sys.Fs.symlink("$d/.claude", "$d/claude-link")?
+        std.sys.Fs.symlink("$d/.codex", "$d/codex-link")?
+        for round in 0..2 {
+            for base in ["", "$d/.claude", "$d/.claude/", "$d/x/../.claude", "$d/claude-link", ""] { assert book_in("claude", d, base) == "2026-11-09=75" }
+            for base in ["", "$d/.codex", "$d/.codex/", "$d/codex-link", ""] { assert book_in("codex", d, base) == "2026-11-09=100" }
+            if round == 0 {
+                std.sys.Fs.remove("$d/.claude/projects/p/one.jsonl")?
+                std.sys.Fs.remove("$d/.config/claude/projects/p/two.jsonl")?
+                std.sys.Fs.remove(cx_file(d, "a"))?
+            }
+        }
+        let files: Vec<str> = []
+        for e in std.sys.Fs.list("$d/data")? { if e.name.ends_with(".bin") { files.push(e.name.clone()) } }
+        files.sort()
+        assert files == ["costs2-claude.bin", "costs2-codex.bin"]
+    }
+}
+
+test "Codex: what continues a deleted session never counts the inherited part" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0]), cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0])]
+        let next: Vec<str> = [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [350, 0, 0, 0], [50, 0, 0, 0])]
+        costs_put(cx_file(d, "a"), lines)?
+        costs_put(cx_file(d, "b"), next)?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=350"
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=350"
+        // A new file with the same lines is read from its start, and the session that it continues is gone. What was known stays.
+        costs_put(cx_file(d, "b"), next)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=350" }
+        // Only the beginning of "a" is back when "c" turns up. Taken from that, "c" would have 260 tokens of its own instead of 60.
+        costs_put(cx_file(d, "a"), lines.slice(0, 3))?
+        costs_put(cx_file(d, "c"), [cx_meta("2026-11-09T17:00:00.000Z", "c", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T17:00:01.000Z", "t3", "gpt-5.5"), cx_count("2026-11-09T17:01:00.000Z", [360, 0, 0, 0], [60, 0, 0, 0])])?
+        for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=350" && r.note.contains("1 continued Codex session is not counted") }
+        // All of "a" is back.
+        costs_put(cx_file(d, "a"), lines)?
+        for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=410" && r.note.is_empty() }
+    }
+}
+
+priv fn book_answer(n: i64) -> str { "${cl("2026-11-09T15:00:00.000Z", "m$n", "q$n", "claude-haiku-4-5", [n, 0, 0, 0], "")}\n" }
+test "Claude: only the beginning of a deleted log comes back under its old name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let p = "$d/.claude/projects/p/one.jsonl"
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+        std.sys.write_text(p, "${book_answer(5)}${book_answer(70)}")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=75"
+        std.sys.Fs.remove(p)?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=75"
+        std.sys.write_text(p, book_answer(5))?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=75" }
+        // It goes on with a new answer, and is deleted again.
+        costs_into(p, "${book_answer(5)}${book_answer(800)}")?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=875" }
+        std.sys.Fs.remove(p)?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=875" }
+    }
+}
+
+test "damaged bytes of a log are not used, and the log is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let p = "$d/.claude/projects/p/one.jsonl"
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+        std.sys.write_text(p, book_answer(5))?
+        assert costs_text(costs_ask("claude", d)) == "2026-11-09 claude-haiku-4-5 5 0 0 0 1 0.000005"
+        // The last byte of the file belongs to the output tokens of that request.
+        let path = cost_path("$d/data", CostSource { name: "claude" })
+        let raw = std.sys.Fs.read(path)?
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 1
+        std.sys.Fs.write_atomic(path, raw)?
+        costs_into(p, "${book_answer(5)}${book_answer(70)}")?
+        for _ in 0..2 { assert costs_text(costs_ask("claude", d)) == "2026-11-09 claude-haiku-4-5 75 0 0 0 2 0.000075" }
+    }
+}
+
+test "Codex: logs that are back count once, also while the time runs out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "a"), book_chat("a", 1))?
+        costs_put(cx_file(d, "b"), book_chat("b", 20))?
+        costs_put(cx_file(d, "c"), book_chat("c", 300))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=321"
+        for id in ["a", "b", "c"] { std.sys.Fs.rename(cx_file(d, id), "$d/$id")? }
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=321"
+        for id in ["a", "b", "c"] { std.sys.Fs.rename("$d/$id", cx_file(d, id))? }
+        // Each of these scans has time for one log only.
+        let r = costs_run("codex", d, NOV10, NY, 30, 0.001)
+        let n: u64 = 1
+        assert r.partial && costs_days(r) == "2026-11-09=321"
+        while r.partial && n < 50 { r = costs_run("codex", d, NOV10, NY, 30, 0.001); n += 1; assert costs_days(r) == "2026-11-09=321" }
+        assert !r.partial && !book_of(d, "codex").partial
     }
 }
 
@@ -289,5 +557,920 @@ test "a long prompt keeps its higher price in the stored sums" {
         costs_put(cx_file(d, "a"), [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [300000, 0, 0, 0], [300000, 0, 0, 0]), cx_count("2026-11-09T15:02:00.000Z", [400000, 0, 0, 0], [100000, 0, 0, 0])])?
         // Over 272000 tokens a request costs $10 per million, below it $5.
         for _ in 0..2 { assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 400000 0 0 0 2 3.500000" }
+    }
+}
+
+// "b" continues "a" after 1000 tokens, has 7000 of its own, and is the only log that is left. `sum`: what 0.11 knew of "a".
+priv fn book_left_alone(d: str, sum: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    costs_put(cx_file(d, "b"), [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [8000, 0, 0, 0], [7000, 0, 0, 0])])?
+    let roots = codex_roots(d, [])
+    let at = "${roots[0]}/2026/11/09/rollout-2026-11-09T10-00-00-"
+    book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [("${at}a.jsonl", "a", OldSum { day: 20766, model: 0, input: sum }), ("${at}b.jsonl", "b", OldSum { day: 20766, model: 0, input: 7000 })])?
+}
+test "Codex: at the update a continued session keeps its costs when the log that it continues is gone" {
+    provide { std.sys.Host } {
+        for packed in [true, false] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            book_left_alone(d, 1500)?
+            if packed { costs_put("${cx_file(d, "a")}.zst", ["packed"])? }
+            for _ in 0..3 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=8500" && r.note.is_empty() && !r.partial }
+            // "a" is back, so both can be read again.
+            costs_put(cx_file(d, "a"), [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0]), cx_count("2026-11-09T19:00:00.000Z", [1500, 0, 0, 0], [500, 0, 0, 0])])?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500" }
+            assert cost_table([book_of(d, "codex")], NONE, book_ask([.Session], "UTC")).map({ l => "${l.session}=${show_num(l.input)}" }) == ["b=7000", "a=1500"]
+        }
+    }
+}
+
+// What 0.11.1 stores for two copies of session "a": the newer copy has the sum, the older one is known but has none.
+priv fn book_before_twice(path: str, sign: str, newer: str, older: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = CostOut {}
+    o.s("bloodbar costs 1")
+    o.s(sign)
+    o.i(20600)
+    o.flag(false)
+    o.u(0)
+    o.u(1)
+    o.s("gpt-5.5")
+    o.u(0)
+    o.u(2)
+    for name in [newer.clone(), older.clone()] {
+        o.s(name)
+        o.u(10)
+        o.i(5)
+        o.h(1)
+        o.u(10)
+        o.h(2)
+        o.flag(true)
+        o.s("a")
+        o.u(2)
+        o.s("")
+        o.s("")
+        o.u(0)
+        if name == newer { o.u(1); book_old_sum(mut o, OldSum { day: 20766, model: 0, input: 1000 }) } else { o.u(0) }
+        o.u(0)
+    }
+    o.h(std.hash.xxh64(o.b, 1))
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, o.b.view_of())?
+}
+test "Codex: the newer of two copies was compressed before the update" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0])]
+        let name = "rollout-2026-11-09T10-00-00-a.jsonl"
+        costs_put("$d/.codex/sessions/2026/11/09/$name.zst", ["packed"])?
+        costs_put("$d/.codex/archived_sessions/$name", lines)?
+        let roots = codex_roots(d, [])
+        book_before_twice("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", "${roots[0]}/2026/11/09/$name", "${roots[1]}/$name")?
+        // Before anything was read, as 0.11.1 showed it.
+        assert costs_days(costs_run("codex", d, NOV10, NY, 30, 0.0)) == "2026-11-09=1000"
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=1000"
+    }
+}
+
+test "Codex: what an older BloodBar read in the meantime comes along, once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "a"), book_chat("a", 100))?
+        costs_put(cx_file(d, "m"), book_chat("m", 7))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=107"
+        // "m" is archived, and then deleted.
+        let archived = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-m.jsonl"
+        std.sys.Fs.make_dir_all("$d/.codex/archived_sessions")?
+        std.sys.Fs.rename(cx_file(d, "m"), archived)?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=107"
+        std.sys.Fs.remove(archived)?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=107"
+        // The older one read "z", which was compressed since, and "m" under its first name.
+        let roots = codex_roots(d, [])
+        let at = "${roots[0]}/2026/11/09/rollout-2026-11-09T10-00-00-"
+        let path = "$d/data/costs-codex.bin"
+        let sign = "codex|$NY|${std.text.join(roots, "|")}"
+        let known = OldSum { day: 20766, model: 0, input: 7 }
+        book_before(path, sign, ["gpt-5.5"], [], [("${at}m.jsonl", "m", known), ("${at}z.jsonl", "z", OldSum { day: 20766, model: 0, input: 2000 })])?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=2107" }
+        // Then it read more of "z" than was known here.
+        book_before(path, sign, ["gpt-5.5"], [], [("${at}m.jsonl", "m", known), ("${at}z.jsonl", "z", OldSum { day: 20766, model: 0, input: 5000 })])?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=5107" }
+        // Its file is only looked at again when it changed.
+        let file = std.sys.Fs.stat("$d/data/costs2-codex.bin")?.inode
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=5107" && std.sys.Fs.stat("$d/data/costs2-codex.bin")?.inode == file
+    }
+}
+
+test "the sums of a deleted log also go after 400 days" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = std.time.Timestamp { ns: 1794236400000000000 }
+        let p = "$d/.claude/projects/p/one.jsonl"
+        costs_put(p, [book_answer(5)])?
+        costs_put(cx_file(d, "a"), book_chat("a", 100))?
+        for x in [p.clone(), cx_file(d, "a")] { std.sys.Fs.set_times(x, .At(at), .At(at))? }
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=5" && costs_days(costs_ask("codex", d)) == "2026-11-09=100"
+        for x in [p.clone(), cx_file(d, "a")] { std.sys.Fs.remove(x)? }
+        let steps: Vec<(f64, u64)> = [(0.0, 1), (398.0, 1), (402.0, 0)]
+        for (later, kept) in steps { for name in ["claude", "codex"] {
+            let _ = costs_run(name, d, NOV10 + later * DAY, NY, 91, 60000.0)
+            assert book_of(d, name).total.len() == kept
+        } }
+    }
+}
+
+test "Codex: a log that was replaced by another session's does not keep the older sums" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        // It continues a session that is missing, so nothing can be said about its own part.
+        costs_put(cx_file(d, "x"), [cx_meta("2026-11-09T16:00:00.000Z", "x", ",\"forked_from_id\":\"lost\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [80, 0, 0, 0], [70, 0, 0, 0])])?
+        let roots = codex_roots(d, [])
+        book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [("${roots[0]}/2026/11/09/rollout-2026-11-09T10-00-00-x.jsonl", "other", OldSum { day: 20766, model: 0, input: 500 })])?
+        for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r).is_empty() && r.note.contains("1 continued Codex session is not counted") }
+    }
+}
+
+test "Codex: two copies of a long session count once while the time runs out in the middle of one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        // Longer than one block, so a scan without time stops inside of it.
+        let filler = cx("2026-11-09T15:01:30.000Z", "turn_context", "{\"turn_id\":\"t1\",\"model\":\"gpt-5.5\",\"text\":\"${"x".repeat(1000)}\"}")
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])]
+        for _ in 0..600 { lines.push(filler.clone()) }
+        lines.push(cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0]))
+        costs_put(cx_file(d, "a"), lines)?
+        costs_put("$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-a.jsonl", lines)?
+        let roots = codex_roots(d, [])
+        book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [("${roots[0]}/2026/11/09/rollout-2026-11-09T10-00-00-a.jsonl", "a", OldSum { day: 20766, model: 0, input: 300 })])?
+        let n: u64 = 0
+        let more = true
+        while more && n < 30 { let r = costs_run("codex", d, NOV10, NY, 30, 0.001); assert costs_days(r) == "2026-11-09=300"; more = r.partial; n += 1 }
+        assert n > 2 && !more
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=300"
+    }
+}
+
+priv fn book_names(d: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(d) ?? [] { if !e.name.ends_with(".lock") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+test "without the name of a source nothing is removed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        for name in ["config.json", "prices.txt", "costs2-codex.bin", ".costs2-.bin.blood-tmp-1-2", ".costs2-codex.bin.blood-tmp-1-2"] { std.sys.write_text("$d/$name", "x")? }
+        let before = book_names(d)
+        assert before.len() == 5
+        let _ = cost_sweep(d, "", false)
+        let _ = cost_sweep(d, "", true)
+        assert book_names(d) == before
+    }
+}
+
+test "a scan leaves a file alone that an older BloodBar may still be writing, and one without the lock leaves all" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        std.sys.Fs.make_dir_all("$d/data")?
+        let now = std.sys.Clock.wall().ns
+        for (name, seconds) in [(".costs-claude.bin.blood-tmp-1-2", 5i64), (".costs-claude.bin.blood-tmp-3-4", 90i64), (".costs2-claude.bin.blood-tmp-5-6", 5i64)] {
+            std.sys.write_text("$d/data/$name", "/work/one")?
+            let at = std.time.Timestamp { ns: now - seconds * 1000000000 }
+            std.sys.Fs.set_times("$d/data/$name", .At(at), .At(at))?
+        }
+        costs_put("$d/.claude/projects/p/one.jsonl", [book_answer(5)])?
+        // Where the lock belongs is a folder, so this scan counts without one.
+        std.sys.Fs.make_dir_all("$d/data/.costs2-claude.bin.lock")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
+        assert book_names("$d/data") == [".costs-claude.bin.blood-tmp-1-2", ".costs-claude.bin.blood-tmp-3-4", ".costs2-claude.bin.blood-tmp-5-6", "costs2-claude.bin"]
+        std.sys.Fs.remove_tree("$d/data/.costs2-claude.bin.lock")?
+        std.sys.Fs.remove("$d/data/costs2-claude.bin")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
+        assert book_names("$d/data") == [".costs-claude.bin.blood-tmp-1-2", "costs2-claude.bin"]
+        // Clearing removes it all the same.
+        assert clear_costs("$d/data").is_empty() && book_names("$d/data").is_empty()
+    }
+}
+
+test "Codex: two copies that are read again count once, and never less than before, while the time runs out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let one = cx_file(d, "a")
+        let two = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-a.jsonl"
+        // Longer than one block, so a scan without time stops inside of it.
+        let filler: Vec<str> = []
+        for _ in 0..600 { filler.push(cx("2026-11-09T15:01:30.000Z", "turn_context", "{\"turn_id\":\"t1\",\"model\":\"gpt-5.5\",\"text\":\"${"x".repeat(1000)}\"}")) }
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])]
+        for x in filler { lines.push(x.clone()) }
+        lines.push(cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0]))
+        for p in [one.clone(), two.clone()] { costs_put(p, lines)? }
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=300"
+        // New files with the same lines: the beginning alone has only 100.
+        for p in [one.clone(), two.clone()] { costs_put(p, lines)? }
+        let n: u64 = 0
+        let more = true
+        while more && n < 30 { let r = costs_run("codex", d, NOV10, NY, 30, 0.001); assert costs_days(r) == "2026-11-09=300"; more = r.partial; n += 1 }
+        assert n > 2 && !more
+        // One of them is longer now, and its beginning alone has more than both had.
+        let longer: Vec<str> = lines.slice(0, 3)
+        longer.push(cx_count("2026-11-09T15:01:10.000Z", [500, 0, 0, 0], [400, 0, 0, 0]))
+        for x in filler { longer.push(x.clone()) }
+        longer.push(cx_count("2026-11-09T15:02:00.000Z", [600, 0, 0, 0], [100, 0, 0, 0]))
+        costs_put(one, longer)?
+        assert costs_days(costs_run("codex", d, NOV10, NY, 30, 0.001)) == "2026-11-09=500"
+    }
+}
+
+// A Claude log in the cache of BloodBar 0.11: its answers, each with name, marks and tokens. An empty name = the log did not say.
+priv struct OldAnswer { name: str, marks: u8 = 0, kind: u8 = 0, input: i64 }
+priv fn book_before_claude(d: str, total: i64, logs: Vec<(str, Vec<OldAnswer>)>) needs { std.sys.Fs } fails { std.sys.IoError } { book_before_there(d, claude_roots(d, []), total, logs)? }
+priv fn book_before_there(d: str, roots: Vec<str>, total: i64, logs: Vec<(str, Vec<OldAnswer>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = CostOut {}
+    o.s("bloodbar costs 1")
+    o.s("claude|$NY|${std.text.join(roots, "|")}")
+    o.i(20600)
+    o.flag(false)
+    o.u(0)
+    o.u(1)
+    o.s("claude-haiku-4-5")
+    o.u(1)
+    book_old_sum(mut o, OldSum { day: 20766, model: 0, input: total })
+    o.u(logs.len())
+    for (name, answers) in logs {
+        o.s(name)
+        o.u(10)
+        o.i(1794236400000000000)
+        o.h(1)
+        o.u(10)
+        o.h(2)
+        o.flag(true)
+        o.s("")
+        o.u(0)
+        o.s("")
+        o.s("")
+        o.u(0)
+        o.u(0)
+        let b = CostOut {}
+        for x in answers {
+            b.h(if x.name.is_empty() { 0 } else { cost_mix(cost_mix(cost_mix(11, cost_hash("m${x.name}")), cost_hash("q${x.name}")), 0) })
+            b.b.push_byte(x.marks)
+            b.i(20766)
+            b.u(0)
+            b.b.push_byte(x.kind)
+            for v in [x.input, 0, 0, 0, 0] { b.u(v.to_u64()) }
+        }
+        o.u(b.b.len())
+        o.b.push_bytes(b.b)
+    }
+    o.h(std.hash.xxh64(o.b, 1))
+    std.sys.Fs.make_dir_all("$d/data")?
+    std.sys.Fs.write_atomic("$d/data/costs-claude.bin", o.b.view_of())?
+}
+test "Claude: a log that was deleted before the update keeps its costs, once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5"
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl(at, "m1", "q1", m, [100, 0, 0, 0], "")])?
+        let one = "$d/.claude/projects/p/one.jsonl"
+        let gone = "$d/.claude/projects/p/gone.jsonl"
+        // The deleted one also had a copy of the first answer, a request that never finished, and an answer without a name.
+        let there: Vec<OldAnswer> = [OldAnswer { name: "1", input: 100 }]
+        book_before_claude(d, 123, [(one.clone(), there.clone()), (gone.clone(), [OldAnswer { name: "1", input: 100 }, OldAnswer { name: "2", input: 20 }, OldAnswer { name: "3", marks: CLAUDE_BROKEN, input: 9000 }, OldAnswer { name: "", input: 3 }])])?
+        // What a version between the two wrote is not understood, and does no harm.
+        std.sys.write_text("$d/data/costs2-claude.bin", "bloodbar costs 2${"x".repeat(200)}")?
+        assert costs_days(costs_run("claude", d, NOV10, NY, 30, 0.0)) == "2026-11-09=123"
+        for _ in 0..3 { let r = costs_ask("claude", d); assert costs_text(r) == "2026-11-09 claude-haiku-4-5 120 0 0 0 2 0.000120" && r.days[0].left_out == 1.0 }
+        // Its session is known, and it is in no hour.
+        assert cost_table([book_of(d, "claude")], NONE, book_ask([.Session], "UTC")).map({ l => "${l.session}=${show_num(l.input)}" }) == ["s1=100", "gone=20"]
+        assert cost_table([book_of(d, "claude")], NONE, book_ask([.Hour], "UTC")).map({ l => show_num(l.input) }) == ["100"]
+        // The older one runs again and forgets the log. Nothing is lost here.
+        book_before_claude(d, 100, [(one.clone(), there.clone())])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=120" }
+        // Then it reads another log, which is deleted before this version runs. It also names one that was taken over already.
+        book_before_claude(d, 520, [(one, there), (gone, [OldAnswer { name: "2", input: 20 }]), ("$d/.claude/projects/p/other.jsonl", [OldAnswer { name: "4", input: 400 }])])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=520" }
+        // The answers turn up again in another log.
+        costs_put("$d/.claude/projects/p/again.jsonl", [cl(at, "m2", "q2", m, [20, 0, 0, 0], ""), cl(at, "m4", "q4", m, [400, 0, 0, 0], "")])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=520" }
+        assert show_num(cost_table([book_of(d, "claude")], NONE, book_ask([.Hour], "UTC"))[0].input) == "520"
+    }
+}
+
+test "Claude: what moves over keeps the length of its prompt and who served it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        std.sys.Fs.make_dir_all("$d/.claude/projects/p")?
+        // 16 is the second limit, 200000 tokens.
+        book_before_claude(d, 250000, [("$d/.claude/projects/p/gone.jsonl", [OldAnswer { name: "1", kind: 16, input: 250000 }, OldAnswer { name: "2", marks: CLAUDE_VERTEX, input: 5000 }])])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=250000" }
+        let b = book_of(d, "claude")
+        assert b.total.len() == 2 && b.total.any({ x => x.input == 250000.0 && x.band == cost_band(250000.0) }) && b.total.any({ x => x.input == 5000.0 && x.band == 0 })
+        assert cost_table([b], NONE, CostAsk { by: [.Model], served: ["vertex"] })[0].input == 5000.0
+    }
+}
+
+test "damaged answers in the older cache do no harm" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put("$d/.claude/projects/p/one.jsonl", [book_answer(5)])?
+        let run = CostRun { home: d.clone() }
+        let old = CostBook { models: [CostName { whose: "claude", name: "x", by: "claude" }], logs: [CostLog { name: "/a.jsonl" }, CostLog { name: "/b.jsonl" }] }
+        // Cut off, and a model that is not in the list.
+        old.logs[0].put_bytes([1, 2, 3, 4, 5, 6, 7, 8, 0, 200])
+        old.logs[1].put_bytes([1, 2, 3, 4, 5, 6, 7, 8, 0, 2, 9, 0, 1, 0, 0, 0, 0])
+        let book = CostBook {}
+        assert !claude_bring(mut run, mut book, old) && book.logs.is_empty()
+    }
+}
+
+test "every period that is shown is shorter than the time that sums of deleted logs stay" { assert ACTIVITY_DAYS < COST_KEPT_DAYS }
+
+test "after a look at a very long period, a refresh writes the file at most once a day" {
+    provide { std.sys.Host } {
+        for (name, days) in [("claude", 500u64), ("codex", 500u64), ("claude", 365u64)] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let log = if name == "claude" { "$d/.claude/projects/p/one.jsonl" } else { cx_file(d, "a") }
+            costs_put(log, if name == "claude" { [book_answer(5)] } else { book_chat("a", 5) })?
+            let file = cost_path("$d/data", CostSource { name: name.clone() })
+            // After 365 days, the limit is reached 35 days later.
+            let day = NOV10 + (if days == 365 { 40.0 } else { 0.0 }) * DAY
+            let at = std.time.Timestamp { ns: day.to_i64() * 1000000 }
+            std.sys.Fs.set_times(log, .At(at), .At(at))?
+            assert costs_days(costs_run(name, d, NOV10, NY, days, 60000.0)) == "2026-11-09=5"
+            let _ = costs_run(name, d, day, NY, 91, 60000.0)
+            let first = std.sys.Fs.stat(file)?.inode
+            // Minutes and hours later on the same day.
+            for later in [1.0f64, 60000.0, 3600000.0] { assert costs_days(costs_run(name, d, day + later, NY, 91, 60000.0)) == "2026-11-09=5" }
+            assert std.sys.Fs.stat(file)?.inode == first
+            // Once on the next day.
+            let _ = costs_run(name, d, day + DAY, NY, 91, 60000.0)
+            let next = std.sys.Fs.stat(file)?.inode
+            assert next != first
+            for later in [1.0f64, 3600000.0] { let _ = costs_run(name, d, day + DAY + later, NY, 91, 60000.0) }
+            assert std.sys.Fs.stat(file)?.inode == next
+        }
+    }
+}
+
+// ---- A continued Codex session that goes on after the log that it continues is gone. "b" has 7000 tokens of its own, then 100 more each time.
+priv fn book_goes_on(more: i64) -> Vec<str> {
+    let out: Vec<str> = [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0]), cx_count("2026-11-09T16:02:00.000Z", [8000, 0, 0, 0], [7000, 0, 0, 0])]
+    for i in 1..=more { out.push(cx_count("2026-11-09T17:0$i:00.000Z", [8000 + i * 100, 0, 0, 0], [100, 0, 0, 0])) }
+    out
+}
+priv fn book_first() -> Vec<str> { [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0]), cx_count("2026-11-09T19:00:00.000Z", [1500, 0, 0, 0], [500, 0, 0, 0])] }
+// The same file grows, as when Codex writes on. `days`: how long ago that was.
+priv fn book_grow(path: str, lines: Vec<str>, days: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    costs_into(path, "${std.text.join(lines, "\n")}\n")?
+    let at = std.time.Timestamp { ns: (NOV10 - days * DAY).to_i64() * 1000000 }
+    std.sys.Fs.set_times(path, .At(at), .At(at))?
+}
+test "Codex: a continued session goes on counting after the update, also when the log that it continues is gone" {
+    provide { std.sys.Host } {
+        for (days, two) in [(0.04f64, false), (5.0f64, false), (0.04f64, true)] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let b = cx_file(d, "b")
+            costs_put(b, book_goes_on(0))?
+            // With two copies, the older version keeps the sums with one, and the other one goes on.
+            let copy = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-b.jsonl"
+            if two { costs_put(copy, book_goes_on(0))? }
+            let roots = codex_roots(d, [])
+            let at = "${roots[0]}/2026/11/09/rollout-2026-11-09T10-00-00-"
+            let known: Vec<(str, str, OldSum)> = [("${at}a.jsonl", "a", OldSum { day: 20766, model: 0, input: 1500 }), ("${at}b.jsonl", "b", OldSum { day: 20766, model: 0, input: 7000, real: true })]
+            if two { known.push(("${roots[1]}/rollout-2026-11-09T10-00-00-b.jsonl", "b", OldSum { day: 20766, model: 0, input: 0, real: true })) }
+            book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], known)?
+            for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=8500" && r.note.is_empty() }
+            let grows = if two { copy.clone() } else { b.clone() }
+            for n in 1..=3i64 {
+                book_grow(grows, book_goes_on(n), days)?
+                for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=${8500 + n * 100}" && !r.partial && r.note.is_empty() }
+            }
+            // The first log is back, and everything is worked out from the logs.
+            costs_put(cx_file(d, "a"), book_first())?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8800" }
+            assert cost_table([book_of(d, "codex")], NONE, book_ask([.Hour], "UTC")).map({ l => show_num(l.input) }).len() > 2
+        }
+    }
+}
+
+test "Codex: without an update, a continued session goes on counting too, however long it was not used" {
+    provide { std.sys.Host } {
+        for days in [0.04f64, 5.0] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let b = cx_file(d, "b")
+            costs_put(cx_file(d, "a"), book_first())?
+            costs_put(b, book_goes_on(0))?
+            book_grow(b, book_goes_on(0), days)?
+            assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+            std.sys.Fs.remove(cx_file(d, "a"))?
+            for n in 0..=2i64 { book_grow(b, book_goes_on(n), days)?; for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${8500 + n * 100}" } }
+        }
+    }
+}
+
+test "Codex: what was counted before counts once when a continued session goes on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let b = cx_file(d, "b")
+        costs_put(cx_file(d, "a"), book_first())?
+        // The last line has no line break yet.
+        costs_put(b, book_goes_on(0))?
+        let text = std.text.join(book_goes_on(1), "\n")
+        let old = std.time.Timestamp { ns: (NOV10 - 5.0 * DAY).to_i64() * 1000000 }
+        costs_into(b, text)?
+        std.sys.Fs.set_times(b, .At(old), .At(old))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8600"
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8600"
+        // Now comes the break, the newer form of the same request, and one more request.
+        let more = cx_record("2026-11-09T17:01:00.000Z", "b", "t2", "r1", [8100, 0, 0, 0], [100, 0, 0, 0])
+        let next = cx_count("2026-11-09T17:05:00.000Z", [8130, 0, 0, 0], [30, 0, 0, 0])
+        costs_into(b, "$text\n$more\n$next\n")?
+        std.sys.Fs.set_times(b, .At(old), .At(old))?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8630" }
+        // Only the beginning of the log is there, as while it is being copied, and then the rest of it.
+        costs_put(b, book_goes_on(0).slice(0, 3))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8630"
+        costs_into(b, "$text\n$more\n$next\n")?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8630" }
+    }
+}
+
+test "Codex: two copies of a continued session that both go on count once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let copy = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-b.jsonl"
+        costs_put(cx_file(d, "a"), book_first())?
+        for p in [cx_file(d, "b"), copy.clone()] { costs_put(p, book_goes_on(0))?; book_grow(p, book_goes_on(0), 5.0)? }
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        for n in 1..=2i64 {
+            for p in [cx_file(d, "b"), copy.clone()] { book_grow(p, book_goes_on(n), 5.0)? }
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${8500 + n * 100}" }
+        }
+    }
+}
+
+test "Codex: a continued log that was written anew keeps its old sums, and nothing counts twice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let b = cx_file(d, "b")
+        costs_put(cx_file(d, "a"), book_first())?
+        costs_put(b, book_goes_on(0))?
+        book_grow(b, book_goes_on(0), 5.0)?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        // Longer lines in front, so what was counted now stands behind the place where the old sums ended.
+        let lines = book_goes_on(0)
+        let anew: Vec<str> = [lines[0].clone()]
+        for _ in 0..20 { anew.push(cx("2026-11-09T16:00:00.500Z", "turn_context", "{\"turn_id\":\"t0\",\"model\":\"gpt-5.5\",\"text\":\"${"x".repeat(100)}\"}")) }
+        for x in lines.slice(1, lines.len()) { anew.push(x.clone()) }
+        book_grow(b, anew, 5.0)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500" }
+    }
+}
+
+test "Codex: a log that another session was written into does not keep the sums that an older BloodBar knew" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "x"), book_chat("other", 500))?
+        let roots = codex_roots(d, [])
+        book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [("${roots[0]}/2026/11/09/rollout-2026-11-09T10-00-00-x.jsonl", "other", OldSum { day: 20766, model: 0, input: 500, real: true })])?
+        // The same file, but now it continues a session that is missing.
+        costs_into(cx_file(d, "x"), "${std.text.join(book_goes_on(1), "\n")}\n")?
+        for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r).is_empty() && r.note.contains("1 continued Codex session is not counted") }
+    }
+}
+
+test "Codex: a subagent whose log begins with a copy goes on counting after the first log is gone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let own: Vec<str> = [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\",\"source\":\"subagent\"")]
+        for x in book_first().slice(0, 3) { own.push(x.clone()) }
+        own.push(cx_count("2026-11-09T16:02:00.000Z", [8000, 0, 0, 0], [7000, 0, 0, 0]))
+        costs_put(cx_file(d, "a"), book_first())?
+        costs_put(cx_file(d, "b"), own)?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+        for n in 1..=2i64 {
+            own.push(cx_count("2026-11-09T17:0$n:00.000Z", [8000 + n * 100, 0, 0, 0], [100, 0, 0, 0]))
+            costs_into(cx_file(d, "b"), "${std.text.join(own, "\n")}\n")?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${8500 + n * 100}" }
+        }
+    }
+}
+
+// ---- The change-over from an older BloodBar, when something else happens at the same time.
+priv fn book_time(p: str, i: i64) needs { std.sys.Fs } fails { std.sys.IoError } { let at = std.time.Timestamp { ns: 1794236400000000000 + i * 1000000000 }; std.sys.Fs.set_times(p, .At(at), .At(at))? }
+test "Claude: a log that is deleted before the first scan was done keeps its costs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let logs: Vec<(str, Vec<OldAnswer>)> = []
+        for i in 1..=5i64 {
+            let p = "$d/.claude/projects/p/l$i.jsonl"
+            costs_put(p, [cl("2026-11-09T15:00:00.000Z", "m$i", "q$i", "claude-haiku-4-5", [i * 100, 0, 0, 0], "")])?
+            book_time(p, i)?
+            logs.push((p, [OldAnswer { name: "$i", input: i * 100 }]))
+        }
+        book_before_claude(d, 1500, logs)?
+        // The newest is read first, and there is time for one only.
+        let r = costs_run("claude", d, NOV10, NY, 30, 0.001)
+        assert r.partial && costs_days(r) == "2026-11-09=1500"
+        std.sys.Fs.remove("$d/.claude/projects/p/l1.jsonl")?
+        for _ in 0..9 { if r.partial { r = costs_run("claude", d, NOV10, NY, 30, 0.001); assert costs_days(r) == "2026-11-09=1500" } }
+        assert !r.partial
+        let path = cost_path("$d/data", CostSource { name: "claude" })
+        let was = std.sys.Fs.stat(path)?.inode
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=1500" }
+        assert std.sys.Fs.stat(path)?.inode == was
+    }
+}
+
+test "Codex: a log that is deleted before the first scan was done keeps its costs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let logs: Vec<(str, str, OldSum)> = []
+        for i in 1..=5i64 {
+            costs_put(cx_file(d, "c$i"), book_chat("c$i", i * 100))?
+            book_time(cx_file(d, "c$i"), i)?
+            logs.push(("${codex_roots(d, [])[0]}/2026/11/09/rollout-2026-11-09T10-00-00-c$i.jsonl", "c$i", OldSum { day: 20766, model: 0, input: i * 100 }))
+        }
+        book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(codex_roots(d, []), "|")}", ["gpt-5.5"], [], logs)?
+        let r = costs_run("codex", d, NOV10, NY, 30, 0.001)
+        assert r.partial && costs_days(r) == "2026-11-09=1500"
+        std.sys.Fs.remove(cx_file(d, "c1"))?
+        for _ in 0..9 { if r.partial { r = costs_run("codex", d, NOV10, NY, 30, 0.001); assert costs_days(r) == "2026-11-09=1500" } }
+        assert !r.partial && costs_days(costs_ask("codex", d)) == "2026-11-09=1500"
+    }
+}
+
+test "Claude: old sums move over although the list of folders changed, but never from a foreign folder" {
+    provide { std.sys.Host } {
+        let app = "Library/Application Support/Claude/local-agent-mode-sessions/x/y"
+        // What the older version looked through, besides the folder that is still there, and where its deleted log was.
+        let cases: Vec<(str, bool)> = [("$app/local_1/.claude/projects", true), (".config/claude/projects", true), (".claude-swap-backup/sessions/1-work/projects", true), ("elsewhere/projects", false), (".claude/projects/deeper", false), ("Library/Application Support/Claude/other/projects", false)]
+        for (place, ours) in cases {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = std.sys.Fs.resolve(t.path())?
+            costs_put("$d/.claude/projects/p/one.jsonl", [book_answer(5)])?
+            // A session of the Claude app that is new.
+            costs_put("$d/$app/local_2/.claude/projects/p/two.jsonl", [book_answer(70)])?
+            book_before_there(d, ["$d/$place", "$d/.claude/projects"], 405, [("$d/.claude/projects/p/one.jsonl", [OldAnswer { name: "5", input: 5 }]), ("$d/$place/p/gone.jsonl", [OldAnswer { name: "400", input: 400 }])])?
+            for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == (if ours { "2026-11-09=475" } else { "2026-11-09=75" }) }
+        }
+        // The only folder is gone.
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$d/data")?
+        book_before_there(d, ["$d/.claude/projects"], 400, [("$d/.claude/projects/p/gone.jsonl", [OldAnswer { name: "400", input: 400 }])])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=400" }
+    }
+}
+
+test "Codex: old sums move over although a folder is new or gone, but never from another CODEX_HOME" {
+    provide { std.sys.Host } {
+        for (old, ours) in [("sessions", true), ("sessions|archived_sessions", true), ("foreign", false)] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = std.sys.Fs.resolve(t.path())?
+            // Today there is only the other folder of the two, or both.
+            costs_put(if old == "sessions" { "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-n.jsonl" } else { cx_file(d, "n") }, book_chat("n", 10))?
+            let roots: Vec<str> = []
+            for x in old.split("|") { roots.push(if x == "foreign" { "$d/other/.codex/sessions" } else { "$d/.codex/$x" }) }
+            book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [("${roots[roots.len() - 1]}/rollout-a.jsonl", "a", OldSum { day: 20766, model: 0, input: 1000 })])?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == (if ours { "2026-11-09=1010" } else { "2026-11-09=10" }) }
+        }
+    }
+}
+
+test "the folders in an older cache, and where a folder is that is gone" {
+    provide { std.sys.Host } {
+        assert cost_old_roots("claude|America/New_York|/a|/b|c d|/e") == ["/a", "/b|c d", "/e"] && cost_old_roots("claude|UTC|").is_empty() && cost_old_roots("claude").is_empty()
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$d/real")?
+        std.sys.Fs.symlink("$d/real", "$d/link")?
+        assert cost_real("$d/link/gone/deep/") == "$d/real/gone/deep" && cost_real("$d/link") == "$d/real" && cost_real("/zz-gone/x") == "/zz-gone/x" && cost_real("/") == "/"
+    }
+}
+
+test "an account that is removed under a running scan leaves no sums for a new one with the same name" {
+    provide { std.sys.Host } {
+        for saves in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            assert make_own_folder(d, "claude@Work")
+            let home = own_folder(d, "claude@Work")
+            costs_put("$home/.claude/projects/p/one.jsonl", [book_answer(5)])?
+            assert costs_days(cost_scan("claude", "Work", home, d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=5"
+            let path = cost_path(d, CostSource { name: "claude@Work" })
+            let sums = std.sys.Fs.read(path)?
+            std.sys.write_text("$d/costs-claude@Work.bin", "older sums")?
+            let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(1))?
+            let dropped = drop_own_folder(d, "claude@Work")
+            let left = (std.sys.Fs.exists(path) ?? true) || (std.sys.Fs.exists("$d/costs-claude@Work.bin") ?? true)
+            // The scan writes what it had counted.
+            let wrote = !saves || (try std.sys.Fs.write_atomic(path, sums)).is_ok()
+            let hidden = cost_open(d, CostSource { name: "claude@Work" }).is_none() && cost_load(path).is_none()
+            std.sys.Fs.Lock.release(move lock)
+            assert dropped && !left && wrote && hidden
+            // A new account with that name.
+            assert make_own_folder(d, "claude@Work")
+            costs_put("$home/.claude/projects/p/new.jsonl", [book_answer(70)])?
+            for _ in 0..2 { assert costs_days(cost_scan("claude", "Work", home, d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=70" }
+            assert !std.sys.Fs.exists(cost_forget_mark(path))?
+            // Clearing also takes the mark along.
+            std.sys.write_text(cost_forget_mark(path), "")?
+            assert clear_costs(d).is_empty() && !std.sys.Fs.exists(cost_forget_mark(path))?
+        }
+    }
+}
+
+test "Claude: an answer that had grown before its log was deleted counts in full" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let one = "$d/.claude/projects/p/one.jsonl"
+        costs_put(one, [book_answer(100)])?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=100"
+        // The older version saw it grow, and then the log was deleted.
+        std.sys.Fs.remove(one)?
+        book_before_claude(d, 900, [(one, [OldAnswer { name: "100", input: 900 }])])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=900" }
+        // Among logs that are there, the first path still wins, as in CodexBar, but a deleted one says more.
+        for (name, n) in [("a", 300i64), ("b", 500i64)] { costs_put("$d/.claude/projects/p/$name.jsonl", [cl("2026-11-09T15:00:00.000Z", "m100", "q100", "claude-haiku-4-5", [n, 0, 0, 0], ""), book_answer(if name == "a" { 7 } else { 8 })])? }
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=915"
+        for name in ["a", "b"] { costs_put("$d/.claude/projects/p/$name.jsonl", [cl("2026-11-09T15:00:00.000Z", "m7", "q7", "claude-haiku-4-5", [if name == "a" { 7 } else { 9 }, 0, 0, 0], "")])? }
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=907"
+    }
+}
+
+test "Codex: a session without a request is still known after its log was compressed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "used"), book_chat("used", 5))?
+        costs_put(cx_file(d, "empty"), [cx_meta("2026-11-09T15:00:00.000Z", "empty", "")])?
+        for name in ["used", "empty"] { book_time(cx_file(d, name), 0)? }
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=5"
+        std.sys.Fs.rename(cx_file(d, "empty"), "${cx_file(d, "empty")}.zst")?
+        let path = cost_path("$d/data", CostSource { name: "codex" })
+        let files: Vec<u64> = []
+        for _ in 0..3 {
+            let r = costs_ask("codex", d)
+            assert costs_days(r) == "2026-11-09=5" && r.note.is_empty() && book_of(d, "codex").sessions.any({ x => x.id == "empty" })
+            files.push(std.sys.Fs.stat(path)?.inode)
+        }
+        assert files[0] == files[1] && files[1] == files[2]
+        // It goes after 400 days, or with the compressed log.
+        let book = std.sys.Fs.read(path)?
+        let _ = costs_run("codex", d, NOV10 + 402.0 * DAY, NY, 91, 60000.0)
+        assert !book_of(d, "codex").sessions.any({ x => x.id == "empty" })
+        std.sys.Fs.write_atomic(path, book)?
+        std.sys.Fs.remove("${cx_file(d, "empty")}.zst")?
+        let _ = costs_ask("codex", d)
+        assert !book_of(d, "codex").sessions.any({ x => x.id == "empty" })
+    }
+}
+
+// ---- The same, when the file is another one or the new use is larger than everything before.
+priv fn book_newer(steps: Vec<i64>, both: bool) -> Vec<str> {
+    let out: Vec<str> = [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0])]
+    let total: i64 = 1000
+    for i in 0..steps.len() {
+        total += steps[i]
+        let at = "2026-11-09T17:0$i:00.000Z"
+        if i > 0 || both { out.push(cx_record(at, "b", "t2", "r$i", [total, 0, 0, 0], [steps[i], 0, 0, 0])) }
+        out.push(cx_count(at, [total, 0, 0, 0], [steps[i], 0, 0, 0]))
+    }
+    out
+}
+test "Codex: new use is added to the old sum, also when it is larger than that" {
+    provide { std.sys.Host } {
+        for (more, two) in [(9000i64, false), (7000i64, false), (7000i64, true)] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let b = cx_file(d, "b")
+            costs_put(cx_file(d, "a"), book_first())?
+            costs_put(b, book_newer([7000], two))?
+            book_grow(b, book_newer([7000], two), 5.0)?
+            // The other copy has only the older form.
+            if two { costs_put("$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-b.jsonl", book_newer([7000], false))? }
+            assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+            std.sys.Fs.remove(cx_file(d, "a"))?
+            assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+            let steps: Vec<i64> = [7000]
+            for n in 1..=2i64 {
+                steps.push(more)
+                book_grow(b, book_newer(steps, two), 0.01)?
+                for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${8500 + n * more}" }
+            }
+        }
+    }
+}
+
+test "Codex: a continued session goes on after its log was moved, restored, cut off or unpacked" {
+    provide { std.sys.Host } {
+        for how in ["moved", "restored", "cut", "unpacked", "moved and used"] { for old in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = std.sys.Fs.resolve(t.path())?
+            let b = cx_file(d, "b")
+            let other = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-b.jsonl"
+            std.sys.Fs.make_dir_all("$d/.codex/archived_sessions")?
+            costs_put(b, book_goes_on(0))?
+            if old {
+                // Counted by an older version, and "a" is gone since.
+                book_before("$d/data/costs-codex.bin", "codex|$NY|${std.text.join(codex_roots(d, []), "|")}", ["gpt-5.5"], [], [(cx_file(d, "a"), "a", OldSum { day: 20766, model: 0, input: 1500 }), (b.clone(), "b", OldSum { day: 20766, model: 0, input: 7000, real: true })])?
+            } else {
+                costs_put(cx_file(d, "a"), book_first())?
+                assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+                std.sys.Fs.remove(cx_file(d, "a"))?
+            }
+            assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"
+            let at = b.clone()
+            if how == "restored" { costs_put(b, book_goes_on(0))? }
+            if how == "cut" { costs_into(b, "${std.text.join(book_goes_on(0).slice(0, 2), "\n")}\n")?; assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"; costs_into(b, "${std.text.join(book_goes_on(0), "\n")}\n")? }
+            if how == "unpacked" { std.sys.Fs.rename(b, "$b.zst")?; assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"; std.sys.Fs.remove("$b.zst")?; costs_put(b, book_goes_on(0))? }
+            if how == "moved" { std.sys.Fs.rename(b, other)?; at = other.clone() }
+            if how == "moved and used" { book_grow(b, book_goes_on(1), 0.01)?; std.sys.Fs.rename(b, other)?; at = other.clone() } else { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8500"; book_grow(at, book_goes_on(1), 0.01)? }
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8600" }
+            book_grow(at, book_goes_on(2), 0.01)?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=8700" }
+        } }
+    }
+}
+
+// ---- The mark of a removed account.
+test "a mark that a crash left behind goes with the next scan of another source, and never takes a new account's sums" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put("$d/.claude/projects/p/one.jsonl", [book_answer(5)])?
+        let work = cost_path(d, CostSource { name: "claude@Work" })
+        std.sys.write_text(work, "sums of the old account")?
+        std.sys.write_text(cost_forget_mark(work), "")?
+        let lock = std.sys.Fs.lock_path_within(work, std.time.seconds(1))?
+        let first = costs_days(cost_scan("claude", "", d, d, [], NOV10, NY, 30, 60000.0))
+        // While a scan of that account runs, it is left to that one.
+        let waits = cost_forgotten(work)
+        std.sys.Fs.Lock.release(move lock)
+        assert first == "2026-11-09=5" && waits
+        costs_put("$d/.claude/projects/p/two.jsonl", [book_answer(70)])?
+        assert costs_days(cost_scan("claude", "", d, d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=75"
+        assert !cost_forgotten(work) && !std.sys.Fs.exists(work)?
+        // A new account whose first scan runs beside such a mark, and after it has sums of its own.
+        assert make_own_folder(d, "claude@Work")
+        let home = own_folder(d, "claude@Work")
+        costs_put("$home/.claude/projects/p/new.jsonl", [book_answer(300)])?
+        std.sys.write_text(cost_forget_mark(work), "")?
+        for _ in 0..2 { assert costs_days(cost_scan("claude", "Work", home, d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=300" && std.sys.Fs.exists(work)? }
+        costs_put("$d/.claude/projects/p/three.jsonl", [book_answer(1000)])?
+        assert costs_days(cost_scan("claude", "", d, d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=1075"
+        std.sys.Fs.remove("$home/.claude/projects/p/new.jsonl")?
+        assert costs_days(cost_scan("claude", "Work", home, d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=300"
+    }
+}
+
+test "a scan that ends after its account was removed keeps nothing" {
+    provide { std.sys.Host } {
+        for locked in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let path = cost_path(d, CostSource { name: "claude@Work" })
+            let b = CostBook { source: "claude@Work" }
+            cost_keep(d, "claude@Work", locked, mut b)
+            assert std.sys.Fs.exists(path)?
+            std.sys.Fs.remove(path)?
+            std.sys.write_text(cost_forget_mark(path), "")?
+            cost_keep(d, "claude@Work", locked, mut b)
+            assert !std.sys.Fs.exists(path)?
+            // Only whoever holds the lock may take the mark away.
+            assert cost_forgotten(path) == !locked
+        }
+    }
+}
+
+test "an account whose sums cannot be removed is reported" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        assert make_own_folder(d, "claude@Work")
+        // A folder in place of the file.
+        std.sys.Fs.make_dir_all("${cost_path(d, CostSource { name: "claude@Work" })}/x")?
+        assert !drop_own_folder(d, "claude@Work")
+    }
+}
+
+test "Claude: a log that is moved again and again leaves nothing behind in the file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "$d/.claude/projects/p0/one.jsonl"
+        costs_put(at, [book_answer(5), book_answer(70)])?
+        let path = cost_path("$d/data", CostSource { name: "claude" })
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=75"
+        for i in 1..=6 {
+            let next = "$d/.claude/projects/p$i/one.jsonl"
+            std.sys.Fs.make_dir_all("$d/.claude/projects/p$i")?
+            std.sys.Fs.rename(at, next)?
+            at = next
+            assert costs_days(costs_ask("claude", d)) == "2026-11-09=75" && (cost_load(path) ?? CostBook {}).logs.len() == 1
+        }
+    }
+}
+
+// ---- Two copies of a session, one of them behind.
+priv fn book_steps(n: u64, fork: bool, newer: bool) -> Vec<str> {
+    let out: Vec<str> = [cx_meta("2026-11-09T16:00:00.000Z", "b", if fork { ",\"forked_from_id\":\"a\"" } else { "" }), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5")]
+    let total: i64 = 0
+    if fork { total = 1000; out.push(cx_count("2026-11-09T16:01:00.000Z", [1000, 0, 0, 0], [1000, 0, 0, 0])) }
+    let steps: Vec<i64> = [7000, 9000, 6000, 500]
+    for i in 0..n {
+        total += steps[i]
+        let at = "2026-11-09T17:0$i:00.000Z"
+        if newer { out.push(cx_record(at, "b", "t2", "r$i", [total, 0, 0, 0], [steps[i], 0, 0, 0])) }
+        out.push(cx_count(at, [total, 0, 0, 0], [steps[i], 0, 0, 0]))
+    }
+    out
+}
+test "Codex: the shorter of two copies takes over from the longer one that is gone, and counts once when that is back" {
+    provide { std.sys.Host } {
+        // An ordinary session, one that continues "a", and one that continues "a" while that is gone too.
+        for kind in 0..3 { for newer in [false, true] { for look in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let fork = kind > 0
+            let base: i64 = if fork { 1500 } else { 0 }
+            let long = cx_file(d, "b")
+            let short = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-b.jsonl"
+            if fork { costs_put(cx_file(d, "a"), book_first())? }
+            costs_put(long, book_steps(3, fork, newer))?
+            costs_put(short, book_steps(1, fork, newer))?
+            assert costs_days(costs_ask("codex", d)) == "2026-11-09=${base + 22000}"
+            std.sys.Fs.remove(long)?
+            if kind == 2 { std.sys.Fs.remove(cx_file(d, "a"))? }
+            if look { for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${base + 22000}" } }
+            costs_into(short, "${std.text.join(book_steps(4, fork, newer), "\n")}\n")?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${base + 22500}" }
+            costs_put(long, book_steps(4, fork, newer))?
+            for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${base + 22500}" }
+        } } }
     }
 }

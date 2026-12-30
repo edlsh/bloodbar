@@ -15,11 +15,22 @@ pub struct Track {
     samples: Vec<Sample> = []
     // `at` is when that window ended.
     past: Vec<Sample> = []
+    // Set for Doubao's charts since its plans have titles of their own.
+    @std.Json(omit_empty) single: Option<bool> = .None
     // CLAUDE_WEB if only claude.ai has brought these figures. Then nobody knows whether Claude Code uses this account, too.
     @std.Json(omit_empty) only: str = ""
 }
+/// Whether two lengths belong to the same quota. Those that follow the calendar have 28 to 31 days.
+pub fn same_length(a: f64, b: f64) -> bool { a == b || (month_long(a) && month_long(b)) }
+pub fn month_long(minutes: f64) -> bool { minutes >= 40320.0 && minutes <= 44640.0 }
 priv const PAST: u64 = 30
 priv const POINTS: f64 = 120.0
+// More than a window and a quarter ever has with a point every 120th of it, where two can be almost twice as close.
+priv const POINTS_MOST: u64 = 320
+/// The longest file that every version reads.
+pub const HISTORY_BYTES: u64 = 4194304
+// Until this limit was kept, longer ones were written. They fit again once they were read.
+priv const HISTORY_READ: u64 = 16777216
 
 pub fn peak(samples: Vec<Sample>) -> f64 { let top = 0.0; for s in samples { top = most(top, s.used) }; top }
 pub fn account_mark(kind: str, u: Snapshot) -> str {
@@ -29,9 +40,10 @@ pub fn account_mark(kind: str, u: Snapshot) -> str {
     mark_of(or_text(or_text(who.accountID, who.email), who.organization) ?? return "")
 }
 /// The account whose charts these figures belong to. Claude's status line names nobody; with one known account of Claude Code they are its
-/// own. An account that only the browser has shown does not count.
+/// own. An account that only the browser has shown does not count. Until GitHub says whose token it is, Copilot's belong to the token.
 priv fn chart_mark(all: Vec<Track>, r: Report, u: Snapshot) -> str {
     let mark = account_mark(kind_of(r.provider), u)
+    if mark.is_empty() && kind_of(r.provider) == "copilot" { return token_mark(r) }
     if !mark.is_empty() || kind_of(r.provider) != "claude" { return mark }
     for t in all {
         if t.provider != r.provider || t.account.is_empty() || t.account == mark || !t.only.is_empty() { continue }
@@ -40,11 +52,40 @@ priv fn chart_mark(all: Vec<Track>, r: Report, u: Snapshot) -> str {
     }
     mark
 }
+priv fn token_mark(r: Report) -> str { let key = r.turn.split("|").get_cloned(1) ?? ""; if key.is_empty() { "" } else { mark_of("token $key") } }
 priv fn mark_of(text: str) -> str {
     let sum = std.crypto.sha256(std.bytes.of_str(text))
     let out = ""
     for i in 0..6 { std.text.push_u64(mut out, sum[i].to_u64() + 100) }
     out
+}
+// The points after this time, and the last one before it, where the line comes from. A point out of order hides none of the others.
+priv fn points_from(all: Vec<Sample>, start: f64) -> Vec<Sample> {
+    let from: u64 = 0
+    while from + 1 < all.len() && all[from + 1].at <= start && all[from + 1].at >= all[from].at { from += 1 }
+    all.slice(from, all.len())
+}
+/// The points that a chart of the window draws. One without a period has only the times when something was seen.
+pub fn Track.line(t: Track) -> Vec<Sample> { if t.minutes <= 0.0 { t.samples.clone() } else { points_from(t.samples, t.reset - t.minutes * 60000.0) } }
+/// Leaves out the points that are older than the window. One whose end moves along with every check never starts anew, and would collect
+/// points for ever. A quarter more stays, because an end that is rounded up jumps ahead and comes back.
+pub fn Track.trim(mut t: Track) {
+    if t.minutes > 0.0 { t.samples = points_from(t.samples, t.reset - t.minutes * 75000.0) }
+    if t.past.len() > PAST { t.past = t.past.slice(t.past.len() - PAST, t.past.len()) }
+    if t.minutes <= 0.0 { return }
+    let n = t.samples.len()
+    if n <= POINTS_MOST { return }
+    // Every so many points, with the highest one, whose height stays when the window is over. Half of them, so that this is rare.
+    let top = peak(t.samples)
+    let step = n / (POINTS_MOST / 2) + 1
+    let kept: Vec<Sample> = []
+    let highest = false
+    for i in 0..n {
+        let best = !highest && t.samples[i].used == top
+        if best { highest = true }
+        if best || i % step == 0 || i + 1 == n { kept.push(t.samples[i].clone()) }
+    }
+    t.samples = kept
 }
 priv fn note_window(mut all: Vec<Track>, r: Report, account: str, label: str, w: Limit) {
     let minutes = w.windowMinutes ?? 0.0
@@ -56,26 +97,57 @@ priv fn note_window(mut all: Vec<Track>, r: Report, account: str, label: str, w:
     if span <= 0.0 || reset <= r.at || reset - at > span * 1.05 { return }
     let used = clamp(w.usedPercent, 0.0, 100.0)
     let i: u64 = 0
-    while i < all.len() && !(all[i].provider == r.provider && all[i].account == account && all[i].label == label && all[i].minutes == minutes) { i += 1 }
-    if i == all.len() { all.push(Track { provider: r.provider.clone(), account: account.clone(), label: label.clone(), minutes, reset, only: if r.source == CLAUDE_WEB { CLAUDE_WEB.clone() } else { "" } }) }
+    while i < all.len() && !(all[i].provider == r.provider && all[i].account == account && all[i].label == label && same_length(all[i].minutes, minutes)) { i += 1 }
+    if i == all.len() { all.push(Track { provider: r.provider.clone(), account: account.clone(), label: label.clone(), minutes, reset, single: if kind_of(r.provider) == "doubao" { .Some(true) } else { .None }, only: if r.source == CLAUDE_WEB { CLAUDE_WEB.clone() } else { "" } }) }
     if r.source != CLAUDE_WEB { all[i].only = "" }
     // Figures that were noted before the last point say nothing about what came after them.
     if at < r.at && all[i].samples.len() > 0 { if at <= all[i].samples[all[i].samples.len() - 1].at { return } }
-    // Services move the end of a window by a little. A new window ends much later.
-    if reset - all[i].reset > span / 4.0 {
-        if all[i].samples.len() > 0 { all[i].past.push(Sample { at: all[i].reset, used: peak(all[i].samples) }) }
-        if all[i].past.len() > PAST { all[i].past = all[i].past.slice(all[i].past.len() - PAST, all[i].past.len()) }
-        all[i].samples = []
-    }
-    all[i].reset = reset
-    let n = all[i].samples.len()
-    if n > 0 && at <= all[i].samples[n - 1].at { return }
-    // The last point moves until it is far enough from the one before.
-    if n > 1 && at - all[i].samples[n - 2].at < span / POINTS { all[i].samples[n - 1] = Sample { at, used } } else { all[i].samples.push(Sample { at, used }) }
+    all[i].add(at, used, minutes, reset)
 }
+priv fn Track.add(mut t: Track, at: f64, used: f64, minutes: f64, reset: f64) {
+    let span = minutes * 60000.0
+    // Services move the end of a window by a little. A new window ends much later.
+    if reset - t.reset > span / 4.0 {
+        if t.samples.len() > 0 { t.past.push(Sample { at: t.reset, used: peak(t.samples) }) }
+        if t.past.len() > PAST { t.past = t.past.slice(t.past.len() - PAST, t.past.len()) }
+        t.samples = []
+    }
+    t.reset = reset
+    t.minutes = minutes
+    let n = t.samples.len()
+    if n > 0 && at <= t.samples[n - 1].at { return }
+    // The last point moves until it is far enough from the one before.
+    if n > 1 && at - t.samples[n - 2].at < span / POINTS { t.samples[n - 1] = Sample { at, used } } else { t.samples.push(Sample { at, used }) }
+    t.trim()
+}
+// Puts what an earlier chart of the same quota has in front of this one.
+priv fn Track.join(mut t: Track, early: Track) {
+    if early.only.is_empty() { t.only = "" }
+    let past = early.past.clone()
+    if t.reset - early.reset > t.minutes * 15000.0 { if early.samples.len() > 0 { past.push(Sample { at: early.reset, used: peak(early.samples) }) } }
+    else {
+        let all = early.samples.filter { x => t.samples.is_empty() || x.at < t.samples[0].at }
+        for x in t.samples { all.push(x.clone()) }
+        t.samples = all
+    }
+    for x in t.past { past.push(x.clone()) }
+    past.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    t.past = if past.len() > PAST { past.slice(past.len() - PAST, past.len()) } else { past }
+    t.trim()
+}
+// One chart for each quota: two can be left from a time when months of another length had their own, or from before the account's name.
+priv fn one_chart_each(all: Vec<Track>) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for t in all {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].provider == t.provider && out[i].account == t.account && out[i].label == t.label && same_length(out[i].minutes, t.minutes) { at = i } }
+        if at == out.len() { out.push(t.clone()); continue }
+        if out[at].reset > t.reset { out[at].join(t) } else { let one = t.clone(); one.join(out[at]); out[at] = one }
+    }
+    out}
 /// Codex's charts were once filed by the email alone, always for the workspace of the sign-in. They go on there, and never under
 /// one that the user chose or that another app's sign-in is for. Claude's were for nobody in particular, so they go on under the
-/// first account that is recognized.
+/// first account that is recognized. Copilot's go on once GitHub has said whose token it is.
 pub fn claim_charts(mut all: Vec<Track>, reports: Vec<Report>, s: Settings) {
     for r in reports {
         if kind_of(r.provider) == "claude" {
@@ -89,9 +161,17 @@ pub fn claim_charts(mut all: Vec<Track>, reports: Vec<Report>, s: Settings) {
                 if all[k].provider != r.provider || !all[k].account.is_empty() { continue }
                 // Where the browser has begun a chart for this account, that one goes on.
                 let begun = false
-                for t in all { if t.provider == r.provider && t.account == who && t.label == all[k].label && t.minutes == all[k].minutes { begun = true } }
+                for t in all { if t.provider == r.provider && t.account == who && t.label == all[k].label && same_length(t.minutes, all[k].minutes) { begun = true } }
                 if !begun { all[k].account = who.clone() }
             }
+            continue
+        }
+        if kind_of(r.provider) == "copilot" {
+            let who = account_mark("copilot", r.usage ?? continue)
+            let token = token_mark(r)
+            if who.is_empty() || token.is_empty() || !all.any({ t => t.provider == r.provider && t.account == token }) { continue }
+            for k in 0..all.len() { if all[k].provider == r.provider && all[k].account == token { all[k].account = who.clone() } }
+            all = one_chart_each(all)
             continue
         }
         if kind_of(r.provider) != "codex" || !chosen_space(r.provider, s).is_empty() || !r.lender.is_empty() { continue }
@@ -120,19 +200,122 @@ pub fn note_reports(mut all: Vec<Track>, reports: Vec<Report>) {
         for e in u.extraWindows { if e.usageKnown { note_window(mut all, r, account, e.title, e.window) } }
     }
 }
-pub fn load_history(folder: str) -> Vec<Track> needs { std.sys.Fs } {
-    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/history.json", 4194304) else { return [] }
-    let all = std.json.decode_bytes<Vec<Track>>(b) ?? []
-    // Codex's 30-day limit once had the name of its place. Its chart goes on under the right one.
+/// How history.json was found. A damaged one is put aside before the next save. While it cannot be read, nothing is saved over it.
+@derive(Copy, Eq)
+pub enum ChartFile { Fine, Damaged, Unread }
+priv fn found_file(folder: str) -> Result<Vec<u8>, ChartFile> needs { std.sys.Fs } {
+    let path = "$folder/history.json"
+    match try std.sys.Fs.stat(path) {
+        // Something else in its place, such as a link, would never be read either.
+        .Ok(s) => { if !(s.kind is .File) || s.len > HISTORY_READ { return .Err(.Damaged) } }
+        .Err(e) => return .Err(if e.kind is .NotFound { .Fine } else { .Unread })
+    }
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, HISTORY_READ) { .Ok(b) => .Ok(std.bytes.Bytes.into_vec(move b)), .Err(_) => .Err(.Unread) }
+}
+// Whether every number of a chart is one that was noted. Another could not be drawn.
+priv fn Track.whole(t: Track) -> bool {
+    for all in [t.samples.view_of(), t.past.view_of()] { for p in all { if !(valid_date(p.at) && p.used >= 0.0 && p.used <= 100.0) { return false } } }
+    if !std.f64.is_finite(t.minutes) { return false }
+    // A window has a length and an end. A chart of what was seen has neither, and no past.
+    if t.minutes > 0.0 { valid_date(t.reset) } else { t.minutes == 0.0 && t.reset == 0.0 && t.past.is_empty() }
+}
+// The charts of a damaged file that are whole. Each begins with these characters, which no text inside of one can have, because its
+// quotation marks are escaped there. So a broken chart ends where the next one begins.
+priv fn whole_charts(b: [u8]) -> Vec<Track> {
+    let out: Vec<Track> = []
+    let head = std.bytes.of_str("{\"provider\":")
+    let starts: Vec<u64> = []
+    let at = std.bytes.find(b, 0, b.len(), head)
+    while at < b.len() { starts.push(at); at = std.bytes.find(b, at + 1, b.len(), head) }
+    for n in 0..starts.len() {
+        // What follows the chart does not count: a comma, the end of the list, or the first characters of one that was cut off.
+        let end = if n + 1 < starts.len() { starts[n + 1] } else { b.len() }
+        if (try std.json.Cursor.new(b[starts[n]..end]).decode<Track>()) is .Ok(t) { if t.whole() { out.push(t) } }
+    }
+    out
+}
+/// The charts, and whether they are all that the file has.
+pub fn read_history(folder: str) -> (Vec<Track>, ChartFile) needs { std.sys.Fs } {
+    let b = match found_file(folder) { .Ok(x) => x, .Err(why) => return ([], why) }
+    if (try std.json.decode_bytes<Vec<Track>>(b)) is .Ok(all) { if all.all({ t => t.whole() }) { renew_charts(mut all); return (all, .Fine) } }
+    let rest = whole_charts(b.view_of())
+    renew_charts(mut rest)
+    (rest, .Damaged)
+}
+/// For those who only look at the charts.
+pub fn load_history(folder: str) -> Vec<Track> needs { std.sys.Fs } { read_history(folder).0 }
+/// Before a check: reads the file again that could not be read. What was noted since goes on in its charts.
+pub fn read_history_again(folder: str, mut all: Vec<Track>, mut file: ChartFile) needs { std.sys.Fs } {
+    if file != .Unread { return }
+    let (old, found) = read_history(folder)
+    file = found
+    if found == .Unread { return }
+    for t in all {
+        if t.minutes <= 0.0 { place_seen(mut old, t); continue }
+        for p in t.past { note_again(mut old, t, Sample { at: p.at - 1.0, used: p.used }, p.at) }
+        for p in t.samples { note_again(mut old, t, p, t.reset) }
+    }
+    all = old
+}
+// A chart without a period keeps the times when it was seen in the file, and those since. As many as it keeps at one time.
+priv const SIGHT_MOST: u64 = 30
+priv fn place_seen(mut old: Vec<Track>, t: Track) {
+    let at = old.len()
+    for i in 0..old.len() { if old[i].provider == t.provider && old[i].account == t.account && old[i].label == t.label && old[i].minutes <= 0.0 { at = i } }
+    if at == old.len() { old.push(t.clone()); return }
+    for p in t.samples { if !old[at].samples.any({ x => x.at == p.at }) { old[at].samples.push(p.clone()) } }
+    old[at].samples.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    let n = old[at].samples.len()
+    if n > SIGHT_MOST { old[at].samples = old[at].samples.slice(n - SIGHT_MOST, n) }
+}
+priv fn note_again(mut all: Vec<Track>, t: Track, p: Sample, reset: f64) {
+    note_window(mut all, Report { provider: t.provider.clone(), at: p.at }, t.account, t.label, Limit { usedPercent: p.used, windowMinutes: .Some(t.minutes), resetsAt: .Some(reset) })
+}
+// Charts of earlier versions the way this one has them.
+priv fn renew_charts(mut all: Vec<Track>) {
+    for i in 0..all.len() { all[i].trim() }
+    // Codex's limit for a month once had the name of its place. Its chart goes on under the right one.
     for i in 0..all.len() {
-        if kind_of(all[i].provider) != "codex" || all[i].minutes != 43200.0 || (all[i].label != "Session" && all[i].label != "Weekly") { continue }
+        if kind_of(all[i].provider) != "codex" || !month_long(all[i].minutes) || (all[i].label != "Session" && all[i].label != "Weekly") { continue }
         let taken = false
         for t in all { if t.provider == all[i].provider && t.account == all[i].account && t.minutes == all[i].minutes && t.label == "Monthly" { taken = true } }
         if !taken { all[i].label = "Monthly" }
     }
-    all
+    // Doubao's plans once shared their titles, so one chart can have figures of two. Nobody can take them apart.
+    all.retain { t => kind_of(t.provider) != "doubao" || t.single == .Some(true) }
+    all = one_chart_each(all)
 }
-pub fn save_history(folder: str, all: Vec<Track>) needs { std.sys.Fs } { let _ = try write_private("$folder/history.json", std.json.encode(all)) }
+/// `file` is how the file was found when `all` was read from it.
+pub fn save_history(folder: str, all: Vec<Track>, mut file: ChartFile) needs { std.sys.Fs } {
+    if file == .Unread { return }
+    if file == .Damaged {
+        // Another copy may have done this already, and its new file must not replace the damaged one.
+        let now = read_history(folder).1
+        if now == .Unread || (now == .Damaged && (try std.sys.Fs.rename("$folder/history.json", "$folder/history-damaged.json")).is_err()) { return }
+        file = .Fine
+    }
+    let text = std.json.encode(all)
+    // A longer file could not be read again, and then all charts were gone.
+    if text.len() > HISTORY_BYTES { text = std.json.encode(newest_charts(all, HISTORY_BYTES)) }
+    let _ = try write_private("$folder/history.json", text)
+}
+// The charts that were used last, as many as fit.
+priv fn newest_charts(all: Vec<Track>, room: u64) -> Vec<Track> {
+    let order: Vec<(f64, u64)> = []
+    for i in 0..all.len() { let t = all[i]; order.push((if t.samples.len() > 0 { t.samples[t.samples.len() - 1].at } else { t.reset }, i)) }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let keep: Vec<bool> = Vec.filled(all.len(), false)
+    // The brackets, and a comma after each.
+    let size: u64 = 2
+    for x in order {
+        size += std.json.encode(all[x.1]).len() + 1
+        if size > room { break }
+        keep[x.1] = true
+    }
+    let out: Vec<Track> = []
+    for i in 0..all.len() { if keep[i] { out.push(all[i].clone()) } }
+    out
+}
 
 // The current window from its start to its reset: what is left, with a thin line for an even pace.
 priv fn Scene.window_track(mut s: Scene, t: Track, now: f64, wall: Wall) needs { Ruler } {
@@ -145,7 +328,7 @@ priv fn Scene.window_track(mut s: Scene, t: Track, now: f64, wall: Wall) needs {
     s.fill(Box { x: left, y: top + high, w: width, h: 1.0 }, 0.0, .Line, 1.0)
     s.add(.Path { points: [left, top, left + width, top + high], width: 1.0, ink: .Fainter, alpha: 1.0 })
     let line: Vec<f64> = []
-    for p in t.samples {
+    for p in t.line() {
         line.push(left + width * clamp((p.at - start) / span, 0.0, 1.0))
         line.push(top + high * p.used / 100.0)
     }

@@ -260,6 +260,81 @@ test "a report that ends yesterday leaves today's use to Pi" {
     assert all.today == 7.0 && all.month == 12.0
 }
 
+priv fn pi_bare(id: str, at: f64, usage: str) -> str { "{\"type\":\"message\",\"id\":\"$id\",\"timestamp\":\"${iso(at)}\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"new-x\",\"usage\":{\"input\":1000,\"totalTokens\":1000$usage},\"stopReason\":\"stop\",\"timestamp\":${show_num(at)}}}" }
+test "Pi and OMP: a cost that is missing, no number or 0 is not known" {
+    provide { std.sys.Host } {
+        for (usage, unknown) in [("", true), (",\"cost\":null", true), (",\"cost\":{}", true), (",\"cost\":{\"input\":9}", true), (",\"cost\":{\"total\":null}", true), (",\"cost\":{\"total\":\"1.5\"}", true), (",\"cost\":{\"total\":-1}", true), (",\"cost\":{\"input\":9},\"x\":{\"total\":5}", true), (",\"cost\":{\"total\":0}", true), (",\"cost\":{\"total\":1.5e-3}", false)] {
+            for folder in [".pi/agent/sessions", ".omp/agent/sessions"] {
+                let t = std.r#test.TempDir.with_prefix("logs")?
+                defer t.close_quiet()
+                pi_put("${t.path()}/$folder/p/a.jsonl", "a", [pi_bare("m1", LOGS_NOW - 1000.0, usage), pi_bare("m2", LOGS_NOW - 2000.0, usage), pi_reply("m3", LOGS_NOW - 3000.0, "anthropic", "old-x", [500, 0, 0, 0], "2")])?
+                let s = logs_ask("pi", t.path(), [])?
+                let h = s.costUsage ?? fail garbled("no costs")
+                let new = h.entries.filter { e => e.model == .Some("new-x") }
+                assert new.len() == 1 && new[0].requests == 2.0 && new[0].inputTokens == 1000.0 * 2.0 && new[0].unpricedRequestCount == (if unknown { .Some(2) } else { .None })
+                assert new[0].cost == (if usage.contains("1.5e-3") { 0.003 } else { 0.0 })
+                assert row_of(s, "Without a known price") == (if unknown { "2 requests" } else { "" }) && row_of(s, "Requests") == "3"
+                assert history_cost(h) == (if unknown { "over $$2.00" } else { "$$2.00" }) && row_of(s, "Last 30 days").starts_with("over ") == unknown
+            }
+        }
+    }
+}
+test "a cost of 0 is free use only for a local engine or a model that is called free" {
+    provide { std.sys.Host } {
+        for (backend, model, free) in [("ollama", "qwen3:8b", true), ("ollama", "gpt-oss:120b-cloud", false), ("ollama-cloud", "beam", false), ("lm-studio", "x", true), ("llama.cpp", "x", true), ("openrouter", "gemma-4:free", true), ("openrouter", "openrouter/free", true), ("opencode", "step-5-preview-free", true), ("openrouter", "freeze-1", false), ("anthropic", "claude-x", false), ("my-proxy", "carefree", false)] {
+            let t = std.r#test.TempDir.with_prefix("logs")?
+            defer t.close_quiet()
+            pi_put("${t.path()}/.pi/agent/sessions/p/a.jsonl", "a", [pi_reply("m1", LOGS_NOW - 1000.0, backend, model, [10, 0, 0, 0], "0")])?
+            let s = logs_ask("pi", t.path(), [])?
+            let e = (s.costUsage ?? fail garbled("no costs")).entries[0].clone()
+            assert e.cost == 0.0 && e.unpricedRequestCount == (if free { .None } else { .Some(1) }) && row_of(s, "Without a known price") == (if free { "" } else { "1 request" })
+        }
+        // OpenCode Go: free by its name, without a price, paid, and an answer without tokens, which used nothing.
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer t.close_quiet()
+        let rows = ""
+        for (id, model, cost, n) in [("m1", "glm-free", "0", 100i64), ("m2", "new|x", "0", 200), ("m3", "new|x", "0.5", 300), ("m4", "idle-x", "0", 0)] { rows.push(go_message(id, LOGS_NOW - 60000.0, "opencode-go", model, ",\"cost\":$cost,${go_tokens([n, 0, 0, 0, 0])}")) }
+        go_db(t.path(), rows)
+        let h = logs_ask("opencodego", t.path(), [])?.costUsage ?? fail garbled("no costs")
+        assert h.entries.map { e => "${e.model ?? ""} ${show_num(e.cost)} ${show_num(e.inputTokens)} ${show_num(e.requests)} ${show_num((e.unpricedRequestCount ?? 0).to_f64())}" } == ["new|x 0.5 500 2 1", "glm-free 0 100 1 0", "idle-x 0 0 1 0"]
+    }
+}
+priv fn lite_model(name: str, spend: str, tokens: str) -> str { "\"$name\":{\"metrics\":{\"spend\":$spend,\"prompt_tokens\":$tokens,\"completion_tokens\":0,\"total_tokens\":$tokens,\"api_requests\":3}}" }
+test "LiteLLM: use that has tokens but a cost of 0 has no known price" {
+    provide { std.sys.Host } {
+        let day = iso_day(LOGS_NOW)
+        let page = "{\"results\":[{\"date\":\"$day\",\"breakdown\":{\"models\":{${lite_model("paid", "2", "10")},${lite_model("new", "0", "20")},${lite_model("none", "null", "30")},${lite_model("x:free", "0", "40")}}}}],\"metadata\":{\"page\":1,\"total_pages\":1}}"
+        let h = (provide { Http.Script([], ""), Tool.Fixed([], []), Memory.Fixed([]) } { litellm_models(Ctx { id: "litellm", now: LOGS_NOW }, "https://lite.example", "u", .Ok(Reply { status: 200, body: page, url: "https://lite.example" }))? }) ?? fail garbled("no costs")
+        assert h.entries.map { e => "${e.model ?? ""} ${show_num((e.unpricedRequestCount ?? 0).to_f64())}" } == ["paid 0", "new 3", "none 3", "x:free 0"]
+        assert unpriced_requests(0.0, 5.0, 2.0, false) == .Some(2)
+        for (cost, tokens, requests, free) in [(0.1f64, 5.0f64, 2.0f64, false), (0.0, 0.0, 2.0, false), (0.0, 5.0, 0.0, false), (0.0, 5.0, 2.0, true)] { assert unpriced_requests(cost, tokens, requests, free).is_none() }
+    }
+}
+// The use of two days: one with a known cost, one of a model that nobody knows the price of.
+priv fn unknown_use(known: f64) -> Report {
+    let entries: Vec<Entry> = [Entry { date: "2026-12-27", model: .Some("new-x"), inputTokens: 1000.0, requests: 2.0, unpricedRequestCount: .Some(2) }]
+    if known > 0.0 { entries.push(Entry { date: "2026-12-26", model: .Some("old-x"), inputTokens: 500.0, requests: 1.0, cost: known }) }
+    Report { provider: "pi", at: LOGS_NOW, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries }) }) }
+}
+priv fn unknown_card(r: Report) -> Vec<str> { (provide { Ruler.Even } { menu_scenes(["pi"], [r.clone()], [], LOGS_NOW, Settings { providers: ["pi"] }, false) })[0].items.map { i => if i.shape is .Words { text, .. } { text.clone() } else { "" } } }
+test "a cost that nobody knows never shows as 0: card, terminal and web page" {
+    let w = wiring("pi") ?? return assert false
+    let some = unknown_use(4.999)
+    let words = unknown_card(some)
+    for x in ["over $$4.99", "Dec 27  ·  no known price  ·  1K tokens", "Dec 26  ·  $$5.00  ·  500 tokens", "Dec 28  ·  $$0.00", "no price"] { assert words.contains(x) }
+    assert cards_text([some.clone()], false, false, Screen {}, LOGS_NOW).contains("over $$4.99")
+    assert lines_for(some, w, LOGS_NOW, false).more.any { d => d.rows.any { x => x.value == "over $$4.99" } }
+    let cost = one_board(some, .Full, false).providers[0].cost ?? return assert false
+    assert cost.last30DaysUSD == .Some(4.999) && cost.last30DaysUnpricedRequestCount == .Some(2)
+    let day = cost.daily.filter { d => d.date == "2026-12-27" }
+    assert day.len() == 1 && day[0].costUSD.is_none() && day[0].unpricedRequestCount == .Some(2)
+    // Without any known cost the card counts tokens.
+    let none = unknown_use(0.0)
+    assert !std.text.join(unknown_card(none), "\n").contains("$$") && cards_text([none.clone()], false, false, Screen {}, LOGS_NOW).contains("no known price")
+    assert lines_for(none, w, LOGS_NOW, false).more.any { d => d.rows.any { x => x.value == "no known price" } }
+    assert (one_board(none, .Full, false).providers[0].cost ?? return assert false).last30DaysUSD.is_none()
+}
+
 // ---- OpenCode Go.
 priv fn go_db(home: str, rows: str) needs { std.sys.Fs, std.sys.Process } {
     jar_folder("$home/.local/share/opencode")

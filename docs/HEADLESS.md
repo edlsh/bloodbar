@@ -31,7 +31,8 @@ Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
 
 ## `bloodbar cost`
 
-Adds up the session logs of Codex and Claude on this computer, at list prices. Without the flags below it shows the last 30 days, and its
+Adds up the session logs of Codex and Claude on this computer, at list prices, and those of Antigravity, the Grok CLI and Muse Code once
+you turn that on in their settings. Without the flags below it shows the last 30 days, and its
 JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
 
 | Flag | Meaning |
@@ -54,9 +55,10 @@ BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` a
   `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
 - **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
   `historyGaps`: `unfinished-scan` (run it again), `missing-logs` (a session continues one that is gone, or an account's folder is a link),
-  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many) and `deleted-logs`
-  (always with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log that BloodBar is not
-  allowed to read is left out without a word.
+  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many),
+  `unreadable-logs` (a log of Antigravity, the Grok CLI or Muse Code, or a request in one, could not be read) and `deleted-logs` (always
+  with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log of Codex or Claude that
+  BloodBar is not allowed to read is left out without a word.
 
 Exit code: 0, 1 for a wrong value, 64 for an unknown flag.
 
@@ -126,7 +128,8 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
   are absent when it is complete. `incompleteRequestCount`: requests of Claude that never finished, which no figure includes.
   `unpricedRequestCount`: requests without a known price; their tokens are counted elsewhere. For the sums they are called
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When
-  every request of a day is of these kinds, its cost is `null`, not 0.
+  every request of a day is of these kinds, its cost is `null`, not 0. `incomplete` is `true` when some logs could not be read, so that all
+  sums are too low. `note` says that in words, or that some requests may count twice.
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used.
 - `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap

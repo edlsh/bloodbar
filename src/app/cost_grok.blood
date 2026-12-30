@@ -12,10 +12,13 @@ priv const GROK_LONG: f64 = 200000.0
 
 /// The tokens of one model in a turn. `input` leaves out the cached ones, `reasoning` is a part of `output`.
 pub struct GrokPart { model: str, input: f64 = 0.0, cached: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0 }
-/// `parts` is empty when only the total is certain. Then no price can be right.
-pub struct GrokTurn { at: f64, total: f64, models: Vec<str> = [], parts: Vec<GrokPart> = [], gone: bool = false }
-/// `whole`: from usage.json. Otherwise it is one estimate for the whole session, from signals.json.
-pub struct GrokSession { id: str, folder: str = "", parent: str = "", whole: bool = true, turns: Vec<GrokTurn> = [] }
+/// `parts` is empty when only the total is certain. Then no price can be right. `short`: Grok itself says that it was more.
+pub struct GrokTurn { at: f64, total: f64, models: Vec<str> = [], parts: Vec<GrokPart> = [], gone: bool = false, short: bool = false }
+/// `whole`: from usage.json. Otherwise it is one estimate for the whole session, from signals.json. `lost`: turns that cannot be read.
+/// `twice`: turns that may be in one of the parent's turns too, but nobody can tell.
+pub struct GrokSession { id: str, folder: str = "", parent: str = "", whole: bool = true, turns: Vec<GrokTurn> = [], lost: u64 = 0, twice: u64 = 0 }
+// The parent of a subagent that does not say whose it is.
+priv const GROK_NOBODY: str = "?"
 
 priv fn grok_tokens(b: [u8], s: CostSpan) -> Option<f64> {
     let x = s.num(b) ?? return .None
@@ -47,7 +50,7 @@ priv fn grok_turn(b: [u8], s: CostSpan) -> Option<GrokTurn> {
         if rows.is_empty() { return .None }
         for r in rows { total += grok_total(b, r.value) ?? return .None }
     }
-    let out = GrokTurn { at, total }
+    let out = GrokTurn { at, total, short: s.get(b, "usageIsIncomplete").is(b, "true") }
     for r in rows { let name = trim(r.key.text(b)); if !name.is_empty() { out.models.push(name) } }
     if rows.is_empty() { let name = trim(s.get(b, "primaryModelId").text(b)); if !name.is_empty() { out.models.push(name) } }
     out.models.sort()
@@ -71,6 +74,12 @@ pub fn grok_turns(b: [u8]) -> Vec<GrokTurn> {
     let out: Vec<GrokTurn> = []
     for s in cost_whole(b).get(b, "turns").items(b) { if grok_turn(b, s) is .Some(t) { out.push(t) } }
     out
+}
+/// How many turns of a usage.json cannot be read. One without a list of turns is of a kind that nobody knows yet.
+priv fn grok_lost(b: [u8], read: u64) -> u64 {
+    let s = cost_whole(b)
+    let list = s.get(b, "turns")
+    if s.to == 0 { 0 } else if list.to == 0 || b[list.from] != '[' { 1 } else { list.items(b).len() - read }
 }
 /// Older sessions have only signals.json. It says how full the context was, not when, so all of it counts when the file was written.
 pub fn grok_signals(b: [u8], written: f64) -> Vec<GrokTurn> {
@@ -97,12 +106,14 @@ pub fn grok_join(mut into: GrokSession, other: GrokSession) {
             if taken[i] || into.turns[i].at != t.at || into.turns[i].total != t.total || into.turns[i].models != t.models { continue }
             taken[i] = true
             copy = true
+            into.turns[i].short = into.turns[i].short || t.short
             if into.turns[i].parts.is_empty() { into.turns[i].parts = t.parts.clone() }
             break
         }
         if !copy { into.turns.push(t.clone()) }
     }
-    if into.parent.is_empty() { into.parent = other.parent.clone() }
+    if into.parent.is_empty() || (into.parent == GROK_NOBODY && !other.parent.is_empty()) { into.parent = other.parent.clone() }
+    if other.lost > into.lost { into.lost = other.lost }
 }
 
 /// A turn that was copied into another session counts once: same end, tokens and models. The copy with a price stays.
@@ -118,22 +129,27 @@ pub fn grok_once(mut all: Vec<GrokSession>) {
             // Two equal turns of one session are two turns.
             if x == i { continue }
             all[i].turns[k].gone = true
+            all[x].turns[y].short = all[x].turns[y].short || all[i].turns[k].short
             if all[x].turns[y].parts.is_empty() { all[x].turns[y].parts = std.mem.take(mut all[i].turns[k].parts) }
         }
     }
     for i in 0..all.len() { all[i].turns.retain { t => !t.gone } }
 }
 
+// Whether one of these turns could contain this one.
+priv fn grok_later(p: GrokSession, turns: Vec<u64>, t: GrokTurn) -> bool { !t.models.is_empty() && t.total > 0.0 && turns.any({ i => p.turns[i].total >= t.total && !t.models.any({ m => !p.turns[i].models.contains(m) }) }) }
 @derive(Copy)
 priv struct GrokOwner { session: u64, turn: u64, priced: bool }
 /// Marks the turns of subagents that a turn of their parent already contains. When only the subagent's turn has a price, it stays, and its
-/// tokens are taken off the parent's, so that tokens count once and the known part of the cost is not lost.
+/// tokens are taken off the parent's, so that tokens count once and the known part of the cost is not lost. What ended long before a turn
+/// of the parent that is large enough can be in it or not: it counts, and `twice` says so.
 pub fn grok_fold(mut all: Vec<GrokSession>) {
     let at: Map<str, u64> = Map.new()
     for i in 0..all.len() { at.insert(all[i].id.clone(), i) }
     let none = all.len()
     let above: Vec<u64> = []
     for i in 0..all.len() {
+        if all[i].parent == GROK_NOBODY { all[i].twice = all[i].turns.len() }
         let p = at.lookup(all[i].parent) ?? none
         above.push(if p == i || (p < none && !all[p].whole) { none } else { p })
     }
@@ -164,7 +180,10 @@ pub fn grok_fold(mut all: Vec<GrokSession>) {
             if k == order.len() { break }
             let slot = order[k]
             let fits = all[p].turns[slot].at - ended <= GROK_FOLD && all[c].turns[i].total <= all[p].turns[slot].total - used
-            if !fits || all[c].turns[i].models.is_empty() || all[c].turns[i].models.any({ m => !all[p].turns[slot].models.contains(m) }) { continue }
+            if !fits || all[c].turns[i].models.is_empty() || all[c].turns[i].models.any({ m => !all[p].turns[slot].models.contains(m) }) {
+                if grok_later(all[p], order.slice(k, order.len()), all[c].turns[i]) { all[c].twice += 1 }
+                continue
+            }
             used += all[c].turns[i].total
             let owner = owners.lookup("$p $slot") ?? GrokOwner { session: p, turn: slot, priced: !all[p].turns[slot].parts.is_empty() }
             let priced = !all[c].turns[i].parts.is_empty()
@@ -172,6 +191,10 @@ pub fn grok_fold(mut all: Vec<GrokSession>) {
             owners.insert("$c $i", GrokOwner { session: owner.session, turn: owner.turn, priced: owner.priced || priced })
         }
     }
+    // Those that name each other: nobody knows which of them contains the other.
+    let met: Set<u64> = Set.new()
+    for q in queue { let _ = met.insert(q) }
+    for i in 0..all.len() { if !met.contains(i) { all[i].twice = all[i].turns.len() } }
     for (c, i) in drops { all[c].turns[i].gone = true }
     for (o, c, i) in moves {
         all[o.session].turns[o.turn].total -= all[c].turns[i].total
@@ -179,25 +202,38 @@ pub fn grok_fold(mut all: Vec<GrokSession>) {
     }
 }
 
-priv fn grok_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } { std.sys.Fs.read_regular_bounded_nofollow(path, GROK_LOG_ROOM) ?? std.bytes.Bytes.new() }
+/// `sure` is false when a file is there but cannot be read now. `session` then has what the other files say.
+pub struct GrokRead { session: GrokSession, sure: bool = true }
+priv fn grok_file(path: str, mut r: GrokRead) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path, GROK_LOG_ROOM) ?? std.bytes.Bytes.new()
+    if cost_whole(b).to == 0 { r.sure = false }
+    b
+}
 /// One session's folder. `old` is the layout that also has signals.json and says which session started this one.
-pub fn grok_session(dir: str, id: str, old: bool, oldest: f64) -> Option<GrokSession> needs { std.sys.Fs } {
-    let out = GrokSession { id: id.clone() }
-    if cost_stat("$dir/usage.json") is .Some(s) { if s.time.to_f64() / 1000000.0 >= oldest { let b = grok_file("$dir/usage.json"); out.turns = grok_turns(b) } }
-    if out.turns.is_empty() && old {
+pub fn grok_session(dir: str, id: str, old: bool, oldest: f64) -> GrokRead needs { std.sys.Fs } {
+    let out = GrokRead { session: GrokSession { id: id.clone() } }
+    let usage = cost_stat("$dir/usage.json")
+    if usage is .Some(s) { if s.time.to_f64() / 1000000.0 >= oldest {
+        let b = grok_file("$dir/usage.json", mut out)
+        out.session.turns = grok_turns(b)
+        out.session.lost = grok_lost(b, out.session.turns.len())
+    } }
+    if out.session.turns.is_empty() && old {
         // Turns that are only too long ago must not come back as an estimate for today.
-        if cost_stat("$dir/usage.json") is .Some(s) { if s.time.to_f64() / 1000000.0 < oldest || s.size > GROK_LOG_ROOM { return .None } }
-        let s = cost_stat("$dir/signals.json") ?? return .None
-        if s.time.to_f64() / 1000000.0 < oldest { return .None }
-        let b = grok_file("$dir/signals.json")
-        out.turns = grok_signals(b, s.time.to_f64() / 1000000.0)
-        out.whole = false
+        if usage is .Some(s) { if s.time.to_f64() / 1000000.0 < oldest || s.size > GROK_LOG_ROOM { return out } }
+        let s = cost_stat("$dir/signals.json") ?? return out
+        if s.time.to_f64() / 1000000.0 < oldest { return out }
+        let b = grok_file("$dir/signals.json", mut out)
+        out.session.turns = grok_signals(b, s.time.to_f64() / 1000000.0)
+        out.session.whole = false
     }
-    if out.turns.is_empty() { return .None }
-    if old {
-        let b = grok_file("$dir/summary.json")
+    if old && !out.session.turns.is_empty() && cost_stat("$dir/summary.json").is_some() {
+        let b = grok_file("$dir/summary.json", mut out)
         let s = cost_whole(b)
-        if s.get(b, "session_kind").text(b).starts_with("subagent") { out.parent = s.get(b, "parent_session_id").text(b) }
+        if s.get(b, "session_kind").text(b).starts_with("subagent") {
+            out.session.parent = s.get(b, "parent_session_id").text(b)
+            if out.session.parent.is_empty() { out.session.parent = GROK_NOBODY.clone() }
+        }
     }
-    .Some(out)
+    out
 }

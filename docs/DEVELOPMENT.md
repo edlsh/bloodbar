@@ -161,6 +161,12 @@ The Grok CLI, Muse Code and Antigravity are counted the same way once the user t
 of their logs is opened. `cost_more.blood` has their scans, and each reader has a file of its own. An Antigravity conversation that
 Tokscale copied counts from the copy until all of its own database could be read, and never from both.
 
+A log of these programs that is there but cannot be read keeps its known sums and is tried again at each refresh. `History.short` and
+`History.note` say so; "so far" is only for a scan that ran out of time. A Grok subagent that ended more than 30 minutes before a turn of
+its parent may be in that turn too. Nothing in the files tells, so it counts and the note says that it may count twice. Turning the switch
+off takes the costs away at once (`only_counted`) and deletes the sums, except where they have logs that are already deleted
+(`drop_more_costs`).
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

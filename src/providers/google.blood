@@ -201,19 +201,19 @@ priv const ULTRA_USAGE: [str; 4] = ["usage", "--provider", "google-ai-ultra", "-
 priv const ULTRA_NONE: str = "Neither Hermes Agent nor OMP was found. Install one of them and sign in to Google AI Ultra there."
 // What one of the two programs said, with the failures in its name.
 priv struct UltraAnswer { text: str, now: f64, signed_out: Failure, unavailable: Failure, bad: Failure }
-priv fn ultra_ask(ctx: Ctx, tool: str, args: Vec<str>) -> UltraAnswer needs { Net } fails { Failure } {
+priv fn ultra_ask(ctx: Ctx, started: u64, tool: str, args: Vec<str>) -> UltraAnswer needs { Net } fails { Failure } {
     let hermes = tool == "hermes"
     let name = if hermes { "Hermes" } else { "OMP" }
     let signed_out = expired("Sign in to Google AI Ultra in ${if hermes { "Hermes Agent" } else { "OMP" }}, then refresh.")
     let unavailable = down("$name usage unavailable. Check your Google AI Ultra sign-in and update ${if hermes { "the Hermes Google plugin" } else { "OMP" }}.")
     let bad = garbled("Invalid $name usage report.")
-    let began = std.sys.Clock.now()
     let run = Tool.run(tool, args, 90, 1048576)
     if !run.found { fail down(ULTRA_NONE) }
     if run.late { fail down("$name usage timed out.") }
     if run.code != 0 { fail if googleaiultra_signed_out(run.err) { signed_out } else { unavailable } }
-    // The program makes its report after the check has begun, so the report can be younger than the check.
-    UltraAnswer { text: run.out.clone(), now: ctx.now + (std.sys.Clock.now() - began).to_f64() / 1000000.0, signed_out, unavailable, bad }
+    // The program makes its report after the check has begun, so the report can be younger than the check. Both programs count from
+    // the start of the check, not from the start of their own run.
+    UltraAnswer { text: run.out.clone(), now: ctx.now + (std.sys.Clock.now() - started).to_f64() / 1000000.0, signed_out, unavailable, bad }
 }
 priv fn ultra_month(a: UltraAnswer, used: f64, seen: f64, reset: Option<f64>) -> Snapshot fails { Failure } {
     if used < 0.0 || used > 100.0 || seen > a.now + ULTRA_SLACK { fail a.bad.clone() }
@@ -223,12 +223,13 @@ priv fn ultra_month(a: UltraAnswer, used: f64, seen: f64, reset: Option<f64>) ->
         if t <= a.now { fail a.unavailable.clone() }
         minutes = .Some(std.f64.floor((t - month_before(t)) / 60000.0))
     }
-    Snapshot { primary: .Some(Limit { usedPercent: used, windowMinutes: minutes, resetsAt: reset }), dataConfidence: EXACT }
+    // The figures are as old as the program's report, not as the check that read it.
+    Snapshot { primary: .Some(Limit { usedPercent: used, windowMinutes: minutes, resetsAt: reset }), dataConfidence: EXACT, seenAt: if seen > 0.0 && seen <= a.now { .Some(seen) } else { .None } }
 }
-// Between the start of a check and the start of the program.
+// Between the end of a check and the report that a program made while it ran.
 priv const ULTRA_SLACK: f64 = 5000.0
-priv fn ultra_hermes(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
-    let a = ultra_ask(ctx, "hermes", ULTRA_USAGE.to_vec())?
+priv fn ultra_hermes(ctx: Ctx, started: u64) -> Snapshot needs { Net } fails { Failure } {
+    let a = ultra_ask(ctx, started, "hermes", ULTRA_USAGE.to_vec())?
     let bad = a.bad.clone()
     let d = read(a.text, bad)?
     let j = J.of(d)
@@ -258,13 +259,13 @@ priv fn ultra_profile(raw: str) -> Option<str> {
     if name.is_empty() || name == "default" { return .Some("") }
     if !omp_profile(name) || has(r"^(con|prn|aux|nul|(com|lpt)[0-9])([.]|$)", name) { .None } else { .Some(name) }
 }
-priv fn ultra_omp(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+priv fn ultra_omp(ctx: Ctx, started: u64) -> Snapshot needs { Net } fails { Failure } {
     let args: Vec<str> = []
     let profile = ultra_profile(ctx.setting("OMP_PROFILE")) ?? fail down("Invalid OMP profile name.")
     if !profile.is_empty() { args.push("--profile"); args.push(profile) }
     for x in ULTRA_USAGE { args.push(x.clone()) }
     args.push("--no-extensions")
-    let a = ultra_ask(ctx, "omp", args)?
+    let a = ultra_ask(ctx, started, "omp", args)?
     let bad = a.bad.clone()
     let d = read(a.text, bad)?
     let j = J.of(d)
@@ -317,14 +318,15 @@ priv fn ultra_missing(f: Failure) -> bool { f.message == ULTRA_NONE }
 /// The order is CodexBar's: a program that the user names in a variable is the only one, a profile of OMP puts OMP first, and OMP does
 /// not hand over to Hermes once it is installed.
 pub fn googleaiultra(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
-    if !ctx.setting("HERMES_CLI_PATH").is_empty() { return ultra_hermes(ctx) catch { f => fail if ultra_missing(f) { down("The program in HERMES_CLI_PATH can’t run, and no other hermes was found.") } else { f } } }
-    if !ctx.setting("OMP_CLI_PATH").is_empty() { return ultra_omp(ctx) catch { f => fail if ultra_missing(f) { down("The program in OMP_CLI_PATH can’t run.") } else { f } } }
+    let started = std.sys.Clock.now()
+    if !ctx.setting("HERMES_CLI_PATH").is_empty() { return ultra_hermes(ctx, started) catch { f => fail if ultra_missing(f) { down("The program in HERMES_CLI_PATH can’t run, and no other hermes was found.") } else { f } } }
+    if !ctx.setting("OMP_CLI_PATH").is_empty() { return ultra_omp(ctx, started) catch { f => fail if ultra_missing(f) { down("The program in OMP_CLI_PATH can’t run.") } else { f } } }
     if !ctx.setting("OMP_PROFILE").is_empty() {
-        match try ultra_omp(ctx) { .Ok(s) => return s, .Err(f) => if !ultra_missing(f) { fail f } }
-        return ultra_hermes(ctx)?
+        match try ultra_omp(ctx, started) { .Ok(s) => return s, .Err(f) => if !ultra_missing(f) { fail f } }
+        return ultra_hermes(ctx, started)?
     }
-    let first = match try ultra_hermes(ctx) { .Ok(s) => return s, .Err(f) => f }
-    match try ultra_omp(ctx) {
+    let first = match try ultra_hermes(ctx, started) { .Ok(s) => return s, .Err(f) => f }
+    match try ultra_omp(ctx, started) {
         .Ok(s) => s
         .Err(f) => {
             if ultra_missing(first) || (!ultra_missing(f) && f.kind != "authentication-expired") { fail f }

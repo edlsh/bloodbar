@@ -28,7 +28,7 @@ struct FigureWindow: Codable, Equatable {
 }
 
 struct FigureAccount: Codable, Equatable {
-    /// BloodBar's own, such as "claude@Work". A widget's settings remember it.
+    /// BloodBar's own, without the name of an added account. A widget's settings remember it.
     var id: String
     var provider: String
     var name: String
@@ -66,6 +66,62 @@ struct Figures: Codable, Equatable {
         else { return nil }
         self = data
     }
+
+    /// Whether every widget would look the same with `other`. See WidgetData.looksLike.
+    func looksLike(_ other: Figures) -> Bool {
+        func timeless(_ d: Figures) -> Figures {
+            var d = d
+            for i in d.accounts.indices {
+                d.accounts[i].at = d.accounts[i].at.map { _ in 0 }
+                for k in d.accounts[i].windows.indices { d.accounts[i].windows[k].points = nil }
+            }
+            return d
+        }
+        return timeless(self) == timeless(other)
+    }
+}
+
+// The figures of one widget, as the lines that QuotaView draws.
+extension Figures {
+    private func line(_ a: FigureAccount, _ w: FigureWindow, name: String, label: String) -> WidgetItem {
+        WidgetItem(name: name, label: label, figure: w.figure, used: w.used, late: w.late, at: a.at ?? 0, resetsAt: w.resetsAt)
+    }
+    private var ranked: [FigureAccount] { accounts.filter { $0.rank != nil && $0.first != nil }.sorted { $0.rank! < $1.rank! } }
+    private func lines(_ all: [WidgetItem], room: Int, more: Int = 0) -> WidgetData {
+        var out = WidgetData(items: Array(all.prefix(room)))
+        out.showUsed = showUsed
+        out.more = more + max(0, all.count - room)
+        return out
+    }
+
+    /// The quotas that need attention first: all of them when they fit, otherwise the most important one of each account.
+    func urgent(room: Int) -> WidgetData {
+        let all = ranked.flatMap { a in a.leading.map { line(a, $0, name: a.title, label: $0.label) } }
+        if all.count <= room { return lines(all, room: room, more: more) }
+        return lines(ranked.map { a in line(a, a.windows[a.first!], name: a.title, label: a.windows[a.first!].label) }, room: room, more: more)
+    }
+    /// All quotas of one account, in the provider's order. When there is no room for all, the most important one is among them.
+    func quotas(of a: FigureAccount, room: Int) -> WidgetData {
+        let shown = a.windows.count <= room ? a.windows : a.leading
+        return lines(shown.map { line(a, $0, name: $0.label, label: "") }, room: room)
+    }
+    /// Each account of one provider with its most important quota, the most urgent account first, and at the end those without a quota.
+    func accounts(of provider: String, room: Int, now: Date) -> WidgetData {
+        func name(_ a: FigureAccount) -> String { a.account ?? "Main account" }
+        let known = ranked.filter { $0.provider == provider }.map { a in line(a, a.windows[a.first!], name: name(a), label: a.windows[a.first!].label) }
+        let silent = accounts.filter { $0.provider == provider && ($0.first == nil || $0.rank == nil) }.map {
+            WidgetItem(name: name($0), label: $0.at == nil ? "No figures yet" : "No quota", figure: WidgetItem.unknown, used: 0, late: false, at: now.timeIntervalSince1970 * 1000)
+        }
+        return lines(known + silent, room: room)
+    }
+}
+private extension FigureAccount {
+    /// The most important quota, then those that need attention, and then the others, each in the provider's order.
+    var leading: [FigureWindow] {
+        guard let first else { return windows.filter(\.late) + windows.filter { !$0.late } }
+        let rest = windows.enumerated().filter { $0.offset != first }.map(\.element)
+        return [windows[first]] + rest.filter(\.late) + rest.filter { !$0.late }
+    }
 }
 
 extension SharedCopy {
@@ -74,11 +130,11 @@ extension SharedCopy {
     /// Nothing also when an older BloodBar wrote the folder, which has only widget.json.
     func figures() -> Figures? { contents(of: figuresFile, most: Figures.mostBytes).flatMap(Figures.init(text:)) }
 
-    /// Whether the file is new.
-    func write(figures text: Data) throws -> Bool {
+    func write(figures text: Data) throws -> Change {
         guard let new = Figures(text: text) else { throw CocoaError(.coderInvalidValue) }
-        if figures() == new { return false }
+        let old = figures()
+        if old == new { return .none }
         try replace(figuresFile, with: text)
-        return true
+        return old.map(new.looksLike) == true ? .unseen : .visible
     }
 }

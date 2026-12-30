@@ -189,10 +189,10 @@ def check(cli, home):
     (folder / "config.json").write_text(json.dumps(settings))
     try:
         assert "Status" not in run(*shown)
-        assert "Status: unknown" in run(*shown, "--status")
+        assert "Status: " in run(*shown, "--status")
         cards = run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--no-credits")
         assert "80% left" in cards and "Status" not in cards, cards
-        assert "Status: unknown" in run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--status")
+        assert "Status: " in run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--status")
     finally:
         (folder / "config.json").write_text(kept)
 

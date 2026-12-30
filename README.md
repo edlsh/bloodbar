@@ -278,6 +278,25 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 </details>
 
 <details>
+<summary><strong>Claude: Claude Code or claude.ai</strong></summary>
+
+| Source | What it uses |
+| --- | --- |
+| Automatic | Claude Code's sign-in, else its status line. Never a browser. |
+| OAuth sign-in | Only Claude Code's sign-in |
+| Status line | Only what Claude Code last told its status line |
+| Browser session | Only claude.ai, with the sign-in of your browser |
+
+- **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
+  is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
+- **Organization** lists those of the browser's sign-in after the first check. If the chosen one is gone, BloodBar says so and never shows
+  another one instead. In a terminal: `bloodbar set --provider claude --name CLAUDE_ORGANIZATION --value "Name or ID"`.
+- BloodBar sends only the session key, only to claude.ai, and only reads there. It never signs you in or out.
+- When claude.ai asks for a check that only a browser can pass, BloodBar says so and doesn't try to get around it. Another network can help.
+
+</details>
+
+<details>
 <summary><strong>Antigravity: agy and its status line</strong></summary>
 
 - **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. **Command line tool** and

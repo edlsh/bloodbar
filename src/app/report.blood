@@ -166,10 +166,12 @@ pub const COSTS_SO_FAR: str = "Last 30 days so far"
 /// The last 30 days of a scan as the cards show them. Input counts cached and written tokens too, as CodexBar does.
 pub fn cost_history(c: CostReport, today: str) -> Option<History> {
     let shown = day_run("2000-01-01", today, 30)
-    let out = History { historyDays: 30.0, historyLabel: if c.partial { COSTS_SO_FAR.clone() } else { "Last 30 days" }, windowEnd: today.clone(), folders: c.folders.clone() }
+    let out = History { historyDays: 30.0, historyLabel: if c.partial { COSTS_SO_FAR.clone() } else { "Last 30 days" }, windowEnd: today.clone(), folders: c.folders.clone(), short: if c.short { .Some(true) } else { .None }, note: if c.missing.is_empty() { .None } else { .Some(c.missing.clone()) } }
     for d in c.days { if shown.contains(d.day) { out.entries.push(Entry { date: d.day.clone(), model: .Some(d.model.clone()), inputTokens: d.input + d.cached + d.written, outputTokens: d.output, requests: d.requests, cost: d.cost ?? 0.0, incompleteRequestCount: some_count(d.left_out.to_u64()), unpricedRequestCount: some_count(d.unpriced.to_u64()) }) } }
-    if out.entries.len() == 0 { .None } else { .Some(out) }
+    if out.entries.is_empty() && out.note.is_none() { .None } else { .Some(out) }
 }
+/// What people should know about the sums of the logs, also when there are none, or "".
+pub fn costs_note(r: Report) -> str { if r.costs is .Some(h) { h.note.clone() ?? "" } else { "" } }
 /// What the logs add up to, for people to read. An entry that only counts requests which never finished has no day or model to show: it
 /// would stretch a chart to an old day and add lines of $0.00. The snapshot and the JSON keep it.
 pub fn shown_costs(r: Report) -> Option<History> {
@@ -191,11 +193,17 @@ priv fn refresh_prices(folder: str) needs { Http, std.sys.Fs, std.sys.Clock } {
     let old = match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
     if cost_prices_from(r.body, old) is .Some(text) { let _ = try std.sys.Fs.write_atomic("$folder/prices.txt", text) }
 }
+/// The folders for a scan that the environment or the settings name.
+pub fn cost_env(id: str, s: Settings, at: Place) -> Vec<Header> {
+    let out = if more_costs(kind_of(id)) { more_env(id, s, at) } else { [] }
+    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { out.push(Header { name: name.clone(), value }) } }
+    out
+}
 priv const COST_BUDGET: f64 = 8000.0
-/// Adds up the logs that Codex and Claude Code keep on this Mac. Only what is new since the last time is read.
-pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Http, std.sys.Fs, std.sys.Clock } {
+/// Adds up the logs that Codex, Claude Code and what the user turned on keep on this Mac. Only what is new since the last time is read.
+pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let id = kind_of(r.provider)
-    if (id != "codex" && id != "claude") || at.folder.is_empty() { return }
+    if !counts_logs(r.provider, s) || at.folder.is_empty() { return }
     // The logs of an added account are in its own sign-in folder.
     let mark = account_of(r.provider)
     if !mark.is_empty() && (!direct_home(at.folder, r.provider) || !(std.sys.Fs.exists(at.home) ?? false)) { return }
@@ -213,8 +221,7 @@ pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Ht
     }
     refresh_prices(at.folder)
     let zone = zone_name()
-    let env: Vec<Header> = []
-    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { env.push(Header { name: name.clone(), value }) } }
+    let env = cost_env(id, s, at)
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
     let c = cost_scan(id, mark, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, room(at.until, (COST_BUDGET * 1000000.0).to_u64()).to_f64() / 1000000.0, owners)
     let today = cost_day_name(now, zone)
@@ -318,22 +325,29 @@ pub fn window_line(w: Limit, label: str, now: f64, show_used: bool) -> str {
     std.text.join(parts, "  ·  ")
 }
 pub fn money_in(x: f64, code: str) -> str { if code == "Credits" { "${number_in(x, 0, 2)} credits" } else { currency(x, code) } }
+/// Whether this is less than a cent. When a sum leaves use out as well, it says nothing: "over $0.00" would look like free use.
+pub fn under_cent(sum: f64) -> bool { sum * 100.0 + 0.000001 < 1.0 }
 /// A sum in which requests without a known price are missing: "over $5.00", or "no known price" when it has nothing else.
 pub fn short_cost(sum: f64, code: str) -> str {
-    if sum == 0.0 { return "no known price" }
+    if under_cent(sum) { return NO_PRICE.clone() }
     // Rounded up, it could be more than what was spent. A sum in binary can be a little below the cent that it stands for.
     "over ${money_in(std.f64.floor(sum * 100.0 + 0.000001) / 100.0, code)}"
 }
 /// What these days cost, in words.
 pub fn history_cost(h: History) -> str {
     let sum = 0.0
-    let unpriced = false
+    let unpriced = h.short == .Some(true)
     for e in h.entries { sum += e.cost; if e.unpriced() { unpriced = true } }
     if unpriced { short_cost(sum, h.currency) } else { money_in(sum, h.currency) }
 }
+/// The same without cents from `whole` on, for a narrow place.
+pub fn over_money(sum: f64, code: str, whole: f64) -> str { if sum >= whole { "over ${money_in(std.f64.floor(sum + 0.000001), code).replace(".00", "")}" } else { short_cost(sum, code) } }
+pub fn Cost.is_short(c: Cost) -> bool { c.short == .Some(true) }
+/// What was used, and that it was more when some of it has no known price.
+pub fn Cost.amount(c: Cost) -> str { if c.is_short() { short_cost(c.used, c.currency) } else { money_in(c.used, c.currency) } }
 priv fn cost_line(c: Cost) -> str {
     let parts: Vec<str> = []
-    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(money_in(c.used, c.currency)) }
+    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(c.amount()) }
     if c.balance is .Some(b) { parts.push("${money_in(b, c.currency)} left") }
     if c.note is .Some(t) { parts.push(t.clone()) }
     "${c.period ?? "Spend"}  ${std.text.join(parts, "  ·  ")}"
@@ -385,7 +399,7 @@ pub fn main_figure(r: Report, now: f64, show_used: bool) -> str {
         if (w.resetsAt ?? std.f64.INFINITY) <= now { continue }
         return percent_text(w.usedPercent, show_used)
     }
-    if u.cost is .Some(c) { return money_in(c.balance ?? c.used, c.currency) }
+    if u.cost is .Some(c) { return if c.balance is .Some(b) { money_in(b, c.currency) } else { c.amount() } }
     for d in u.details { for x in d.rows { return first_chars(x.value, 16) } }
     "–"
 }

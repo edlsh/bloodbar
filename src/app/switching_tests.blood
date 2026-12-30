@@ -28,7 +28,7 @@ test "a click on an account starts exactly one switch and tells what came of it"
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
         defer t.close_quiet()
-        let (at, s) = switch_home(t.path(), "while [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'\nexit 3")?
+        let (at, s) = switch_home(t.path(), "/usr/bin/python3 -I -c 'import os; print(os.getsid(0) == os.getppid())' > 'HOME_HERE/leads'\nwhile [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'\nexit 3")?
         provide { Memory.File(at.folder, "") } { Memory.keep("claude.blocked", "9") }
         let SwapStart { run, why, child } = start_swap(to_ben(), s, at, false, SWITCH_NOW)
         assert why.is_empty() && child.len() == 1
@@ -49,6 +49,8 @@ test "a click on an account starts exactly one switch and tells what came of it"
         leave_swap(move child)
         assert !early && released && late
         assert swap_running(at.folder, SWITCH_NOW).is_none()
+        // It leads a session of its own, so that nothing that ends BloodBar's session ends it, too.
+        assert std.sys.Fs.read_text("${t.path()}/leads")? == "True\n"
         // Fixed arguments, nothing to read, and the answer counts more than the exit code.
         assert switch_calls(t.path()) == "3 --switch-to 2 --json []\n"
         let end = end_swap(run, at.folder)
@@ -118,7 +120,7 @@ test "nothing is switched when the list has changed or cannot be trusted" {
         let lost = s.clone()
         lost.values.insert("claude/CLAUDE_SWAP_PATH", "${t.path()}/missing")
         let cases: Vec<(str, str, Settings, str)> = [
-            (SWITCH_ROSTER.replace("ben@", "cleo@"), "", s.clone(), "has changed"), (SWITCH_ROSTER.replace("\"firm\"", "\"other\""), "", s.clone(), "has changed"), (SWITCH_ROSTER.replace("\"2\"", "\"3\""), "", s.clone(), "has changed")
+            (SWITCH_ROSTER.replace("ben@", "cleo@"), "", s.clone(), "has changed"), (SWITCH_ROSTER.replace("\"firm\"", "\"firm\",\"alias\":\"work\""), "", s.clone(), "has changed"), (SWITCH_ROSTER.replace("\"firm\"", "\"firm\",\"added\":\"2026-12-28T14:00:00Z\""), "", s.clone(), "has changed"), (SWITCH_ROSTER.replace("\"firm\"", "\"other\""), "", s.clone(), "has changed"), (SWITCH_ROSTER.replace("\"2\"", "\"3\""), "", s.clone(), "has changed")
             ("{\"accounts\":[]}", "", s.clone(), "supported yet"), (SWITCH_ROSTER.clone(), "{\"schemaVersion\":3}", s.clone(), "supported yet"), (SWITCH_ROSTER.clone(), "", off, "turned off"), (SWITCH_ROSTER.clone(), "", lost, "not found")
         ]
         for (people, figures, settings, part) in cases {
@@ -129,6 +131,135 @@ test "nothing is switched when the list has changed or cannot be trusted" {
             leave_swap(move child)
         }
         assert switch_calls(t.path()).is_empty()
+    }
+}
+
+test "aliases that trade places never switch to the other account" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        let (at, s) = switch_home(t.path(), "exit 0")?
+        let list = "${t.path()}/.claude-swap-backup/sequence.json"
+        let roster = "{\"activeAccountNumber\":1,\"accounts\":{\"1\":{\"email\":\"ada@example.com\"},\"2\":{\"email\":\"ben@example.com\",\"alias\":\"work\"},\"3\":{\"email\":\"cleo@example.com\",\"alias\":\"home\"}}}"
+        std.sys.write_text(list, roster)?
+        let drawn = provide { Tool.Still(at) } { read_swap(swap_folder(at, false), SWITCH_NOW) }
+        let wish = swap_choices(drawn).filter { w => w.name == "work" }[0].clone()
+        // The second time the alias stays with its number, but that is somebody else now.
+        for now in [roster.replace("work", "x").replace("home", "work").replace("\"x\"", "\"home\""), roster.replace("ben@", "dora@")] {
+            std.sys.write_text(list, now)?
+            let SwapStart { why, child, .. } = start_swap(wish, s, at, false, SWITCH_NOW)
+            assert child.len() == 0 && why.starts_with("Not switched to work: ")
+            leave_swap(move child)
+        }
+        assert switch_calls(t.path()).is_empty()
+    }
+}
+test "each Switch item in the menu is for the account that it names" {
+    provide { std.sys.Host, Cocoa, Canvas } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let people: Vec<Managed> = [Managed { number: 1, email: "ada@example.com", active: true }, Managed { number: 2, email: "ben@example.com", space: "firm" }, Managed { number: 5, email: "cleo@example.com", alias: "home", added: "2026-12-28T14:00:00Z" }]
+        let s = Settings { providers: ["claude"] }
+        s.values.insert("claude/CLAUDE_SWAP", "on")
+        let r = Report { provider: "claude", at: SWITCH_NOW, usage: .Some(Snapshot { primary: limit(21.0) }), switchers: [Switcher { source: SWAP, known: true, accounts: people }] }
+        let deck = menu_deck(["claude"], [r.clone()], [], SWITCH_NOW, s, false)
+        let menu = Cocoa.new_obj(Cocoa.menu())
+        defer Cocoa.release(menu)
+        let m = Menu { target: menu, canvas: menu, pages: ["claude"] }
+        draw_provider(mut m, menu, 1, deck, State { settings: s, reports: [r] })
+        for (act, wish) in [(DO_SWAP, SwapWish {}), (DO_SWITCH + 2, SwapWish { number: 2, email: "ben@example.com", space: "firm", name: "ben@example.com" }), (DO_SWITCH + 5, SwapWish { number: 5, email: "cleo@example.com", name: "home", added: "2026-12-28T14:00:00Z" })] {
+            let (from, i) = act_item(menu, act, 1) ?? return assert false
+            let got = m.acts.get_cloned(Cocoa.tag(Canvas.item_at(from, i)).to_u64() - 1) ?? .Quit
+            assert if got is .Swap(w) { std.json.encode(w) == std.json.encode(wish) } else { false }
+        }
+        assert act_item(menu, DO_SWITCH + 1, 1).is_none()
+    }
+}
+test "the menu starts one switch, asks Claude after it, and does not restart meanwhile" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        let (at, s) = switch_home(t.path(), "while [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'")?
+        assert save_settings(at.folder, s)
+        let state = State { settings: s }
+        let w = first_work(mut state, at.folder, SWITCH_NOW)
+        let idle = w.rests(0) && !w.rests(1)
+        w.click(mut state, to_ben(), at, SWITCH_NOW)
+        w.tell(mut state, SWITCH_NOW)
+        let busy = w.run.is_some() && state.swap.busy && !w.rests(0) && !w.step(mut state, at.folder, SWITCH_NOW)
+        // A second click changes nothing, not even what the menu says.
+        let said = std.json.encode(state.swap)
+        w.click(mut state, SwapWish {}, at, SWITCH_NOW + 1000.0)
+        let once = std.json.encode(state.swap) == said && w.since == SWITCH_NOW && !w.check
+        let _ = try std.sys.write_text("${t.path()}/go", "")
+        let over = false
+        let until = std.sys.Clock.now() + 8000000000
+        while !over && std.sys.Clock.now() < until { over = w.step(mut state, at.folder, SWITCH_NOW + 2000.0) }
+        let after = w.run.is_none() && w.rests(0) && state.swap.words == "Claude Code now uses ben@example.com."
+        // Claude is asked once, when nobody else is being asked.
+        let other: Vec<str> = ["codex"]
+        let none: Vec<str> = []
+        let queue: Vec<str> = []
+        let asked = !w.follow(mut other, 0) && !w.follow(mut none, 1) && none.is_empty() && w.follow(mut queue, 0) && !w.follow(mut none, 0)
+        SwapWork.leave(move w)
+        assert idle && busy && once && over && after && asked && queue == ["claude"] && other == ["codex"]
+        assert switch_calls(t.path()) == "3 --switch-to 2 --json []\n"
+    }
+}
+test "claude-swap goes on after the menu has quit, and the next start finds it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        let (at, s) = switch_home(t.path(), "/usr/bin/touch 'HOME_HERE/begun'\nwhile [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'\n/usr/bin/touch 'HOME_HERE/done'")?
+        assert save_settings(at.folder, s)
+        let state = State { settings: s.clone() }
+        let w = first_work(mut state, at.folder, SWITCH_NOW)
+        w.click(mut state, to_ben(), at, SWITCH_NOW)
+        let begun = switch_wait("${t.path()}/begun")
+        SwapWork.leave(move w)
+        // BloodBar starts again while it still runs.
+        let again = State { settings: s.clone() }
+        let x = first_work(mut again, at.folder, SWITCH_NOW + 1000.0)
+        let found = x.run.is_some() && !x.step(mut again, at.folder, SWITCH_NOW + 1000.0)
+        let _ = try std.sys.write_text("${t.path()}/go", "")
+        let done = switch_wait("${t.path()}/done")
+        let run = x.run.clone() ?? SwapRun { pid: 0, at: 0.0, wish: SwapWish {} }
+        SwapWork.leave(move x)
+        assert begun && found && done && end_swap(run, at.folder).words == "Claude Code now uses ben@example.com."
+    }
+}
+test "a click goes by the settings as they are now, not as the menu knew them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        let (at, s) = switch_home(t.path(), "printf '%s' '$SWITCHED'")?
+        let off = s.clone()
+        off.values.insert("claude/CLAUDE_SWAP", "off")
+        let lost = s.clone()
+        lost.values.insert("claude/CLAUDE_SWAP_PATH", "${t.path()}/missing")
+        // What the menu still has, what the file says, and whether claude-swap starts.
+        for (old, new, starts) in [(s.clone(), off.clone(), false), (s.clone(), lost.clone(), false), (off, s.clone(), true), (lost, s.clone(), true)] {
+            let _ = try std.sys.Fs.remove("${t.path()}/calls")
+            assert save_settings(at.folder, new)
+            let state = State { settings: old.clone() }
+            let w = first_work(mut state, at.folder, SWITCH_NOW)
+            w.click(mut state, to_ben(), at, SWITCH_NOW)
+            let started = w.run.is_some()
+            let until = std.sys.Clock.now() + 8000000000
+            while w.run.is_some() && std.sys.Clock.now() < until { let _ = w.step(mut state, at.folder, SWITCH_NOW) }
+            SwapWork.leave(move w)
+            assert started == starts && state.swap.bad != starts && switch_calls(t.path()).is_empty() != starts
+        }
+        // Settings that cannot be read start nothing.
+        std.sys.write_text("${at.folder}/config.json", "{")?
+        let _ = try std.sys.Fs.remove("${t.path()}/calls")
+        let state = State { settings: s }
+        let w = first_work(mut state, at.folder, SWITCH_NOW)
+        w.click(mut state, to_ben(), at, SWITCH_NOW)
+        let still = w.run.is_none()
+        SwapWork.leave(move w)
+        assert still && state.note == DAMAGED && switch_calls(t.path()).is_empty()
     }
 }
 
@@ -201,7 +332,7 @@ test "claude-swap's answer decides, and its reasons show no tokens" {
     let ben = "{\"number\":2,\"email\":\"ben@example.com\"}"
     let cases: Vec<(str, bool, bool, str)> = [
         (SWITCHED.clone(), true, true, "now uses ben"), ("{\"schemaVersion\":1,\"switched\":false,\"from\":$ben,\"to\":$ben,\"reason\":\"already-active\"}", true, false, "already uses ben")
-        ("{\"schemaVersion\":1,\"switched\":false,\"from\":$ada,\"to\":$ben,\"reason\":\"held\",\"message\":\"Held back\"}", false, false, "Not switched: Held back")
+        ("{\"schemaVersion\":1,\"switched\":false,\"from\":$ada,\"to\":$ben,\"reason\":\"held\",\"message\":\"Held back sk-ant-oat01-Xy_z-1 now\"}", false, false, "Not switched: Held back … now")
         ("{\"schemaVersion\":1,\"switched\":true,\"to\":$ada,\"reason\":\"switched\"}", false, false, "did not say"), ("{\"schemaVersion\":2,\"switched\":true,\"to\":$ben}", false, false, "did not say"), ("", false, false, "did not say")
         ("{\"schemaVersion\":1,\"error\":{\"type\":\"SwitchError\",\"message\":\"Refused sk-ant-ort01-Xy_z-1 here\"}}", false, false, "claude-swap: Refused … here")
     ]

@@ -4,9 +4,9 @@ namespace bloodbar
 // stopped halfway: it has no time limit, runs in a session of its own and goes on when BloodBar quits. Its answer goes to a file, because
 // a pipe would break with the menu.
 
-/// What the user clicked: a switch to this account, or an update when the number is 0.
+/// What the user clicked: a switch to this account, or an update when the number is 0. `name` is what the button said.
 @derive(std.Json)
-pub struct SwapWish { number: u64 = 0, email: str = "", space: str = "", name: str = "" }
+pub struct SwapWish { number: u64 = 0, email: str = "", space: str = "", name: str = "", added: str = "" }
 @derive(std.Json)
 pub struct SwapRun { pid: u64, at: f64, wish: SwapWish }
 /// `child` is for noticing its end. Let it go with `leave_swap`, never with `abort`. `list` is what claude-swap has now, when that is why
@@ -38,7 +38,7 @@ pub fn swap_updates(x: Switcher) -> bool { x.source == SWAP && x.known && x.acco
 pub fn swap_choices(x: Switcher) -> Vec<SwapWish> {
     let out: Vec<SwapWish> = []
     if x.source != SWAP || !x.known { return out }
-    for a in x.accounts { if !a.active { out.push(SwapWish { number: a.number, email: a.email.clone(), space: a.space.clone(), name: x.name(a) }) } }
+    for a in x.accounts { if !a.active { out.push(SwapWish { number: a.number, email: a.email.clone(), space: a.space.clone(), name: x.name(a), added: a.added.clone() }) } }
     out
 }
 /// What the menu says while it runs.
@@ -46,11 +46,11 @@ pub fn SwapRun.words(r: SwapRun, now: f64) -> str {
     let what = if r.wish.number == 0 { "claude-swap is updating its accounts" } else { "claude-swap is switching to ${r.wish.name}" }
     if now - r.at < SWAP_SLOW { "$what…" } else { "Still running: $what. BloodBar does not stop it." }
 }
-// The list can have changed since the menu was drawn, and claude-swap uses the numbers again.
+// The list can have changed since the menu was drawn: claude-swap uses the numbers again, and aliases can trade places.
 priv fn swap_refusal(w: SwapWish, list: Switcher) -> str {
     if !list.known { return "Nothing was ${if w.number == 0 { "updated" } else { "switched" }}. ${if list.note.is_empty() { SWAP_NEWER } else { list.note }}" }
     if w.number == 0 { return "" }
-    for a in list.accounts { if a.number == w.number && a.email == w.email && a.space == w.space { return "" } }
+    for a in list.accounts { if a.number == w.number && a.email == w.email && a.space == w.space && a.added == w.added && list.name(a) == w.name { return "" } }
     "Not switched to ${w.name}: claude-swap’s list has changed. The new one is below."
 }
 /// Puts the list that was just read in the place of the one that was clicked. Also in the file, or the next answer of another provider
@@ -128,6 +128,50 @@ pub fn swap_ended(mut all: Vec<std.sys.IoChild>, folder: str, now: f64) -> bool 
     let _ = try std.sys.IoChild.wait(move c)
     true
 }
+/// claude-swap as the loop of the menu sees it: the run that goes on, since when the menu says something about it, and whether Claude has
+/// to be asked again, because its sign-in may be another one now.
+pub linear struct SwapWork { run: Option<SwapRun> = .None, since: f64, check: bool = false, child: Vec<std.sys.IoChild> }
+/// At the start of the menu, with what an earlier start left behind.
+pub fn first_work(mut state: State, folder: str, now: f64) -> SwapWork needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let run = swap_running(folder, now)
+    if run.is_none() { state.swap = missed_swap(folder, now) }
+    SwapWork { run, since: now, child: Vec.new_linear<std.sys.IoChild>() }
+}
+/// A click on Update or Switch. The settings are read only now, because the settings window may just have changed them.
+pub fn SwapWork.click(mut w: SwapWork, mut state: State, wish: SwapWish, at: Place, now: f64) needs { Machine } {
+    if w.run.is_some() { return }
+    let .Some(s) = load_settings(at.folder) else { state.note = DAMAGED; return }
+    let SwapStart { run, why, list, child } = start_swap(wish, s, at, false, now)
+    child.drain_with { move c => w.child.push_linear(move c) }
+    w.since = now
+    if why.is_empty() { w.run = .Some(run) } else if refused_swap(mut state, why, list, at.folder, now) { w.check = true }
+}
+/// Whether the run has just ended. What came of it is in `state.swap` then.
+pub fn SwapWork.step(mut w: SwapWork, mut state: State, folder: str, now: f64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let r = w.run.clone() ?? return false
+    if !swap_ended(mut w.child, folder, now) { return false }
+    let end = end_swap(r, folder)
+    state.swap = SwapNote { words: end.words.clone(), bad: !end.well }
+    w.run = .None
+    w.since = now
+    w.check = state.settings.providers.contains("claude")
+    true
+}
+/// Has Claude asked next, once nobody else is being asked.
+pub fn SwapWork.follow(mut w: SwapWork, mut queue: Vec<str>, jobs: u64) -> bool {
+    if !w.check || jobs > 0 || !queue.is_empty() { return false }
+    w.check = false
+    queue.push("claude")
+    true
+}
+/// What the menu says when it is drawn.
+pub fn SwapWork.tell(w: SwapWork, mut state: State, now: f64) {
+    if w.run is .Some(r) { state.swap = SwapNote { busy: true, words: r.words(now) } } else if state.swap.over(now - w.since, false) { state.swap = SwapNote {} }
+}
+/// Whether nothing is at work that a restart of BloodBar would cut off. `others` counts everything besides claude-swap.
+pub fn SwapWork.rests(w: SwapWork, others: u64) -> bool { w.run.is_none() && others == 0 }
+/// For the end of the menu. claude-swap goes on.
+pub fn SwapWork.leave(move w: SwapWork) needs { std.sys.Process } { let SwapWork { child, .. } = move w; leave_swap(move child) }
 /// What came of a run that ended while BloodBar was closed. After an hour it is no news any more. Its answer has emails and goes either way.
 pub fn missed_swap(folder: str, now: f64) -> SwapNote needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if swap_running(folder, now).is_some() { return SwapNote {} }

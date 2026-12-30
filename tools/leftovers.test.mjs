@@ -104,7 +104,8 @@ test("of two runs at once, each stops only its own programs", mac, async () => {
 });
 
 test("a program that ends by itself is no reason to fail, and another program is left alone", mac, async () => {
-  const mine = spawn("/bin/sleep", ["25"], { stdio: "ignore" });
+  // Its command has a line that looks like a process number. 0 would mean the group of whoever sends the signal.
+  const mine = spawn(process.execPath, ["-e", "setTimeout(() => {}, 25000);\n0 ;"], { stdio: "ignore" });
   try {
     const r = await run("exec /bin/sleep .3", "assert true");
     assert.equal(r.code, 0, r.said);

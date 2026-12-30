@@ -128,13 +128,14 @@ def reached(pid):
         return False
 
 def running():
-    found = {}
     # pgrep leaves out itself and this program.
-    listed = subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), "-fl", "."], capture_output=True)
-    for line in listed.stdout.decode(errors="replace").splitlines():
+    listed = lambda *how: subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), *how, "."], capture_output=True).stdout.decode(errors="replace").splitlines()
+    found = {int(pid): "" for pid in listed() if reached(int(pid))}
+    # Only for the names, because a command can have several lines.
+    for line in listed("-fl") if found else ():
         pid, _, name = line.partition(" ")
-        if pid.isdigit() and reached(int(pid)):
-            found[int(pid)] = name
+        if pid.isdigit() and int(pid) in found:
+            found[int(pid)] = found[int(pid)] or name
     # Any program takes a signal for a moment while it ends, also one of somebody else.
     if found:
         time.sleep(0.1)

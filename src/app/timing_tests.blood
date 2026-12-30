@@ -91,24 +91,77 @@ test "the button of an account hides its name when personal information is hidde
 test "a provider is asked once, right after a reset" {
     let due = AT + 30.0 * MIN
     let end = AT + 10.0 * MIN
-    assert next_reset([checked("codex", AT, end)], ["codex"], due) == .Some(("codex", end + 30000.0))
+    assert next_reset([checked("codex", AT, end)], ["codex"], due, []) == .Some(("codex", end + 30000.0))
     // Not when the regular check comes first, for one that is off, or when it was already asked after the reset.
-    assert next_reset([checked("codex", AT, end)], ["codex"], end).is_none() && next_reset([checked("codex", AT, end)], ["claude"], due).is_none()
-    assert next_reset([checked("codex", end + 31000.0, end)], ["codex"], due).is_none()
+    assert next_reset([checked("codex", AT, end)], ["codex"], end, []).is_none() && next_reset([checked("codex", AT, end)], ["claude"], due, []).is_none()
+    assert next_reset([checked("codex", end + 31000.0, end)], ["codex"], due, []).is_none()
     let failed = checked("codex", AT, end)
     failed.tried = .Some(end + 31000.0)
-    assert next_reset([failed], ["codex"], due).is_none()
+    assert next_reset([failed], ["codex"], due, []).is_none()
     // A service that limits requests is not asked earlier than it allows.
     let wait = checked("codex", AT, end)
     wait.retry = .Some(end + 5.0 * MIN)
-    assert next_reset([wait], ["codex"], due) == .Some(("codex", end + 5.0 * MIN + 5000.0))
+    assert next_reset([wait], ["codex"], due, []) == .Some(("codex", end + 5.0 * MIN + 5000.0))
     provide { std.sys.Host } {
         for (saving, asked) in [(false, 1u64), (true, 0)] { provide { Power.Fixed(saving) } {
             let state = some_state(Settings { providers: ["claude", "codex"] }, [checked("codex", AT, end)])
             let r = Rounds { opened: AT, due, asked: AT }
-            assert turn(mut r, mut state, end).is_empty() && turn(mut r, mut state, end + 30000.0).len() == asked
             assert (r.wake(state, AT) == end + 30000.0) == !saving
+            assert turn(mut r, mut state, end).is_empty() && turn(mut r, mut state, end + 30000.0).len() == asked
         } }
+    }
+}
+// How often codex is asked in 24 hours with an hour between the regular checks, when each answer has this window.
+priv fn asked_in_a_day(window: (f64) -> Limit) -> u64 needs { Power, Machine } {
+    let state = some_state(Settings { providers: ["codex"], adaptive: false, refreshSeconds: 3600 }, [])
+    let r = Rounds { opened: AT }
+    let n: u64 = 0
+    let now = AT
+    while now < AT + 1440.0 * MIN {
+        if !turn(mut r, mut state, now).is_empty() { n += 1; state.reports = [Report { provider: "codex", at: now, usage: .Some(Snapshot { primary: .Some(window(now)) }) }] }
+        let _ = r.ended(mut state, 0, now)
+        now += 5000.0
+    }
+    n
+}
+test "the hour after a reset check counts for that provider alone, and a retry does not begin it" {
+    let due = AT + 90.0 * MIN
+    let end = AT + 10.0 * MIN
+    // Claude was asked for a reset just now, codex was not.
+    let both: Vec<Report> = [checked("claude", AT, end), checked("codex", AT, end + MIN)]
+    assert next_reset(both, ["claude", "codex"], due, [("claude", AT)]) == .Some(("codex", end + MIN + 30000.0))
+    provide { std.sys.Host, Power.Fixed(false) } {
+        // A service that allows another question at once, and a reset later.
+        let limited_one = checked("codex", AT, end)
+        limited_one.retry = .Some(AT + MIN)
+        let state = some_state(Settings { providers: ["codex"] }, [limited_one])
+        let r = Rounds { opened: AT, due, asked: AT }
+        assert turn(mut r, mut state, AT + 2.0 * MIN) == ["codex"] && r.resets.is_empty()
+        state.reports = [checked("codex", AT + 2.0 * MIN, end)]
+        assert turn(mut r, mut state, end + 30000.0) == ["codex"] && r.resets.len() == 1
+        // Whichever comes first is asked first.
+        let claude = checked("claude", AT, end + 20.0 * MIN)
+        claude.retry = .Some(end + 20.0 * MIN)
+        let two = some_state(Settings { providers: ["claude", "codex"] }, [claude, checked("codex", AT, end)])
+        assert Rounds { opened: AT, due, asked: AT }.wake(two, AT) == end + 30000.0
+    }
+}
+test "resets never bring more than one more check an hour" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        // An end that is always just ahead, and one each minute.
+        let moving = asked_in_a_day { now => Limit { usedPercent: 40.0, resetsAt: .Some(now + 40000.0) } }
+        let short = asked_in_a_day { now => Limit { usedPercent: 40.0, windowMinutes: .Some(1.0), resetsAt: .Some((std.f64.floor(now / MIN) + 1.0) * MIN) } }
+        assert moving > 24 && moving <= 48 && short > 24 && short <= 48
+        // One that comes back in small steps never starts again as a whole.
+        assert asked_in_a_day({ now => Limit { usedPercent: 40.0, nextRegenPercent: .Some(2.0), resetsAt: .Some(now + 180000.0) } }) == 24
+        // The hour goes on after the clock was set back.
+        let r = Rounds { opened: AT, due: AT + 600.0 * MIN, asked: AT, resets: [("codex", AT)] }
+        let state = some_state(Settings { providers: ["codex"] }, [checked("codex", AT - 200.0 * MIN, AT - 150.0 * MIN)])
+        r.shift(180.0 * MIN)
+        assert r.wake(state, AT - 180.0 * MIN) == AT - 120.0 * MIN
+        // Usual sessions bring one check each.
+        let sessions = asked_in_a_day { now => Limit { usedPercent: 40.0, windowMinutes: .Some(300.0), resetsAt: .Some((std.f64.floor(now / (300.0 * MIN)) + 1.0) * 300.0 * MIN) } }
+        assert sessions >= 28 && sessions <= 29
     }
 }
 test "a network that is missing at the start is tried again soon, four times" {

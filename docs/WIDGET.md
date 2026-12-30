@@ -39,7 +39,7 @@ Email addresses, organizations, account IDs, keys, error messages and titles tha
 
 ### The use of each day
 
-Accounts with session logs or a daily report of their provider also have one bar for each day, in percent of the highest day, and that day's use in words. The chart needs no quota, so an account that is signed out can have it too. A day of which something is missing has an outline: requests that never finished, requests without a known price while the chart shows money, or logs that were not all read yet. A day without any cost was free when it comes from the logs of Codex or Claude, because those count requests without a price. In a provider's own report it is not known. A day of which nothing is known has a circle and is never shown as zero. When a report has months or other labels instead of days, there is no chart. In a full file the days go together with the histories.
+Accounts with session logs or a daily report of their provider also have one bar for each day, in percent of the highest day, and that day's use in words. The chart needs no quota, so an account that is signed out can have it too. A day of which something is missing has an outline: requests that never finished, requests without a known price while the chart shows money, or logs that were not all read yet. A day without any cost and without such requests was free. A day of which nothing is known has a circle and is never shown as zero. When a report has months or other labels instead of days, there is no chart. In a full file the days go together with the histories.
 
 ### Amounts of money
 

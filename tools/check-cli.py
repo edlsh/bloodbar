@@ -2,6 +2,7 @@
 
 Invented accounts, and a stand-in for one provider's program. On a Mac, a sandbox keeps installed programs and
 other computers out of reach. Linux has none here, so run it there only where no such program is installed, as on GitHub."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ def check(cli, home):
 (allow default)
 (deny process-exec (subpath "/Applications") (subpath "/opt") (subpath "/usr/local") (subpath "{Path.home().resolve()}"))
 (allow process-exec (subpath "{home}") (literal "{cli}"))
+(deny file-read* (subpath "/Applications") (subpath "/opt") (subpath "/usr/local"))
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*"))
 """)
@@ -106,7 +108,19 @@ def check(cli, home):
     assert "7%" in cards and "80%" not in cards, cards
     assert "Its added accounts: My Work." in run("guard", "--provider", "claude", "--account", "Ghost", expected=64)
     assert "only for usage" in run("disable", "--provider", "claude", "--account", "My Work", expected=64)
+    for args in (["disable", "--provider", "claude"], ["allow", "--provider", "claude", "--name", "x"], ["cost"]):
+        assert "--all-accounts is only for" in run(*args, "--all-accounts", expected=64)
+    # Other names, also in lists: where one command takes several providers, and where it takes one.
+    assert [r["provider"] for r in json.loads(run("cost", "--provider", "both", "--json"))] == ["codex", "claude"]
+    assert "one provider at a time" in run("enable", "--provider", "both", expected=1)
     assert (folder / "config.json").read_bytes() == before, "a flag for one call changed the settings"
+    (folder / "hooks.json").write_text(json.dumps({"events": [
+        {"id": x, "enabled": True, "event": "usage_updated", "provider": x, "executable": "/usr/bin/true"} for x in ("factory", "zai")]}))
+    (folder / "hooks.json").chmod(0o600)
+    run("hooks", "enable")
+    for typed, known in (("droid", "factory"), ("Z.AI", "zai")):
+        assert [r["id"] for r in json.loads(run("hooks", "test", "usage_updated", "--provider", typed, "--json"))] == [known]
+    run("hooks", "disable")
 
     # The formats, and what the text shows. No service is asked: the sandbox has no network.
     shown = ["usage", "--provider", "claude", "--source", "statusline", "--no-cost"]
@@ -127,11 +141,13 @@ def check(cli, home):
     calls = [(["usage", *asking, "--no-cost", "--json"], 3, lambda x: x[0]["error"] == "No answer in time."),
              (["guard", *asking, "--json"], 69, lambda x: x["unavailableReason"] == "timeout"),
              (["guard", *asking, "--json", "--fail-open"], 0, lambda x: x["decision"] == "unknown"),
-             (["dashboard", "--provider", "amp", "--no-cost"], 0, lambda x: x["providers"][0]["error"]["message"] == "No answer in time.")]
+             (["dashboard", "--provider", "amp", "--no-cost"], 0, lambda x: x["providers"][0]["error"]["message"] == "No answer in time."),
+             (["cards", *asking, "--no-cost"], 3, lambda x: "No answer in time." in x)]
     for args, code, right in calls:
         stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
         since = time.monotonic()
-        said = json.loads(run(*args, "--timeout", "3", expected=code))
+        said = run(*args, "--timeout", "3", expected=code)
+        said = said if args[0] == "cards" else json.loads(said)
         spent = time.monotonic() - since
         assert right(said), said
         assert spent < 8, (args, spent)
@@ -140,6 +156,18 @@ def check(cli, home):
         assert helpers(0), (args, "nobody cleans up")
         assert len(pids()) == 2 and not stay(15), (args, "programs stayed behind")
         assert not helpers(3), (args, "the clean-up itself stays")
+
+    # On a busy computer the copy that asks can start late, and its own limit with it. Its program is still found.
+    stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
+    command = subprocess.Popen([*box, "guard", *asking, "--timeout", "3"], env=env, stdout=subprocess.DEVNULL)
+    copy, until = None, time.monotonic() + 10
+    while not copy and time.monotonic() < until:
+        rows = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines()
+        copy = next((int(r.split()[0]) for r in rows if int(r.split()[1]) == command.pid), None)
+    os.kill(copy, signal.SIGSTOP)
+    time.sleep(.8)
+    os.kill(copy, signal.SIGCONT)
+    assert command.wait(timeout=20) == 69 and not stay(15) and not helpers(3), "programs of a late copy stayed behind"
 
     # A program that is saving a file when the time is over may finish it, although the command has long ended.
     saved = home / "saved"
@@ -226,7 +254,31 @@ def check(cli, home):
     plain, limited = (json.loads(run("usage", *asking, "--no-cost", "--json", *more))[0]["usage"] for more in ([], ["--timeout", "20"]))
     assert plain["primary"]["usedPercent"] == limited["primary"]["usedPercent"] == 60, (plain, limited)
     for bad in ("-1", "soon", "86401"):
-        assert "--timeout takes" in run("usage", *asking, "--timeout", bad, expected=1)
+        for command in ("usage", "cards"):
+            assert "--timeout takes" in run(command, *asking, "--timeout", bad, expected=1)
+
+    # A login shell that a limit cuts short must not hide Codex from the next call. This Codex is only where the shell knows.
+    hidden, shell, codex = home / "nvm", home / "shell", home / "home" / ".codex"
+    hidden.mkdir()
+    codex.mkdir()
+    ended = ".".join(base64.urlsafe_b64encode(json.dumps(x).encode()).decode().rstrip("=") for x in ({"alg": "none"}, {"exp": 1})) + ".x"
+    (codex / "auth.json").write_text(json.dumps({"tokens": {"access_token": ended, "id_token": ended, "refresh_token": "invented", "account_id": "invented"}}))
+    (hidden / "codex").write_text(f"""#!/bin/sh
+echo $$ >> '{started}'
+while read -r line; do case "$line" in
+*'"id":1'*) echo '{{"id":1,"result":{{}}}}';;
+*'"id":3'*) echo '{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":12,"windowDurationMins":300,"resetsAt":{int(time.time()) + 9000}}}}}}}}}';;
+esac; done
+""")
+    shell.write_text(f"#!/bin/sh\n/bin/sleep 1\necho\necho bloodbar-path\necho '{hidden}:/usr/bin:/bin'\necho bloodbar-path\n")
+    for file in (hidden / "codex", shell):
+        file.chmod(0o700)
+    env["SHELL"] = str(shell)
+    started.unlink(missing_ok=True)
+    codex_call = ["usage", "--provider", "codex", "--source", "oauth", "--no-cost", "--json"]
+    run(*codex_call, "--timeout", "0.6", expected=3)
+    assert not pids(), "Codex was found too early for this check"
+    assert json.loads(run(*codex_call))[0]["usage"]["primary"]["usedPercent"] == 12 and len(pids()) == 1
 
     # Help needs no settings, so it also works when they are damaged.
     (folder / "config.json").write_text("{")

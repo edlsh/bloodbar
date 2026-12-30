@@ -200,7 +200,7 @@ test "clearing forgets the sums of all sources and accounts, but nothing else, a
         assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
         for name in ["costs2-codex@Work.bin", "costs-codex.bin", "costs-claude@Home.bin", "prices.txt", "config.json", "costs-notes.txt"] { std.sys.write_text("$d/data/$name", "x")? }
         let lock = std.sys.Fs.lock_path(cost_path("$d/data", "claude"))?
-        assert clear_costs_within("$d/data", 0).contains("Try again")
+        assert forget_costs("$d/data", "", 0).contains("Try again")
         assert cost_open("$d/data", "claude").is_some()
         std.sys.Fs.Lock.release(move lock)
         assert clear_costs("$d/data").is_empty()
@@ -210,5 +210,113 @@ test "clearing forgets the sums of all sources and accounts, but nothing else, a
         assert left == ["config.json", "costs-notes.txt", "prices.txt"]
         assert clear_costs("$d/nowhere").is_empty()
         assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
+    }
+}
+
+// ---- Logs that are gone.
+
+test "Claude: the sums of a deleted log stay, and nothing counts twice when its answers turn up elsewhere" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5"
+        let one = "$d/.claude/projects/p/s1.jsonl"
+        // The last two do not say which answer they are, and look alike.
+        let nameless = cl(at, "", "", m, [7, 0, 0, 0], "")
+        let lines: Vec<str> = [cl(at, "m1", "q1", m, [100, 0, 0, 0], ",\"cwd\":\"/work/one\""), cl(at, "m2", "q2", m, [20, 0, 0, 0], ""), nameless.clone(), nameless.clone()]
+        costs_put(one, lines)?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=134"
+        // Moved to another folder, as when a project is renamed.
+        let two = "$d/.claude/projects/q/s1.jsonl"
+        std.sys.Fs.make_dir_all("$d/.claude/projects/q")?
+        std.sys.Fs.rename(one, two)?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=134" }
+        std.sys.Fs.remove(two)?
+        for _ in 0..3 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=134" }
+        // Its project is still known.
+        assert cost_table([book_of(d, "claude")], NONE, book_ask([.Project], "UTC"))[0].project == "/work/one"
+        // A continued session has a copy of one answer, and a new one.
+        costs_put("$d/.claude/projects/p/s2.jsonl", [cl(at, "m1", "q1", m, [100, 0, 0, 0], ""), cl(at, "m3", "q3", m, [3000, 0, 0, 0], "")])?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=3134" }
+        // Both are gone, then the first one is restored under another name.
+        std.sys.Fs.remove("$d/.claude/projects/p/s2.jsonl")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=3134"
+        costs_put("$d/.claude/projects/p/restored.jsonl", lines)?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=3134" }
+        // Without time to read, a new log changes nothing.
+        costs_put("$d/.claude/projects/p/s4.jsonl", [cl(at, "m4", "q4", m, [40000, 0, 0, 0], "")])?
+        assert costs_days(costs_run("claude", d, NOV10, NY, 30, 0.0)) == "2026-11-09=3134"
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=43134"
+    }
+}
+
+test "Codex: the sums of a deleted log stay until the same session turns up with as much" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ",\"cwd\":\"/work/one\""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0]), cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0])]
+        costs_put(cx_file(d, "a"), lines)?
+        // It continues "a" and has 300 of its tokens in its own total.
+        costs_put(cx_file(d, "b"), [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [350, 0, 0, 0], [50, 0, 0, 0])])?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=350"
+        // Codex moves a log when its session is archived.
+        let archived = "$d/.codex/archived_sessions/rollout-2026-11-09T10-00-00-a.jsonl"
+        std.sys.Fs.make_dir_all("$d/.codex/archived_sessions")?
+        std.sys.Fs.rename(cx_file(d, "a"), archived)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=350" }
+        std.sys.Fs.remove(archived)?
+        for _ in 0..3 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=350" && r.note.is_empty() }
+        assert cost_table([book_of(d, "codex")], NONE, book_ask([.Project], "UTC")).map({ l => "${l.project}=${show_num(l.input)}" }) == ["/work/one=300", "=50"]
+        // Only the beginning of it turns up: the kept sums say more.
+        costs_put(cx_file(d, "a"), lines.slice(0, 3))?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=350" }
+        // It goes on, and now the log says more.
+        costs_put(archived, lines)?
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        let more = lines.clone()
+        more.push(cx_count("2026-11-09T15:03:00.000Z", [1300, 0, 0, 0], [1000, 0, 0, 0]))
+        costs_put(archived, more)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=1350" }
+    }
+}
+
+priv fn book_there(d: str, env: Vec<Header>) -> str needs { std.sys.Fs, std.sys.Clock } { costs_days(cost_scan("claude", "", d, "$d/data", env, NOV10, NY, 30, 60000.0)) }
+test "kept sums show only for the folder that they came from" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let line = cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [5, 0, 0, 0], "")
+        costs_put("$d/.claude/projects/p/one.jsonl", [line.clone()])?
+        costs_put("$d/other/projects/p/two.jsonl", [cl("2026-11-09T15:00:00.000Z", "m2", "q2", "claude-haiku-4-5", [70, 0, 0, 0], "")])?
+        let there: Vec<Header> = [header("CLAUDE_CONFIG_DIR", "$d/other")]
+        assert book_there(d, []) == "2026-11-09=5" && book_there(d, there) == "2026-11-09=70"
+        std.sys.Fs.remove("$d/.claude/projects/p/one.jsonl")?
+        std.sys.Fs.remove("$d/other/projects/p/two.jsonl")?
+        for _ in 0..2 { assert book_there(d, []) == "2026-11-09=5" && book_there(d, there) == "2026-11-09=70" }
+        // The usual folder needs no name of its own, whoever names it.
+        assert cost_source("codex", "", "/h", "/f", [header("CODEX_HOME", "/h/.codex")]) == "codex" && cost_source("codex", "", "/h", "/f", []) == "codex"
+        assert cost_source("claude", "Work", "/f/accounts/claude@Work", "/f", [header("CLAUDE_CONFIG_DIR", "/f/accounts/claude@Work/.claude")]) == "claude@Work"
+        // An account whose folder the user chose, and then changed.
+        let a = cost_source("codex", "Work", "/x", "/f", [header("CODEX_HOME", "/x/.codex")])
+        assert a.starts_with("codex@Work#") && a != cost_source("codex", "Work", "/y", "/f", [header("CODEX_HOME", "/y/.codex")])
+    }
+}
+
+test "a removed account takes its sums along, and no other's" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        for name in ["costs2-codex@Work.bin", "costs2-codex@Work#12.bin", "costs-codex@Work.bin", "costs2-codex@Work 2.bin", "costs2-codex.bin", "costs2-claude@Work.bin"] { std.sys.write_text("$d/$name", "x")? }
+        std.sys.Fs.make_dir_all("$d/accounts/codex@Work")?
+        assert drop_own_folder(d, "codex@Work")
+        let left: Vec<str> = []
+        for e in std.sys.Fs.list(d)? { if e.name.ends_with(".bin") { left.push(e.name.clone()) } }
+        left.sort()
+        assert left == ["costs2-claude@Work.bin", "costs2-codex.bin", "costs2-codex@Work 2.bin"]
     }
 }

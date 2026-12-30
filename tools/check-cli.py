@@ -80,7 +80,10 @@ def check(cli, home):
         assert "Claude (Office)" in cards and "My Work" not in cards, cards
     named = {x["provider"]: x["name"] for x in json.loads(run("providers", "--json"))}
     assert named["claude@My Work"] == "Claude (Office)"
+    assert "Give the new name with --name" in run("account", "rename", "--provider", "claude@My Work", expected=1)
+    assert {x["provider"]: x["name"] for x in json.loads(run("providers", "--json"))}["claude@My Work"] == "Claude (Office)"
     assert "already an account" in run("account", "rename", "--provider", "claude@My Work", "--name", "main", expected=1)
+    assert "main account" in run("account", "rename", "--provider", "claude@My Work", "--name", "Main account", expected=1)
     run("account", "rename", "--provider", "claude@My Work", "--name", "")
     for args in (["disable", "--provider", "claude"], ["allow", "--provider", "claude", "--name", "x"], ["cost"]):
         assert "--all-accounts is only for" in run(*args, "--all-accounts", expected=64)

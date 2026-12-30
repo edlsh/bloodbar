@@ -208,6 +208,8 @@ def check(cli, home):
                 break
             except ProcessLookupError:
                 pass
+        if not copy:
+            time.sleep(.02)
     assert copy, "guard's copy of the provider did not start"
     time.sleep(.8)
     os.kill(copy, signal.SIGCONT)

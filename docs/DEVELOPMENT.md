@@ -73,6 +73,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
 | `node --test tools/leftovers.test.mjs` | Leaves programs running on purpose, in a small project of its own, and fails when `tools/test.sh` does not stop and name them. |
+| `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |

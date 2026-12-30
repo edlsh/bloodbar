@@ -14,9 +14,22 @@ struct WidgetItem: Codable, Equatable {
     var at: Double
     var resetsAt: Double?
 
+    /// The figure of an account that has none.
+    static let unknown = "–"
+
     var reset: Date? { resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
     var seen: Date { Date(timeIntervalSince1970: at / 1000) }
     func isStale(_ now: Date) -> Bool { now >= seen + WidgetData.stale }
+}
+
+extension WidgetData {
+    init(items: [WidgetItem]) { version = 1; showUsed = false; more = 0; self.items = items }
+
+    /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
+    /// does not count here, so a change of one account also redraws the widgets of the others.
+    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, large: Bool) -> [String] {
+        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch"] : [])
+    }
 }
 
 struct WidgetData: Codable, Equatable {

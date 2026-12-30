@@ -9,8 +9,12 @@ real() { (cd "$1" && pwd -P); }
 repo=$(pwd -P)
 home=$(real "$HOME")
 # The version that package.blood names, because Blood would look for it in the home folder.
-compiler="$HOME/.blood/toolchains/v$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)"
-[ -x "$compiler/blood" ] || compiler=$(dirname "$(realpath "$(command -v blood)")")
+version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)
+compiler="$HOME/.blood/toolchains/v$version"
+if [ ! -x "$compiler/blood" ]; then
+    found=$(command -v blood) || { echo "Blood is not installed. Install version $version, which package.blood names." >&2; exit 1; }
+    compiler=$(dirname "$(realpath "$found")")
+fi
 compiler=$(real "$compiler")
 cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}
 mkdir -p "$cache"
@@ -59,7 +63,7 @@ rules "$compiler" > "$temp/rules"
 clean() { env -i PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen" "$@"; }
 inside() { clean /usr/bin/sandbox-exec -f "$temp/rules" "$@"; }
 
-# The tests start only when the sandbox works. The stand-in for an installed program leaves a trace whenever it runs.
+# The tests start only when the most important rules hold. The stand-in for an installed program leaves a trace whenever it runs.
 leak() { echo "The sandbox does not hold: $1. No test ran." >&2; exit 1; }
 mkdir "$temp/bin"
 printf '#!/bin/sh\necho started >> "%s/started"\n' "$temp" | tee "$strange/claude" > "$temp/bin/allowed"
@@ -81,7 +85,17 @@ if ! shared "$strange/bin/blood" || [ ! -s "$temp/started" ]; then leak "the com
 rm "$temp/started"
 if shared "$strange/bin/codex" 2>/dev/null || [ -e "$temp/started" ]; then leak "a program next to the compiler starts"; fi
 if inside /bin/kill -0 $$ 2>/dev/null; then leak "a program outside can be stopped"; fi
-for folder in "$home" /Applications; do
+# Harmless even when they start: they only print something. sandbox-exec ends with 71 when macOS refuses to start a program.
+for way in "/bin/ps -p $$" /usr/bin/open "/usr/bin/osascript -e 1" "/bin/launchctl version"; do
+    code=0
+    # shellcheck disable=SC2086
+    inside $way >/dev/null 2>&1 || code=$?
+    [ "$code" = 71 ] || leak "a program that works outside of the sandbox starts with: $way"
+done
+folders=("$home" /Applications /opt /usr/local)
+# Elsewhere the rules do not hide what is next to the compiler.
+case "$compiler" in "$home"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
+for folder in "${folders[@]}"; do
     if inside /bin/ls "$folder" >/dev/null 2>&1; then leak "$folder can be read"; fi
 done
 # The Keychain test gets a Keychain of its own, which is the only one with this home folder.

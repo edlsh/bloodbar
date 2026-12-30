@@ -9,18 +9,21 @@ pub const SPEND_SPACES: str = "CLAUDE_API_WORKSPACES"
 pub const SPACES_TITLE: str = "Spend by workspace, 30 days"
 priv const ANTHROPIC: str = "https://api.anthropic.com/v1/organizations"
 priv const HOUR_MS: f64 = 3600000.0
-// Rows on one page, and pages for one question before BloodBar gives up, new tries included. A part of the rows would be a total that is
-// too low. An organization has 60 requests a minute for all its programs.
 priv const SPEND_ROWS: str = "500"
-priv const SPEND_PAGES: u64 = 20
+// Requests for all questions of one check, new tries included, before BloodBar gives up: a part of the rows would be a total that is too
+// low. An organization has 60 requests a minute for all its programs, so half of them stay free.
+priv const SPEND_REQUESTS: u64 = 30
 priv const MOST_WORKSPACES: u64 = 20
 
 priv struct SpendRow { from: f64, to: f64, model: str = "", kind: str = "", space: str = "", cost: f64 = 0.0, use: ApiUse }
 // `until` is how far Anthropic's figures reach. Nothing means that none of the days is reported yet.
 priv struct SpendRows { rows: Vec<SpendRow> = [], until: Option<f64> = .None }
+// `renewed` once a question had to start again: then running out of requests says nothing about the length of the report.
+priv struct SpendLeft { requests: u64 = SPEND_REQUESTS, renewed: bool = false }
 
 priv fn spend_changed() -> Failure { garbled("Anthropic's spending report has a form that this version of BloodBar does not know, so no amount is shown.") }
 priv fn spend_long() -> Failure { api("Anthropic's spending report is longer than BloodBar reads, so no amount is shown.") }
+priv fn spend_renewed() -> Failure { down("Anthropic renewed the spending report while BloodBar read it.") }
 priv fn spend_ask(url: str) -> Ask { ask(url).within(20).with("anthropic-version", "2026-10-21").with("anthropic-beta", "analytics-usage-cost-2026-08-24") }
 priv fn spend_refused(ctx: Ctx, r: Reply) -> Failure {
     match r.status {
@@ -67,13 +70,13 @@ priv fn spend_line(j: J, cost: bool) -> SpendRow fails { Failure } {
     out
 }
 // Every page of a report, or nothing when Anthropic renewed the figures meanwhile and the pages no longer belong together.
-priv fn spend_read(ctx: Ctx, what: str, query: str, mut left: u64) -> Option<SpendRows> needs { Net } fails { Failure } {
+priv fn spend_read(ctx: Ctx, what: str, query: str, mut left: SpendLeft) -> Option<SpendRows> needs { Net } fails { Failure } {
     let out = SpendRows {}
     let page = ""
     let seen: Vec<str> = []
     let first = true
-    while left > 0 {
-        left -= 1
+    while left.requests > 0 {
+        left.requests -= 1
         let url = "$ANTHROPIC/analytics/$what?$query&limit=$SPEND_ROWS${if page.is_empty() { "" } else { "&page=${encode(page)}" }}"
         let r = ctx.send(spend_ask(url)) catch { f => fail if f.message.contains(TOO_LARGE) { spend_long() } else { offline("Anthropic could not be reached: ${f.message}.") } }
         if r.status == 410 { return .None }
@@ -82,6 +85,8 @@ priv fn spend_read(ctx: Ctx, what: str, query: str, mut left: u64) -> Option<Spe
         let j = J.of(d)
         let until = j.get("data_refreshed_at")
         if !j.get("data").is_list() || !j.get("has_more").is_bool() || !(j.get("next_page").absent() || j.get("next_page").is_str()) || !(until.absent() || until.is_str()) { fail spend_changed() }
+        // By Anthropic's documentation there are no rows then.
+        if until.absent() && j.get("data").len() > 0 { fail spend_changed() }
         let reach: Option<f64> = if until.absent() { .None } else { .Some(timestamp(until.str() ?? "") ?? fail spend_changed()) }
         if !first && reach != out.until { return .None }
         first = false
@@ -92,19 +97,14 @@ priv fn spend_read(ctx: Ctx, what: str, query: str, mut left: u64) -> Option<Spe
         if seen.contains(page) { fail spend_changed() }
         seen.push(page.clone())
     }
-    fail spend_long()
+    fail if left.renewed { spend_renewed() } else { spend_long() }
 }
-priv fn spend_rows(ctx: Ctx, what: str, query: str) -> SpendRows needs { Net } fails { Failure } {
-    let left = SPEND_PAGES
-    for i in 0..3 {
-        match try spend_read(ctx, what, query, mut left) {
-            .Ok(.Some(x)) => return x
-            .Ok(.None) => { if left == 0 { break } }
-            // A new try had fewer pages left, so this says nothing about the length.
-            .Err(f) => { if i == 0 || left > 0 || f.kind != "api-failure" { fail f }; break }
-        }
+priv fn spend_rows(ctx: Ctx, what: str, query: str, mut left: SpendLeft) -> SpendRows needs { Net } fails { Failure } {
+    for _ in 0..3 {
+        if spend_read(ctx, what, query, mut left)? is .Some(x) { return x }
+        left.renewed = true
     }
-    fail down("Anthropic renewed the spending report while BloodBar read it.")
+    fail spend_renewed()
 }
 
 priv fn spend_kind(x: SpendRow) -> str {
@@ -124,8 +124,9 @@ priv fn claude_spend(ctx: Ctx, mark: str, by_space: bool) -> Snapshot needs { Ne
     let first = today - 29.0 * DAY
     let since = "starting_at=${iso_day(first)}T00:00:00Z"
     let split = "group_by[]=model&group_by[]=cost_type"
-    let past = spend_rows(ctx, "cost", "$since&ending_at=${iso_day(today)}T00:00:00Z&time_bucket_width=1d&$split&order_by=time&order=asc")?
-    let now = if ctx.now - today < HOUR_MS { SpendRows {} } else { spend_rows(ctx, "cost", "starting_at=${iso_day(today)}T00:00:00Z&$split")? }
+    let left = SpendLeft {}
+    let past = spend_rows(ctx, "cost", "$since&ending_at=${iso_day(today)}T00:00:00Z&time_bucket_width=1d&$split&order_by=time&order=asc", mut left)?
+    let now = if ctx.now - today < HOUR_MS { SpendRows {} } else { spend_rows(ctx, "cost", "starting_at=${iso_day(today)}T00:00:00Z&$split", mut left)? }
     let days: Vec<Option<f64>> = []
     // A day without a row cost nothing if the figures reach to its end. Otherwise nobody knows yet.
     for i in 0..29 { days.push(if (past.until ?? 0.0) >= first + (i.to_f64() + 1.0) * DAY { .Some(0.0) } else { .None }) }
@@ -142,7 +143,7 @@ priv fn claude_spend(ctx: Ctx, mark: str, by_space: bool) -> Snapshot needs { Ne
         days[29] = .Some((days[29] ?? 0.0) + x.cost)
         include_named(mut costs, ApiUse { name: spend_kind(x), cost: x.cost })
     }
-    let used = spend_rows(ctx, "usage", "$since&group_by[]=model")?
+    let used = spend_rows(ctx, "usage", "$since&group_by[]=model", mut left)?
     let models: Vec<ApiUse> = []
     let tokens = ApiUse { name: "" }
     for x in used.rows {
@@ -184,11 +185,11 @@ priv fn claude_spend(ctx: Ctx, mark: str, by_space: bool) -> Snapshot needs { Ne
     if busy.len() > 0 { out.details.push(section("Top models, 30 days", busy)) }
     if by_space {
         let shares: Vec<ApiUse> = []
-        for x in spend_rows(ctx, "cost", "$since&group_by[]=workspace_id")?.rows {
+        for x in spend_rows(ctx, "cost", "$since&group_by[]=workspace_id", mut left)?.rows {
             if x.from != first || x.to <= first { fail spend_changed() }
             include_named(mut shares, ApiUse { name: x.space.clone(), cost: x.cost })
         }
-        if spend_shares(ctx, mark, shares) is .Some(x) { out.details.push(x) }
+        if spend_shares(ctx, mark, shares, mut left) is .Some(x) { out.details.push(x) }
     }
     out
 }
@@ -201,13 +202,14 @@ priv struct SpendNames { mark: str = "", at: f64 = 0.0, names: Map<str, str> = M
 priv const SPEND_NAMES: str = "claudeapi.names"
 // Names seldom change, so one request a day is enough, and one more when a workspace is new. Without an answer the IDs show until the
 // next check.
-priv fn spend_names(ctx: Ctx, mark: str, ids: Vec<str>) -> Map<str, str> needs { Net } {
+priv fn spend_names(ctx: Ctx, mark: str, ids: Vec<str>, mut left: SpendLeft) -> Map<str, str> needs { Net } {
     let kept = std.json.decode<SpendNames>(Memory.recall(SPEND_NAMES)) ?? SpendNames {}
     if kept.mark != mark { kept = SpendNames { mark: mark.clone() } }
     let new = false
     for id in ids { if !kept.names.contains(id) && !kept.unknown.contains(id) { new = true } }
     let age = ctx.now - kept.at
-    if !new && age >= 0.0 && age < DAY { return kept.names }
+    if (!new && age >= 0.0 && age < DAY) || left.requests == 0 { return kept.names }
+    left.requests -= 1
     let found: Map<str, str> = Map.new()
     let asked = false
     if ctx.extra(spend_ask("$ANTHROPIC/workspaces?include_default=true&include_archived=true&limit=1000")) is .Some(r) { if r.doc() is .Some(d) {
@@ -225,12 +227,12 @@ priv fn spend_names(ctx: Ctx, mark: str, ids: Vec<str>) -> Map<str, str> needs {
     found
 }
 // Nothing for a single workspace: that would be the total again.
-priv fn spend_shares(ctx: Ctx, mark: str, move shares: Vec<ApiUse>) -> Option<Section> needs { Net } {
+priv fn spend_shares(ctx: Ctx, mark: str, move shares: Vec<ApiUse>, mut left: SpendLeft) -> Option<Section> needs { Net } {
     if shares.len() < 2 { return .None }
     largest_first(mut shares)
     let ids: Vec<str> = []
     for s in shares { if ids.len() < MOST_WORKSPACES && !s.name.is_empty() { ids.push(s.name.clone()) } }
-    let names = spend_names(ctx, mark, ids)
+    let names = spend_names(ctx, mark, ids, mut left)
     let rows: Vec<Row> = []
     let rest = 0.0
     for s in shares {

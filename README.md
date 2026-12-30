@@ -261,6 +261,45 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 
 </details>
 
+## Accounts of claude-swap and tcr
+
+If you manage Claude accounts with [claude-swap](https://github.com/realiti4/claude-swap) or
+[tcr](https://github.com/dhkts1/teamclaude-rs), BloodBar can show them below your Claude figures, each with the age of its
+figures. Both are off until you turn them on in **Settings → Claude → Options**.
+
+**claude-swap changes Claude Code's sign-in, and only after you click.** In the Mac menu, next to an account or below **More**:
+
+- **Switch Claude Code to …** has claude-swap switch to the account it names. BloodBar then checks Claude at once.
+- **Update with claude-swap** has claude-swap ask for new figures. It may renew its saved sign-ins, and macOS may ask for your
+  Keychain.
+
+<details>
+<summary><strong>What BloodBar reads and starts</strong></summary>
+
+- **claude-swap** 0.17 or newer. The Linux window shows its accounts but has no switching.
+  BloodBar reads its account list (`sequence.json`) and its last figures (`cache/usage.json`), and nothing else in its folder. A
+  refresh and **Check Now** never start it, so the figures are as old as its own last check.
+- Before a switch, BloodBar reads the list again. If the number no longer belongs to the same account, or the account has another name
+  than the button said, nothing is switched, and the menu shows the new list at once. If the list cannot be read, the buttons go away and
+  the menu says why.
+- Accounts that could be taken for each other, such as one email in two organizations, start with their number in the program's list.
+- When claude-swap warns about something after a switch, the menu shows it. For example, it puts a sign-in aside that it does not manage,
+  and says how to add it.
+- BloodBar never stops claude-swap halfway and never starts it twice. It goes on when you quit BloodBar.
+- After a switch, a running Claude Code can take a while to use the new account. By claude-swap's
+  [documentation](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code), it can also
+  stop an open session with a question and end background agents in it. `cswap config set claude.disableAccountDialog true` lets
+  sessions that you start later carry on; the new account then sees what was said in them. BloodBar never changes that setting.
+- An account counts as **in use** only when claude-swap and BloodBar's own check of Claude agree.
+- **tcr** has no switching, because it shares requests between its accounts itself. BloodBar runs `tcr list --json` at each check, if
+  `~/.config/tcr.json` exists. It never opens that file, which holds sign-ins. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
+  noncommercial use only.
+- When a limit has started again since the last figures, it shows as not known.
+- These are not BloodBar accounts: they have no history, no notifications and no place in the menu bar.
+- If a program isn't in a usual folder, enter its path in the same options.
+
+</details>
+
 ## Claude API spending
 
 **Claude** shows the limits of your subscription. **Claude API** is a provider of its own for an organization in the Claude
@@ -277,11 +316,12 @@ Before that, no check uses its key or sends it anywhere. Settings only looks whe
 
 - The amounts are Anthropic's own, after discounts and before credits. Days are in UTC.
 - Anthropic reports usage after about 4 hours, sometimes 24. **Reported until** says how far the amounts reach. A day without a
-  report yet says **Not reported yet**, never $0.
+  report yet says **Not reported yet**, never $0. Anthropic can already report a part of a later day; it counts, and says **so far**.
 - BloodBar asks once an hour. **Refresh Now** and **Check Now** ask at once.
 - **Spending by workspace** is a switch in the provider's options, off by default. It needs one more request.
 - The report is a beta of Anthropic's. When it changes its form, or is longer than BloodBar reads, you get an error and no amount.
   Organizations with HIPAA readiness cannot use it.
+- One check sends at most 30 requests, because an organization has 60 a minute for all its programs.
 - After a change of a saved key, the old amounts are gone at once. BloodBar notices another key in the environment only when the menu
   or the Linux window starts.
 
@@ -303,6 +343,7 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   If you decline, BloodBar stops. It does not ask for the next item.
 - A provider's sign-in comes from what you saved, then your environment, then the files of tools such as Codex or Claude
   Code, then a browser that is signed in. BloodBar reads other tools' sign-ins and never renews or changes them.
+  Only [claude-swap](#accounts-of-claude-swap-and-tcr) does, after you click its item in the menu.
 - For Claude, BloodBar asks Anthropic whose sign-in it is, to show the email. It asks once for each token, and Claude Code gets a new
   one every few hours. BloodBar also names the version of the installed Claude Code. It reads that from file names and `package.json`,
   and never starts Claude Code for it.

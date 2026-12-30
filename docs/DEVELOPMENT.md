@@ -8,10 +8,11 @@ tools/install.sh          # builds, replaces /Applications/BloodBar.app and star
 `tools/test.sh` takes the arguments of `blood test` and runs it in a macOS sandbox. A test that finds an installed Codex or Claude
 Code would start it with your real sign-in, and plain `blood test` does not prevent that. In the sandbox only the system's programs,
 the compiler and the tests' own files can start. Your home folder (except this project and Blood's cache), your Keychain, the apps,
-`/opt`, `/usr/local` and every other computer are out of reach. The script first tries this with a harmless stand-in and stops if
-anything gets through. Programs that listen on this Mac can be reached, but tests can stop only what they started. The script cannot run
-inside another sandbox, and tests cannot use `ps`, which macOS starts in no sandbox. When Blood's cache is empty, run `blood pkg fetch`
-first, because the tests cannot download packages.
+`/opt`, `/usr/local` and every other computer are out of reach. The script first tries the most important of these rules, with harmless
+commands and a stand-in for an installed program, and stops if one does not hold. It does not try every rule: writing outside of the
+tests' own folders, for example, is forbidden but not tried. Programs that listen on this Mac can be reached, but tests can stop only
+what they started. The script cannot run inside another sandbox, and tests cannot use `ps`, which macOS starts in no sandbox. When
+Blood's cache is empty, run `blood pkg fetch` first, because the tests cannot download packages.
 
 Linux has no such sandbox here, so `tools/test.sh` refuses to run there, and plain `blood test` is unprotected. The Linux checks do not run
 these tests: `tools/ci/linux.sh` builds the program and tries it in home folders of its own.
@@ -35,6 +36,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
   - `logins`: account-specific sign-in actions. For an added account, never inherit the main account's provider keys.
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
+  - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
@@ -48,7 +50,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
-  `UPDATE_PREVIEW` draw the states of an update.
+  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap.
 
 ## Tools
 

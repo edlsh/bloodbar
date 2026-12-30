@@ -1,0 +1,138 @@
+namespace bloodbar
+
+// Stand-ins for ssh. No test here connects to another computer or reads the user's SSH settings.
+
+// A program that is found by its full path, so the real one never starts.
+priv fn ra_program(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, "#!/bin/sh\n$text\n")?
+    let c = std.sys.command("/bin/chmod")
+    c.args = ["700", path.clone()]
+    let _ = std.sys.Process.run(c)?
+}
+// Longer than any test may take, so that a busy computer changes no answer.
+priv const RA_PATIENT: u64 = 600000000000
+priv fn sh_place(home: str) -> Place { Place { home: home.clone(), folder: home.clone(), env: ["HOME=$home"] } }
+priv fn sh_ask(home: str, hosts: Vec<str>) -> Vec<SshAnswer> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } { ask_over_ssh("$home/ssh", sh_place(home), ["/usr/bin", "/bin"], hosts, bloodbar_there("sessions --json-v2"), SSH_ROOM, RA_PATIENT) ?? [] }
+
+test "only names of computers get into ssh, never one of its options" {
+    for good in ["mini", "me@build-box", "10.0.0.7", "a.b.ts.net", "me@fe80::1", "fe80::1", "::1", "2001:db8::7"] { assert is_host(good) }
+    for bad in ["", "-oProxyCommand=x", "a b", "a;b", "$$(x)", "me@-x", "a/b", "a\nb", "mini\n", "mini\u{0}", "ssh://x", "me@", "@x", "`x`", "mini:22", "me@mini:22", "[::1]", "fe80::1%en0", ":", "x".repeat(300)] { assert !is_host(bad) }
+    assert hosts_in(" mini, me@box  mini,") == (["mini", "me@box"], "") && hosts_in("") == ([], "")
+    assert hosts_in("mini -oProxyCommand=x").1.contains("is not a name for ssh")
+    let words = ssh_words("mini", "true")
+    for x in ["BatchMode=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no", "ConnectTimeout=5", "PermitLocalCommand=no", "RemoteCommand=none", "ControlMaster=no", "UpdateHostKeys=no", "ClearAllForwardings=yes"] { assert words.contains(x) }
+    assert words.slice(words.len() - 3, words.len()) == ["--", "mini", "true"]
+    // Only fixed words become a part of the command there.
+    assert bloodbar_there("cost --json --days=30").contains(" cost --json --days=30;")
+    for bad in ["", "sessions; x", "a'b", "$$(x)", "a\nb", "a|b"] { assert bloodbar_there(bad) == "exit 126" && either_there(bad, "cost") == "exit 126" && (bad.is_empty() || either_there("cost", bad) == "exit 126") }
+    // Only who asks for it also gets CodexBar's answer.
+    assert !bloodbar_there("cost").contains("codexbar") && either_there("cost", "") == bloodbar_there("cost") && either_there("cost --a", "cost --b").contains(" cost --b; done; exit 127'")
+}
+
+test "names from the settings file are checked again before ssh gets them" {
+    let bad: Vec<str> = ["-oProxyCommand=x", "a b", "mini\n", "ok"]
+    assert hosts_to_ask(bad, ["-x", "found"], []).map { x => x.0.clone() } == ["ok", "found"]
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar ssh")?
+        defer t.close_quiet()
+        let h = t.path()
+        ra_program("$h/ssh", "echo x >> '$h/started'")?
+        assert sh_ask(h, bad).map { x => x.host.clone() } == ["ok"] && file_text("$h/started") == "x\n"
+    }
+}
+
+test "an ssh that cannot run does not hide a good one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar ssh")?
+        defer t.close_quiet()
+        let h = t.path()
+        for d in ["own", "broken", "system", "folder/ssh"] { std.sys.Fs.make_dir_all("$h/$d")? }
+        std.sys.write_text("$h/broken/ssh", "x")?
+        for d in ["own", "system"] { ra_program("$h/$d/ssh", "exit 0")? }
+        assert ssh_tool(["$h/none", "$h/folder", "$h/broken", "$h/own", "$h/system"]) == .Some("$h/own/ssh")
+        assert ssh_tool(["$h/none", "$h/folder", "$h/broken"]).is_none()
+    }
+}
+
+test "ssh gets what it needs from the environment, and neither keys nor a way to ask" {
+    let env: Vec<str> = ["HOME=/h", "USER=ada", "SSH_AUTH_SOCK=/s", "LANG=de_DE.UTF-8", "LC_CTYPE=UTF-8", "TMPDIR=/t", "XDG_CONFIG_HOME=/c", "PATH=/evil", "OPENAI_API_KEY=k1", "HOMEBREW_TOKEN=k2", "SSH_ASKPASS=/x/ask", "SSH_ASKPASS_REQUIRE=force", "DISPLAY=:0", "LCX=1", "BLOODBAR_DASHBOARD_TOKEN=k3"]
+    let got = ssh_env(env, ["/a", "/b"])
+    got.sort()
+    assert got == ["HOME=/h", "LANG=de_DE.UTF-8", "LC_CTYPE=UTF-8", "PATH=/a:/b", "SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=never", "SSH_AUTH_SOCK=/s", "TMPDIR=/t", "USER=ada", "XDG_CONFIG_HOME=/c"]
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar ssh")?
+        defer t.close_quiet()
+        let h = t.path()
+        ra_program("$h/ssh", "/usr/bin/env > '$h/env'")?
+        let _ = ask_over_ssh("$h/ssh", Place { env, ..sh_place(h) }, ["/usr/bin", "/bin"], ["mini"], "true", SSH_ROOM, RA_PATIENT)
+        let seen = file_text("$h/env")
+        assert seen.contains("SSH_AUTH_SOCK=/s\n") && !seen.contains("=k") && !seen.contains("/x/ask")
+    }
+}
+
+test "each trouble with ssh has its own words, and only what the user has to do waits for the user" {
+    for (code, said, why, again) in [
+        (255u8, "No ED25519 host key is known for mini and you have requested strict checking.\nHost key verification failed.", "Not known to SSH yet. Run once: ssh mini", AskAgain.User)
+        (255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.", "Its host key has changed", .User)
+        (255, "@ WARNING: REVOKED HOST KEY DETECTED! @\nThe ED25519 host key for mini is marked as revoked.\nHost key verification failed.", "Its host key has been revoked", .User)
+        (255, "me@mini: Permission denied (publickey).", "It did not accept your SSH key", .User)
+        (255, "Received disconnect from 10.0.0.7 port 22:2: Too many authentication failures", "It did not accept your SSH key", .User)
+        (255, "ssh: Could not resolve hostname mini: nodename nor servname provided, or not known", "Name not found", .Soon)
+        (255, "ssh: connect to host mini port 22: Connection refused", "Not reachable", .Soon)
+        (255, "ssh: connect to host mini port 22: Operation timed out", "Not reachable", .Soon)
+        (255, "Connection closed by 100.64.0.7 port 22", "SSH did not connect", .Later)
+        (255, "kex_exchange_identification: read: Connection reset by peer", "SSH did not connect", .Later)
+        (255, "client_loop: send disconnect: Broken pipe", "SSH did not connect", .Later)
+        (255, "Unable to negotiate with 10.0.0.7 port 22: no matching host key type found. Their offer: ssh-rsa", "SSH did not connect", .Later)
+        (127, "", "BloodBar is not installed there", .Soon)
+        (1, "", "Its BloodBar gave no answer", .Soon)
+    ] { assert ssh_trouble("mini", code, said) == (why.clone(), again) }
+}
+
+test "an answer counts when ssh has ended, whatever it left open or closed early" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar ssh")?
+        defer t.close_quiet()
+        let h = t.path()
+        // With a helper that goes on and holds the output. It ends with ssh, or this script reports it.
+        ra_program("$h/ssh", "/bin/sleep 300 &\necho $$! > '$h/helper'\necho answer")?
+        let one = sh_ask(h, ["mini"])
+        assert one.len() == 1 && one[0].out == "answer\n" && one[0].problem.is_empty() && one[0].code == .Some(0)
+        let helper = std.num.parse_u64(trim(file_text("$h/helper")))?
+        let until = std.sys.Clock.now() + RA_PATIENT
+        while (try std.sys.Process.kill(helper, 0)).is_ok() && std.sys.Clock.now() < until {}
+        // Too much to read, although the end would be good.
+        ra_program("$h/ssh", "/usr/bin/head -c 1100000 /dev/zero | /usr/bin/tr '\\0' x\necho\necho answer")?
+        assert sh_ask(h, ["mini"])[0].problem == "Its answer was too long"
+        ra_program("$h/ssh", "/usr/bin/head -c 900000 /dev/zero | /usr/bin/tr '\\0' x\necho\necho answer")?
+        assert sh_ask(h, ["mini"])[0].out.ends_with("\nanswer\n")
+        // Who expects more says so, and who expects less.
+        ra_program("$h/ssh", "/usr/bin/head -c 1100000 /dev/zero | /usr/bin/tr '\\0' x")?
+        for (room, why) in [(1100000u64, ""), (1099999, "Its answer was too long")] { let x = ask_over_ssh("$h/ssh", sh_place(h), ["/usr/bin", "/bin"], ["mini"], "true", room, RA_PATIENT) ?? []; assert x.len() == 1 && x[0].problem == why && x[0].out.len() == (if why.is_empty() { room } else { 0 }) }
+        ra_program("$h/ssh", "exit 64")?
+        assert sh_ask(h, ["mini"])[0].code == .Some(64)
+        std.sys.Fs.remove("$h/ssh")?
+        let none = sh_ask(h, ["mini"])[0].clone()
+        assert none.problem == "SSH could not be started" && none.code.is_none()
+    }
+}
+
+test "a computer that does not answer in time is given up, also when ssh has closed its outputs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar ssh")?
+        defer t.close_quiet()
+        let h = t.path()
+        for before in ["", "exec >&- 2>&-\n"] {
+            // Longer than a test may run, so that waiting for its end fails, too.
+            ra_program("$h/ssh", "${before}exec /bin/sleep 300")?
+            provide { std.sys.Clock.Test } {
+                // Each look at the clock is a second later.
+                std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000000 })
+                let all = ask_over_ssh("$h/ssh", sh_place(h), [], ["slow"], "true", SSH_ROOM, 12000000000) ?? []
+                assert all.len() == 1 && all[0].problem == "No answer in time" && all[0].again == .Later
+                let looks = std.sys.Clock.Test.reading() / 1000000000
+                assert looks >= 12 && looks <= 15
+            }
+        }
+    }
+}

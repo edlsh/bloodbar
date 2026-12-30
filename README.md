@@ -429,7 +429,7 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   how they store their own sessions. Treat the whole folder as sensitive.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
   counts only with a key from the environment.
-- There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for
+- There is no telemetry. BloodBar talks to your providers, their status pages, other computers of yours if you turn that on, and [models.dev](https://models.dev) for
   prices once a day.
 
 </details>
@@ -473,7 +473,7 @@ monthly total. With `--timeout`, a slow service ends in exit code 69 after that 
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names and keeping the Mac awake are optional | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names, keeping the Mac awake and agents on other computers over SSH are optional | Opening an agent on another computer |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

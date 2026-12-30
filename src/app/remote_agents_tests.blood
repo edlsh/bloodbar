@@ -1,0 +1,223 @@
+namespace bloodbar
+
+// Stand-ins for ssh (see ssh_tests.blood) and Tailscale. No test here connects to another computer or reads the user's SSH settings.
+
+priv const RA_LIST: str = r#"[{"id":"claude:7:1","provider":"claude","pid":7,"host":"local","source":"ide","state":"active","cwd":"/Users/ben/secret/site","projectName":"site","sessionName":"Fix it","startedAt":"2026-12-30T02:00:00.000Z","lastActivityAt":"2026-12-30T03:06:30.000Z"},{"id":"omp:8:1","provider":"pi","dialect":"omp","pid":8,"state":"idle","projectName":"tool","startedAt":"x"},{"id":"codex:9:1","provider":"codex","pid":9,"state":"active","projectName":"old","startedAt":"x"},{"id":"q","provider":"evil","state":"active"}]"#
+priv fn ra_peer(name: str, os: str, user: u64, online: bool, more: str) -> str { "\"k$name\":{\"DNSName\":\"$name.tail.ts.net.\",\"OS\":\"$os\",\"UserID\":$user,\"Online\":$online$more}" }
+priv fn ra_copy(home: str, held: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } { start_remote("$home/copy", Place { home: home.clone(), folder: home.clone() }, held) }
+layer Power.Calm: Power { fn saving() -> bool { false } }
+
+test "Tailscale names only the user's own computers that are online" {
+    let peers = std.text.join([ra_peer("mini", "macOS", 5, true, ""), ra_peer("box", "linux", 5, true, ""), ra_peer("phone", "iOS", 5, true, ""), ra_peer("away", "linux", 5, false, ""), ra_peer("shared", "linux", 6, true, ""), ra_peer("server", "linux", 5, true, ",\"Tags\":[\"tag:ci\"]"), ra_peer("here", "macOS", 5, true, "")], ",")
+    let text = "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"here.tail.ts.net.\",\"UserID\":5},\"Peer\":{$peers}}"
+    assert tailscale_hosts(text) == ["box", "mini"]
+    for bad in [text.replace("Running", "Stopped"), "", "[]", "{\"BackendState\":\"Running\"}"] { assert tailscale_hosts(bad).is_empty() }
+    // The user's own spelling of a computer wins, and one that is held is left out.
+    assert hosts_to_ask(["me@mini", "off"], ["box", "mini"], ["off"]).map { x => x.0.clone() } == ["me@mini", "box"]
+}
+
+test "the Tailscale tool inside an app, or a script that may lead there, is never used" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tailscale")?
+        defer t.close_quiet()
+        let h = t.path()
+        for d in ["script", "good", "Tailscale.app/bin"] { std.sys.Fs.make_dir_all("$h/$d")? }
+        ra_program("$h/script/tailscale", "exit 0")?
+        for d in ["good", "Tailscale.app/bin"] { let _ = std.sys.Fs.copy_file("/usr/bin/true", "$h/$d/tailscale")?; let c = std.sys.command("/bin/chmod"); c.args = ["700", "$h/$d/tailscale"]; let _ = std.sys.Process.run(c)? }
+        assert tailscale_tool(["$h/none", "$h/script", "$h/Tailscale.app/bin"]).is_none()
+        assert tailscale_tool(["$h/script", "$h/Tailscale.app/bin", "$h/good"]) == .Some("$h/good/tailscale")
+    }
+}
+
+test "agents of another computer come back without their paths, and names only on request" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar ssh")?
+        defer t.close_quiet()
+        let h = t.path()
+        std.sys.write_text("$h/list", RA_LIST)?
+        // Start-up files there may say something before and after it, also in brackets.
+        ra_program("$h/ssh", "echo '[motd] Welcome'\ncat '$h/list'\necho\necho '[notice] bye'")?
+        let at = sh_place(h)
+        let plain = visit("$h/ssh", at, [("mini", true)], false, RA_PATIENT, AG_NOW) ?? []
+        assert plain.len() == 1 && plain[0].problem.is_empty() && plain[0].agents.len() == 3
+        assert !std.json.encode(plain).contains("secret") && !std.json.encode(plain).contains("Fix it")
+        assert plain[0].agents.map { a => "${a.info.dialect ?? a.info.provider} ${a.doing()} ${a.info.projectName ?? ""} ${a.info.host}" } == ["claude working site mini", "omp waiting tool mini", "codex running old mini"]
+        assert (visit("$h/ssh", at, [("mini", true)], true, RA_PATIENT, AG_NOW) ?? [])[0].agents[0].info.sessionName == .Some("Fix it")
+    }
+}
+
+test "the question for the other computer works in every usual login shell, and asks only for the list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar shells")?
+        defer t.close_quiet()
+        let h = "${t.path()}/a b"
+        std.sys.Fs.make_dir_all("$h/.local/bin")?
+        std.sys.write_text("$h/list", RA_LIST)?
+        ra_program("$h/.local/bin/bloodbar", "[ \"$$*\" = 'sessions --json-v2' ] && cat '$h/list'")?
+        for shell in ["sh", "bash", "zsh", "csh", "tcsh"] {
+            // Does with the last word what the other computer's SSH server does.
+            ra_program("$h/ssh", "for last; do :; done\nexec /usr/bin/env -i HOME='$h' PATH=/usr/bin:/bin /bin/$shell -c \"$$last\"")?
+            let all = visit("$h/ssh", Place { home: h.clone(), folder: h.clone() }, [("mini", true)], false, RA_PATIENT, AG_NOW) ?? []
+            assert all.len() == 1 && all[0].problem.is_empty() && all[0].agents.len() == 3
+        }
+    }
+}
+
+test "no other computer is asked until both switches are on and one is named, and new settings drop the old answers" {
+    provide { std.sys.Host, Power.Calm } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar remote")?
+        defer t.close_quiet()
+        let h = t.path()
+        ra_program("$h/copy", "echo \"$$*\" >> '$h/started'\nprintf '%s' '[{\"host\":\"mini\",\"agents\":[]},{\"host\":\"box\",\"problem\":\"No answer in time\",\"held\":true}]'")?
+        let state = State { settings: Settings {} }
+        let w = first_remote()
+        for s in [Settings {}, Settings { agents: true, agentHosts: ["mini"] }, Settings { agentRemote: true, agentHosts: ["mini"] }, Settings { agents: true, agentRemote: true }] {
+            state.settings = s.clone()
+            assert !w.step(mut state, true, AG_NOW, AG_NOW) { held => ra_copy(h, held) } && !w.busy()
+        }
+        state.settings = Settings { agents: true, agentRemote: true, agentHosts: ["mini", "box"] }
+        let until = std.sys.Clock.now() + RA_PATIENT
+        while state.hosts.is_empty() && std.sys.Clock.now() < until { let _ = w.step(mut state, false, AG_NOW, AG_NOW) { held => ra_copy(h, held) } }
+        assert state.hosts.map { x => x.host.clone() } == ["mini", "box"] && !w.busy()
+        // Not again before a minute has passed.
+        assert !w.step(mut state, false, AG_NOW, AG_NOW + 59000.0) { held => ra_copy(h, held) } && !w.busy()
+        state.settings.agentHosts = ["mini"]
+        assert w.step(mut state, false, AG_NOW, AG_NOW + 59001.0) { held => ra_copy(h, held) } && state.hosts.is_empty()
+        state.settings.agentRemote = false
+        let _ = w.step(mut state, false, AG_NOW, AG_NOW + 59002.0) { held => ra_copy(h, held) }
+        assert !w.busy() && state.hosts.is_empty()
+        RemoteWatch.leave(move w)
+        assert remote_pause(AG_NOW, AG_NOW + 60000.0) == 60000.0 && remote_pause(AG_NOW, AG_NOW + 7200000.0) == 600000.0
+        // The menu was last used at a time that has not come yet, because the clock was set back.
+        assert remote_pause(AG_NOW, AG_NOW - 60000.0) == 600000.0
+    }
+}
+
+// One look: starts the copy if it is time, and waits for what it says.
+priv fn ra_look(mut w: RemoteWatch, mut state: State, home: str, wished: bool, now: f64) needs { Power, std.sys.Process, std.sys.Clock } {
+    let _ = w.step(mut state, wished, AG_NOW, now) { x => ra_copy(home, x) }
+    let until = std.sys.Clock.now() + RA_PATIENT
+    while w.busy() && std.sys.Clock.now() < until { let _ = w.step(mut state, false, AG_NOW, now) { _ => .None } }
+}
+// What the copies were asked, one line for each.
+priv fn ra_said(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = file_text("$home/started").split("\n").filter { x => !x.is_empty() }
+    let _ = try std.sys.write_text("$home/started", "")
+    out.map { x => trim(x.replace("sessions --remote --json", "")) }
+}
+
+test "a computer that needs the user waits for Refresh, and one whose connection broke is asked again by itself" {
+    assert [0u64, 1, 2, 5, 6, 1000].to_vec().map { n => broken_pause(n) } == [60000.0, 120000.0, 240000.0, 1920000.0, 3600000.0, 3600000.0]
+    provide { std.sys.Host, Power.Calm } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar remote")?
+        defer t.close_quiet()
+        let h = t.path()
+        ra_program("$h/copy", "echo \"$$*\" >> '$h/started'\ncat '$h/answer'")?
+        let _ = try std.sys.write_text("$h/answer", "[{\"host\":\"mini\",\"problem\":\"x\",\"broke\":true},{\"host\":\"box\",\"problem\":\"y\",\"held\":true},{\"host\":\"good\"}]")
+        let state = State { settings: Settings { agents: true, agentRemote: true, agentHosts: ["mini", "box", "good"] } }
+        let w = first_remote()
+        ra_look(mut w, mut state, h, false, AG_NOW)
+        assert ra_said(h) == [""] && state.hosts.map { x => x.host.clone() } == ["mini", "box", "good"]
+        // A minute later both are left out, and still in the menu, in the user's order.
+        let _ = try std.sys.write_text("$h/answer", "[{\"host\":\"good\"}]")
+        ra_look(mut w, mut state, h, false, AG_NOW + 60000.0)
+        assert ra_said(h) == ["--skip mini,box"] && state.hosts.map { x => "${x.host} ${x.problem}" } == ["mini x", "box y", "good "]
+        // The pause of two minutes is over, and the connection breaks again. The next one is twice as long.
+        let _ = try std.sys.write_text("$h/answer", "[{\"host\":\"mini\",\"problem\":\"x\",\"broke\":true},{\"host\":\"good\"}]")
+        ra_look(mut w, mut state, h, false, AG_NOW + 120000.0)
+        let _ = try std.sys.write_text("$h/answer", "[{\"host\":\"good\"}]")
+        ra_look(mut w, mut state, h, false, AG_NOW + 300000.0)
+        let _ = try std.sys.write_text("$h/answer", "[{\"host\":\"mini\",\"problem\":\"x\",\"broke\":true},{\"host\":\"good\"}]")
+        ra_look(mut w, mut state, h, false, AG_NOW + 360000.0)
+        assert ra_said(h) == ["--skip box", "--skip mini,box", "--skip box"]
+        // Refresh asks all at once, also while one rests.
+        let _ = try std.sys.write_text("$h/answer", "[{\"host\":\"mini\"},{\"host\":\"box\"},{\"host\":\"good\"}]")
+        ra_look(mut w, mut state, h, true, AG_NOW + 360001.0)
+        assert ra_said(h) == [""] && state.hosts.filter({ x => x.held || x.broke || !x.problem.is_empty() }).is_empty()
+        ra_look(mut w, mut state, h, false, AG_NOW + 420001.0)
+        // The clock is set back by two hours. The next look does not wait for the old time.
+        ra_look(mut w, mut state, h, false, AG_NOW - 7200000.0)
+        assert ra_said(h) == ["", ""]
+        RemoteWatch.leave(move w)
+    }
+}
+
+test "an answer ends the long pauses, and so does a clock that was set back" {
+    provide { std.sys.Host, Power.Calm } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar remote")?
+        defer t.close_quiet()
+        let h = t.path()
+        ra_program("$h/copy", "echo \"$$*\" >> '$h/started'\ncat '$h/answer'")?
+        let state = State { settings: Settings { agents: true, agentRemote: true, agentHosts: ["mini", "good"] } }
+        let w = first_remote()
+        // Minutes, whether the connection breaks when mini is asked, and whether it is asked.
+        let looks: Vec<(f64, bool, bool)> = [(0.0, true, true), (2.0, true, true), (4.0, true, false), (6.0, false, true), (7.0, true, true), (8.0, true, false), (9.0, true, true), (-120.0, false, true)]
+        for (minute, broke, asked) in looks {
+            let _ = try std.sys.write_text("$h/answer", if asked { "[{\"host\":\"mini\",\"broke\":$broke},{\"host\":\"good\"}]" } else { "[{\"host\":\"good\"}]" })
+            ra_look(mut w, mut state, h, false, AG_NOW + minute * 60000.0)
+            assert ra_said(h) == [if asked { "" } else { "--skip mini" }]
+        }
+        RemoteWatch.leave(move w)
+    }
+}
+
+test "when every named computer waits for the user, nothing is started" {
+    provide { std.sys.Host, Power.Calm } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar remote")?
+        defer t.close_quiet()
+        let h = t.path()
+        ra_program("$h/copy", "echo \"$$*\" >> '$h/started'\nprintf '%s' '[{\"host\":\"mini\",\"problem\":\"y\",\"held\":true}]'")?
+        let state = State { settings: Settings { agents: true, agentRemote: true, agentHosts: ["mini"] } }
+        let w = first_remote()
+        for i in 0..5 { ra_look(mut w, mut state, h, false, AG_NOW + i.to_f64() * 600000.0) }
+        assert ra_said(h) == [""] && state.hosts.len() == 1 && state.hosts[0].held
+        RemoteWatch.leave(move w)
+    }
+}
+
+test "an answer from another computer is short and clean, whatever it says" {
+    let many = "[${std.text.join(Vec.filled<str>(150, "{\"provider\":\"codex\"}"), ",")}]"
+    assert (agents_from(many, "mini", false, AG_NOW) ?? []).len() == 100
+    let odd = "[{\"id\":\"\\u001b]0;x\\u0007\",\"provider\":\"claude\",\"projectName\":\"\\u001b[2Jred\\u202e\\nsecond${"n".repeat(500)}\",\"state\":\"active\"}]"
+    let a = (agents_from(odd, "mini", false, AG_NOW) ?? return assert false)[0].clone()
+    assert a.info.projectName == .Some("[2Jred") && a.info.id == "]0;x"
+    let long = "[{\"provider\":\"codex\",\"projectName\":\"${"n".repeat(500)}\"}]"
+    assert (agents_from(long, "mini", false, AG_NOW) ?? return assert false)[0].info.projectName == .Some("n".repeat(64))
+    for bad in ["", "hello", "[motd] only", "{}", "[1", "[".repeat(100000)] { assert agents_from(bad, "mini", false, AG_NOW).is_none() }
+}
+
+test "Settings say why the name of a computer is refused, and keep what was typed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar remote")?
+        defer t.close_quiet()
+        let f = t.path()
+        let at = Place { home: f.clone(), folder: "$f/settings" }
+        assert save_settings(at.folder, Settings { agents: true, agentRemote: true, agentHosts: ["old"] })
+        provide { Hands.Noted(f, false), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "menu", AG_NOW)
+            for (text, bad) in [("mini, -x", true), ("mini, box", false)] {
+                let _ = perform(mut d, wanted("agent-hosts", false, text) ?? .Close, "")
+                let line = line_of(desk_page(d, AG_NOW), "agent-hosts") ?? return assert false
+                assert line.problem.contains("“-x” is not a name for ssh") == bad && line.problem.is_empty() != bad
+                assert if line.control is .Entry { text: now, .. } { now == text } else { false }
+                assert d.settings.agentHosts == if bad { ["old"] } else { ["mini", "box"] }
+            }
+        }
+    }
+}
+
+test "the menu lists other computers below this one, and keeps silent about those that only Tailscale found" {
+    provide { Ruler.Even } {
+        let s = Settings { providers: ["codex"] }
+        assert !s.agentRemote && !s.agentTailscale && s.agentHosts.is_empty()
+        let d = menu_deck(["codex"], [], [], AG_NOW, s, false)
+        d.agents = .Some([])
+        d.hosts = [HostAgents { host: "mini", agents: [ag_agent("a", "claude", "site", "active", "cli", 5.0)] }, HostAgents { host: "box", problem: "Not reachable" }, HostAgents { host: "found", typed: false, problem: "Not reachable" }]
+        let one = d.scene(View {})
+        let words = ag_words(one)
+        for x in ["mini", "1 of 1 working", "site", "box", "Not reachable"] { assert words.contains(x) }
+        assert !words.contains("found") && one.zones.filter { z => if z.turn is .Do(act) { act > DO_AGENT } else { false } }.is_empty()
+        for i in one.items { if i.shape is .Words { at, .. } { assert at.x >= 0.0 && at.x + at.w <= one.width && at.y + at.h <= one.height } }
+        if wanted("agent-hosts", false, "mini, -x") is .Some(.Edit(c)) { let x = Settings { agentHosts: ["old"] }; assert !apply_change(mut x, c).is_empty() && x.agentHosts == ["old"] } else { assert false }
+    }
+}

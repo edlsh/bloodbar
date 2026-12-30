@@ -80,7 +80,7 @@ The period is in UTC: from midnight on the first of the `--days` (30 unless you 
   folder or session. It is CodexBar's format, version 2, so either app can be on the other computer.
 - With `--json` and without `--remote`, it prints just that list of this computer. `--identified-end MS` sets the end of the period, which is
   how one computer asks another for the same one.
-- At most 16 other computers, one after the other, and each of them once. When one fails, the others still count.
+- At most 16 other computers, all at once, and each of them once. When one fails, the others still count.
 
 Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
 another computer.

@@ -86,6 +86,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
+| `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |

@@ -422,7 +422,8 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 ```sh
 bloodbar usage                                       # everything that is on; add --json for scripts
 bloodbar cost                                        # Codex and Claude, last 30 days
-bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
+bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
+bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
@@ -432,10 +433,11 @@ bloodbar dashboard --identity none --pretty          # JSON snapshot without ide
 bloodbar sessions                                    # running Codex, Claude, Pi and OMP agents, working or waiting
 bloodbar hooks list                                  # local event rules, disabled by default
 bloodbar plugins list                                # local JavaScript and TypeScript providers
-bloodbar help
+bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up.
+`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. With `--timeout`, a slow service
+ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
 **Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 

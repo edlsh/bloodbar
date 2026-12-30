@@ -45,7 +45,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
-    `BAR_PARTS` and a case in `bar_part`.
+    `BAR_PARTS` and a case in `bar_part`. `bar_view` puts the result on the button, as a plain title unless a look was chosen.
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.

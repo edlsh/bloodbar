@@ -405,6 +405,8 @@ figures. Both are off until you turn them on in **Settings → Claude → Option
   `~/.config/tcr.json` exists. It never opens that file, which holds sign-ins. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
   noncommercial use only.
 - When a limit has started again since the last figures, it shows as not known.
+- An added account can use one of claude-swap's folders as its **Sign-in folder**. BloodBar only reads there and never renews that sign-in.
+  Its checks use the same sign-in as claude-swap's own, so both can count toward Anthropic's limit on how often usage may be asked.
 - These are not BloodBar accounts: they have no history, no notifications and no place in the menu bar.
 - If a program isn't in a usual folder, enter its path in the same options.
 

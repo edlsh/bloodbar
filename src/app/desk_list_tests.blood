@@ -85,6 +85,10 @@ test "the list and the page show what a service reports" {
     assert rows[0].outage == "major" && rows[0].outage_words == "Partial outage" && rows[0].note == "Partial outage" && rows[1].outage.is_empty() && rows[1].note.is_empty()
     let line = list_line(d, "service") ?? return assert false
     assert line.problem == "Partial outage" && line.problem_ink is .Red
+    // Old figures are no reason to leave out the words.
+    d.reports[0].at = LIST_NOW - 3600000.0
+    assert side_rows(d, LIST_NOW).filter({ r => r.key == "codex" })[0].note == "Partial outage"
+    d.reports[0].at = LIST_NOW
     // A sign-in that has ended is the user's to renew, so it stays in the row.
     d.reports[0].usage = .None
     d.reports[0].kind = "authentication-expired"
@@ -187,4 +191,80 @@ test "hidden personal information also covers the details and the costs" {
         for g in desk_page(d, LIST_NOW).groups { text.push("${g.title}\n"); for l in g.lines { text.push("${l.title}\n${l.note}\n"); if l.control is .Value(v) { text.push("$v\n") } } }
         assert text.contains("ada") == !hidden && text.contains("Droid Computers") && text.contains("$$1.50 · 10 tokens")
     }
+}
+test "the list and the page use the newest answer about a service" {
+    let d = list_desk(["factory", "factory@Work"])
+    d.settings.accounts = ["factory@Work"]
+    d.pane = "factory"
+    let usage: Option<Snapshot> = .Some(Snapshot { primary: .Some(Limit { usedPercent: 38.0 }) })
+    let bad: Option<Trouble> = .Some(Trouble { level: "major", words: "Major outage" })
+    d.reports = [Report { provider: "factory", at: LIST_NOW - 5400000.0, usage: usage.clone(), statusKnown: true }
+        Report { provider: "factory@Work", at: LIST_NOW - 60000.0, usage, statusKnown: true, trouble: bad.clone() }]
+    assert side_rows(d, LIST_NOW).filter({ r => r.key == "factory" })[0].outage == "major" && (list_line(d, "service") ?? return assert false).problem == "Major outage"
+    // The other way round it is over.
+    d.reports[0].trouble = bad.clone()
+    d.reports[1].trouble = .None
+    assert side_rows(d, LIST_NOW).filter({ r => r.key == "factory" })[0].outage.is_empty() && list_value(d, "Service status") == "No known problems"
+    // A newer check that got no answer from the status page says nothing about the service.
+    d.reports[1].statusKnown = false
+    assert side_rows(d, LIST_NOW).filter({ r => r.key == "factory" })[0].outage == "major" && (list_line(d, "service") ?? return assert false).problem == "Major outage"
+}
+test "an outage from long ago does not look like one of now" {
+    let d = list_desk(["codex"])
+    d.pane = "codex"
+    d.reports = [Report { provider: "codex", at: LIST_NOW - 7200000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 38.0 }) }), statusKnown: true, trouble: .Some(Trouble { level: "major", words: "Partial outage" }) }]
+    assert side_rows(d, LIST_NOW).filter({ r => r.key == "codex" })[0].note == "Partial outage"
+    d.reports[0].at = LIST_NOW - 360000000.0
+    let row = side_rows(d, LIST_NOW).filter({ r => r.key == "codex" })[0].clone()
+    assert row.note.starts_with("Checked 4d") && row.outage == "major" && row.outage_words.starts_with("Partial outage, 4d")
+    assert (list_line(d, "service") ?? return assert false).problem.starts_with("Partial outage, 4d")
+}
+test "costs that nobody knows are not zero, and small ones are not either" {
+    let d = list_desk(["codex"])
+    d.pane = "codex"
+    for (cost, tokens, unpriced, text) in [(0.0f64, 0.0f64, 3u64, "no known price"), (0.0, 2100.0, 3, "no known price · 2.1K tokens"), (0.001, 0.0, 0, "<$$0.01"), (0.001, 2100.0, 0, "<$$0.01 · 2.1K tokens"), (1.5, 0.0, 3, "$$1.50"), (0.0, 2100.0, 0, "2.1K tokens"), (0.0, 0.0, 0, "3 requests without a cost")] {
+        let e = Entry { date: "2025-12-28", model: .Some("m"), inputTokens: tokens, requests: 3.0, cost, unpricedRequestCount: if unpriced > 0 { .Some(unpriced) } else { .None } }
+        d.reports = [Report { provider: "codex", at: LIST_NOW, costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2025-12-28", entries: [e] }) }]
+        assert list_value(d, "Cost on Dec 28") == text && list_value(d, "Cost, last 30 days") == text
+        // A day without any request did cost nothing.
+        if d.reports[0].costs is .Some(h) { let later = h.clone(); later.windowEnd = "2025-12-29"; d.reports[0].costs = .Some(later) }
+        assert list_value(d, "Cost on Dec 29") == "$$0.00"
+    }
+}
+test "a right-click never starts checks that cost money" {
+    let d = list_desk(["bedrock", "bedrock@Work", "codex"])
+    d.settings.accounts = ["bedrock@Work"]
+    for id in ["bedrock", "bedrock@Work"] {
+        assert list_action(d, id, "check/$id").is_none()
+        let page = list_action(d, id, "paid/$id") ?? return assert false
+        assert page.title == "Refresh in Settings…" && wanted(page.key, false, "") is .Some(.Pane { .. })
+    }
+    assert list_action(d, "codex", "check/codex").is_some() && list_action(d, "codex", "paid/codex").is_none()
+    // Its checks begin by themselves once it is on, so the page with the note comes first.
+    set_enabled(mut d.settings, "bedrock", false)
+    let off = row_actions(d, "bedrock", [])
+    assert off.len() == 1 && off[0].key == "paid/bedrock" && off[0].title == "Turn On in Settings…"
+}
+test "the page says when a plan ends, and has the charts that come without rows" {
+    let d = list_desk(["ollama"])
+    d.pane = "ollama"
+    let chart = Chart { unit: .Some("requests"), points: [Point { label: "2025-12-27", value: 12.0 }, Point { label: "2025-12-28", value: 1300.0 }] }
+    // 2026-01-11 in UTC.
+    d.reports = [Report { provider: "ollama", at: LIST_NOW, usage: .Some(Snapshot { subscriptionExpiresAt: .Some(1768132800000.0), details: [Section { title: .Some("Daily requests (UTC)"), chart: .Some(chart) }] }) }]
+    assert (list_line(d, "ends") ?? return assert false).title.starts_with("Ends Jan 11, 2026 (in ")
+    let groups = desk_page(d, LIST_NOW).groups.filter { g => g.title == "Daily requests (UTC)" }
+    assert groups.len() == 1 && groups[0].lines.len() == 2 && list_value(d, "Dec 27") == "12 requests" && list_value(d, "Dec 28") == "1.3K requests"
+    if d.reports[0].usage is .Some(u) { let more = u.clone(); more.subscriptionRenewsAt = .Some(LIST_NOW + 86400000.0); d.reports[0].usage = .Some(more) }
+    assert list_line(d, "ends").is_none() && list_line(d, "renews").is_some()
+}
+test "text from a service stays on its line and in its direction" {
+    let d = list_desk(["codex"])
+    d.pane = "codex"
+    let odd = "a\u{202E}b\nc"
+    d.reports = [Report { provider: "codex", at: LIST_NOW, statusKnown: true, trouble: .Some(Trouble { level: "minor", words: odd.clone() }), usage: .Some(Snapshot { details: [Section { title: .Some(odd.clone()), rows: [Row { label: odd.clone(), value: odd.clone(), secondaryValue: .Some(odd.clone()) }] }, Section { chart: .Some(Chart { points: [Point { label: odd.clone(), value: 1.0 }] }) }] }) }]
+    let row = side_rows(d, LIST_NOW).filter({ r => r.key == "codex" })[0].clone()
+    assert row.note == "a b c" && row.outage_words == "a b c" && (list_line(d, "service") ?? return assert false).problem == "a b c"
+    let groups = desk_page(d, LIST_NOW).groups
+    assert groups.filter({ g => g.title == "a b c" }).len() == 1 && list_value(d, "a b c") == "a b c · a b c"
+    for g in groups { for l in g.lines { if l.key == "detail" { assert l.title == "a b c" } } }
 }

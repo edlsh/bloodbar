@@ -248,7 +248,7 @@ For z.ai, **Options → Server address** is the one server for the quota, the ch
 the other region, so that your key isn't sent there.
 
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key, open its
-dashboard, or turn it on or off.
+dashboard, or turn it on or off. For AWS Bedrock, where a check costs money, it opens the page with the costs instead.
 
 The button next to the search field sorts the sidebar by name, which leaves the menu as it is, or brings back the usual order for
 both. **⌘Z** takes back a new order, and **⌘[** and **⌘]** go back and forward through the pages you opened. A colored dot on an

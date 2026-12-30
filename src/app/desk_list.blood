@@ -74,7 +74,8 @@ pub fn list_wanted(key: str) -> Option<Want> {
     .Some(match p[0] {
         "by-name" => .Edit { change: .ByName { on: id == "on" } }
         "usual-order" => .Edit { change: .UsualOrder }
-        "undo-order" => .UndoOrder
+        "undo-order" | "undo-key" => .UndoOrder
+        "paid" => .Pane { key: id }
         "turn-on" => .Edit { change: .Enable { id, on: true } }
         "turn-off" => .Edit { change: .Enable { id, on: false } }
         "back" => .Turn { back: true }
@@ -94,25 +95,33 @@ pub fn order_actions(d: Desk) -> Vec<RowAction> {
 
 // ---- The state of a service ----
 
-/// What the status page of a provider reports, if the user wants to see that.
-pub fn outage_of(d: Desk, kind: str) -> Option<Trouble> {
+/// What is known about a service: the newest answer of its status page among the provider's accounts, and when that was asked.
+priv struct Service { trouble: Option<Trouble> = .None, at: f64 }
+priv fn service_of(d: Desk, kind: str, own: str) -> Option<Service> {
     if !d.settings.incidents { return .None }
-    for r in d.reports { if kind_of(r.provider) == kind && d.settings.providers.contains(r.provider) { if r.trouble is .Some(t) { return .Some(t.clone()) } } }
-    .None
+    let best: Option<Service> = .None
+    for r in d.reports {
+        if kind_of(r.provider) != kind || !(r.provider == own || d.settings.providers.contains(r.provider)) || !(r.statusKnown || r.trouble.is_some()) { continue }
+        if best is .Some(b) { if b.at >= r.asked() { continue } }
+        best = .Some(Service { trouble: if r.trouble is .Some(t) { .Some(Trouble { level: t.level.clone(), words: plain_line(t.words) }) } else { .None }, at: r.asked() })
+    }
+    best
 }
-/// Marks a row of the list. Trouble with the sign-in stays in its note, because only the user can end that.
-pub fn mark_outage(mut row: SideRow, d: Desk, busy: bool) {
-    let t = outage_of(d, row.key) ?? return
-    row.outage = t.level.clone()
-    row.outage_words = t.words.clone()
-    if !busy { row.note = t.words.clone() }
-}
-// "All is well" is only worth saying while it is fresh.
+// After this time an answer says how old it is, and "all is well" is no longer worth saying.
 priv const STATUS_FRESH: f64 = 7200000.0
-priv fn service_line(d: Desk, r: Report, now: f64) -> Option<DeskLine> {
-    if !d.settings.incidents { return .None }
-    if r.trouble is .Some(t) { return .Some(DeskLine { key: "service", title: "Service status", problem: t.words.clone(), problem_ink: trouble_ink(t.level) }) }
-    if r.statusKnown && now - r.asked() <= STATUS_FRESH { .Some(DeskLine { key: "service", title: "Service status", control: .Value { text: "No known problems" } }) } else { .None }
+priv fn outage_words(t: Trouble, at: f64, now: f64) -> str { if now - at <= STATUS_FRESH { t.words.clone() } else { "${t.words}, ${age(now - at)}" } }
+/// Marks a row of the list. Trouble with the sign-in stays in its note, because only the user can end that.
+pub fn mark_outage(mut row: SideRow, d: Desk, busy: bool, now: f64) {
+    let s = service_of(d, row.key, "") ?? return
+    let t = s.trouble ?? return
+    row.outage = t.level.clone()
+    row.outage_words = outage_words(t, s.at, now)
+    if !busy && now - s.at <= STATUS_FRESH { row.note = t.words.clone() }
+}
+priv fn service_line(d: Desk, id: str, now: f64) -> Option<DeskLine> {
+    let s = service_of(d, kind_of(id), id) ?? return .None
+    if s.trouble is .Some(t) { return .Some(DeskLine { key: "service", title: "Service status", problem: outage_words(t, s.at, now), problem_ink: trouble_ink(t.level) }) }
+    if now - s.at <= STATUS_FRESH { .Some(DeskLine { key: "service", title: "Service status", control: .Value { text: "No known problems" } }) } else { .None }
 }
 
 // ---- Costs and details of a provider's page ----
@@ -120,9 +129,15 @@ priv fn service_line(d: Desk, r: Report, now: f64) -> Option<DeskLine> {
 priv fn list_cost(h: History, from: str) -> str {
     let cost = 0.0
     let tokens = 0.0
-    for e in h.entries { if e.date >= from { cost += e.cost; tokens += entry_tokens(e) } }
-    let used = "${tally_text(tokens)} tokens"
-    if cost > 0.0 { if tokens > 0.0 { "${money_in(cost, h.currency)} · $used" } else { money_in(cost, h.currency) } } else if tokens > 0.0 { used } else { money_in(0.0, h.currency) }
+    let requests = 0.0
+    for e in h.entries { if e.date >= from { cost += e.cost; tokens += entry_tokens(e); requests += e.requests } }
+    let unpriced = h.entries.any { e => e.date >= from && (e.unpricedRequestCount ?? 0) > 0 }
+    let parts: Vec<str> = []
+    if cost >= 0.01 { parts.push(money_in(cost, h.currency)) } else if cost > 0.0 { parts.push("<${money_in(0.01, h.currency)}") } else if unpriced { parts.push("no known price") }
+    if tokens > 0.0 { parts.push("${tally_text(tokens)} tokens") }
+    // Requests without a price or tokens: the count is all there is to say.
+    if parts.is_empty() && requests > 0.0 { parts.push(list_requests(requests.to_u64(), "without a cost")) }
+    if parts.is_empty() { money_in(0.0, h.currency) } else { std.text.join(parts, " · ") }
 }
 priv fn list_requests(n: u64, what: str) -> str { "$n ${if n == 1 { "request" } else { "requests" }} $what" }
 /// What the logs on this Mac add up to. The day is named by its date, because the last check can be from yesterday.
@@ -139,25 +154,39 @@ pub fn log_cost_lines(r: Report) -> Vec<DeskLine> {
         DeskLine { key: "cost-all", title: "Cost, ${h.historyLabel.replace("Last ", "last ")}", note: "At list prices, from the logs on this Mac.${if missing.is_empty() { "" } else { " Not counted: ${std.text.join(missing, " and ")}." }}", control: .Value { text: list_cost(h, "") } }
     ]
 }
-/// The state of the service and the costs, for the end of a provider's usage.
-pub fn further_lines(d: Desk, report: Option<Report>, now: f64) -> Vec<DeskLine> {
+/// The costs, the end of the plan and the state of the service, for the end of a provider's usage.
+pub fn further_lines(d: Desk, id: str, report: Option<Report>, now: f64) -> Vec<DeskLine> {
     let out: Vec<DeskLine> = []
-    let r = report ?? return out
-    if r.usage is .Some(u) {
-        if u.costUsage is .Some(h) { if h.entries.len() > 0 { out.push(DeskLine { key: "cost-all", title: "Cost, ${h.historyLabel.replace("Last ", "last ")}", control: .Value { text: list_cost(h, "") } }) } } else { for l in log_cost_lines(r) { out.push(l.clone()) } }
-        if u.subscriptionRenewsAt is .Some(t) { if t > now { out.push(DeskLine { key: "renews", title: "Renews", control: .Value { text: countdown(t - now) } }) } }
-    } else { for l in log_cost_lines(r) { out.push(l.clone()) } }
-    if service_line(d, r, now) is .Some(l) { out.push(l) }
+    if report is .Some(r) {
+        let costs = log_cost_lines(r)
+        if r.usage is .Some(u) {
+            if u.costUsage is .Some(h) { costs = if h.entries.len() > 0 { [DeskLine { key: "cost-all", title: "Cost, ${h.historyLabel.replace("Last ", "last ")}", control: .Value { text: list_cost(h, "") } }] } else { [] } }
+        }
+        out = costs
+        if r.usage is .Some(u) {
+            if u.subscriptionRenewsAt is .Some(t) { if t > now { out.push(DeskLine { key: "renews", title: "Renews", control: .Value { text: countdown(t - now) } }) } }
+            let ending = ending_text(kind_of(id), u, d.wall, now)
+            if !ending.is_empty() { out.push(DeskLine { key: "ends", title: ending }) }
+        }
+    }
+    if service_line(d, id, now) is .Some(l) { out.push(l) }
     out
 }
-/// Every section that the menu shows below the quotas, with all its rows.
+priv fn detail_line(title: str, value: str) -> DeskLine { DeskLine { key: "detail", title: plain_line(title), control: .Value { text: plain_line(value) } } }
+/// Every section that the menu shows below the quotas, with all its rows. The page draws no charts, so one that comes without rows is
+/// listed day by day.
 pub fn detail_groups(report: Option<Report>) -> Vec<DeskGroup> {
     let out: Vec<DeskGroup> = []
     let u = (report ?? return out).usage ?? return out
     for s in u.details {
         let lines: Vec<DeskLine> = []
-        for x in s.rows { lines.push(DeskLine { key: "detail", title: x.label.clone(), control: .Value { text: if x.secondaryValue is .Some(v) { "${x.value} · $v" } else { x.value.clone() } } }) }
-        if lines.len() > 0 { out.push(DeskGroup { title: s.title.clone() ?? "Details", lines }) }
+        let title = s.title.clone() ?? ""
+        for x in s.rows { lines.push(detail_line(x.label, if x.secondaryValue is .Some(v) { "${x.value} · $v" } else { x.value.clone() })) }
+        if lines.is_empty() { if s.chart is .Some(c) {
+            if title.is_empty() { title = c.title.clone() ?? "" }
+            for p in c.points { lines.push(detail_line(day_label(p.label), figure_text(p.value, c.unit ?? ""))) }
+        } }
+        if lines.len() > 0 { out.push(DeskGroup { title: if title.is_empty() { "Details" } else { plain_line(title) }, lines }) }
     }
     out
 }

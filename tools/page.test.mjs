@@ -106,6 +106,12 @@ test("less than a cent is not known either when requests are missing in it", asy
   assert.ok([...cards()[0].querySelectorAll("title")].some((x) => x.textContent.includes(": cost not known.")));
   assert.ok(cards()[1].textContent.includes("Today$0.00") && !cards()[1].textContent.includes("not known"));
 });
+test("logs that could not be read make only the whole sum too low, and the page says so", async () => {
+  const note = "Some logs could not be read, so the total can be too low.";
+  const { cards } = await open([row("grok", { cost: { todayUSD: 1, last30DaysUSD: 4.999, incomplete: true, note, daily: [] } }), row("muse", { cost: { todayUSD: null, last30DaysUSD: null, incomplete: true, note, daily: [] } })]);
+  assert.ok(cards()[0].textContent.includes("Today$1.00Last 30 daysover $4.99" + note));
+  assert.ok(cards()[1].textContent.includes("Todaynot knownLast 30 daysnot known" + note));
+});
 test("costs that are not known are not shown as zero", async () => {
   const { cards } = await open([row("codex", { cost: { todayUSD: null, last30DaysUSD: null, todayUnpricedRequestCount: 3, last30DaysUnpricedRequestCount: 3, daily: [{ date: "2026-12-29", costUSD: null, unpricedRequestCount: 3 }] } })]);
   assert.ok(cards()[0].textContent.includes("Todaynot knownLast 30 daysnot known") && cards()[0].querySelectorAll("svg").length === 0);

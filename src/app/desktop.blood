@@ -3,19 +3,24 @@ namespace bloodbar
 // The Linux view gets labels, usage, totals and a few general settings, never keys or sign-in material. What a service reports goes
 // through shown_report first, so the window follows the same rule as the redacted dashboard.
 // Asking for this frame is cheap; only an explicit refresh starts provider jobs.
+// What the tool does, and whether its sign-in and its sign-out can start.
+@derive(std.Json)
+priv struct ChoiceSign { note: str, ready: bool, leaves: bool }
 @derive(std.Json)
 priv struct Choice {
     id: str, name: str, on: bool, source: str, modes: Vec<str>, keys: Vec<str> = []
     // Where the provider is in the list, with all its accounts, and how many there are. Missing for one that is off.
     @std.Json(omit_empty) place: Option<u64> = .None
     @std.Json(omit_empty) places: Option<u64> = .None
+    // The sign-in with the provider's own tool. Missing when there is none.
+    @std.Json(omit_empty) sign: Option<ChoiceSign> = .None
 }
 // A general setting: a switch, "on" or "off", when there are no options. Options are pairs of value and title.
 @derive(std.Json)
 priv struct DesktopLine { key: str, title: str, note: str, options: Vec<Vec<str>> = [], now: str }
 @derive(std.Json)
 priv struct DesktopSetup { general: Vec<DesktopLine>, providers: Vec<Choice> }
-priv fn desktop_general(s: Settings) -> Vec<DesktopLine> {
+priv fn desktop_general(s: Settings, at_login: bool) -> Vec<DesktopLine> {
     let every: Vec<Vec<str>> = []
     let usual_ones: Vec<u64> = [60, 300, 900, 1800, 3600]
     // A value from the file that the window does not offer.
@@ -27,6 +32,7 @@ priv fn desktop_general(s: Settings) -> Vec<DesktopLine> {
         DesktopLine { key: "extra", title: "Show extra usage", note: "Credits, spending and other optional figures, where a provider has them.", now: on_off(s.optionalUsage) }
         DesktopLine { key: "incidents", title: "Show service incidents", note: "What a provider's own status page reports.", now: on_off(s.incidents) }
         DesktopLine { key: "notify", title: "Notify when a session is used up or back", note: "Your desktop shows the message.", now: on_off(s.notify) }
+        DesktopLine { key: "login", title: "Start at login", note: "BloodBar then starts in the tray. Without a tray, open it like any other app.", now: on_off(at_login) }
     ]
 }
 priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
@@ -36,14 +42,15 @@ priv fn choice_of(id: str, s: Settings) -> Option<Choice> {
     for f in w.fields { if f.open() && f.secret { c.keys.push(f.name.clone()) } }
     .Some(c)
 }
-/// The providers as windows up to 0.10 read them. One that stays open during an installation goes on asking for this.
+/// The providers as windows up to 0.11.1 read them. One that stays open during an installation goes on asking for this.
 pub fn desktop_choices(s: Settings) -> str {
     let choices: Vec<Choice> = []
     for kind in provider_ids() { for id in accounts_of(kind, s) { if choice_of(id, s) is .Some(c) { choices.push(c.clone()) } } }
     std.json.encode(choices)
 }
 /// The settings that the window can change: the general ones, then the providers that are on in their order, then the others.
-pub fn desktop_setup(s: Settings) -> str {
+/// `tools` are the sign-in tools that this computer has.
+pub fn desktop_setup(s: Settings, tools: Vec<str>, at_login: bool, lost: Vec<(str, str)> = []) -> str {
     let ids = s.providers.clone()
     for kind in provider_ids() { for id in accounts_of(kind, s) { if !ids.contains(id) { ids.push(id.clone()) } } }
     let groups = provider_groups(s.providers)
@@ -54,22 +61,26 @@ pub fn desktop_setup(s: Settings) -> str {
             c.places = .Some(groups.len())
             for i in 0..groups.len() { if groups[i] == kind_of(id) { c.place = .Some(i + 1) } }
         }
+        for x in sign_ins(wiring(id) ?? continue, tools, [], "", s) { if x.way == "tool" { c.sign = .Some(ChoiceSign { note: x.note.replace(" in Terminal", " in a terminal"), ready: x.ready, leaves: x.ready && logout_words(kind_of(id)).is_some() }) } }
+        if login_tool(kind_of(id)) is .Some((tool, _)) { for (name, why) in lost { if name == tool && c.sign.is_some() { c.sign = .Some(ChoiceSign { note: why.clone(), ready: false, leaves: false }) } } }
         choices.push(c)
     }
-    std.json.encode(DesktopSetup { general: desktop_general(s), providers: choices })
+    std.json.encode(DesktopSetup { general: desktop_general(s, at_login), providers: choices })
 }
 /// Changes one setting that the window offers, named as in desktop_general, or moves a provider with "up/ID" and "down/ID". Returns
 /// why not, or "".
-pub fn desktop_change(folder: str, key: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+pub fn desktop_change(at: Place, program: str, key: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let folder = at.folder.clone()
     let unknown = "The Linux window has no such setting."
     match key.split("/")[0] {
-        "extra" | "incidents" | "notify" => if text != "on" && text != "off" { return "Use on or off." }
+        "login" | "extra" | "incidents" | "notify" => if text != "on" && text != "off" { return "Use on or off." }
         "used" => if text != "used" && text != "left" { return "Use left or used." }
         // 0 follows the use of the Mac's menu.
         "every" => if text == "0" { return "Choose between 1 minute and 1 hour." }
         "up" | "down" => ()
         _ => return unknown
     }
+    if key == "login" { return set_autostart(at, program, text == "on") }
     let .Some(.Edit(change)) = wanted(key, text == "on", text) else { return unknown }
     let held = hold_settings(folder)
     defer free_settings(move held)
@@ -80,7 +91,7 @@ pub fn desktop_change(folder: str, key: str, text: str) -> str needs { std.sys.F
 
 // `forecast` has words only when the quota runs out before its reset.
 @derive(std.Json)
-priv struct DesktopQuota { label: str, percent: f64, figure: str, reset: str, warn: bool, forecast: str = "" }
+priv struct DesktopQuota { label: str, percent: f64, figure: str, reset: str, warn: bool, forecast: str = "", used: f64 = 0.0, resetsAt: Option<f64> = .None }
 // A line of the details. `share` from 0 to 1 is a bar below it.
 @derive(std.Json)
 priv struct DesktopFact { label: str, value: str = "", more: str = "", share: Option<f64> = .None, warn: bool = false }
@@ -93,6 +104,7 @@ priv struct DesktopRow {
     seen: f64 = 0.0
     quotas: Vec<DesktopQuota> = []
     details: Vec<DesktopPart> = []
+    charts: Vec<DesktopChart> = []
     spending: Option<Lately> = .None
     // Accounts of claude-swap and tcr, as lines of text.
     managed: Vec<str> = []
@@ -101,6 +113,7 @@ priv struct DesktopRow {
 priv struct DesktopFrame {
     rows: Vec<DesktopRow> = []
     spending: Option<Lately> = .None
+    charts: Vec<DesktopChart> = []
     seconds: u64, notify: bool, feed: bool
     notices: Vec<Vec<str>> = []
     // All of it as plain text, for the clipboard.
@@ -150,6 +163,7 @@ priv fn desktop_details(r: Report, w: Wiring, now: f64, show_used: bool) -> Vec<
         limits.rows.push(DesktopFact { label: q.label.clone(), value: joined([q.figure(show_used), q.rest(now)]), more: joined([e.window.resetDescription.clone() ?? "", q.forecast()]), share: .Some(shown_share(q.limit, show_used) / 100.0), warn: q.late })
     }
     if limits.rows.len() > 0 { out.push(limits) }
+    if !r.hint.is_empty() { out.push(DesktopPart { note: r.hint.clone() }) }
     for d in u.details {
         let part = DesktopPart { title: d.title.clone() ?? "" }
         for x in d.rows {
@@ -179,8 +193,8 @@ priv fn desktop_text(rows: Vec<DesktopRow>, now: f64) -> str {
     }
     std.text.join(out, "\n\n")
 }
-priv fn desktop_frame(s: Settings, reports: Vec<Report>, now: f64) -> DesktopFrame {
-    let out = DesktopFrame { seconds: s.refreshSeconds, feed: !s.feedKey.is_empty(), notify: s.notify, spending: spent_lately(s.providers, reports) }
+priv fn desktop_frame(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64) -> DesktopFrame {
+    let out = DesktopFrame { seconds: s.refreshSeconds, feed: !s.feedKey.is_empty(), notify: s.notify, spending: spent_lately(counted_ids(s), reports), charts: desktop_spending(counted_ids(s), reports) }
     for id in s.providers {
         let w = wiring(id) ?? continue
         let row = DesktopRow { id: id.clone(), name: w.name.clone(), icon: look(id).icon.clone(), summary: "Waiting…" }
@@ -193,13 +207,15 @@ priv fn desktop_frame(s: Settings, reports: Vec<Report>, now: f64) -> DesktopFra
             row.summary = headline(r, now, s.showUsed)
             row.spending = spent_lately([id.clone()], reports)
             row.details = desktop_details(r, w, now, s.showUsed)
+            // The whole report, because the history belongs to the account that `r` no longer names.
+            row.charts = desktop_charts(r, tracks_of(history, whole), zone)
             if !r.kind.is_empty() { row.note = trouble_word(r.kind) }
             if s.incidents { if r.trouble is .Some(t) { row.note = redact_emails(t.words) } }
             for d in switcher_sections(with_switchers(whole, s), now, s.showUsed) { row.managed.push(d.title.clone() ?? ""); for x in d.rows { row.managed.push("${x.label}: ${x.value}") } }
             if r.usage is .Some(u) {
                 for q in quotas(w, u, now) {
                     if (q.limit.resetsAt ?? std.f64.INFINITY) <= now { continue }
-                    row.quotas.push(DesktopQuota { label: q.label.clone(), percent: shown_share(q.limit, s.showUsed), figure: q.figure(s.showUsed), reset: q.rest(now), warn: q.late, forecast: q.forecast() })
+                    row.quotas.push(DesktopQuota { label: q.label.clone(), percent: shown_share(q.limit, s.showUsed), figure: q.figure(s.showUsed), reset: q.rest(now), warn: q.late, forecast: q.forecast(), used: q.limit.usedPercent, resetsAt: q.limit.resetsAt })
                 }
                 if row.quotas.len() > 0 { row.summary = row.quotas[0].figure.clone() }
                 else if u.primary.is_some() { row.summary = "Waiting for reset" }
@@ -226,8 +242,15 @@ pub fn desktop_data(program: str, at: Place, s: Settings, refresh: bool, by_hand
     }
     let latest = load_settings(at.folder) ?? return 1
     let reports = shown_reports(at.folder, latest)
-    let frame = desktop_frame(latest, reports, now_ms())
-    if refresh && latest.notify { for (title, body) in session_news(previous, reports, latest.providers, now_ms()) { frame.notices.push([title.clone(), body.clone()]) } }
+    let history = load_history(at.folder)
+    if refresh {
+        forget_strangers(mut reports, mut history, latest)
+        claim_charts(mut history, reports, latest)
+        note_reports(mut history, reports)
+        save_history(at.folder, history)
+    }
+    let frame = desktop_frame(latest, reports, history, now_ms(), offset(now_ms()))
+    if refresh { for n in news(at.folder, previous, reports, latest, now_ms()) { frame.notices.push([n.title.clone(), n.words.clone()]) } }
     let _ = try std.sys.Stdio.write_out("${std.json.encode(frame)}\n")
     0
 }

@@ -32,7 +32,7 @@ Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
 ## `bloodbar cost`
 
 Adds up the session logs of Codex and Claude on this computer, at list prices. Without the flags below it shows the last 30 days, and its
-text and JSON stay as they were.
+JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
 
 | Flag | Meaning |
 | --- | --- |
@@ -51,6 +51,7 @@ With any of them, `--json` prints one object per account with CodexBar's field n
 `totalTokens` counts each token once. `lastActivity` is exact to the quarter hour. The project "Not known" has costs that an older
 BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` and `sources[]`. `--summary-only` prints CodexBar's summary, version 1.
 
+- **When a price is missing,** the text says "no known price", or "over $4.00" for a sum of which only a part is known.
 - **A cost that is not known is `null`,** never 0. `unpricedRequestCount` has the requests without a known price; their tokens count.
   `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
 - **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
@@ -65,6 +66,7 @@ and other options belong in `~/.ssh/config`. It never asks for a password, and r
 has changed. A program that keeps your SSH keys may still ask you to allow their use. BloodBar or CodexBar has to be installed there, in a
 version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
 names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
+SSH gets only the environment variables that it needs, so no keys that are in others.
 
 **Added up over several computers.** `bloodbar cost --provider codex --identified-only --remote mini --remote box` counts each request once,
 also when its session was copied to another computer. That works only for requests whose log has an ID, as newer versions of Codex write it.
@@ -80,7 +82,8 @@ The period is in UTC: from midnight on the first of the `--days` (30 unless you 
   how one computer asks another for the same one.
 - At most 16 other computers, one after the other, and each of them once. When one fails, the others still count.
 
-Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag.
+Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
+another computer.
 
 ## `bloodbar dashboard`
 

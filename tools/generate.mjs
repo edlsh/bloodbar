@@ -66,9 +66,9 @@ function site(id, c) {
 
 // The pages for a region, workspace or tenant. "if" has settings with their value, or with "@" what the last report says of the
 // account; the last page that fits counts. "{NAME}" in an address stands for a setting, and the page needs it.
-function link(id, d, fields) {
+function link(id, d, fields, usual) {
   if (d.skip) return undefined;
-  if (!d.if) problems.push(id + ": " + d.url + ' needs an "if", or a "skip" with the reason');
+  if (!d.if && !usual) problems.push(id + ": " + d.url + ' needs an "if", or a "skip" with the reason');
   const when = Object.entries(d.if ?? {});
   for (const [name, value] of when) {
     if (name === "@organization" || name === "@loginMethod") continue;
@@ -102,7 +102,8 @@ for (const c of catalog) {
   }));
   arms.push("        " + text(c.id) + " => .Some(" + make("Wiring", {
     id: text(c.id), name: text(c.name), labels: list(c.labels), dashboard: some(w.dashboard || c.dashboard),
-    links: list_of((w.dashboards ?? []).map((d) => link(c.id, d, fields)).filter(Boolean)), sign_in: some(w.sign_in), charges: some(w.charges),
+    links: list_of((w.dashboards ?? []).map((d) => link(c.id, d, fields)).filter(Boolean)), sign_in: some(w.sign_in),
+    key_pages: list_of((w.key_pages ?? []).map((d, i) => link(c.id, d, fields, i === 0))), key_label: some(w.key_label), charges: some(w.charges),
     fields: lines.length ? "[\n            " + lines.join("\n            ") + "\n        ]" : undefined,
     site: cookies && site(c.id, cookies), modes: modes.length > 1 ? list(modes) : undefined, routes: rules.length ? "[" + rules.join(", ") + "]" : undefined,
   }) + ")");

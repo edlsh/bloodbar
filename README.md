@@ -105,14 +105,16 @@ looking at still shows up when it runs out early.
 **Droid plans.** Which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit your
 company set for you.
 
-**Notices.** When a session runs out or is back. An outage that a service reports shows in the menu, under its name.
+**Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
+percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**. An
+outage that a service reports shows in the menu, under its name.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
-Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
-you typed in Settings.
+organizations, in the menu, in the desktop widget, in notices and under Usage in Settings. Accounts get numbers, and errors are
+shortened. Not covered: the command line, the web page (it has its own setting), the Linux window, the quota feed, and what you
+typed in Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.

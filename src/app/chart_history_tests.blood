@@ -1,0 +1,94 @@
+namespace bloodbar
+
+priv const CHART_NOW: f64 = 1798600000000.0
+priv const TEN_HOURS: f64 = 36000000.0
+priv const CHART_CHECK: f64 = 300000.0
+priv fn chart_report(id: str, at: f64, used: f64, reset: f64) -> Report {
+    Report { provider: id.clone(), at, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: used, windowMinutes: .Some(600.0), resetsAt: .Some(reset), title: .Some("Ten hours") }) }) }
+}
+// Goes up and down every seven hours.
+priv fn chart_wave(at: f64) -> f64 { 50.0 + 40.0 * std.f64.sin((at - CHART_NOW) / 4000000.0) }
+
+test "a window that ends ten hours after every check keeps its course and no older points" {
+    let all: Vec<Track> = []
+    let at = CHART_NOW
+    // A check every five minutes for 42 days.
+    for i in 0..12096 {
+        at = CHART_NOW + i.to_f64() * CHART_CHECK
+        note_reports(mut all, [chart_report("codex", at, chart_wave(at), at + TEN_HOURS)])
+        assert all[0].samples.len() <= POINTS_MOST
+    }
+    // All of it is in the last ten hours when half of the window is still to come.
+    let slow: Vec<Track> = []
+    for i in 0..12096 { let t = CHART_NOW + i.to_f64() * CHART_CHECK; note_reports(mut slow, [chart_report("codex", t, chart_wave(t), t + TEN_HOURS / 2.0)]) }
+    let points = slow[0].samples.clone()
+    assert slow.len() == 1 && slow[0].past.is_empty() && points.len() > 55 && points.len() < 130 && points[points.len() - 1].at == at
+    assert points[0].at <= at - TEN_HOURS / 2.0 && points[1].at > at - TEN_HOURS / 2.0
+    for i in 0..points.len() {
+        assert points[i].used == chart_wave(points[i].at)
+        if i > 0 { assert points[i].at - points[i - 1].at <= 2.0 * TEN_HOURS / POINTS }
+    }
+}
+
+test "a window with a fixed end loses no point, and its highest one stays for the bars" {
+    let all: Vec<Track> = []
+    let expected: Vec<f64> = []
+    let reset = CHART_NOW + TEN_HOURS
+    for i in 0..120 {
+        let at = CHART_NOW + i.to_f64() * CHART_CHECK
+        expected.push(at)
+        // The service moves the end by a few seconds.
+        note_reports(mut all, [chart_report("codex", at, if i == 50 { 97.0 } else { 20.0 }, reset + (i % 3).to_f64() * 1000.0)])
+    }
+    assert all[0].samples.map { p => p.at } == expected
+    note_reports(mut all, [chart_report("codex", reset + 60000.0, 1.0, reset + TEN_HOURS)])
+    assert all[0].samples.len() == 1 && all[0].past.map { p => p.used } == [97.0]
+}
+
+// Files of 0.11.1 and of main before the limit.
+priv fn long_chart(label: str, points: u64) -> Track {
+    let t = Track { provider: "claude", account: "", label: label.clone(), minutes: 600.0, reset: CHART_NOW + TEN_HOURS / 2.0 }
+    for i in 0..points { let at = CHART_NOW - (points - 1 - i).to_f64() * CHART_CHECK; t.samples.push(Sample { at, used: chart_wave(at) }) }
+    t
+}
+test "a file that has become too long is read, and is short after the next save" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-charts")?
+        defer t.close_quiet()
+        let all: Vec<Track> = [Track { provider: "codex", account: "", label: "Weekly", minutes: 10080.0, reset: CHART_NOW + 1000.0, samples: [Sample { at: CHART_NOW, used: 5.0 }], past: [Sample { at: CHART_NOW - 1000.0, used: 70.0 }] }]
+        for i in 0..12 { all.push(long_chart("Window $i", 12000)) }
+        std.sys.write_text("${t.path()}/history.json", std.json.encode(all))?
+        assert std.sys.Fs.stat("${t.path()}/history.json")?.len > HISTORY_BYTES
+        let kept = load_history(t.path())
+        assert kept.len() == 13 && std.json.encode(kept[0]) == std.json.encode(all[0])
+        for i in 1..13 { assert kept[i].samples.len() == 61 && kept[i].samples[60].at == CHART_NOW }
+        save_history(t.path(), kept)
+        assert std.sys.Fs.stat("${t.path()}/history.json")?.len < 65536 && load_history(t.path()).len() == 13
+    }
+}
+
+test "saving never writes a file that no version can read, and keeps the charts that were used last" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-charts")?
+        defer t.close_quiet()
+        let all: Vec<Track> = []
+        for i in 0..900 {
+            let one = Track { provider: "codex", account: "", label: "Window $i", minutes: 1000000.0, reset: CHART_NOW + 1.0 }
+            for k in 0..POINTS_MOST { one.samples.push(Sample { at: CHART_NOW - (900 - i).to_f64() * 60000.0 - (POINTS_MOST - k).to_f64() * 1000.0, used: 33.333333333333336 }) }
+            all.push(one)
+        }
+        save_history(t.path(), all)
+        let size = std.sys.Fs.stat("${t.path()}/history.json")?.len
+        let kept = load_history(t.path())
+        assert size <= HISTORY_BYTES && size > HISTORY_BYTES - 20000 && kept.len() > 200 && kept.len() < 900
+        assert kept[kept.len() - 1].label == "Window 899" && kept[0].label == "Window ${900 - kept.len()}"
+    }
+}
+
+test "too many points in a window are thinned out evenly, and the highest one stays" {
+    let t = Track { provider: "codex", account: "", label: "Weekly", minutes: 10080.0, reset: CHART_NOW + 1.0 }
+    for i in 0..5000 { t.samples.push(Sample { at: CHART_NOW - (4999 - i).to_f64() * 1000.0, used: if i == 1234 { 88.0 } else { 10.0 } }) }
+    t.trim()
+    assert t.samples.len() <= POINTS_MOST && t.samples.len() > POINTS_MOST / 3 && t.samples[0].at == CHART_NOW - 4999000.0 && t.samples[t.samples.len() - 1].at == CHART_NOW && peak(t.samples) == 88.0
+    for i in 1..t.samples.len() { assert t.samples[i].at - t.samples[i - 1].at <= 60000.0 }
+}

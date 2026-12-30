@@ -350,6 +350,13 @@ an update of it. Claude Code is not started: its version comes from its files.
 
 - **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
   is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
+- **Add balance and plan from claude.ai** is off by default. It adds the balance, the renewal or end date and the kind of team seat to
+  the figures of Claude Code's sign-in, but only when the browser is signed in to the same account and has the same organization.
+  Otherwise nothing is added, and Settings says why. Figures from the status line don't say whose they are, so nothing is added to them.
+  The menu shows the usual figures at once, and the balance follows or is left out after at most 4 seconds. `bloodbar usage` prints
+  everything together, so it can take that much longer. `bloodbar guard` doesn't ask claude.ai.
+- **Browser profile → Claude desktop app** uses the sign-in of that app instead of a browser's. BloodBar looks at it only after you choose
+  it, and macOS asks you only after you click **Allow…**.
 - **Organization** lists those of the browser's sign-in after the first check. If the chosen one is gone, BloodBar says so and never shows
   another one instead. In a terminal: `bloodbar set --provider claude --name CLAUDE_ORGANIZATION --value "Name or ID"`.
 - BloodBar sends only the session key, only to claude.ai, and only reads there. It never signs you in or out.

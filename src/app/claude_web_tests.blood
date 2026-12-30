@@ -72,7 +72,12 @@ priv fn web_check(folder: str, id: str, s: Settings, replies: Vec<CaseReply>) ->
     for name in ["sent.txt", "looked.txt", "touched.txt"] { let _ = try std.sys.write_text("$folder/$name", "") }
     let _ = try std.sys.Fs.make_dir_all("$folder/data")
     let at = account_place(Place { home: folder.clone(), folder: "$folder/data" }, id, s)
-    provide { Http.Site(folder, replies), Keys.Seen(folder), Tool.Watched(folder, [], Ran {}), Memory.File("$folder/data", account_of(id)) } { let k = BrowserKeys {}; fetch_report(id, s, at, "", false, mut k) }
+    provide { Http.Site(folder, replies), Keys.Seen(folder), Tool.Watched(folder, [], Ran {}), Memory.File("$folder/data", account_of(id)) } {
+        let k = BrowserKeys {}
+        let r = fetch_report(id, s, at, "", false, mut k)
+        add_from_claude_ai(mut r, s, at, "", mut k)
+        r
+    }
 }
 
 test "claude.ai gives the limits, plan, credits and dates of the browser's account, and gets nothing but the session key" {
@@ -648,5 +653,182 @@ test "dates, balance and Duet credit show only when the answer is clear" {
         // The offer ends before the credit starts again.
         let d = std.json.Doc.parse("{${good.replace("2027-01-09", "2027-01-02")}}")?
         assert (claude_duet(J.of(d), WEB_NOW) ?? section("", [row("", "")])).rows[0].secondaryValue == .Some("Expires ${moment_text(1798876799000.0)}")
+    }
+}
+
+/// Claude Code's figures, whose sign-in Anthropic knows as this person in this organization.
+priv fn web_code(person: str, org: str) -> Vec<CaseReply> {
+    [src_answer("api.anthropic.com/api/oauth/usage", 200, "{${web_used(33)}}"), src_answer("api.anthropic.com/api/oauth/profile", 200, "{\"account\":{\"uuid\":\"$person\",\"email\":\"ada@x.test\"},\"organization\":{\"uuid\":\"$org\"}}")]
+}
+priv fn web_adding() -> Settings { let s = Settings { providers: ["claude"] }; s.values.insert("claude/$CLAUDE_EXTRAS", "on"); s }
+priv fn web_why(folder: str, who: str) -> str needs { std.sys.Fs, std.sys.Clock } { provide { Memory.File("$folder/data", who) } { claude_extras_why() } }
+priv fn web_money() -> Vec<CaseReply> {
+    let out: Vec<CaseReply> = [src_answer("subscription_details", 200, "{\"status\":\"active\",\"next_charge_at\":\"2027-01-05T14:15:04Z\",\"next_charge_date\":null,\"plan_ending_at\":null,\"plan_ending_before\":null}"), src_answer("prepaid/credits", 200, "{\"amount\":1234,\"currency\":\"USD\"}")]
+    for r in web_ada() { out.push(r.clone()) }
+    out
+}
+@target(os: "macos")
+test "the switch adds claude.ai's balance, date and seat only for the very account and organization of the figures" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude web")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        web_plain(f, "Google Chrome", "Google/Chrome/Default", SITE_ADA)
+        // The account that Claude Code uses, its organization, and what the check says when nothing is added.
+        let cases: Vec<(str, str, str)> = [(WEB_ADA.clone(), WEB_FIRM.clone(), ""), (WEB_ADA.upper(), WEB_FIRM.upper(), ""), (WEB_BEN.clone(), WEB_FIRM.clone(), "another Claude account"), (WEB_ADA.clone(), WEB_BEN.clone(), "does not have the organization"), ("nobody", WEB_FIRM.clone(), "do not say whose they are"), (WEB_ADA.clone(), "", "do not say whose they are")]
+        for (person, org, why) in cases {
+            for on in [true, false] {
+                let _ = try std.sys.Fs.remove("$f/data/state.json")
+                let s = web_adding()
+                if !on { s.values.remove("claude/$CLAUDE_EXTRAS") }
+                let replies = web_code(person, org)
+                for r in web_money() { replies.push(r.clone()) }
+                let r = web_check(f, "claude", s, replies)
+                let u = r.usage.clone() ?? Snapshot {}
+                // The limits are always those of Claude Code.
+                assert r.source == "claude" && web_first(u) == 33.0 && r.error.is_empty()
+                let adds = on && why.is_empty()
+                assert u.subscriptionRenewsAt.is_some() == adds && u.cost.is_some() == adds && (web_who(u).2 == "Claude Team Premium") == adds
+                if u.cost is .Some(c) { assert c.balance == .Some(12.34) && c.period == .Some(CLAUDE_BALANCE.clone()) }
+                let sent = file_text("$f/sent.txt")
+                // Neither the limits of the browser's account nor anything about an organization that is not the one.
+                assert sent.contains("claude.ai") == (on && !why.contains("do not say")) && !sent.contains("claude.ai/api/organizations/$WEB_HOME") && !sent.contains("/usage?cedar_ember=1 | Cookie") && !sent.contains("clearance")
+                if !adds { assert !sent.contains("claude.ai/api/organizations") }
+                let said = web_why(f, "")
+                assert if !on || why.is_empty() { said.is_empty() } else { said.contains(why) }
+            }
+        }
+        // claude.ai's trouble is no trouble of the figures, and only Settings tells of it.
+        for (status, words) in [(401u64, "ended this sign-in"), (429, "limits how often"), (500, "HTTP 500")] {
+            let _ = try std.sys.Fs.remove("$f/data/state.json")
+            let replies = web_code(WEB_ADA, WEB_FIRM)
+            replies.push(src_answer("claude.ai", status, "{}"))
+            let r = web_check(f, "claude", web_adding(), replies)
+            assert r.error.is_empty() && web_first(r.usage ?? Snapshot {}) == 33.0 && web_why(f, "").contains(words)
+            let _ = web_check(f, "claude", web_adding(), replies)
+            assert file_text("$f/sent.txt").contains("claude.ai") == (status != 429)
+        }
+        // Without "Show extra usage" nobody asks for the balance.
+        let s = web_adding()
+        s.optionalUsage = false
+        let replies = web_code(WEB_ADA, WEB_FIRM)
+        for r in web_money() { replies.push(r.clone()) }
+        let _ = try std.sys.Fs.remove("$f/data/state.json")
+        let r = web_check(f, "claude", s, replies)
+        assert (r.usage ?? Snapshot {}).subscriptionRenewsAt.is_some() && !file_text("$f/sent.txt").contains("prepaid")
+    }
+}
+@target(os: "macos")
+test "what the switch needs never becomes the source, and a locked browser is asked about only after a click" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude web")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed(".claude.ai", "sessionKey", JAR_NEW))
+        let .Some(w) = wiring("claude") else { assert false; return }
+        let s = web_adding()
+        let replies = web_code(WEB_ADA, WEB_FIRM)
+        for r in web_money() { replies.push(r.clone()) }
+        let r = web_check(f, "claude", s, replies)
+        // The figures are there, and the browser waits below Keychain access without a question.
+        assert web_first(r.usage ?? Snapshot {}) == 33.0 && r.error.is_empty() && r.approvals == ["browser:Chrome"] && !file_text("$f/looked.txt").contains("with a question") && web_why(f, "").contains("Chrome")
+        // Claude Code is signed out: the browser is no way out.
+        let out = web_check(f, "claude", s, [src_answer("api.anthropic.com", 401, "{}")])
+        assert out.usage.is_none() && out.kind == "authentication-expired" && !file_text("$f/sent.txt").contains("claude.ai")
+        // Nor is the locked browser the reason when the status line has said nothing yet.
+        assert set_mode(mut s, w, "statusline")
+        let quiet = web_check(f, "claude", s, replies)
+        assert quiet.kind == "missing-credential" && !quiet.error.contains("Chrome") && !quiet.error.contains("Keychain Access, and")
+        assert set_mode(mut s, w, "auto")
+        // A profile, a pasted cookie or a sign-in on the web is for the switch then, and leaves the source alone.
+        select_profile(mut s, w, "Chrome/Default")
+        select_saved(mut s, "claude", "COOKIE_HEADER")
+        assert select_login(mut s, "claude", "web") && mode_of(w, s) == "auto"
+        s.values.remove("claude/$CLAUDE_EXTRAS")
+        select_profile(mut s, w, "Chrome/Default")
+        assert mode_of(w, s) == "web"
+        // With the browser as the source the switch has nothing to add.
+        s.values.insert("claude/$CLAUDE_EXTRAS", "on")
+        assert !claude_adds(w, s)
+    }
+}
+@target(os: "macos")
+test "the Claude desktop app is looked at only after it was chosen, and never with a question in the background" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude web")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let dir = jar_chromium(f, "Claude", "Claude/Network", 24, jar_sealed(".claude.ai", "sessionKey", JAR_NEW))
+        let apps: Vec<str> = ["$f/Applications"]
+        assert claude_app_choice(apps) == [(CLAUDE_APP.clone(), "Claude desktop app")] && claude_app_choice(["$f/none"]).is_empty()
+        for p in browser_profiles(f, apps) { assert !p.0.contains("Claude") }
+        let .Some(w) = wiring("claude") else { assert false; return }
+        let s = Settings { providers: ["claude"] }
+        assert set_mode(mut s, w, "web")
+        // Automatic among the browsers leaves the app alone, and so do all other providers.
+        let none = web_check(f, "claude", s, web_ada())
+        assert none.usage.is_none() && none.approvals.is_empty() && !file_text("$f/looked.txt").contains("Claude Safe Storage")
+        let keys = BrowserKeys {}
+        for sites in ["example.com", "claude.ai example.com"] { let domains = sites.split(" "); assert provide { Keys.Seen(f) } { cookie_scan(f, apps, CookieWant { domains: domains.clone(), now: JAR_NOW, profiles: Profiles { one: CLAUDE_APP.clone() } }, mut keys) }.sessions.is_empty() }
+        assert !file_text("$f/looked.txt").contains("Claude Safe Storage")
+        select_profile(mut s, w, CLAUDE_APP)
+        let locked = web_check(f, "claude", s, web_ada())
+        assert locked.usage.is_none() && locked.approvals == ["browser:Claude app"] && file_text("$f/looked.txt").contains("Claude Safe Storage Claude Key\n") && !file_text("$f/looked.txt").contains("with a question")
+        assert approval_label(w, "browser:Claude app") == "Claude desktop app · Sign-in" && valid_approval("claude", "browser:Claude app", s)
+        let .Some(cursor) = wiring("cursor") else { assert false; return }
+        assert approval_label(cursor, "browser:Claude app").is_empty()
+        // One question, for this item only, after the click.
+        let _ = try std.sys.write_text("$f/looked.txt", "")
+        let at = Place { home: f.clone(), folder: "$f/data" }
+        let _ = provide { Http.Site(f, web_ada()), Keys.Seen(f), Tool.Fixed([], []), Memory.File("$f/data", "") } { let k = BrowserKeys {}; fetch_report("claude", s, at, "browser:Claude app", true, mut k) }
+        assert file_text("$f/looked.txt").lines().filter { x => x.contains("with a question") } == ["Claude Safe Storage Claude Key with a question"]
+        // An open store works, in both places where it can be. A signed-in browser does not stand in for it.
+        std.sys.Fs.remove("$dir/Cookies")?
+        web_plain(f, "Google Chrome", "Google/Chrome/Default", SITE_BEN)
+        let replies = web_ada()
+        for r in web_ben() { replies.push(r.clone()) }
+        let gone = web_check(f, "claude", s, replies)
+        assert gone.usage.is_none() && gone.error.contains("desktop app has no sign-in") && sent_lines(f).is_empty()
+        for place in ["Claude/Network", "Claude"] {
+            web_plain(f, "Claude", place, SITE_ADA)
+            assert web_who(web_check(f, "claude", s, replies).usage ?? Snapshot {}).0 == "$WEB_ADA/$WEB_HOME" && !file_text("$f/sent.txt").contains(SITE_BEN)
+            std.sys.Fs.remove("$f/Library/Application Support/$place/Cookies")?
+        }
+    }
+}
+test "Settings has the switch for claude.ai's additions, off at first, and says why nothing was added" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude web")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["claude"] })
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: f.clone(), folder: f.clone() }, "/test/BloodBar", "claude", WEB_NOW)
+            let key = "flag/claude/$CLAUDE_EXTRAS"
+            assert (line_of(desk_page(d, WEB_NOW), key) ?? DeskLine { title: "" }).control is .Switch { on } && !on
+            let .Some(want) = wanted(key, true, "") else { assert false; return }
+            let _ = perform(mut d, want, "")
+            provide { Memory.File(f, "") } { Memory.keep(CLAUDE_EXTRAS_WHY, "The reason.") }
+            look_up(mut d)
+            let line = line_of(desk_page(d, WEB_NOW), key) ?? DeskLine { title: "" }
+            assert line.control is .Switch { on } && on && line.note.ends_with("Last check: The reason.")
+            // The reason can name a browser profile, and Firefox's have names that people chose.
+            d.settings.values.insert("claude/$PROFILE", "Firefox/x1.ada")
+            d.profiles = [("Firefox/x1.ada", "Firefox: ada")]
+            d.lender = "Firefox/x1.ada has no sign-in for Claude."
+            for hidden in [false, true] {
+                d.settings.hidePersonal = hidden
+                let note = (line_of(desk_page(d, WEB_NOW), key) ?? DeskLine { title: "" }).note
+                assert note.contains("x1.ada") != hidden && note.contains("Firefox: Profile 1 has no sign-in") == hidden
+                // The desktop app is no profile that somebody named.
+                for known in [true, false] {
+                    let all: Vec<(str, str)> = if known { [(CLAUDE_APP.clone(), CLAUDE_APP_TITLE.clone())] } else { [] }
+                    assert veil_of(d.settings).profile(CLAUDE_APP, CLAUDE_APP, all) == "Claude desktop app"
+                }
+            }
+            // The browser as the source has all of it anyway.
+            assert set_mode(mut d.settings, wiring("claude") ?? Wiring { id: "", name: "", labels: [] }, "web")
+            assert line_of(desk_page(d, WEB_NOW), key).is_none()
+        }
     }
 }

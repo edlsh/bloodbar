@@ -311,7 +311,7 @@ Before that, no check uses its key or sends it anywhere. Settings only looks whe
 
 - The amounts are Anthropic's own, after discounts and before credits. Days are in UTC.
 - Anthropic reports usage after about 4 hours, sometimes 24. **Reported until** says how far the amounts reach. A day without a
-  report yet says **Not reported yet**, never $0.
+  report yet says **Not reported yet**, never $0. Anthropic can already report a part of a later day; it counts, and says **so far**.
 - BloodBar asks once an hour. **Refresh Now** and **Check Now** ask at once.
 - **Spending by workspace** is a switch in the provider's options, off by default. It needs one more request.
 - The report is a beta of Anthropic's. When it changes its form, or is longer than BloodBar reads, you get an error and no amount.

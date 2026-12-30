@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "Only macOS has this sandbox. Without it a test could start an installed program." >&2; exit 1; }
-real() { (cd "$1" && pwd -P); }
+# `cd ""` stays where it is, and the name of the project would come back.
+real() { [ -n "$1" ] && (cd "$1" && pwd -P); }
 repo=$(pwd -P)
 home=$(real "$HOME")
 # The version that package.blood names, because Blood would look for it in the home folder.
@@ -24,9 +25,12 @@ tools=$(real "$chosen")
 # Xcode is an app itself, and the compiler reads files next to its developer folder.
 around=$tools
 case "$tools" in *.app/Contents/Developer) around=$(dirname "$tools") ;; esac
-temp=$(real "$(mktemp -d)")
+made=$(mktemp -d) || exit 1
+temp=$(real "$made") || { echo "There is no temporary folder." >&2; exit 1; }
+trap 'rm -rf "$temp"' EXIT
 # A folder that no rule names, for the stand-in of an installed program.
-strange=$(real "$(mktemp -d)")
+made=$(mktemp -d) || exit 1
+strange=$(real "$made") || { echo "There is no temporary folder." >&2; exit 1; }
 trap 'rm -rf "$temp" "$strange"' EXIT
 mkdir -p "$temp/tmp" "$temp/home/Library/Keychains" "$temp/home/Library/Preferences"
 
@@ -60,7 +64,10 @@ rules() { cat <<END
 END
 }
 rules "$compiler" > "$temp/rules"
-clean() { env -i PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen" "$@"; }
+environment=(PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen")
+# A busy computer can need more than Blood's own limit for one test.
+[ -z "${BLOOD_TEST_TIMEOUT_MS:-}" ] || environment+=(BLOOD_TEST_TIMEOUT_MS="$BLOOD_TEST_TIMEOUT_MS")
+clean() { env -i "${environment[@]}" "$@"; }
 inside() { clean /usr/bin/sandbox-exec -f "$temp/rules" "$@"; }
 
 # The tests start only when the most important rules hold. The stand-in for an installed program leaves a trace whenever it runs.
@@ -101,6 +108,9 @@ done
 # The Keychain test gets a Keychain of its own, which is the only one with this home folder.
 if clean security default-keychain >/dev/null 2>&1; then leak "the stand-in home folder already has a Keychain"; fi
 clean security create-keychain -p invented "$temp/home/Library/Keychains/login.keychain-db"
+# macOS would lock it after five minutes without use, in the middle of a long run. Always with its full path: without one this would change
+# the default Keychain.
+clean security set-keychain-settings "$temp/home/Library/Keychains/login.keychain-db"
 [[ "$(clean security default-keychain)" == *"$temp/home/Library/Keychains/login.keychain-db"* ]] || leak "the tests would use another Keychain"
 # 192.0.2.1 is nobody's address. The sandbox refuses at once, and a network that lets it through would only time out.
 inside /usr/bin/python3 -I - <<'END' || leak "another computer can be reached"
@@ -114,4 +124,100 @@ END
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
 echo "Installed programs, the home folder with its Keychain and other computers are out of the tests' reach."
 
-inside blood test "$@"
+# Runs the tests and stops what they left running: a detached program would go on after its folder is gone. All of it is in this sandbox,
+# which lets no signal out, so whatever takes one from here was started by these tests.
+cat > "$temp/watch" <<'END'
+import os, signal, subprocess, sys, time
+
+def reached(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def running():
+    # pgrep leaves out itself and this program.
+    listed = lambda *how: subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), *how, "."], capture_output=True).stdout.decode(errors="replace").splitlines()
+    found = {int(pid): "" for pid in listed() if reached(int(pid))}
+    # Any program takes a signal while it ends and until its parent notices, also one of somebody else. Then it is no longer listed.
+    if found:
+        time.sleep(0.1)
+        still = set(listed())
+        found = {pid: "" for pid in found if str(pid) in still and reached(pid)}
+    # Only for the names, because a command can have several lines.
+    for line in listed("-fl") if found else ():
+        pid, _, name = line.partition(" ")
+        if pid.isdigit() and int(pid) in found:
+            found[int(pid)] = found[int(pid)] or name
+    return found
+
+def stop(how, seconds):
+    until = time.monotonic() + seconds
+    while (left := running()) and time.monotonic() < until:
+        for pid in left if how else ():
+            try:
+                os.kill(pid, how)
+            except OSError:
+                pass
+        time.sleep(0.05)
+    return left
+
+# Then the sandbox would not hold, and the clean-up would stop programs of others.
+if others := running():
+    sys.exit(f"Programs that these tests did not start could be stopped: {len(others)}. No test ran.")
+
+class Stopped(Exception):
+    pass
+
+def give_up(number, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Stopped
+
+# The shell hears Ctrl-C and passes it on as this one signal.
+for x in (signal.SIGINT, signal.SIGHUP):
+    signal.signal(x, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, give_up)
+tests = None
+interrupted = False
+try:
+    tests = subprocess.Popen(sys.argv[1:])
+    code = tests.wait()
+    code = code if code >= 0 else 128 - code
+    # Nothing interrupts the clean-up, which takes a few seconds at most.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+except Stopped:
+    interrupted = True
+    code = 1
+    if tests:
+        tests.kill()
+        tests.wait()
+# What is just about to end is not left behind. But whoever interrupts the tests may send a KILL soon, so nothing waits then.
+if left := running() if interrupted else stop(0, 2):
+    for pid in left if interrupted else ():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    print("Still running after the tests, and stopped now:", file=sys.stderr)
+    for pid, name in left.items():
+        print(f"  {pid} {name}", file=sys.stderr)
+    if stop(signal.SIGTERM, 1) and (stubborn := stop(signal.SIGKILL, 5)):
+        print("These could not be stopped:", *stubborn, file=sys.stderr)
+    if not interrupted:
+        print("A test must end what it starts, and a stand-in must end by itself.", file=sys.stderr)
+    code = code or 1
+sys.exit(code)
+END
+# In the background, because this shell would hear a signal only after the tests.
+env -i "${environment[@]}" /usr/bin/sandbox-exec -f "$temp/rules" /usr/bin/python3 -I "$temp/watch" blood test "$@" &
+tests=$!
+ended=
+trap 'ended=130; kill -TERM "$tests" 2>/dev/null || true' INT
+trap 'ended=143; kill -TERM "$tests" 2>/dev/null || true' TERM
+trap 'ended=129; kill -TERM "$tests" 2>/dev/null || true' HUP
+code=0
+wait "$tests" || code=$?
+# A signal ends the waiting, but not the clean-up.
+while kill -0 "$tests" 2>/dev/null; do code=0; wait "$tests" || code=$?; done
+exit "${ended:-$code}"

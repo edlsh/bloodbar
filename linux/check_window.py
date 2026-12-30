@@ -278,6 +278,16 @@ def checks():
     until("the page again", lambda: shown("Percentages show"))
     press(app.prefs, "Start at login", Gtk.CheckButton)
     until("no file for the login", lambda: settled() and not autostart.exists())
+    # A file of the user's own stays, and the window says why.
+    until("the page again", lambda: shown("Percentages show"))
+    own = "[Desktop Entry]\nType=Application\nName=Mine\nExec=/my/own/wrapper\n"
+    autostart.write_text(own)
+    press(app.prefs, "Start at login", Gtk.CheckButton)
+    until("the reason", lambda: settled() and shown("has a command that BloodBar did not write"))
+    assert autostart.read_text() == own
+    [switch] = [x for x in under(app.prefs) if isinstance(x, Gtk.CheckButton) and x.get_label() == "Start at login"]
+    assert not switch.get_active()
+    autostart.unlink()
 
     # The tray icon is BloodBar's own until the user wants the quotas in it.
     if app.tray:

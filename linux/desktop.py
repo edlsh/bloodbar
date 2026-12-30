@@ -21,7 +21,11 @@ def ask_window(args):
     client = Gio.Application(application_id=APP, flags=Gio.ApplicationFlags.IS_LAUNCHER | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
     try:
         client.register(None)
+        there = client.get_is_remote()
     except GLib.Error:
+        there = False
+    # Without a D-Bus session, as in a cron job, registering works although no window is there.
+    if not there:
         sys.exit("BloodBar's window is not running. Start it with bloodbar menu.")
     sys.exit(client.run(["bloodbar", *args]))
 
@@ -220,7 +224,7 @@ class Desktop(Gtk.Application):
             self.refresh()
         if command == "window":
             if what == "figures":
-                request.print_literal(json.dumps(self.figures(), ensure_ascii=False) + "\n")
+                request.print_literal(json.dumps(self.figures()) + "\n")
             elif what == "small":
                 self.open_small()
             elif what == "quit":
@@ -238,7 +242,7 @@ class Desktop(Gtk.Application):
         """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
         frame = self.frame or {"rows": [], "text": ""}
         return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
-                "providers": [{key: row[key] for key in ("id", "name", "icon", "summary", "note", "at", "quotas")} for row in frame["rows"]]}
+                "providers": [{key: row[key] for key in ("id", "name", "icon", "summary", "note", "at", "seen", "quotas")} for row in frame["rows"]]}
 
     def build(self):
         self.window = Gtk.ApplicationWindow(application=self, title="BloodBar")
@@ -317,7 +321,7 @@ class Desktop(Gtk.Application):
             try:
                 _, out, _ = process.communicate_utf8_finish(result)
                 ok = process.get_successful()
-                value = json.loads(out) if ok and out.strip() else None
+                value = json.loads(out) if out.strip() else None
             except (GLib.Error, ValueError):
                 ok, value = False, None
             finish(ok, value)
@@ -405,7 +409,9 @@ class Desktop(Gtk.Application):
             content.set_border_width(10)
             title = self.heading(row)
             if row["at"]:
-                when = label(datetime.fromtimestamp(row["at"] / 1000).strftime("Checked %H:%M"))
+                seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
+                day = "" if seen.date() == datetime.now().date() else "%d %b "
+                when = label(seen.strftime(("Figures from " if row["seen"] else "Checked ") + day + "%H:%M"))
                 when.get_style_context().add_class("bloodbar-secondary")
                 title.add(when)
             title.add(button("Configure", lambda ident=row["id"]: self.settings(ident)))
@@ -675,12 +681,13 @@ class Desktop(Gtk.Application):
         """Saves one setting, then shows what is in the file. `ask` also gets new figures from the providers."""
         detail.set_sensitive(False)
 
-        def done(ok, _):
-            self.problem = "" if ok else "Not saved. Check the configuration with bloodbar providers."
+        def done(ok, answer):
+            why = answer.get("error") if isinstance(answer, dict) else None
+            self.problem = "" if ok else "Not saved. " + (why or "Check the configuration with bloodbar providers.")
             self.settings(page)
             if ok:
                 self.load(ask)
-        self.run_cli(["desktop-change", "--name", key, "--value", text], done)
+        self.run_cli(["desktop-change", "--json", "--name", key, "--value", text], done)
 
     def general(self, detail, lines):
         for line in lines:

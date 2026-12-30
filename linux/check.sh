@@ -69,6 +69,10 @@ for _ in {1..50}; do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
 if kill -0 "$pid" 2>/dev/null; then echo "The window did not quit" >&2; exit 1; fi
 if "$cli" window figures 2>"$HOME/said"; then echo "Figures without a window" >&2; exit 1; fi
 grep -q "window is not running" "$HOME/said"
+# The same without a D-Bus session, as in a cron job, and with nothing else on standard error.
+if env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY "$cli" window figures 2>"$HOME/said"; then echo "Figures without a session" >&2; exit 1; fi
+grep -qx "BloodBar's window is not running. Start it with bloodbar menu." "$HOME/said"
+test "$(wc -l <"$HOME/said")" = 1
 if grep -E 'Traceback|CRITICAL|ERROR' "$HOME/desktop.log"; then exit 1; fi
 # The panel is only there on request, and the user turns it on. Omarchy refuses a plugin with links or missing files.
 plugin="$HOME/.config/omarchy/plugins/edlsh.bloodbar"

@@ -29,7 +29,7 @@ bloodbar enable --provider openrouter
 bloodbar usage --provider openrouter
 ```
 
-**Sign In…** on a provider's page runs the provider's own tool in a terminal, such as `claude auth login`. **Sign Out…** is there for Codex and Claude, and asks first. For an added account both use only that account's folder. BloodBar checks again when the tool is done. In a terminal, `bloodbar login --provider claude` and `bloodbar logout --provider claude` do the same.
+**Sign In…** on a provider's page runs the provider's own tool in a terminal, such as `claude auth login`. **Sign Out…** is there for Codex and Claude, and asks first. For an added account both use only that account's folder. Its tool can open your browser, but BloodBar does not tell it the way to your D-Bus session, where the keyring has the main account's sign-in. BloodBar checks again when the tool is done. In a terminal, `bloodbar login --provider claude` and `bloodbar logout --provider claude` do the same.
 
 You can also use a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
 
@@ -51,7 +51,7 @@ In the widget's entry in `~/.config/omarchy/shell.json`, `providers` sets how ma
 
 ## Start at login
 
-This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. On a desktop without a tray, open BloodBar like any other app to see the window.
+This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. If the file has a command of your own, BloodBar leaves it alone and says so. After you moved BloodBar, turn the switch on again. On a desktop without a tray, open BloodBar like any other app to see the window.
 
 ## Control from scripts
 
@@ -67,7 +67,7 @@ While BloodBar runs, a script or a panel of the same user can ask it:
 
 The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
 
-`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `summary`, `note`, `at` (when it was checked) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `summary`, `note`, `at` (when it was checked), `seen` (when the figures were noted, or 0 if that was during the check) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
 
 ## Build
 

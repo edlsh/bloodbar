@@ -1,5 +1,6 @@
 namespace bloodbar
 
+
 // Grok, in CodexBar's order: the installed CLI, its saved sign-in, a grok.com session, and `grok usage`.
 
 priv const GROK_CLI_API: str = "https://cli-chat-proxy.grok.com/v1"
@@ -261,12 +262,14 @@ priv fn grok_binary(b: Vec<u8>, now: f64) -> GrokBill fails { Failure } {
     }
     reset = or(cycle, reset)
     let whole = payloads.len() == 1 && s.whole
+    let active = typed && (start ?? std.f64.INFINITY) <= now && (end ?? 0.0) > now
+    // The period's own dates say how long it is, but only when it ends with the reset that shows.
+    let minutes: Option<f64> = if active && end == reset { .Some(std.f64.floor(((end ?? 0.0) - (start ?? 0.0)) / 60000.0)) } else { .None }
     if best is .Some(b) {
-        return GrokBill { used: .Some(b.2), reset, products: if whole && b.0 == ".1.1" { grok_shares(grok_products(payloads[0]), b.2) } else { [] } }
+        return GrokBill { used: .Some(b.2), reset, minutes, products: if whole && b.0 == ".1.1" { grok_shares(grok_products(payloads[0]), b.2) } else { [] } }
     }
     if floats > 0 || reset.is_none() || !(typed || period) { fail garbled("Grok's billing answer could not be read. Update BloodBar and try again.") }
-    let active = typed && (start ?? std.f64.INFINITY) <= now && (end ?? 0.0) > now
-    GrokBill { used: .Some(0.0), reset, sure: whole && active }
+    GrokBill { used: .Some(0.0), reset, minutes, sure: whole && active }
 }
 
 // --- requests ---
@@ -316,7 +319,7 @@ priv fn grok_rejected(s: GrokSaid) -> Failure {
     if s.status == 16 && (low.contains("no-credentials") || low.contains("no credentials presented")) { return expired("grok.com no longer accepts a browser session for billing. Run `grok login` so BloodBar can read usage.") }
     let token = low.contains("access token") && (low.contains("invalid") || low.contains("expired") || low.contains("could not be validated"))
     if s.status == 16 || (s.status == 7 && (token || low.contains("bad-credentials") || low.contains("unauthenticated") || (low.contains("oauth2") && low.contains("could not be validated")))) { return expired("Grok rejected this sign-in. $GROK_AGAIN") }
-    let what = trim(first_chars(s.message, 200))
+    let what = trim(first_safe(s.message, 200))
     if s.status == 9 && (what.lower() == "no personal team" || what.lower() == "no personal team.") { return denied(GROK_TEAM) }
     api("Grok billing failed with status ${s.status}${if what.is_empty() { "." } else { ": $what" }}")
 }
@@ -444,7 +447,7 @@ priv fn grok_talk(ctx: Ctx) -> GrokTalk needs { Net } {
             let message = j.get("error").get("message").str() ?? "unknown error"
             let low = message.lower()
             out.gone = ready && j.get("error").get("code").num() == .Some(-32601.0)
-            out.why = .Some(if low.contains("authentication required") || low.contains("grok login") { expired("Grok needs you to sign in. Run `grok login`.") } else { api("The Grok CLI failed: ${first_chars(message, 200)}") })
+            out.why = .Some(if low.contains("authentication required") || low.contains("grok login") { expired("Grok needs you to sign in. Run `grok login`.") } else { api("The Grok CLI failed: ${first_safe(message, 200)}") })
             return out
         }
         if !ready { ready = true; continue }
@@ -518,31 +521,31 @@ pub fn grok(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     if file is .Some(l) { team = l.is_team() }
     if auto || mode == "cli" {
         talk = grok_talk(ctx)
-        if talk.bill is .Some(b) { return grok_result(ctx, .Some(if file is .Some(l) { grok_filled(ctx, l, b) } else { b.clone() }), file, "")? }
-        if file is .Some(l) { if talk.gone && team && l.live(ctx.now) { return grok_result(ctx, .None, file, "")? } }
+        if talk.bill is .Some(b) { return grok_result(ctx, .Some(if file is .Some(l) { grok_filled(ctx, l, b) } else { b.clone() }), file, "")?.by("cli") }
+        if file is .Some(l) { if talk.gone && team && l.live(ctx.now) { return grok_result(ctx, .None, file, "")?.by("oauth") } }
     }
     let token = grok_pasted(ctx.setting("GROK_OAUTH_TOKEN"))
     let me: Option<GrokLogin> = if token.is_empty() { file.clone() } else { .Some(GrokLogin { token, mode: "oidc" }) }
     if me is .Some(l) {
         last = .None
-        if !l.live(ctx.now) { last = .Some(expired("Grok's saved sign-in has expired. Open Grok once, or run `grok login`.")); me = .None }
+        if !l.live(ctx.now) { last = .Some(idle("Grok's saved sign-in has expired. Open Grok once, or run `grok login`.")); me = .None }
     } else { last = broken_file }
     if auto || mode == "oauth" { if me is .Some(l) {
-        match try grok_proxy(ctx, l) { .Ok(b) => return grok_result(ctx, .Some(b), me, "")?, .Err(f) => { last = .Some(f) } }
+        match try grok_proxy(ctx, l) { .Ok(b) => return grok_result(ctx, .Some(b), me, "")?.by("oauth"), .Err(f) => { last = .Some(f) } }
     } }
     if auto || mode == "web" {
         for s in ctx.sessions {
-            match try grok_web(ctx, "", s.header) { .Ok(b) => return grok_result(ctx, .Some(b), .None, s.header)?, .Err(f) => { last = .Some(f) } }
+            match try grok_web(ctx, "", s.header) { .Ok(b) => return grok_result(ctx, .Some(b), .None, s.header)?.by("web"), .Err(f) => { last = .Some(f) } }
         }
     }
     if auto || mode == "oauth" { if me is .Some(l) {
         match try grok_web(ctx, l.token, "") {
-            .Ok(b) => return grok_result(ctx, .Some(b), me, "")?
-            .Err(f) => { if f.message == GROK_TEAM && l.is_team() { return grok_result(ctx, .None, me, "")? }; last = .Some(f) }
+            .Ok(b) => return grok_result(ctx, .Some(b), me, "")?.by("oauth")
+            .Err(f) => { if f.message == GROK_TEAM && l.is_team() { return grok_result(ctx, .None, me, "")?.by("oauth") }; last = .Some(f) }
         }
     } }
     if talk.gone && !team {
-        match try grok_command() { .Ok(b) => return grok_result(ctx, .Some(b), file, "")?, .Err(f) => { if mode == "cli" || last.is_none() || f.kind == "missing-credential" { last = .Some(f) } } }
+        match try grok_command() { .Ok(b) => return grok_result(ctx, .Some(b), file, "")?.by("cli"), .Err(f) => { if mode == "cli" || last.is_none() || f.kind == "missing-credential" { last = .Some(f) } } }
     }
     if mode == "cli" && !talk.gone { last = talk.why.clone() }
     if last is .Some(f) { fail f }

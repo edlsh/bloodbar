@@ -37,6 +37,87 @@ test "the widget gets the quotas that matter most, the late ones first, and noth
     }
 }
 
+test "the widget shows no account names while they are hidden" {
+    let both: Vec<Report> = [said("claude@Work", Snapshot { primary: private_window(97.0, 300.0, .None) }), said("claude@Lovelace", Snapshot { primary: private_window(20.0, 300.0, .None) })]
+    let s = Settings { providers: ["claude@Work", "claude@Lovelace"], accounts: ["claude@Work", "claude@Lovelace"] }
+    assert widget_data(s, both, AT_REFRESH).items[1].name == "Claude · Lovelace"
+    s.hidePersonal = true
+    let d = widget_data(s, both, AT_REFRESH)
+    assert d.items[0].name == "Claude · Account 2" && d.items[1].name == "Claude · Account 3"
+    for name in ["Work", "Lovelace", "example.com"] { assert !std.json.encode(d).contains(name) }
+}
+priv fn hidden_then(s: Settings) -> u8 { if s.hidePersonal { 7 } else { 8 } }
+// The user hides names at the moment when a copy starts to wait for its turn.
+layer Clock.HidesNames(folder: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn now() -> u64 { let _ = save_settings(folder, Settings { hidePersonal: true }); std.sys.Clock.now() }
+    ..
+}
+test "a widget copy reads the settings when its turn comes, not before" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar turn")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings {})
+        assert provide { Clock.HidesNames(folder.clone()) } { in_turn(folder, std.time.seconds(5), hidden_then) } == 7
+    }
+}
+test "a widget copy that waited for another one uses the settings of now" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar turn")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings {})
+        assert in_turn(folder, std.time.seconds(0), hidden_then) == 8
+        let first = std.sys.Fs.lock_path_within("$folder/widget-sync", std.time.seconds(0))?
+        // Its turn never came, so it wrote nothing.
+        assert in_turn(folder, std.time.seconds(0), hidden_then) == 1
+        assert save_settings(folder, Settings { hidePersonal: true })
+        std.sys.Fs.Lock.release(move first)
+        assert in_turn(folder, std.time.seconds(0), hidden_then) == 7
+    }
+}
+test "the switch in Settings hands the widget its figures at once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar share")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        // Stands in for the app: it writes down what it was asked.
+        let app = "$folder/BloodBar.app/Contents"
+        let program = "$app/MacOS/BloodBar"
+        std.sys.Fs.make_dir_all("$app/MacOS")?
+        std.sys.write_text(program, "#!/bin/sh\necho \"$$@\" >> \"$folder/asked.txt\"\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", program.clone()]
+        let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+        assert save_settings(folder, Settings {})
+        let d = Desk { settings: Settings {}, at: Place { home: folder.clone(), folder: folder.clone() }, program: program.clone() }
+        let copies = Vec.new_linear<std.sys.IoChild>()
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let _ = perform(mut d, .Edit { change: .HidePersonal { on: true } }, "")
+            assert d.share
+            // An app without the widget has nobody to tell.
+            share_now(mut copies, mut d)
+            assert copies.len() == 0 && !d.share
+            assert (try std.sys.Fs.make_dir_all("$app/PlugIns/BloodBarWidget.appex")).is_ok()
+            let _ = perform(mut d, .Edit { change: .HoverLight { on: false } }, "")
+            share_now(mut copies, mut d)
+            assert copies.len() == 0
+            // Amounts have to leave the desktop as soon as they are turned off.
+            for on in [true, false] {
+                d.share = false
+                let _ = perform(mut d, .Edit { change: .WidgetAmounts { on } }, "")
+                assert d.share
+            }
+            d.share = false
+            let _ = perform(mut d, .Edit { change: .HidePersonal { on: false } }, "")
+            share_now(mut copies, mut d)
+            assert copies.len() == 1
+        }
+        copies.drain_with { move c => assert (try std.sys.IoChild.close_exit(move c)).is_ok() }
+        assert std.sys.Fs.read_text("$folder/asked.txt")? == "widget-sync\n"
+    }
+}
+
 test "only the installed app with a widget and its own settings hands figures over" {
     provide { std.sys.Host } {
         let root = "/tmp/bloodbar-widget-${std.sys.Process.pid()}-${std.sys.Clock.now()}"

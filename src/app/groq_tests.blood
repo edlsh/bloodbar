@@ -1,0 +1,329 @@
+namespace bloodbar
+
+// Groq's console from the browser's cookies to the card. Every sign-in and answer is invented, and nothing leaves this computer.
+
+priv const GROQ_KEYED: str = "GROQ_API_KEY=invented-key"
+priv fn groq_token(claims: str) -> str { src_token(claims) }
+priv fn groq_mine() -> str { groq_token("{\"https://groq.com/organization\":{\"id\":\"org_abc123\"}}") }
+priv fn groq_trade(jwt: str) -> CaseReply { src_answer("/sessions/authenticate", 200, "{\"data\":{\"session_jwt\":\"$jwt\",\"member\":{\"email_address\":\"a@x.test\"}}}") }
+priv fn groq_row(at: f64, model: str, requests: u64, input: u64, fresh: u64, output: u64, cost: str) -> str {
+    "{\"organization_name\":\"Night Club\",\"model\":\"$model\",\"timestamp\":${show_num(at)},\"num_requests\":$requests,\"n_context_tokens_total\":$input,\"n_non_cached_context_tokens_total\":$fresh,\"n_generated_tokens_total\":$output,\"cost\":$cost}"
+}
+// The figures of CodexBar's own test, on 27 and 28 December.
+priv fn groq_used() -> CaseReply {
+    let first = utc(2026, 12, 27) / 1000.0
+    let rows: Vec<str> = [groq_row(first, "llama-3.1-8b-instant", 3, 100, 80, 40, "0.01"), groq_row(first, "openai/gpt-oss-120b", 2, 50, 50, 10, "0.02"), groq_row(first + 86400.0, "llama-3.1-8b-instant", 1, 10, 10, 5, "0.005")]
+    src_answer("/activity", 200, "{\"object\":\"list\",\"data\":[${std.text.join(rows, ",")}]}")
+}
+priv fn groq_sent(sent: str, word: str) -> str { for line in sent.lines() { if line.contains(word) { return "$line |" } }; "" }
+
+test "the Groq console gives spend, tokens, models and days" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let (r, sent) = src_web("groq-web", ["stytch_session=long; stytch_session_jwt=old.old.old; theme=dark"], [], f, [groq_trade(groq_mine()), groq_used()])
+        let s = r?
+        let h = s.costUsage ?? History { historyDays: 0.0, historyLabel: "", windowEnd: "" }
+        let c = s.cost ?? Cost { used: -1.0 }
+        assert round(c.used * 1000.0) == 35.0 && c.currency == "USD" && c.period == .Some("Last 30 days (UTC)")
+        assert h.entries.len() == 3 && h.historyDays == 30.0 && h.historyLabel == "Last 30 days" && h.windowEnd == "2026-12-28"
+        // A day of Groq's stays that day here, wherever this computer is.
+        assert h.entries[0].date == "2026-12-27" && h.entries[1].date == "2026-12-27" && h.entries[2].date == "2026-12-28"
+        assert h.entries[0].model == .Some("llama-3.1-8b-instant") && h.entries[0].inputTokens == 100.0 && h.entries[0].outputTokens == 40.0 && h.entries[0].requests == 3.0
+        assert row_of(s, "Requests") == "6" && row_of(s, "Cached input") == "20 tokens"
+        let who = s.identity ?? Identity {}
+        assert who.loginMethod == .Some("Console") && who.organization == .Some("Night Club") && who.email == .Some("a@x.test")
+        // The long session goes to the sign-in service only, and Groq itself gets only the short token.
+        assert sent.lines().len() == 2 && !sent.contains("theme") && !sent.contains("old.old.old") && !sent.contains("Cookie:")
+        let trade = groq_sent(sent, "authenticate")
+        assert trade.starts_with("POST https://api.stytchb2b.groq.com/sdk/v1/b2b/sessions/authenticate |") && trade.contains("| Origin: https://console.groq.com |")
+        let basic = std.enc.base64_decode_vec(pick("Authorization: Basic ([^ ]+)", trade) ?? "", .Standard)?
+        assert std.text.from_utf8(basic)?.starts_with("public-token-live-") && std.text.from_utf8(basic)?.ends_with(":long")
+        let use = groq_sent(sent, "activity")
+        assert use.starts_with("GET https://api.groq.com/platform/v1/organizations/org_abc123/activity?start_date=") && use.contains("| Authorization: Bearer ${groq_mine()} |")
+        // Thirty days as Groq counts them, with the whole of today.
+        let from = to_number(pick("start_date=([0-9]+)", use) ?? "0") * 1000.0
+        let to = to_number(pick("end_date=([0-9]+)", use) ?? "0") * 1000.0
+        assert iso(from) == "2026-11-29T00:00:00.000Z" && iso(to) == "2026-12-29T00:00:00.000Z"
+    }
+}
+/// Keeps the bodies too.
+layer Http.Bodies(folder: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { let _ = try std.sys.write_text("$folder/bodies.txt", "${file_text("$folder/bodies.txt")}${a.body}\n"); src_reply(a, replies)? }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(try src_reply(a, replies)) }; out }
+}
+test "asking for a Groq token does not set when the browser's own sign-in ends" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let r = provide { Http.Bodies(f, [groq_trade(groq_mine()), groq_used()]), Tool.Fixed([], []), Memory.Fixed([]) } { try run_provider("groq-web", SRC_NOW, "UTC", [], [Session { id: "s", header: "stytch_session=long" }]) }
+        assert r.is_ok() && file_text("$f/bodies.txt").trim() == "{\"session_token\":\"long\"}"
+    }
+}
+test "a Groq token can come as a cookie, and the browser's own short token helps out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let empty = src_answer("/sessions/authenticate", 200, "{\"data\":{\"session_jwt\":\"\"}}")
+        let as_cookie = CaseReply { headers: [CaseHeader { name: "set-cookie", value: "stytch_session=long; Path=/; Secure" }, CaseHeader { name: "set-cookie", value: "stytch_session_jwt=${groq_mine()}; Path=/; Secure" }], ..empty.clone() }
+        let (r, sent) = src_web("groq-web", ["stytch_session=long"], [], f, [as_cookie, groq_used()])
+        assert r.is_ok() && sent.contains("Bearer ${groq_mine()}")
+        assert src_fault(src_web("groq-web", ["stytch_session=long"], [], f, [empty, groq_used()]).0) == "parse-failure"
+        // The slug names the organization when Groq's own claim is missing.
+        let slug = groq_token("{\"https://stytch.com/organization\":{\"slug\":\"org_slug9\"}}")
+        for (status, sends) in [(401u64, 2u64), (500, 2)] {
+            let (kept, asked) = src_web("groq-web", ["stytch_session=long; stytch_session_jwt=$slug"], [], f, [src_answer("/sessions/authenticate", status, "{}"), groq_used()])
+            assert kept.is_ok() && asked.lines().len() == sends && asked.contains("/organizations/org_slug9/activity") && asked.contains("Bearer $slug")
+        }
+        // Without the long session the short one is enough.
+        let (short, once) = src_web("groq-web", ["stytch_session_jwt=${groq_mine()}"], [], f, [groq_used()])
+        assert short.is_ok() && once.lines().len() == 1
+        // A brief trouble at the sign-in service stays one, also when the short token has ended.
+        let (busy, _) = src_web("groq-web", ["stytch_session=long; stytch_session_jwt=${groq_mine()}"], [], f, [src_answer("/sessions/authenticate", 503, ""), src_answer("/activity", 401, "")])
+        assert src_fault(busy) == "provider-unavailable"
+    }
+}
+test "Groq tries the next browser profile after an ended sign-in, and nothing odd gets into the address" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let two: Vec<str> = ["a=1", "stytch_session=one", "stytch_session=two"]
+        let (r, sent) = src_web("groq-web", two, [], f, [src_answer("/sessions/authenticate", 401, "{}")])
+        assert src_fault(r) == "authentication-expired" && sent.lines().len() == 2
+        let (down, once) = src_web("groq-web", two, [], f, [src_answer("/sessions/authenticate", 503, "")])
+        assert src_fault(down) == "provider-unavailable" && once.lines().len() == 1
+        for claims in ["{}", "{\"https://groq.com/organization\":{\"id\":\"../../v1/keys?x=\"}}", "{\"https://groq.com/organization\":{\"id\":7}}"] {
+            let (odd, asked) = src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_token(claims)), groq_used()])
+            assert src_fault(odd) == "authentication-expired" && !asked.contains("activity")
+        }
+        // An answer that points elsewhere is not followed.
+        let away = CaseReply { headers: [CaseHeader { name: "location", value: "https://evil.example/" }], ..src_answer("/activity", 302, "") }
+        let (moved, all) = src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), away])
+        assert moved.is_err() && all.lines().len() == 2 && !all.contains("evil.example")
+        for body in ["{}", "[]", "x", "{\"data\":[{\"model\":\"m\"}]}", "{\"data\":[{\"timestamp\":1e300}]}"] {
+            assert src_fault(src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), src_answer("/activity", 200, body)]).0) == "parse-failure"
+        }
+        // Nothing used is an answer.
+        let none = src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), src_answer("/activity", 200, "{\"data\":[]}")]).0?
+        assert row_of(none, "Requests") == "0" && row_of(none, "Cached input").is_empty()
+        assert src_fault(src_web("groq-web", ["a=1"], [], f, []).0) == "missing-credential"
+        assert src_fault(src_web("groq-web", ["a=1"], [("COOKIE_MODE", "manual")], f, []).0) == "authentication-expired"
+    }
+}
+test "a Groq key that works keeps its figures, and the browser helps only when the key gives none" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Sealed cookies: reading them asks macOS for Chrome's password.
+        let dir = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed(".groq.com", "stytch_session", JAR_NEW))
+        let rates = src_answer("/metrics/prometheus", 200, "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[1798470000.1,\"0.5\"]}]}}")
+        for mode in ["auto", "api"] {
+            let (r, sent) = src_try(SrcTry { id: "groq", cookies: "on", mode: mode.clone(), env: [GROQ_KEYED.clone()], replies: [rates.clone()] }, f)
+            assert r.source == "groq" && r.usage.is_some() && file_text("$f/looked.txt").is_empty() && sent.contains("Bearer invented-key")
+        }
+        // A brief trouble must not turn rates into spend and back.
+        for status in [429u64, 500, 503] {
+            let (r, _) = src_try(SrcTry { id: "groq", cookies: "on", env: [GROQ_KEYED.clone()], replies: [src_answer("/metrics", status, "")] }, f)
+            assert r.usage.is_none() && brief_trouble(r.kind) && file_text("$f/looked.txt").is_empty() && r.approvals.is_empty()
+        }
+        // With the key as the source nobody looks at the browser.
+        let (only, _) = src_try(SrcTry { id: "groq", cookies: "on", mode: "api", env: [GROQ_KEYED.clone()], replies: [src_answer("/metrics", 404, "")] }, f)
+        assert only.usage.is_none() && file_text("$f/looked.txt").is_empty() && !only.record().steps.any({ x => x is .Browser { .. } })
+        let (asks, _) = src_try(SrcTry { id: "groq", cookies: "on", env: [GROQ_KEYED.clone()], replies: [src_answer("/metrics", 404, "")] }, f)
+        assert asks.usage.is_none() && asks.approvals == ["browser:Chrome"] && file_text("$f/looked.txt") == "Chrome Safe Storage\n"
+        assert asks.record().steps.contains(.Browser { name: listed_name("Chrome"), end: .Locked })
+        // The same with cookies that need no password.
+        std.sys.Fs.remove("$dir/Cookies")?
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, "${jar_plain(".groq.com", "stytch_session", "long")}${jar_plain(".groq.com", "theme", "dark")}")
+        let page: Vec<CaseReply> = [groq_trade(groq_mine()), groq_used()]
+        for (mode, env, status) in [("auto", GROQ_KEYED.clone(), 404u64), ("auto", GROQ_KEYED.clone(), 401), ("auto", "X=y", 404), ("web", GROQ_KEYED.clone(), 404)] {
+            let replies: Vec<CaseReply> = [src_answer("/metrics", status, "")]
+            for x in page { replies.push(x.clone()) }
+            let (r, sent) = src_try(SrcTry { id: "groq", cookies: "on", mode: mode.clone(), env: [env.clone()], replies }, f)
+            assert r.source == "groq-web" && r.usage.is_some() && r.error.is_empty() && !sent.contains("dark")
+            assert sent.contains("invented-key") == (mode == "auto" && env == GROQ_KEYED)
+            // The details of the check name the browser once, also when it had its turn only after the key.
+            assert r.record().steps.filter({ x => x == CheckStep.Browser { name: listed_name("Chrome"), end: .Found } }).len() == 1
+        }
+        // The key never gives anything here, so a brief trouble of the console is what counts, and the console's last figures stay.
+        for status in [429u64, 503] {
+            let (busy, _) = src_try(SrcTry { id: "groq", cookies: "on", env: [GROQ_KEYED.clone()], replies: [src_answer("/metrics", 404, ""), src_answer("/sessions/authenticate", status, "")] }, f)
+            assert busy.usage.is_none() && brief_trouble(busy.kind)
+        }
+        let (over, _) = src_try(SrcTry { id: "groq", cookies: "on", env: [GROQ_KEYED.clone()], replies: [src_answer("/metrics", 403, ""), src_answer("/sessions/authenticate", 401, "")] }, f)
+        assert over.kind == "permission-denied" || over.error.contains("metrics")
+        // The address for the key is not one for the browser's sign-in.
+        let (r, sent) = src_try(SrcTry { id: "groq", cookies: "on", mode: "web", env: ["GROQ_API_URL=https://proxy.example/v1", "GROQ_STYTCH_URL=https://proxy.example"], replies: page.clone() }, f)
+        assert r.usage.is_some() && !sent.contains("proxy.example")
+        // With the key from the same place it still counts, although browsers may be read now.
+        let (_, own) = src_try(SrcTry { id: "groq", cookies: "on", env: [GROQ_KEYED.clone(), "GROQ_API_URL=https://proxy.example/v1"], replies: [rates] }, f)
+        assert own.starts_with("GET https://proxy.example/v1/metrics/") && !own.contains("https://api.groq.com")
+        // A saved key that macOS keeps locked is the user's choice too.
+        let (held, still) = src_try(SrcTry { id: "groq", cookies: "on", shut: true, replies: page.clone() }, f)
+        assert held.usage.is_none() && held.kind == "missing-credential" && held.approvals.len() > 0 && still.is_empty()
+        assert src_try(SrcTry { id: "groq", cookies: "on", shut: true, mode: "web", replies: page }, f).0.source == "groq-web"
+    }
+}
+test "Groq offers the source, the browser and its sign-in page" {
+    let w = desk_need(wiring("groq"))?
+    let d = desk_with(["groq"])
+    d.pane = "groq"
+    d.settings.cookies.insert("groq", "on")
+    for mode in ["auto", "api", "web"] {
+        assert set_mode(mut d.settings, w, mode)
+        let page = desk_page(d, DESK_NOW)
+        assert desk_need(line_of(page, "mode/groq"))?.control is .Choice { options, now } && options.len() == 3 && now == mode
+        assert line_of(page, "cookies/groq").is_some() == (mode != "api") && cookies_on(w, d.settings) == (mode != "api")
+    }
+    assert sign_in_page(w, Settings {}) == "https://console.groq.com/dashboard/usage"
+    let s = Settings { providers: ["groq"] }
+    for (step, want) in [("COOKIE_HEADER", "web"), ("GROQ_API_KEY", "api")] { select_saved(mut s, "groq", step); assert s.modes.lookup("groq") == .Some(want.clone()) }
+}
+priv fn groq_costing(costs: Vec<str>) -> CaseReply {
+    let rows: Vec<str> = []
+    for c in costs { rows.push(groq_row(utc(2026, 12, 28) / 1000.0, "model-${rows.len()}", 2, 100, 100, 10, c)) }
+    src_answer("/activity", 200, "{\"data\":[${std.text.join(rows, ",")}]}")
+}
+test "a cost that Groq does not tell is unknown and not $$0.00" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Text counts, and a cost of nothing is a known one.
+        let known = src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), groq_costing(["\"1.25\"", "0.5", "0"])]).0?
+        assert (known.cost ?? Cost { used: -1.0 }).used == 1.75 && (known.cost ?? Cost { used: -1.0 }).note.is_none() && (known.cost ?? Cost { used: -1.0 }).short.is_none() && row_of(known, "No known price").is_empty()
+        for e in (known.costUsage ?? History { historyDays: 0.0, historyLabel: "", windowEnd: "" }).entries { assert e.unpricedRequestCount.is_none() }
+        let part = src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), groq_costing(["1", "null", "\"soon\"", "-3"])]).0?
+        let h = part.costUsage ?? History { historyDays: 0.0, historyLabel: "", windowEnd: "" }
+        assert (part.cost ?? Cost { used: -1.0 }).used == 1.0 && (part.cost ?? Cost { used: -1.0 }).note == .Some("some use has no known price") && (part.cost ?? Cost { used: -1.0 }).short == .Some(true) && row_of(part, "No known price") == "6 requests"
+        assert h.entries.map({ e => e.unpricedRequestCount ?? 0 }) == [0, 2, 2, 2] && h.entries.map({ e => e.cost }) == [1.0, 0.0, 0.0, 0.0]
+        // Without any known cost there is no amount anywhere.
+        let none = src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), groq_costing(["null"])]).0?
+        let r = Report { provider: "groq", at: SRC_NOW, usage: .Some(none.clone()) }
+        assert none.cost.is_none() && history_cost(none.costUsage ?? h) == "no known price" && history_cost(h) == "over $$1.00"
+        let lines = lines_for(r, desk_need(wiring("groq"))?, SRC_NOW, false)
+        let said = std.text.join(lines.main, "\n")
+        for d in lines.more { for x in d.rows { said.push("\n${x.label} ${x.value}") } }
+        for s in provide { Ruler.Even } { menu_scenes(["groq"], [r], [], SRC_NOW, Settings { providers: ["groq"] }, false) } { said.push("\n${s.spoken}"); for i in s.items { if i.shape is .Words { text, .. } { said.push("\n$text") } } }
+        assert said.contains("No known price") && said.contains("2 requests") && !said.contains("$$0.00")
+        // A count that no counter holds does no harm.
+        let huge = src_answer("/activity", 200, "{\"data\":[{\"timestamp\":${show_num(utc(2026, 12, 28) / 1000.0)},\"num_requests\":1e300}]}")
+        assert src_web("groq-web", ["stytch_session=one"], [], f, [groq_trade(groq_mine()), huge]).0.is_ok()
+    }
+}
+test "Groq's days end where its window ends, also on an evening in America" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Nine in the evening of the 28th in New York is the 29th at Groq.
+        let now = utc(2026, 12, 29) + 2.0 * 3600000.0
+        let rows: Vec<str> = [groq_row(utc(2026, 12, 28) / 1000.0, "m", 1, 10, 10, 1, "2"), groq_row(utc(2026, 12, 29) / 1000.0, "m", 1, 10, 10, 1, "3")]
+        let replies: Vec<CaseReply> = [groq_trade(groq_mine()), src_answer("/activity", 200, "{\"data\":[${std.text.join(rows, ",")}]}")]
+        let s = provide { Clock.NewYork } { assert local_day(now) == "2026-12-28"; provide { Http.Sourced(f, replies), Tool.Fixed([], []), Memory.Fixed([]) } { try run_provider("groq-web", now, "America/New_York", [], [Session { id: "s", header: "stytch_session=one" }]) } }?
+        let h = s.costUsage ?? History { historyDays: 0.0, historyLabel: "", windowEnd: "" }
+        assert h.windowEnd == "2026-12-29" && h.entries.map({ e => e.date.clone() }) == ["2026-12-28", "2026-12-29"]
+        // The web page shows days only when they add up.
+        let days = board_costs(h, false).daily
+        assert days.len() == 30 && days[29].costUSD == .Some(3.0) && days[28].costUSD == .Some(2.0)
+        let sent = file_text("$f/sent.txt")
+        assert sent.contains("start_date=${show_num(utc(2026, 11, 30) / 1000.0)}&end_date=${show_num(utc(2026, 12, 30) / 1000.0)} ")
+    }
+}
+test "Groq in automatic reads the browser only where BloodBar already does or the user says so" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, jar_plain(".groq.com", "stytch_session", "long"))
+        let page: Vec<CaseReply> = [src_answer("/metrics", 404, ""), groq_trade(groq_mine()), groq_used()]
+        // Other providers that are on, the choice for Groq, its source, and whether the browser is read.
+        let cases: Vec<(Vec<str>, str, str, bool)> = [
+            ([], "", "auto", false), (["codex", "claude"], "", "auto", false), (["muse"], "", "auto", false), (["groq@Work"], "", "auto", false)
+            (["commandcode"], "", "auto", false), (["mimo"], "", "auto", false), (["langdock"], "", "auto", false), (["cursor"], "", "auto", true), (["cursor"], "off", "auto", false), ([], "on", "auto", true), ([], "", "web", true), ([], "off", "web", false), (["cursor"], "", "api", false)
+        ]
+        for (also, cookies, mode, reads) in cases {
+            for env in ["X=y", GROQ_KEYED] {
+                let (r, sent) = src_try(SrcTry { id: "groq", mode: mode.clone(), env: [env.clone()], replies: page.clone(), also: also.clone(), cookies: cookies.clone() }, f)
+                assert r.usage.is_some() == reads && sent.contains("stytchb2b") == reads
+                if !reads && env == "X=y" { assert r.kind == "missing-credential" && r.error.contains(if mode == "api" { "API key" } else { "turn on browser sign-in for Groq" }) }
+            }
+        }
+        // One that is only listed, or that never looks at a browser with its source, does not count.
+        let w = desk_need(wiring("groq"))?
+        let s = Settings { providers: ["groq", "factory"] }
+        assert cookies_on(w, s)
+        assert set_mode(mut s, desk_need(wiring("factory"))?, "api") && !cookies_on(w, s)
+        s.providers = ["groq", "cursor"]
+        s.cookies.insert("cursor", "off")
+        assert !cookies_on(w, s)
+        // With a key, Command Code and MiMo read no browser, and nobody knows here whether there is one.
+        for id in ["commandcode", "mimo"] {
+            let one = Settings { providers: ["groq", id.clone()] }
+            assert !cookies_on(w, one) && set_mode(mut one, desk_need(wiring(id))?, "web") && cookies_on(w, one)
+        }
+        let dock = Settings { providers: ["groq", "langdock"] }
+        dock.values.insert(secret_name("langdock", PROFILE), "Chrome/Default")
+        assert cookies_on(w, dock)
+        // Signing in on the web says yes.
+        assert select_login(mut s, "groq", "web") && cookies_on(w, s)
+    }
+}
+priv fn groq_day(date: str, cost: f64, unpriced: Option<u64>) -> Entry { Entry { date: date.clone(), model: .Some("m-$date"), inputTokens: 1000.0, requests: 2.0, cost, unpricedRequestCount: unpriced } }
+test "a day whose price is not known has no amount, on the card and in the Linux window" {
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-28", entries: [groq_day("2026-12-26", 2.0, .Some(1)), groq_day("2026-12-27", 0.0, .None), groq_day("2026-12-28", 0.0, .Some(2))] }
+    let r = Report { provider: "groq", at: SRC_NOW, usage: .Some(Snapshot { costUsage: .Some(h.clone()) }) }
+    let notes: Vec<str> = []
+    for c in desktop_charts(r, [], 0.0, "2026-12-28") { for p in c.points { notes.push(p.note.clone()) } }
+    assert notes.contains("Dec 28 · no known price · 1K tokens") && notes.contains("Dec 27 · $$0.00 · 1K tokens") && notes.contains("Dec 26 · over $$2.00 · 1K tokens")
+    for (span, figure) in [(1u64, "no known price"), (0, "over $$2.00")] {
+        let s = Scene { width: 324.0 }
+        provide { Ruler.Even } { s.spend(h, span, false, 1) }
+        let said: Vec<str> = []
+        for i in s.items { if i.shape is .Words { text, .. } { said.push(text.clone()) } }
+        assert said.contains(figure)
+        assert said.any({ t => t.starts_with("Dec 28") && t.contains("no known price") }) && said.any({ t => t.starts_with("Dec 27") && t.contains("$$0.00") })
+    }
+}
+test "an ordinary Groq key keeps the console's figures through an outage" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar groq")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let jar = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, jar_plain(".groq.com", "stytch_session", "long"))
+        let page: Vec<CaseReply> = [groq_trade(groq_mine()), groq_used()]
+        let one = SrcTry { id: "groq", cookies: "on", env: [GROQ_KEYED.clone()], keeps: true }
+        let usual: Vec<CaseReply> = [src_answer("/metrics", 404, "")]
+        for x in page { usual.push(x.clone()) }
+        let (good, _) = src_try(SrcTry { replies: usual.clone(), ..one.clone() }, f)
+        assert good.usage.is_some() && good.source == "groq-web"
+        let stays: fn(Report, Report) -> bool = { old, r => let list: Vec<Report> = [old.clone()]; merge(mut list, [r.clone()], r.at); list[0].usage.is_some() }
+        for trouble in [CaseReply { matches: "https://", error: "no answer" }, src_answer("https://api.groq.com", 503, ""), src_answer("https://", 429, "")] {
+            let (bad, _) = src_try(SrcTry { replies: [trouble.clone(), groq_trade(groq_mine())], ..one.clone() }, f)
+            assert bad.usage.is_none() && brief_trouble(bad.kind) && stays(good, bad)
+            // Another key may be another account's.
+            let (other, _) = src_try(SrcTry { replies: [trouble.clone(), groq_trade(groq_mine())], env: ["GROQ_API_KEY=another-key"], ..one.clone() }, f)
+            assert other.usage.is_none() && !stays(good, other)
+        }
+        // Only the key's own address is in trouble: the console answers as before.
+        let half: Vec<CaseReply> = [src_answer("/metrics", 503, "")]
+        for x in page { half.push(x.clone()) }
+        assert src_try(SrcTry { replies: half.clone(), ..one.clone() }, f).0.source == "groq-web"
+        // A key that does give figures keeps them: its outage must not turn rates into spend.
+        let rates = src_answer("/metrics/prometheus", 200, "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[1798470000.1,\"0.5\"]}]}}")
+        let (keyed, _) = src_try(SrcTry { replies: [rates], ..one.clone() }, f)
+        let (busy, asked) = src_try(SrcTry { replies: half, ..one.clone() }, f)
+        assert keyed.source == "groq" && busy.usage.is_none() && stays(keyed, busy) && !asked.contains("stytchb2b")
+        let _ = src_try(SrcTry { replies: usual, ..one.clone() }, f)
+        // Somebody else signed in at the console.
+        std.sys.Fs.remove("$jar/Cookies")?
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, jar_plain(".groq.com", "stytch_session", "fresh"))
+        let (new, _) = src_try(SrcTry { replies: [CaseReply { matches: "https://", error: "no answer" }], ..one }, f)
+        assert new.usage.is_none() && !stays(good, new)
+    }
+}

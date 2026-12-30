@@ -11,4 +11,8 @@ R = [
  {"provider": "bedrock", "at": now - 200e3, "usage": {"cost": {"used": 1284.5, "currency": "USD", "period": "This month"}}},
  {"provider": "gemini", "at": now - 10e3, "kind": "transport", "error": "the request timed out"},
 ]
+# What the last check of this one did, for "Details of this check".
+R[0]["details"] = {"at": R[0]["at"], "end": "fine", "steps": [
+ {"step": "request", "host": "chatgpt.com", "status": 200, "end": "fine", "ms": 388}, {"step": "source", "name": "codex", "end": "fine", "ms": 420},
+ {"step": "uses", "name": "codex", "folder": "/opt/homebrew/bin", "found": True}, {"step": "folder", "name": "/opt/homebrew/bin"}, {"step": "folder", "name": "~/.local/bin"}]}
 json.dump(R, open(f"{f}/reports.json", "w"))

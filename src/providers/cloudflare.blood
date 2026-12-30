@@ -12,7 +12,7 @@ priv const CLOUDFLARE_CAPS: u64 = 6
 priv fn cloudflare_words(r: Reply) -> str {
     let d = r.doc() ?? return ""
     let errors = J.of(d).get("errors")
-    first_chars(errors.at(0).get("message").str() ?? "", 200)
+    first_safe(errors.at(0).get("message").str() ?? "", 200)
 }
 priv fn cloudflare_check(r: Reply, now: f64) fails { Failure } {
     if r.ok() { return }
@@ -58,7 +58,7 @@ priv fn cloudflare_history(ctx: Ctx, account: str, gateway: str, start: f64) -> 
     if !trouble.is_empty() {
         let low = trouble.lower()
         if low.contains("auth") || low.contains("access") || low.contains("permission") { fail denied("Cloudflare refused to show the spend. $CLOUDFLARE_NEEDS") }
-        fail api("Cloudflare API error: ${first_chars(trouble, 200)}")
+        fail api("Cloudflare API error: ${first_safe(trouble, 200)}")
     }
     let rows = J.of(d).get("data").get("viewer").get("accounts").at(0).get("aiGatewayRequestsAdaptiveGroups")
     if !rows.is_list() { fail unrecognized("Cloudflare") }
@@ -68,10 +68,12 @@ priv fn cloudflare_history(ctx: Ctx, account: str, gateway: str, start: f64) -> 
         if !has("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", day) { continue }
         let sum = x.get("sum")
         let model = x.get("dimensions").get("model").str() ?? ""
+        // A gateway estimates the cost from its price list. What it has no price for has a cost of 0.
+        let (input, output) = (most(0.0, sum.get("tokensIn").num() ?? 0.0), most(0.0, sum.get("tokensOut").num() ?? 0.0))
+        let (cost, requests) = (most(0.0, sum.get("cost").num() ?? 0.0), most(0.0, x.get("count").num() ?? 0.0))
         out.entries.push(Entry {
             date: day, model: some(if model.is_empty() { "unknown" } else { model })
-            inputTokens: most(0.0, sum.get("tokensIn").num() ?? 0.0), outputTokens: most(0.0, sum.get("tokensOut").num() ?? 0.0)
-            requests: most(0.0, x.get("count").num() ?? 0.0), cost: most(0.0, sum.get("cost").num() ?? 0.0)
+            inputTokens: input, outputTokens: output, requests, cost, unpricedRequestCount: unpriced_requests(cost, input + output, requests, free_model(model))
         })
     }
     out
@@ -107,7 +109,7 @@ priv fn cloudflare_cap(ctx: Ctx, base: str, gateway: str, policy: J, named: bool
         for kind in use.get("usage_by_dimension").values() { for x in kind.list() { spent = most(spent, x.get("cost").num() ?? 0.0) } }
         whose = ", highest user"
     }
-    let name = first_chars(policy.get("name").str() ?? "Spend cap", 40)
+    let name = first_safe(policy.get("name").str() ?? "Spend cap", 40)
     .Some(Extra { id: "cap-$id", title: if named { "$name ($gateway)" } else { name }, window: Limit {
         usedPercent: clamp(spent / amount * 100.0, 0.0, 100.0), windowMinutes: .Some(minutes), resetsAt: .Some(end)
         resetDescription: .Some("${currency(spent, "USD")} of ${currency(amount, "USD")}$whose")
@@ -143,8 +145,11 @@ pub fn cloudflare(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let start = (std.f64.floor(ctx.now / DAY) - 29.0) * DAY
     let history = cloudflare_history(ctx, account, gateway, start)?
     let total = 0.0
-    for e in history.entries { total += e.cost }
-    let out = Snapshot { costUsage: .Some(history), cost: .Some(Cost { used: total, period: .Some("Last 30 days") }) }
+    let short = false
+    for e in history.entries { total += e.cost; if e.unpriced() { short = true } }
+    let out = Snapshot { costUsage: .Some(history) }
+    // An unknown cost must not show as $$0.00.
+    if !short || !under_cent(total) { out.cost = .Some(Cost { used: total, period: .Some("Last 30 days"), note: if short { .Some("some use has no known price") } else { .None }, short: if short { .Some(true) } else { .None } }) }
     out.extraWindows = cloudflare_caps(ctx, base, gateway)
     // Prepaid credits count only for accounts that have ever bought some. The balance is in cents.
     if ctx.extra(ask("$base/billing/credit-balance").within(15)) is .Some(r) { if r.ok() { if r.doc() is .Some(d) {

@@ -54,7 +54,7 @@ pub fn curl_config(a: Ask, body_file: str) -> str fails { Failure } {
     if !body_file.is_empty() { out.push(curl_line("data-binary", "@$body_file")) } else if a.method != "GET" && a.method != "HEAD" { out.push(curl_line("data-raw", a.body)) }
     out
 }
-/// Splits curl's output: header blocks, the body, and the line with the status and the final address.
+/// Splits curl's output: header blocks, the body, and the line with the status, the final address and what a proxy answered.
 pub fn curl_reply(out: [u8]) -> Reply fails { Failure } {
     let broken_reply = Failure { kind: "transport", message: "the answer could not be read" }
     let end = out.len()
@@ -63,7 +63,7 @@ pub fn curl_reply(out: [u8]) -> Reply fails { Failure } {
     let last = std.text.from_utf8_slice(out[end..out.len()]) catch { _ => fail broken_reply }
     let status = to_number(last[0..last.find(" ") ?? 0]).to_u64()
     if status < 100 { fail broken_reply }
-    let r = Reply { status, url: last[(last.find(" ") ?? 0) + 1..last.len()].clone() }
+    let r = Reply { status, url: last.split(" ").get_cloned(1) ?? "" }
     let stop = end - 1
     let at: u64 = 0
     // An interim answer (100, 103) or a proxy sends a header block of its own first.
@@ -99,32 +99,36 @@ priv fn hidden_file(folder: str, bytes: [u8]) -> str needs { Machine } fails { s
     path
 }
 // A request on its way.
-priv linear struct Call { child: std.sys.IoChild, out: std.bytes.Bytes, file: str, limit: u64, head: bool, place: u64 }
-priv fn start_call(a: Ask, folder: str, place: u64) -> Call needs { Machine } fails { Failure } {
+priv linear struct Call { child: std.sys.IoChild, out: std.bytes.Bytes, file: str, limit: u64, head: bool, place: u64, proxy: str }
+priv fn start_call(a: Ask, folder: str, rules: ProxyRules, place: u64) -> Call needs { Machine } fails { Failure } {
     let gone = Failure { kind: "transport", message: "the request could not be started" }
+    let way = rules.way(a.url)
+    let through = proxy_lines(way)?
     let file = ""
     if a.binary {
         let bytes = std.enc.base64_decode_vec(a.body, .Standard) catch { _ => fail gone }
         file = hidden_file(folder, bytes) catch { _ => fail gone }
     }
     errdefer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
-    let config = curl_config(a, file)?
+    let config = "${curl_config(a, file)?}$through"
     let cmd = std.sys.command("/usr/bin/curl")
-    cmd.args = ["-q", "--silent", "--globoff", "--compressed", "--proto", "=http,https", "--max-redirs", "0", "--max-filesize", "${a.limit}", "--dump-header", "-", "--write-out", "\n%{http_code} %{url_effective}", "--config", "-"]
+    cmd.args = ["-q", "--silent", "--globoff", "--compressed", "--proto", "=http,https", "--max-redirs", "0", "--max-filesize", "${a.limit}", "--dump-header", "-", "--write-out", "\n%{http_code} %{url_effective} %{http_connect}", "--config", "-"]
     cmd.env = .Some([])
     cmd.timeout_ns = (a.seconds + 3) * 1000000000
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail gone }
     if (try child.write_all(config)).is_err() { std.sys.IoChild.abort(move child); fail gone }
     child.close_stdin()
-    Call { child: move child, out: std.bytes.Bytes.new(), file, limit: a.limit, head: a.method == "HEAD", place }
+    Call { child: move child, out: std.bytes.Bytes.new(), file, limit: a.limit, head: a.method == "HEAD", place, proxy: if way is .Through(p) { p.scheme.clone() } else { "" } }
 }
 // Reads for at most this long. False when nothing more comes, or too much did.
 priv fn Call.read(mut c: Call, ns: u64) -> bool {
     if c.out.len() > c.limit + 262144 { return false }
     match try c.child.read_stdout_within(mut c.out, ns) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
 }
+// Whether the proxy had made the connection. curl says so in its last line, also after an error, but not with SOCKS.
+priv fn tunneled(out: std.bytes.Bytes) -> bool { has(" 2[0-9][0-9]$", out.to_str() ?? "") }
 priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
-    let Call { child, out, file, limit, head, .. } = move c
+    let Call { child, out, file, limit, head, proxy, .. } = move c
     defer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
     let much = Failure { kind: "transport", message: "$TOO_LARGE the ${limit / 1048576} MB limit" }
     if out.len() > limit + 262144 { std.sys.IoChild.abort(move child); fail much }
@@ -134,6 +138,8 @@ priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
     if code == 63 { fail much }
     if code != 0 {
         fail Failure { kind: "transport", message: match code {
+            5 | 7 | 56 | 97 if !proxy.is_empty() => "the proxy did not pass the request on. BloodBar never goes around it"
+            35 | 51 | 58 | 60 | 77 if (proxy == "http" || proxy == "https") && !tunneled(out) => "a secure connection to the proxy was not possible. BloodBar never goes around it"
             5 | 6 => "the server's address was not found"
             7 => "the server did not accept the connection"
             35 | 51 | 58 | 60 | 77 => "a secure connection was not possible"
@@ -145,10 +151,10 @@ priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
     if head { r.body = ""; r.bytes = "" }
     r
 }
-/// macOS's own curl: the system's certificates, no redirects, no curlrc, no environment.
-pub layer Http.Curl(folder: str): Http needs { Machine } {
+/// macOS's own curl: the system's certificates, no redirects, no curlrc, no environment. `rules` say which proxy it takes.
+pub layer Http.Curl(folder: str, rules: ProxyRules): Http needs { Machine } {
     fn send(a: Ask) -> Reply fails { Failure } {
-        let c = start_call(a, folder, 0)?
+        let c = start_call(a, folder, rules, 0)?
         while c.read(1000000000) {}
         finish_call(move c)?
     }
@@ -157,7 +163,7 @@ pub layer Http.Curl(folder: str): Http needs { Machine } {
         let calls = Vec.new_linear<Call>()
         for i in 0..all.len() {
             out.push(.Err(Failure { kind: "transport", message: "the request could not be started" }))
-            match try start_call(all[i], folder, i) { .Ok(c) => calls.push_linear(move c), .Err(f) => { out[i] = .Err(f) } }
+            match try start_call(all[i], folder, rules, i) { .Ok(c) => calls.push_linear(move c), .Err(f) => { out[i] = .Err(f) } }
         }
         // In turns, so that a long answer never waits for a slow one.
         while calls.len() > 0 {
@@ -179,53 +185,100 @@ pub fn program_folders(home: str, path: str) -> Vec<str> {
     for p in ["$home/.local/bin", "$home/.bun/bin", "/opt/homebrew/bin", "/usr/local/bin", "$home/.cargo/bin", "$home/.npm-global/bin", "$home/bin", "/usr/bin", "/bin"] { if !out.contains(p) { out.push(p.clone()) } }
     out
 }
-pub fn find_program(at: Place, name: str) -> Option<str> needs { std.sys.Fs } {
-    if name.starts_with("/") { return if std.sys.Fs.exists(name) ?? false { .Some(name.clone()) } else { .None } }
-    if name.is_empty() || name.contains("/") { return .None }
-    // The user's own choice for the AWS program, as in CodexBar.
-    if name == "aws" { let own = at.var("AWS_CLI_PATH"); if own.starts_with("/") && (std.sys.Fs.exists(own) ?? false) { return .Some(own) } }
-    first_program(program_folders(at.person(), at.var("PATH")), name)
-}
-/// One that cannot run must not hide a good one in a later folder. When there is no good one, starting it tells what is wrong.
-pub fn first_program(folders: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
-    let first: Option<str> = .None
-    for folder in folders {
-        let path = "$folder/$name"
-        if can_run(path) { return .Some(path) }
-        if first.is_none() && (std.sys.Fs.exists(path) ?? false) { first = .Some(path) }
-    }
-    first
-}
-/// When the user's login shell may be asked for its PATH: never, once a day, or now.
+/// When the user's login shell may be asked for its PATH: never, once a day, again for a refresh by hand that did not find the program,
+/// or now. All providers of one refresh share an answer.
 @derive(Copy, Eq)
-pub enum AskShell { No, Daily, Now }
+pub enum AskShell { No, Daily, ByHand, Now }
+/// A provider that is off is no reason to start it, unless the user asks for that provider.
+pub fn may_ask(s: Settings, id: str, by_hand: bool) -> AskShell { if by_hand { .ByHand } else if s.providers.contains(id) { .Daily } else { .No } }
 /// A program, and the PATH it needs for its own helpers.
 pub struct Program { path: str, folders: Vec<str> }
-pub fn find_tool(at: Place, name: str, ask: AskShell) -> Option<Program> needs { Machine } {
-    let folders = program_folders(at.person(), at.var("PATH"))
-    if name == "codex" { return find_codex(at, folders, ["${at.person()}/Applications", "/Applications"], ask) }
-    .Some(Program { path: find_program(at, name) ?? return .None, folders })
+pub fn find_tool(at: Place, name: str, ask: AskShell) -> Option<Program> needs { Machine } { look_for(at, name, program_folders(at.person(), at.var("PATH")), app_folders(at), ask) }
+priv fn app_folders(at: Place) -> Vec<str> { ["${at.person()}/Applications", "/Applications"] }
+// Where a program can be besides the usual folders.
+priv struct Spots {
+    // The variable with the user's own choice.
+    own: str = ""
+    // Whether a choice that cannot run is an error. Otherwise the search goes on, as in CodexBar.
+    strict: bool = false
+    // Folders in the home folder, and places inside apps.
+    folders: Vec<str> = []
+    apps: Vec<str> = []
+    // The same, but only after the login shell: a stand-in that itself looks for the real program.
+    wraps: Vec<str> = []
+}
+priv fn spots(name: str) -> Spots {
+    match name {
+        "codex" => Spots { own: "CODEX_CLI_PATH", apps: ["ChatGPT.app/Contents/Resources/codex", "ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "Codex.app/Contents/Resources/codex"] }
+        "agy" => Spots { own: "ANTIGRAVITY_CLI_PATH", strict: true, apps: ["Gemini.app/Contents/Helpers/agy"] }
+        "grok" => Spots { own: "GROK_CLI_PATH", strict: true, folders: [".grok/bin"] }
+        "claude" => Spots { own: "CLAUDE_CLI_PATH", strict: true, folders: [".claude/local", ".claude/bin"], wraps: ["cmux.app/Contents/Resources/bin/claude"] }
+        "aws" => Spots { own: "AWS_CLI_PATH" }
+        "kimi" => Spots { folders: [".kimi-code/bin"] }
+        _ => Spots {}
+    }
+}
+/// The place with the programs that the user chose in Settings, which count more than those in variables. They are for all accounts.
+pub fn Place.with_choices(p: Place, s: Settings) -> Place {
+    let out = p.clone()
+    for (tool, id) in [("agy", "antigravity"), ("grok", "grok"), ("claude", "")] {
+        let name = spots(tool).own
+        let own = if id.is_empty() { "" } else { clean(s.values.lookup(secret_name(id, name)) ?? "") }
+        if own.is_empty() { own = clean(p.var(name)) }
+        if own.is_empty() { continue }
+        if own.starts_with("~/") { own = "${p.person()}${own[1..own.len()]}" }
+        out.env.retain { e => !e.starts_with("$name=") }
+        out.env.push("$name=$own")
+    }
+    out
+}
+/// The user's own choice of this program when it cannot run. Another one never runs in its place.
+pub fn lost_choice(at: Place, name: str) -> str needs { std.sys.Fs } {
+    let x = spots(name)
+    let own = if x.strict { at.var(x.own) } else { "" }
+    if own.starts_with("/") && can_run(own) { "" } else { own }
+}
+/// Why that program cannot be used. The quotes are for hide_report, because a path can say who the user is.
+pub fn lost_words(at: Place, name: str, s: Settings) -> str needs { std.sys.Fs } { lost_note(at, name, s, true) }
+/// The same, also without the path, which can name the user or a company.
+pub fn lost_note(at: Place, name: str, s: Settings, with_path: bool) -> str needs { std.sys.Fs } {
+    let own = lost_choice(at, name)
+    if own.is_empty() { return "" }
+    let home = at.person()
+    let path = if home.len() > 1 && own.starts_with("$home/") { "~${own[home.len()..own.len()]}" } else { own }
+    let from = match name { "agy" => "antigravity", "grok" => "grok", _ => "" }
+    let how = if !from.is_empty() && !clean(s.values.lookup(secret_name(from, spots(name).own)) ?? "").is_empty() { "Change its path in Settings, or leave it empty." } else { "Check the variable ${spots(name).own}." }
+    "The $name program ${if with_path { "“$path” " } else { "" }}can’t run. $how"
 }
 // Installers often leave a link to the program, so what counts is the file at its end.
-priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
+priv fn can_run(path: str) -> bool needs { std.sys.Fs } { is_file(path, 73) }
+priv fn is_file(path: str, mode: u16) -> bool needs { std.sys.Fs } {
     let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
-    s.kind is .File && s.mode & 73 != 0
+    s.kind is .File && (mode == 0 || s.mode & mode != 0)
 }
-/// Codex can be the user's own choice, a program in a usual folder, a part of the ChatGPT or Codex app, or where only the login shell
-/// knows, as with nvm. The shell is asked last.
-pub fn find_codex(at: Place, folders: Vec<str>, apps: Vec<str>, ask: AskShell) -> Option<Program> needs { Machine } {
-    let own = at.var("CODEX_CLI_PATH")
+/// A program can be the user's own choice, in a usual folder, a part of an app, or where only the login shell knows, as with nvm. The
+/// shell is asked last. One that cannot run never hides a good one, and when there is no good one, starting it tells what is wrong.
+pub fn look_for(at: Place, name: str, folders: Vec<str>, apps: Vec<str>, ask: AskShell) -> Option<Program> needs { Machine } {
+    if name.starts_with("/") { return if std.sys.Fs.exists(name) ?? false { .Some(Program { path: name.clone(), folders: folders.clone() }) } else { .None } }
+    if name.is_empty() || name.contains("/") { return .None }
+    let x = spots(name)
+    let own = if x.own.is_empty() { "" } else { at.var(x.own) }
+    if x.strict && !own.is_empty() { return if lost_choice(at, name).is_empty() { .Some(Program { path: own, folders: folders.clone() }) } else { .None } }
     let all: Vec<str> = if own.starts_with("/") { [own] } else { [] }
-    for f in folders { all.push("$f/codex") }
-    for a in apps { for inside in ["ChatGPT.app/Contents/Resources/codex", "ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "Codex.app/Contents/Resources/codex"] { all.push("$a/$inside") } }
+    for f in folders { all.push("$f/$name") }
+    for f in x.folders { all.push("${at.person()}/$f/$name") }
+    for a in apps { for inside in x.apps { all.push("$a/$inside") } }
     for path in all { if can_run(path) { return .Some(Program { path: path.clone(), folders: folders.clone() }) } }
-    let known = login_folders(at, ask)
-    for f in known {
-        if !can_run("$f/codex") { continue }
-        let path = "$f/codex"
-        for x in folders { if !known.contains(x) { known.push(x.clone()) } }
-        return .Some(Program { path, folders: known })
+    let more = folders.clone()
+    let turns: Vec<AskShell> = if ask == .ByHand { [.Daily, .ByHand] } else { [ask] }
+    for turn in turns {
+        let known = login_folders(at, turn)
+        more = known.clone()
+        for f in folders { if !more.contains(f) { more.push(f.clone()) } }
+        for f in known { if can_run("$f/$name") { return .Some(Program { path: "$f/$name", folders: more }) } }
     }
+    for a in apps { for inside in x.wraps { if can_run("$a/$inside") { return .Some(Program { path: "$a/$inside", folders: more }) } } }
+    for path in all { if is_file(path, 0) { return .Some(Program { path: path.clone(), folders: folders.clone() }) } }
     .None
 }
 // Where a chain of links ends. A path that is no link is its own end.
@@ -242,6 +295,7 @@ priv const PLAIN_VERSION: str = "^[0-9]{1,6}[.][0-9]{1,6}[.][0-9]{1,6}$"
 priv fn claude_code_at(path: str) -> str needs { std.sys.Fs } {
     if !can_run(path) { return "" }
     let real = link_end(path)
+    for part in real.lower().split("/") { if part.ends_with(".app") { return "" } }
     let parts = real.split("/")
     let n = parts.len()
     // Anthropic's installer: claude/versions/2.1.89. Homebrew: claude-code/2.1.89/claude, or claude-code@latest.
@@ -267,32 +321,50 @@ priv fn older(a: str, b: str) -> bool {
 /// The version of the installed Claude Code from its files, or "" when they do not say.
 pub fn claude_code(at: Place) -> str needs { Machine } {
     let folders = program_folders(at.person(), at.var("PATH"))
-    for f in ["${at.person()}/.claude/local", "${at.person()}/.claude/bin"] { folders.push(f.clone()) }
+    for f in spots("claude").folders { folders.push("${at.person()}/$f") }
     for f in login_folders(at, .No) { folders.push(f.clone()) }
-    claude_code_in(folders)
+    claude_code_in(folders, at.var(spots("claude").own))
 }
-/// The first program counts whose files say a version. One older than BloodBar sends anyway says nothing.
-pub fn claude_code_in(folders: Vec<str>) -> str needs { std.sys.Fs } {
-    for f in folders {
-        let version = claude_code_at("$f/claude")
+/// The first program counts whose files say a version, or only the user's own choice. One older than BloodBar sends anyway says nothing.
+pub fn claude_code_in(folders: Vec<str>, own: str) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = if own.is_empty() { folders.map { f => "$f/claude" } } else { [own.clone()] }
+    for path in all {
+        let version = claude_code_at(path)
         if !version.is_empty() { return if older(version, CLAUDE_CODE) { "" } else { version } }
     }
     ""
 }
+// `cut`: the shell took too long, and `path` is from an earlier answer.
 @derive(std.Json)
-priv struct ShellPath { at: f64, shell: str, path: str }
+priv struct ShellPath { at: f64, shell: str, path: str, @std.Json(omit_empty) cut: Option<bool> = .None }
 priv const SHELL_PATH: str = "shell.path"
 priv const PATH_MARK: str = "bloodbar-path"
-// The folders in the login shell's PATH. One answer counts for a day, also when there was none.
+priv fn kept_path(at: Place) -> ShellPath needs { Machine } { provide { Memory.File(at.folder, "") } { std.json.decode<ShellPath>(Memory.recall(SHELL_PATH)) ?? ShellPath { at: 0.0, shell: "", path: "" } } }
+// Whether the last answer will not do.
+priv fn ShellPath.old(kept: ShellPath, shell: str, ask: AskShell, now: f64) -> bool {
+    // A shell that hangs must not cost its time at every check, and a slow one must not hide a program for a day.
+    let limit = match ask { .No => return false, .Daily => if kept.cut.is_some() { 600000.0 } else { 86400000.0 }, .ByHand => 60000.0, .Now => 0.0 }
+    kept.shell != shell || now < kept.at || now - kept.at >= limit
+}
+// The folders in the login shell's PATH. One answer counts for a day and for all programs, also when there was none.
 priv fn login_folders(at: Place, ask: AskShell) -> Vec<str> needs { Machine } {
     let shell = if at.var("SHELL").starts_with("/") { at.var("SHELL") } else { "/bin/zsh" }
-    let kept = provide { Memory.File(at.folder, "") } { std.json.decode<ShellPath>(Memory.recall(SHELL_PATH)) ?? ShellPath { at: 0.0, shell: "", path: "" } }
-    let now = now_ms()
-    let fresh = kept.shell == shell && now >= kept.at && now - kept.at < 86400000.0
-    if (ask == .Now || (ask == .Daily && !fresh)) && !time_over(at.until) {
-        if shell_path(at, shell) is .Some(path) {
-            kept = ShellPath { at: now, shell: shell.clone(), path }
-            provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+    let kept = kept_path(at)
+    if kept.old(shell, ask, now_ms()) {
+        let _ = try std.sys.Fs.make_dir_all(at.folder)
+        // Several copies of BloodBar look for their programs at once. One asks, and the others wait for its answer.
+        if (try std.sys.Fs.lock_path_within("${at.folder}/$SHELL_PATH", std.time.nanos(room(at.until, 5000000000)))) is .Ok(lock) {
+            defer std.sys.Fs.Lock.release(move lock)
+            kept = kept_path(at)
+            if kept.old(shell, ask, now_ms()) && !time_over(at.until) {
+                let answer = shell_path(at, shell)
+                // When the limit of the call cut the shell short, that says nothing about the shell.
+                if answer.is_some() || !time_over(at.until) {
+                    let known = if kept.shell == shell { kept.path.clone() } else { "" }
+                    kept = ShellPath { at: now_ms(), shell: shell.clone(), path: answer.clone() ?? known, cut: if answer.is_none() { .Some(true) } else { .None } }
+                    provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+                }
+            }
         }
     }
     let out: Vec<str> = []
@@ -317,10 +389,11 @@ priv fn marked_path(text: [u8]) -> str {
 }
 // Starts the shell as a new terminal window would, but in a session of its own, so that it cannot take over a terminal. What its
 // startup files print is before the marks, and may end without a line break. Whatever they started ends with it.
-// Nothing when the call had to end before the shell answered: remembered, that would hide the programs for a day.
+// Nothing when its time was over before it answered.
 priv fn shell_path(at: Place, shell: str) -> Option<str> needs { Machine } {
     if !can_run(shell) { return .Some("") }
     let limit = room(at.until, SHELL_LIMIT)
+    let until = std.sys.Clock.now() + limit
     let cmd = std.sys.command(shell)
     // csh and tcsh take "-l" only alone. Without it they skip ~/.login.
     let name = shell.split("/")[shell.split("/").len() - 1]
@@ -332,36 +405,126 @@ priv fn shell_path(at: Place, shell: str) -> Option<str> needs { Machine } {
     for name in ["USER", "LOGNAME", "TMPDIR", "LANG"] { let value = at.var(name); if !value.is_empty() { env.push("$name=$value") } }
     cmd.env = .Some(env)
     let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return .Some("") }
-    let until = std.sys.Clock.now() + limit
     let text = std.bytes.Bytes.new()
     let out = ""
-    while out.is_empty() && std.sys.Clock.now() < until && text.len() < 262144 {
-        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
+    while out.is_empty() && text.len() < 262144 {
+        let .Ok(n) = try child.read_stdout_some(mut text) else { break }
         out = marked_path(text.view_of())
         if n == 0 { break }
     }
     std.sys.IoChild.abort(move child)
-    if out.is_empty() && time_over(at.until) { .None } else { .Some(out) }
+    if out.is_empty() && time_over(until) { .None } else { .Some(out) }
 }
 priv const SHELL_LIMIT: u64 = 3000000000
 // Agents need the user's environment, with a PATH that finds their own helpers. They run in BloodBar's folder,
 // away from any project's settings.
-priv fn tool_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> std.sys.Command {
+priv fn tool_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> std.sys.Command needs { std.sys.Clock } {
     let cmd = std.sys.command(program.path)
     cmd.args = args.clone()
     cmd.cwd = at.folder.clone()
-    cmd.timeout_ns = seconds * 1000000000
+    cmd.timeout_ns = room(at.until, seconds * 1000000000)
     let env: Vec<str> = ["PATH=${std.text.join(program.folders, ":")}", "NO_COLOR=1", "TERM=dumb"]
     for e in at.env { if !e.starts_with("PATH=") && !e.starts_with("NO_COLOR=") && !e.starts_with("TERM=") { env.push(e.clone()) } }
     cmd.env = .Some(env)
     cmd
 }
-pub fn run_found(at: Place, program: Program, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Machine } {
-    let r = match try std.sys.run_bytes(tool_command(at, program, args, seconds), limit) { .Ok(x) => x, .Err(e) => return Ran { found: true, code: if e.kind is .TimedOut { 255 } else { 1 } } }
-    let code: u8 = if r.timed_out || r.truncated { 255 } else { match r.status { .Code(c) => c, _ => 255 } }
-    Ran { found: true, code, out: std.text.from_utf8(r.stdout) ?? "", err: std.text.from_utf8(r.stderr) ?? "" }
+// How long a check waits for another check's lock before it says the guard is busy.
+priv const BROWSER_WAIT: u64 = 5000000000
+// What usually opens a browser does nothing.
+priv const BROWSER_NAMES: [str; 2] = ["open", "xdg-open"]
+priv fn browser_shut(folder: str, nothing: str) -> bool needs { std.sys.Fs } {
+    for name in BROWSER_NAMES { if (std.sys.Fs.read_link("$folder/$name") ?? "") != nothing { return false } }
+    true
 }
-pub layer Tool.Mac(at: Place): Tool needs { Machine } {
+/// Puts the links in place that keep a check from opening a browser. Says which step failed and why, or nothing when they are there.
+/// A lock that another check kept past the wait says "busy: ..." instead, because the folder itself may be fine.
+pub fn browser_guard(data: str, wait: u64 = BROWSER_WAIT) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let folder = "$data/no-browser"
+    // Some Linux systems have it only in /bin.
+    let nothing = if std.sys.Fs.exists("/usr/bin/false") ?? false { "/usr/bin/false" } else { "/bin/false" }
+    if browser_shut(folder, nothing) { return "" }
+    if (try std.sys.Fs.make_dir_all(data)) is .Err(e) { return "data folder: $e" }
+    // Several copies of BloodBar can be here at once. One makes the links, and the others wait for it.
+    let lock = match try std.sys.Fs.lock_path_within(folder, std.time.nanos(wait)) { .Ok(x) => x, .Err(e) => return if browser_shut(folder, nothing) { "" } else if e.kind is .TimedOut { "busy: $e" } else { "lock: $e" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { return "folder: $e" }
+    for name in BROWSER_NAMES {
+        let path = "$folder/$name"
+        if (std.sys.Fs.read_link(path) ?? "") == nothing { continue }
+        let (pid, mark) = std.sys.Fs.temp_seed(name)
+        let own = "$path-$pid-$mark"
+        if (try std.sys.Fs.symlink(nothing, own)) is .Err(e) { return "link: $e" }
+        // This also replaces a file that somebody put there.
+        if (try std.sys.Fs.rename(own, path)) is .Err(e) { let _ = try std.sys.Fs.remove(own); return "rename: $e" }
+    }
+    ""
+}
+/// What follows an error while no tool can start, or "". The reason itself can hold a path, so it does not show.
+pub fn no_tools_words(data: str, until: u64 = 0) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let why = browser_guard(data, room(until, BROWSER_WAIT))
+    if why.is_empty() { return "" }
+    if why.starts_with("busy: ") { return " BloodBar can't start any tools right now, because another check is busy preparing its guard against the browser. Try again in a moment." }
+    " BloodBar can't start any tools, because its settings folder doesn't allow locks or links. Move it to another drive, or check its permissions."
+}
+// For a check, which must not open a sign-in page. Only a click on Sign In may do that.
+priv fn check_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> Option<std.sys.Command> needs { Machine } {
+    if !browser_guard(at.folder, room(at.until, BROWSER_WAIT)).is_empty() { return .None }
+    let folder = "${at.folder}/no-browser"
+    let folders: Vec<str> = [folder.clone()]
+    for f in program.folders { folders.push(f.clone()) }
+    let env = at.env.filter { e => !e.starts_with("BROWSER=") }
+    env.push("BROWSER=$folder/open")
+    .Some(tool_command(Place { env, ..at.clone() }, Program { path: program.path.clone(), folders }, args, seconds))
+}
+priv const TOO_LATE: Ran = Ran { found: true, code: 255, late: true }
+// What went wrong before the program ran. Out of time says neither that it is missing nor that it cannot start.
+priv fn unless_late(at: Place, other: Ran) -> Ran needs { std.sys.Clock } { if time_over(at.until) { TOO_LATE } else { other.clone() } }
+/// Runs a program for a check. `/usr/bin/env` can set variables for one that has to be found first.
+pub fn run_tool(at: Place, name: str, folders: Vec<str>, apps: Vec<str>, ask: AskShell, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Family, Machine } {
+    if name == "/usr/bin/env" {
+        for i in 0..args.len() {
+            if args[i].contains("=") { continue }
+            let found = look_for(at, args[i], folders, apps, ask) ?? return unless_late(at, Ran {})
+            let all = args.clone()
+            all[i] = found.path.clone()
+            return run_found(at, Program { path: name.clone(), folders: found.folders.clone() }, all, seconds, limit)
+        }
+    }
+    run_found(at, look_for(at, name, folders, apps, ask) ?? return unless_late(at, Ran {}), args, seconds, limit)
+}
+pub fn run_found(at: Place, program: Program, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Family, Machine } {
+    if time_over(at.until) { return TOO_LATE }
+    let cmd = check_command(at, program, args, seconds) ?? return unless_late(at, Ran { found: true, code: 126 })
+    // The library would stop a late program at once, in the middle of anything.
+    cmd.timeout_ns = 0
+    let .Some(out_wire) = new_wire() else { return Ran { found: true, code: 126 } }
+    defer hang_up(move out_wire)
+    let .Some(err_wire) = new_wire() else { return Ran { found: true, code: 126 } }
+    defer hang_up(move err_wire)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out_wire.stream(), stderr: err_wire.stream(), own_group: true, reset_sigpipe: true }) else { return Ran { found: true, code: 126 } }
+    out_wire.started()
+    err_wire.started()
+    let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let status: Option<std.sys.Exit> = .None
+    let open = true
+    // Its own end counts. What it started can hold the output for ever, and is left alone, because the program ended by itself.
+    while status.is_none() {
+        if std.sys.Clock.now() >= until { see_off(move child, [out_wire.ear, err_wire.ear]); return TOO_LATE }
+        if open { open = !(out_wire.hear(mut out, 20) is .End) }
+        err_wire.rest(mut err, limit)
+        if out.len() > limit || err.len() > limit { std.sys.IoChild.abort(move child); return Ran { found: true, code: 255, out: out.to_str() ?? "", err: err.to_str() ?? "" } }
+        status = match try child.wait_within(if open { 0 } else { 20000000 }) { .Ok(x) => x, .Err(_) => .Some(.Unknown) }
+    }
+    out_wire.rest(mut out, limit)
+    err_wire.rest(mut err, limit)
+    let _ = try std.sys.IoChild.close_exit(move child)
+    let much = out.len() > limit || err.len() > limit
+    Ran { found: true, code: match status { .Some(.Code(c)) if !much => c, _ => 255 }, out: out.to_str() ?? "", err: err.to_str() ?? "" }
+}
+/// Only files. No program starts through it.
+pub layer Tool.Files: Tool needs { std.sys.Fs } {
     fn read(path: str, limit: u64) -> str {
         let .Ok(b) = try std.sys.Fs.read_regular_bounded(path, limit) else { return "" }
         b.to_str() ?? ""
@@ -375,30 +538,41 @@ pub layer Tool.Mac(at: Place): Tool needs { Machine } {
         }
     }
     fn there(path: str) -> bool { match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(_) => true, .Err(e) => !(e.kind is .NotFound) } }
-    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
-        if time_over(at.until) { return Ran { found: true, code: 255 } }
-        run_found(at, find_tool(at, program, .Daily) ?? return Ran {}, args, seconds, limit)
-    }
-    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
-        if time_over(at.until) { return [] }
-        talk_with(at, find_tool(at, program, .Daily) ?? return [], args, lines, last, seconds)
-    }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran { Ran {} }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { [] }
 }
-/// Sends lines to a program and collects its lines until the answer with the last ID arrives.
-pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> needs { Machine } {
-    let out: Vec<str> = []
-    let .Ok(child) = try std.sys.spawn_io(tool_command(at, found, args, seconds), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
-    let until = std.sys.Clock.now() + seconds * 1000000000
-    let text = std.bytes.Bytes.new()
-    let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
-    let done = !sent
-    while !done && std.sys.Clock.now() < until && text.len() < 1048576 {
-        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
-        if n == 0 { break }
-        let all = text.to_str() ?? continue
-        if has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", all) { done = true }
+pub layer Tool.Mac(at: Place, ask: AskShell): Tool needs { Family, Machine } {
+    fn read(path: str, limit: u64) -> str { provide { Tool.Files } { Tool.read(path, limit) } }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { provide { Tool.Files } { Tool.find(path, limit)? } }
+    fn there(path: str) -> bool { provide { Tool.Files } { Tool.there(path) } }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
+        run_tool(at, program, program_folders(at.person(), at.var("PATH")), app_folders(at), ask, args, seconds, limit)
     }
-    std.sys.IoChild.abort(move child)
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { talk_with(at, find_tool(at, program, ask) ?? return [], args, lines, last, seconds) }
+}
+/// Sends lines to a program for a check and collects its lines until the answer with the last ID arrives.
+pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> needs { Family, Machine } {
+    let out: Vec<str> = []
+    if time_over(at.until) { return out }
+    let cmd = check_command(at, found, args, seconds) ?? return out
+    cmd.timeout_ns = 0
+    let .Some(wire) = new_wire() else { return out }
+    defer hang_up(move wire)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: wire.stream(), stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+    wire.started()
+    let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
+    let text = std.bytes.Bytes.new()
+    let done = false
+    let ended = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_err()
+    while !done && !ended && std.sys.Clock.now() < until && text.len() < 1048576 {
+        // Not until the program has ended: a launcher can be gone long before what it started answers.
+        let word = wire.hear(mut text, 200)
+        if word is .None { continue }
+        ended = word is .End
+        done = has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", text.to_str() ?? "")
+    }
+    // It may be renewing its sign-in although it did not answer. After an answer nothing is left to wait for.
+    if done { std.sys.IoChild.abort(move child) } else { see_off(move child, [wire.ear]) }
     for line in (text.to_str() ?? "").split("\n") { if line.starts_with("{") { out.push(line.clone()) } }
     out
 }

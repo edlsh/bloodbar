@@ -1,0 +1,83 @@
+namespace bloodbar
+
+// The credits of a Venice subscription, which only the signed-in website knows. The balance of an API key is in meters.blood.
+
+priv const VENICE_COOKIE: str = "__venice-auth.session-token"
+priv const VENICE_STALE: str = "Venice browser session is invalid or expired. Keep a signed-in venice.ai tab open and refresh, because its sessions last about a minute."
+
+/// The one cookie that signs in, as (name, value). A long one is split into numbered parts.
+pub fn venice_session(header: str) -> (str, str) {
+    let whole = cookie(header, VENICE_COOKIE)
+    if !whole.is_empty() { return (VENICE_COOKIE.clone(), whole) }
+    let clerk = ("", cookie(header, "__session"))
+    if !clerk.1.is_empty() { clerk.0 = "__session" }
+    let parts: Map<str, str> = Map.new()
+    for part in header.split(";") {
+        let p = trim(part)
+        let at = p.find("=") ?? continue
+        let name = trim(p[0..at])
+        let value = trim(p[at + 1..p.len()])
+        if value.is_empty() { continue }
+        if clerk.1.is_empty() && name.len() > 10 && name.starts_with("__session_") { clerk = (name.clone(), value.clone()) }
+        if name.starts_with("$VENICE_COOKIE.") && all_digits(name[VENICE_COOKIE.len() + 1..name.len()]) { parts.insert(show_num(to_number(name[VENICE_COOKIE.len() + 1..name.len()])), value) }
+    }
+    let joined = ""
+    for i in 0..parts.len() { joined.push(parts.lookup("$i") ?? return clerk) }
+    if joined.is_empty() { clerk } else { (VENICE_COOKIE.clone(), joined) }
+}
+priv fn venice_amount(j: J) -> Option<f64> {
+    let x = j.loose() ?? -1.0
+    if x >= 0.0 { .Some(x) } else { .None }
+}
+priv fn sane_seconds(x: f64) -> bool { x >= 1000000000.0 && x <= 4000000000.0 }
+priv fn venice_credits(ctx: Ctx, body: str) -> Snapshot needs { Net } fails { Failure } {
+    let d = read(body, garbled("Could not parse Venice session: the answer is not JSON"))?
+    if !J.of(d).is_obj() { fail garbled("Could not parse Venice session: the answer is not an object") }
+    let token = J.of(d).get("token").text() ?? fail expired(VENICE_STALE)
+    let text = token_claims(token)
+    if text == "{}" { fail garbled("Could not parse Venice session: the token cannot be read") }
+    let c = read(text, garbled(""))?
+    let j = J.of(c)
+    let end = venice_amount(j.get("exp")) ?? 0.0
+    if !sane_seconds(end) || end * 1000.0 - ctx.now <= -60000.0 { fail expired(VENICE_STALE) }
+    let plan = j.get("userType").text() ?? ""
+    for x in ["anonymous", "anon", "guest", "unauthenticated", "logged_out"] { if plan.lower() == x { fail expired("Nobody is signed in at venice.ai in this browser.") } }
+    let usage = j.get("bundledCreditsUsage")
+    let none = denied("This Venice account has no subscription credits.")
+    let used = venice_amount(usage.get("usedThisCycle")) ?? fail none
+    let refill = venice_amount(usage.get("monthlyRefillCredits")) ?? 0.0
+    if refill <= 0.0 { fail none }
+    let rows: Vec<Row> = []
+    if or(venice_amount(usage.get("availableCredits")), venice_amount(j.get("bundledCredits"))) is .Some(x) { rows.push(row("Subscription credits available", number_in(x, 0, 2))) }
+    if venice_amount(j.get("veniceCredits")) is .Some(x) { rows.push(row("Total credits available", number_in(x, 0, 2))) }
+    // Unused credits of earlier months are kept, so more than one month's refill can be spent.
+    rows.push(Row { label: "Used this cycle", value: number_in(used, 0, 2), secondaryValue: .Some("Monthly refill: ${number_in(refill, 0, 2)}"), progress: .Some(least(1.0, used / refill)) })
+    if venice_amount(usage.get("tierCap")) is .Some(x) { rows.push(row("Bank cap", number_in(x, 0, 2))) }
+    let next = venice_amount(usage.get("nextRefillAt")) ?? 0.0
+    if sane_seconds(next / 1000.0) { rows.push(row("Next refill", local_month_day(next))) }
+    if !plan.is_empty() { rows.push(row("Plan", first_safe(plan, 60))) }
+    Snapshot { details: [section("Credits", rows)], dataConfidence: EXACT }
+}
+priv fn venice_ask(ctx: Ctx, name: str, value: str) -> Snapshot needs { Net } fails { Failure } {
+    let a = ask("https://outerface.venice.ai/api/user/session")
+    let r = ctx.reach(if name == VENICE_COOKIE { a.with("Cookie", "$name=$value") } else { a.with("Authorization", "Bearer $value") }, "Venice")?
+    if r.status == 401 || r.status == 403 { fail expired(VENICE_STALE) }
+    if !r.ok() { fail usual(r, "Venice session API returned status ${r.status}.") ?? api("Venice session API returned status ${r.status}.") }
+    venice_credits(ctx, r.body)?
+}
+pub fn venice_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last = missing("No Venice session was found. Sign in at venice.ai, or paste a fresh Cookie header.")
+    for s in ctx.sessions {
+        let (name, value) = venice_session(s.header)
+        if value.is_empty() {
+            if ctx.setting("COOKIE_MODE") == "manual" { last = expired("The pasted header has no Venice session cookie: $VENICE_COOKIE, __session or __session_ with a suffix.") }
+            continue
+        }
+        match try venice_ask(ctx, name, value) {
+            .Ok(x) => return x
+            // Another browser profile can still be signed in, or have the subscription.
+            .Err(f) => { if f.kind != "authentication-expired" && f.kind != "permission-denied" { fail f }; last = f }
+        }
+    }
+    fail last
+}

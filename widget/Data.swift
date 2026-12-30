@@ -18,15 +18,24 @@ struct WidgetItem: Codable, Equatable {
     static let unknown = "–"
 
     var reset: Date? { resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+    var seen: Date { Date(timeIntervalSince1970: at / 1000) }
+    func isStale(_ now: Date) -> Bool { now >= seen + WidgetData.stale }
 }
 
 extension WidgetData {
     init(items: [WidgetItem]) { version = 1; showUsed = false; more = 0; self.items = items }
 
+    /// The kinds of widgets that can look different after a copy. `written` is nothing when the figures could not be written, and `now` is
+    /// nothing when they had to go.
+    static func redrawn(quotas: SharedCopy.Change, written: SharedCopy.Change?, from before: Figures?, to now: Figures?, large: Bool) -> [String] {
+        let isGone = before != nil && now == nil
+        return redrawn(quotas: quotas, figures: isGone ? .visible : written ?? .none, money: isGone || now.map { n in before.map(n.costsLike) != true } ?? false,
+                       days: now.map { n in before.map(n.daysLike) != true } ?? false, large: large)
+    }
     /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
     /// does not count here, so a change of one account also redraws the widgets of the others.
-    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, large: Bool) -> [String] {
-        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch"] : [])
+    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, money: Bool = false, days: Bool = false, large: Bool) -> [String] {
+        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"] : days ? ["BloodBarHistory"] : []) + (money ? ["BloodBarAmount"] : [])
     }
 }
 
@@ -59,19 +68,15 @@ struct WidgetData: Codable, Equatable {
         return timeless(self) == timeless(other)
     }
 
-    /// The oldest check shown, once it is too old to pass for current.
-    func staleSince(_ now: Date) -> Date? {
-        guard let oldest = items.map(\.at).min() else { return nil }
-        let at = Date(timeIntervalSince1970: oldest / 1000)
-        return now >= at + Self.stale ? at : nil
-    }
+    /// The oldest of the first `count` figures, once it is too old to pass for current.
+    func staleSince(_ now: Date, first count: Int = mostItems) -> Date? { items.prefix(count).filter { $0.isStale(now) }.map(\.seen).min() }
     static let stale: TimeInterval = 2 * 3600
     static let reread: TimeInterval = 1800
 
     /// When the picture changes by itself before the file is read again.
     func moments(from now: Date) -> [Date] {
         var all = items.compactMap(\.reset)
-        if let oldest = items.map(\.at).min() { all.append(Date(timeIntervalSince1970: oldest / 1000) + Self.stale) }
+        all += items.map { $0.seen + Self.stale }
         return [now] + Set(all.filter { $0 > now && $0 < now + Self.reread }).sorted()
     }
 }
@@ -80,7 +85,7 @@ struct SharedCopy {
     enum Change { case none, unseen, visible }
 
     let folder: URL
-    private var file: URL { folder.appendingPathComponent("widget.json") }
+    var file: URL { folder.appendingPathComponent("widget.json") }
 
     init(folder: URL) { self.folder = folder }
 

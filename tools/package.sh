@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")/.."
 # Another name builds a copy next to the app in use.
 app=${1:-build/BloodBar.app}
+# It is deleted first.
+case "$app" in *?.app) ;; *) echo "Not the name of an app: $app" >&2; exit 1 ;; esac
 arch=${2:-$(uname -m)}
 case "$arch" in
     arm64) target=macos-arm64 ;;
@@ -37,6 +39,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$build</string>
 <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
 <key>LSUIElement</key><true/>
+<key>BloodBarBuilt</key><string>$(date -u +%Y-%m-%d)</string>
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null

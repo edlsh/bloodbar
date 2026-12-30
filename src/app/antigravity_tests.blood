@@ -1,0 +1,206 @@
+namespace bloodbar
+
+// Antigravity's figures from agy and from its status line. Every answer is invented; the failures are those of CodexBar's own tests.
+
+priv const AGY_NOW: f64 = 1798468215000.0
+priv const AGY_HOUR: f64 = 3600000.0
+priv const AGY_LINE: str = "{\"quota\":{\"gemini-5h\":{\"remaining_fraction\":0.6,\"reset_in_seconds\":18000},\"gemini-weekly\":{\"remaining_fraction\":0.8,\"reset_in_seconds\":500000}}}"
+priv fn agy_asked(folder: str, mode: str, line: str, said: Ran) -> Result<Snapshot, Failure> needs { std.sys.Host } {
+    let settings = set_of([("SOURCE_MODE", mode.clone()), ("STATUSLINE_FILE", "/line.json"), ("STATUSLINE_AT", "${show_num(AGY_NOW - 3.0 * AGY_HOUR)}")])
+    provide { Http.Script([], ""), Tool.Watched(folder, [CaseHeader { name: "/line.json", value: line.clone() }], said), Memory.Fixed([]) } { try run_provider("antigravity", AGY_NOW, "UTC", settings, []) }
+}
+priv fn agy_failed(text: str) -> Ran { Ran { found: true, code: 1, err: text.clone() } }
+priv fn agy_report(five: str, week: str) -> str { "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"display_name\":\"Gemini Models\",\"buckets\":[{\"bucket_id\":\"gemini-5h\",\"display_name\":\"Five Hour Limit\",$five},{\"bucket_id\":\"gemini-weekly\",\"display_name\":\"Weekly Limit\",$week}]},{\"display_name\":\"Claude\",\"buckets\":[{\"bucket_id\":\"3p-5h\",\"display_name\":\"Five Hour Limit\",\"remaining_fraction\":0.5,\"disabled\":true},{\"bucket_id\":\"3p-weekly\",\"display_name\":\"Weekly Limit\",\"remaining_fraction\":0.4}]}]}}}" }
+
+test "agy's failures say what is wrong, and never in agy's own words" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let network = "Check your network or proxy settings."
+        let cases: Vec<(Ran, str, str)> = [
+            (agy_failed("Eligibility check failed: failed to get profile picture: Get \"https://lh3.googleusercontent.com/a/private\": EOF"), "network-failure", "agy could not check whether this account may use Antigravity, because a network request failed. $network")
+            (agy_failed("Eligibility check failed: account does not support Google ToS"), "permission-denied", "This account is not eligible for Antigravity.")
+            (agy_failed("invalid_grant"), "authentication-expired", "signed out"), (agy_failed("Token has been expired or revoked"), "authentication-expired", "signed out"), (agy_failed("You are not logged into Antigravity"), "authentication-expired", "signed out")
+            (agy_failed("Select login method:\n1. private@example.com"), "authentication-expired", "signed out"), (agy_failed("keyringAuth: timed out"), "authentication-expired", "signed out"), (agy_failed("Authentication required. Please visit the URL to log in:"), "authentication-expired", "signed out")
+            (agy_failed("Post \"https://usage.invalid/private\": dial tcp: no such host"), "network-failure", "agy could not reach Google. $network"), (agy_failed("proxyconnect tcp: private.example.com:8080 connection refused"), "network-failure", network.clone())
+            // agy says so for a moment before it renews a sign-in by itself. What failed then is something else.
+            (agy_failed("You are currently not signed in.\nPost \"https://usage.invalid/private\": context deadline exceeded"), "network-failure", network.clone()), (agy_failed("You are currently not signed in."), "api-failure", "agy stopped with exit code 1. Run `agy usage` in a terminal to see why.")
+            (agy_failed("private-diagnostic /Users/private geoffrey"), "api-failure", "with exit code 1. Run `agy usage`"), (Ran { found: true, code: 7, err: "private" }, "api-failure", "agy stopped with exit code 7."), (Ran { found: true, code: 255, err: "private" }, "api-failure", "agy stopped before it was done.")
+            (Ran { found: true, code: 255, err: "invalid_grant", late: true }, "network-failure", "agy did not answer in time."), (Ran { found: true, code: 126 }, "api-failure", "agy could not be started."), (Ran {}, "missing-credential", "not found")
+            // A report next to a failure is not trusted, and an answer that is no report asks for a newer agy.
+            (Ran { found: true, code: 1, out: agy_report("\"remaining_fraction\":0.5", "\"remaining_fraction\":0.5") }, "api-failure", "with exit code 1"), (Ran { found: true, code: 0, out: "private" }, "parse-failure", "Update agy")
+        ]
+        for (said, kind, words) in cases {
+            for mode in ["cli", "auto"] {
+                let f = failure_of(agy_asked(t.path(), mode, "", said))
+                assert f.kind == kind && f.message.contains(words) && !f.message.lower().contains("private") && !f.message.contains("http")
+            }
+        }
+        // agy has to start its own server first, which can take more than a minute.
+        for (seconds, late) in [(89u64, false), (91, true)] {
+            let r = provide { Http.Script([], ""), Tool.Slow(seconds), Memory.Fixed([]) } { try run_provider("antigravity", AGY_NOW, "UTC", set_of([("SOURCE_MODE", "cli")]), []) }
+            assert r.is_err() == late
+        }
+        // agy may not use a check to update itself. It ignores "1".
+        let asked = std.sys.Fs.read_text("${t.path()}/touched.txt")?.lines().filter { x => x.starts_with("run ") }
+        for line in asked { assert line == "run /usr/bin/env AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --json" }
+        assert asked.len() == cases.len() * 2
+        // For an added account the command in a terminal would speak about the main one.
+        let w = wiring("antigravity@Work") ?? return assert false
+        assert explain(agy_trouble(agy_failed("private")), w, false, "") == "agy stopped with exit code 1." && !explain(agy_trouble(agy_failed("invalid_grant")), w, false, "").contains("agy login")
+    }
+}
+test "a program that hangs is stopped and says so, and one that cannot start does too" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Seen off, it has more time than this test. So it ends when its folder is gone.
+        program_file("$f/bin/agy", "#!/bin/sh\nn=0; while [ -d '$f' ] && [ $$n -lt 150 ]; do /bin/sleep .1; n=$$((n + 1)); done\n")?
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["SHELL=/nothing"] }
+        let slow = run_tool(at, "/usr/bin/env", ["$f/bin"], [], .No, ["A=true", "agy"], 1, 4096)
+        assert slow.found && slow.late && slow.code == 255
+        std.sys.Fs.remove("$f/bin/agy")?
+        std.sys.write_text("$f/bin/agy", "")?
+        for name in ["agy", "/usr/bin/env"] { let bad = run_tool(at, name, ["$f/bin"], [], .No, ["agy"], 1, 4096); assert bad.found && bad.code == 126 && !bad.late }
+    }
+}
+test "the weekly limit that blocks the five hours is named, and nothing else is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let off = ",\"disabled\":true"
+        let cases: Vec<(str, str, bool)> = [
+            ("\"remaining_fraction\":0.5$off", "\"remaining_fraction\":0", true), ("\"remaining_fraction\":0.5$off", "\"remaining_fraction\":0.01", false), ("\"remaining_fraction\":0.5$off", "\"remaining_fraction\":0$off", false)
+            ("\"remaining_fraction\":1.5$off", "\"remaining_fraction\":0", false), ("\"x\":1$off", "\"remaining_fraction\":0", false), ("\"remaining_fraction\":0.5", "\"remaining_fraction\":0", false)
+        ]
+        for (five, week, blocked) in cases {
+            let u = agy_asked(t.path(), "cli", "", Ran { found: true, code: 0, out: agy_report(five, week) })?
+            let r = Report { provider: "antigravity", at: AGY_NOW, usage: .Some(u) }
+            let w = wiring("antigravity") ?? return assert false
+            let s = Settings { providers: ["antigravity"] }
+            let usage = std.text.join(lines_for(r, w, AGY_NOW, false).main, "\n")
+            let cards = cards_text([r.clone()], false, false, Screen { width: 60 }, AGY_NOW)
+            let d = provide { Hands.Noted(t.path().clone(), true), Keys.Fixed(Map.new()) } { first_desk(Place { home: t.path().clone(), folder: t.path().clone() }, "/x", "antigravity", AGY_NOW) }
+            d.settings = s.clone()
+            d.reports = [r.clone()]
+            let desk = ""
+            for g in desk_page(d, AGY_NOW).groups { for l in g.lines { if l.control is .Value { text } { desk.push("${l.title} $text\n") } } }
+            let menu = provide { Ruler.Even } { menu_deck(["antigravity"], [r.clone()], [], AGY_NOW, s, false).scene(View {}) }
+            let drawn = menu.items.map { i => if i.shape is .Words { text, .. } { text.clone() } else { "" } }
+            assert usage.contains("Gemini 5-hour  Weekly limit reached") == blocked && (cards.lines().filter { l => l.contains("Gemini 5-hour") && l.contains("Weekly limit reached") }.len() == 1) == blocked && desk.contains("Gemini 5-hour Weekly limit reached") == blocked && drawn.contains("Weekly limit reached") == blocked
+            // The other family has no such limit, so its own five hours stay unknown.
+            assert usage.contains("Claude 5-hour  Unavailable") && cards.contains("Unavailable") && drawn.contains("Unavailable")
+        }
+    }
+}
+test "only an event with a quota takes the place of the last one" {
+    for (text, counts) in [
+        (AGY_LINE.clone(), true), ("{\"quota\":{\"credits\":{\"remaining_amount\":0}}}", true), ("{\"quota\":{\"a\":{\"disabled\":true,\"remaining_fraction\":0.5},\"b\":{\"remainingFraction\":1}}}", true)
+        ("{}", false), ("{\"quota\":{}}", false), ("{\"quota\":null}", false), ("{\"quota\":{\"gemini-weekly\":{\"disabled\":true}}}", false), ("{\"quota\":{\"gemini-weekly\":{\"disabled\":true,\"remaining_fraction\":0.5}}}", false)
+        ("{\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":1.5}}}", false), ("{\"quota\":{\"credits\":{\"remaining_amount\":-1}}}", false), ("{\"quota\":{\"\":{\"remaining_fraction\":0.5}}}", false), ("{\"model\":\"x\"}", false), ("no json", false)
+    ] { assert agy_quota_event(text) == counts }
+}
+test "figures from agy's status line keep the time when agy sent them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let then: Option<f64> = .Some(AGY_NOW - 3.0 * AGY_HOUR)
+        assert agy_asked(t.path(), "statusline", AGY_LINE, Ran {})?.seenAt == then
+        for (said, row) in [(Ran {}, ""), (agy_failed("dial tcp: no such host"), ""), (agy_failed("invalid_grant"), "Sign in again")] {
+            let u = agy_asked(t.path(), "auto", AGY_LINE, said)?
+            assert u.seenAt == then && row_of(u, "Signed out") == row
+        }
+        // A file from the future comes from a clock that was wrong. Nobody saw its figures later than now.
+        let ahead = set_of([("SOURCE_MODE", "statusline"), ("STATUSLINE_FILE", "/line.json"), ("STATUSLINE_AT", "${show_num(AGY_NOW + 5.0 * AGY_HOUR)}")])
+        assert (provide { Http.Script([], ""), Tool.Fixed([CaseHeader { name: "/line.json", value: AGY_LINE.clone() }], []), Memory.Fixed([]) } { run_provider("antigravity", AGY_NOW, "UTC", ahead, [])? }).seenAt == .Some(AGY_NOW)
+        let fresh = agy_asked(t.path(), "auto", AGY_LINE, Ran { found: true, code: 0, out: agy_report("\"remaining_fraction\":0.5", "\"remaining_fraction\":0.5") })?
+        assert fresh.seenAt.is_none() && std.json.encode(fresh).contains("seenAt") == false
+        // From the file to the report.
+        let f = t.path().clone()
+        std.sys.write_text("$f/antigravity-statusline.json", AGY_LINE)?
+        let back = std.sys.command("/usr/bin/touch")
+        back.args = ["-t", "202612010000", "$f/antigravity-statusline.json"]
+        let _ = std.sys.Process.run(back)?
+        let s = Settings { providers: ["antigravity"] }
+        s.modes.insert("antigravity", "statusline")
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["SHELL=/nothing"] }
+        let keys = BrowserKeys {}
+        let r = provide { Http.Script([], ""), Keys.Fixed(Map.new()), Tool.Still(at), Memory.Fixed([]), Crypt } { fetch_report("antigravity", s, at, "", false, mut keys) }
+        assert r.usage.is_some() && iso(r.seen()).starts_with("2026-1") && r.seen() < r.at
+        // Everybody who shows an age means that time.
+        assert std.sys.Fs.stat("$f/antigravity-statusline.json")?.modified.ns.to_f64() / 1000000.0 == r.seen()
+    }
+}
+test "every view tells the age of figures that were old when they were read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let s = Settings { providers: ["antigravity"] }
+        let w = wiring("antigravity") ?? return assert false
+        let lane = Limit { usedPercent: 40.0, windowMinutes: .Some(300.0), resetsAt: .Some(AGY_NOW + AGY_HOUR) }
+        for (hours, old) in [(3.0f64, true), (0.0, false)] {
+            let seen = AGY_NOW - hours * AGY_HOUR
+            let u = Snapshot { primary: .Some(lane.clone()), extraWindows: [Extra { id: "antigravity-quota-summary-gemini-5h", title: "Gemini 5-hour", window: lane.clone() }], seenAt: if old { .Some(seen) } else { .None } }
+            let r = Report { provider: "antigravity", at: AGY_NOW, usage: .Some(u) }
+            assert std.text.join(lines_for(r, w, AGY_NOW, false).main, "\n").contains("Last updated 3h ago") == old
+            assert cards_text([r.clone()], false, false, Screen { width: 60 }, AGY_NOW).contains("Last updated") == old
+            let d = provide { Hands.Noted(t.path().clone(), true), Keys.Fixed(Map.new()) } { first_desk(Place { home: t.path().clone(), folder: t.path().clone() }, "/x", "antigravity", AGY_NOW) }
+            d.settings = s.clone()
+            d.reports = [r.clone()]
+            assert short_state(d, w, AGY_NOW).contains("3h ago") == old
+            let checked = desk_page(d, AGY_NOW).groups.map { g => g.lines.filter { l => l.title == "Checked just now" } }.filter { l => l.len() > 0 }
+            assert checked.len() == 1 && (checked[0][0].note == "These figures are from 3h ago.") == old
+            assert std.json.encode(side_rows(d, AGY_NOW).map { x => x.note.clone() }).contains("Figures from 3h ago") == old
+            let menu = provide { Ruler.Even } { menu_deck(["antigravity"], [r.clone()], [], AGY_NOW, s, false).scene(View {}) }
+            assert menu.items.map { i => if i.shape is .Words { text, .. } { text.clone() } else { "" } }.contains("3h ago") == old
+            assert widget_data(s, [r.clone()], AGY_NOW).items[0].at == seen.to_u64() && figures(s, [r.clone()], [], AGY_NOW).accounts[0].at == .Some(seen.to_u64())
+            assert desktop_frame(s, [r.clone()], [], AGY_NOW, 0.0).rows[0].seen == (if old { seen } else { 0.0 }) && desktop_frame(s, [r.clone()], [], AGY_NOW, 0.0).rows[0].at == AGY_NOW
+            assert desktop_frame(s, [r.clone()], [], AGY_NOW, 0.0).text.contains("Figures from 3h ago") == old
+            let failed = desktop_frame(s, [Report { error: "No answer", kind: "network", ..r.clone() }], [], AGY_NOW, 0.0).rows[0].clone()
+            assert failed.details[0].note == "No answer These figures are from ${if old { "3h ago" } else { "just now" }}."
+            assert std.json.encode(board(s, ["antigravity"], [r.clone()], BoardOptions { sight: .Full }, AGY_NOW)).contains("\"updatedAt\":\"${iso(seen)}\"")
+            let feed = feed_accounts(s, [r.clone()], AGY_NOW).accounts[0].clone()
+            assert feed.windows.len() > 0 && feed.label.contains(" · from 3h ago") == old
+            // The menu bar has no room for an age, so it shows none instead of a wrong figure.
+            assert headline(r, AGY_NOW, false) == (if old { "–" } else { "60%" }) && (status_icon("antigravity", .Some(r.clone()), AGY_NOW, false).items.len() == 1) == old
+            // Nobody may start a long job because of old figures.
+            assert guard_quota(r, "session", 10.0, false, AGY_NOW).decision == (if old { "unknown" } else { "ok" })
+            // Reading the same figures again is no new point in the chart.
+            let tracks: Vec<Track> = []
+            for minutes in [0.0f64, 5.0, 10.0] { note_reports(mut tracks, [Report { at: AGY_NOW + minutes * 60000.0, ..r.clone() }]) }
+            let points: u64 = 0
+            for x in tracks { for p in x.samples { if p.at == seen { points += 1 } else { assert !old } } }
+            assert points == tracks.len()
+        }
+    }
+}
+priv fn agy_window(used: f64, reset: f64, at: f64, seen: Option<f64>) -> Report {
+    Report { provider: "antigravity", at, usage: .Some(Snapshot { extraWindows: [Extra { id: "antigravity-quota-summary-gemini-5h", title: "Gemini 5-hour", window: Limit { usedPercent: used, windowMinutes: .Some(300.0), resetsAt: .Some(reset) } }], seenAt: seen }) }
+}
+test "old figures from the status line leave the chart of the present window alone" {
+    let reset = AGY_NOW + 4.0 * AGY_HOUR
+    let minute = 60000.0
+    // When the status line was sent, and when its window ends: over for long, and one that agy has started again early.
+    for (sent, end) in [(-6.0f64, -2.0f64), (-1.0, 1.0)] {
+        let all: Vec<Track> = []
+        for i in 0..4 { note_reports(mut all, [agy_window(10.0 + i.to_f64(), reset, AGY_NOW + i.to_f64() * 5.0 * minute, .None)]) }
+        assert all.len() == 1 && all[0].samples.len() == 4
+        // agy fails once, so the figures come from the status line.
+        note_reports(mut all, [agy_window(90.0, AGY_NOW + end * AGY_HOUR, AGY_NOW + 20.0 * minute, .Some(AGY_NOW + sent * AGY_HOUR))])
+        note_reports(mut all, [agy_window(14.0, reset, AGY_NOW + 25.0 * minute, .None)])
+        // Alone, a window that is over begins no chart.
+        let none: Vec<Track> = []
+        note_reports(mut none, [agy_window(90.0, AGY_NOW + end * AGY_HOUR, AGY_NOW, .Some(AGY_NOW + sent * AGY_HOUR))])
+        assert none.is_empty() == (end < 0.0)
+        assert all.len() == 1 && all[0].samples.map { p => p.used } == [10.0, 11.0, 12.0, 13.0, 14.0] && all[0].past.is_empty() && all[0].reset == reset
+    }
+}
+/// agy answers after this long.
+layer Tool.Slow(needs_seconds: u64): Tool {
+    fn read(path: str, limit: u64) -> str { "" }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { .None }
+    fn there(path: str) -> bool { false }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran { if seconds < needs_seconds { Ran { found: true, code: 255, late: true } } else { Ran { found: true, code: 0, out: agy_report("\"remaining_fraction\":0.5", "\"remaining_fraction\":0.5") } } }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { [] }
+}

@@ -19,6 +19,20 @@ test "one account can be named by its name or number" {
     for (n, id) in [("1", "claude"), ("2", "claude@Work"), ("3", "claude@Home 2")] { assert asks("usage|--provider|claude|--account-index|$n") == id }
     for n in ["0", "4", "-1", "1.5", "x", ""] { assert asks("usage|--provider|claude|--account-index|$n") == "Claude has the accounts 1 to 3. 1 is the main one." }
 }
+test "an exact ID wins over a name that merely shows the same" {
+    let first = Settings { providers: ["claude", "claude@Atelier", "claude@Side"], accounts: ["claude@Atelier", "claude@Side"] }
+    let second = Settings { accounts: ["claude@Side", "claude@Atelier"], ..first.clone() }
+    let cases: Vec<Settings> = [first, second]
+    for x in cases {
+        let s = x.clone()
+        s.accountNames.insert("claude@Atelier", "Side")
+        for typed in ["Side", "side"] { assert one_account("claude", s, CallFlags { account: .Some(typed.clone()) }) is .Ok(id) && id == "claude@Side" }
+        // The other one still answers to the name in its own ID.
+        assert one_account("claude", s, CallFlags { account: .Some("Atelier") }) is .Ok(id) && id == "claude@Atelier"
+        s.accountNames.insert("claude@Atelier", "Office")
+        assert one_account("claude", s, CallFlags { account: .Some("office") }) is .Ok(id) && id == "claude@Atelier"
+    }
+}
 test "a wrong account asks nobody and says what there is" {
     assert asks("usage|--provider|claude|--account|Ghost") == "Claude has no account with this name. Its added accounts: Work, Home 2."
     assert asks("usage|--provider|codex|--account|Work").starts_with("Codex has no added accounts.")
@@ -103,21 +117,22 @@ test "requests and programs get no more than the time that is left" {
         }
     }
 }
-test "a program keeps its own time when the call has to end before" {
-    provide { std.sys.Host } {
+test "a program gets its own time or what is left of the call, whichever is less" {
+    provide { std.sys.Host, Family } {
         let t = std.r#test.TempDir.with_prefix("bloodbar limit")?
         defer t.close_quiet()
         let f = t.path().clone()
-        program_file("$f/hangs", "#!/bin/sh\nexec /bin/sleep 20\n")?
+        // Seen off, it has more time than this test. So it ends when its folder is gone.
+        program_file("$f/hangs", "#!/bin/sh\nn=0; while [ -d '$f' ] && [ $$n -lt 200 ]; do /bin/sleep .1; n=$$((n + 1)); done\n")?
         let program = Program { path: "$f/hangs", folders: ["/bin"] }
-        // Whoever started the call sees the program off, with time to finish. Here are the seconds until the call ends; 0 means no limit.
-        for left in [1u64, 15, 0] {
+        // The seconds until the call ends, where 0 means no limit, and those that the program may take.
+        for (left, own) in [(1u64, 15u64), (15, 1), (0, 1)] {
             for talks in [false, true] {
                 let start = std.sys.Clock.now()
                 let at = Place { home: f.clone(), folder: f.clone(), until: if left == 0 { 0 } else { start + left * 1000000000 } }
-                if talks { assert talk_with(at, program, [], ["{}"], "1", 2).is_empty() } else { assert run_found(at, program, [], 2, 4096).code == 255 }
+                if talks { assert talk_with(at, program, [], ["{}"], "1", own).is_empty() } else { assert run_found(at, program, [], own, 4096).code == 255 }
                 let spent = std.sys.Clock.now() - start
-                assert spent > 1900000000 && spent < 10000000000
+                assert spent > 900000000 && spent < 10000000000
             }
         }
     }
@@ -140,8 +155,55 @@ test "the login shell is asked in the time that is left, and one that was cut sh
         assert found_at(short, [], [], .Daily).is_empty() && std.sys.Clock.now() - start < 1400000000
         assert time_over(short.until) && !std.sys.Fs.read_text("$f/state.json")?.contains("$f/slow")
         // Not even started when the time is over.
-        assert found_at(Place { env: ["SHELL=$f/quick-too"], ..short.clone() }, [], [], .Now).is_empty()
+        let _ = found_at(Place { until: short.until, ..quick.clone() }, [], [], .Now)
+        assert times_asked(f) == 1
         assert found_at(slow, [], [], .Daily) == "$f/node/bin/codex" && times_asked(f) == 2
+    }
+}
+test "a short limit holds while another BloodBar asks the login shell or makes the guard against the browser" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar limit")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        program_file("$f/node/bin/codex", "")?
+        program_file("$f/shell", "#!/bin/sh\necho x >> '$f/asked.txt'\nexport PATH='$f/node/bin'\neval \"$$4\"\n")?
+        program_file("$f/tool", "#!/bin/sh\necho x > '$f/started'\n")?
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["SHELL=$f/shell"] }
+        let tool = Program { path: "$f/tool", folders: ["/bin"] }
+        for (name, guard) in [("shell.path", false), ("no-browser", true)] {
+            // A lock counts for each opened file, so this is as good as another process.
+            let held = std.sys.Fs.lock_path_within("$f/$name", std.time.seconds(1))?
+            let start = std.sys.Clock.now()
+            let short = Place { until: start + 400000000, ..at.clone() }
+            if guard { assert run_found(short, tool, [], 5, 64).late } else { assert found_at(short, [], [], .Daily).is_empty() }
+            let spent = std.sys.Clock.now() - start
+            std.sys.Fs.Lock.release(move held)
+            assert spent > 300000000 && spent < 1500000000 && time_over(short.until)
+        }
+        // Nothing was asked, started or remembered, so the next call finds everything.
+        assert times_asked(f) == 0 && !std.sys.Fs.exists("$f/started")? && !std.sys.Fs.exists("$f/state.json")?
+        assert found_at(at, [], [], .Daily) == "$f/node/bin/codex" && run_found(at, tool, [], 5, 64).code == 0
+    }
+}
+test "a program that nobody had time to look for or to start is late, not missing" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar limit")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        program_file("$f/node/bin/tcr", "#!/bin/sh\necho x > '$f/started'\n")?
+        program_file("$f/slow", "#!/bin/sh\n/bin/sleep 1.5\nexport PATH='$f/node/bin'\neval \"$$4\"\n")?
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["SHELL=$f/slow"] }
+        for (name, args) in [("tcr", ""), ("/usr/bin/env", "MARK=one|tcr")] {
+            let ran = run_tool(Place { until: std.sys.Clock.now() + 400000000, ..at.clone() }, name, [], [], .Daily, args.split("|"), 5, 64)
+            assert ran.late && ran.found && read_tcr(ran).note == "tcr did not answer."
+        }
+        // Without a limit the shell has its time. What it does not know is missing then.
+        assert run_tool(at, "tcr", [], [], .Daily, [], 5, 64).code == 0 && std.sys.Fs.exists("$f/started")?
+        assert !run_tool(at, "cswap", [], [], .Daily, [], 5, 64).found
+        std.sys.Fs.remove("$f/started")?
+        let over = Place { until: std.sys.Clock.now(), ..at.clone() }
+        let tcr = Program { path: "$f/node/bin/tcr", folders: ["/bin"] }
+        assert run_found(over, tcr, [], 5, 64).late && talk_with(over, tcr, [], ["{}"], "1", 5).is_empty() && !std.sys.Fs.exists("$f/started")?
     }
 }
 test "a call that ran out of time does not keep the app from asking" {

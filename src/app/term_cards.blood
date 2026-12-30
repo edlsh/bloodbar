@@ -52,27 +52,21 @@ priv fn bar(percent: f64, width: u64) -> str {
     "${std.text.repeat("█", full)}${std.text.repeat("░", width - full)}"
 }
 
-priv struct Gauge { label: str, used: Option<f64>, notes: Vec<str> = [] }
+// `unknown` stands in place of the figure when there is none.
+priv struct Gauge { label: str, used: Option<f64>, unknown: str = "Unavailable", notes: Vec<str> = [] }
 priv struct Sheet { name: str, color: u32, source: str, plan: str, who: str, gauges: Vec<Gauge> = [], rows: Vec<(str, str)> = [], trouble: str = "" }
 priv const SHEET_ROWS: u64 = 6
-priv fn sheet(r: Report, now: f64) -> Option<Sheet> {
-    let w = wiring(r.provider) ?? return .None
+priv fn sheet(r: Report, w: Wiring, now: f64) -> Option<Sheet> {
     let u = r.usage ?? return .None
     let out = Sheet { name: plain_line(w.name), color: look(r.provider).color, source: plain_line(r.source), plan: plain_line(plan_of(w.kind(), u) ?? ""), who: "" }
     if u.identity is .Some(i) { out.who = plain_line(who_text(w.kind(), i)) }
-    let all = panes(w, u, now)
-    // The same windows in the same order, but as a longer one leaves them. IDs do not tell them apart: some come from the service.
-    let extras = extra_windows(w.kind(), u, now)
-    let limits: Vec<Limit> = []
-    if all.len() > extras.len() { for slot in main_windows(w.kind(), u, now) { if slot is .Some(l) { limits.push(l.clone()) } } }
-    for e in extras { limits.push(e.window.clone()) }
-    for i in 0..all.len() {
-        let p = all[i].clone()
+    for q in panes(w, u, now) {
+        let p = q.clone()
         if p.idle { continue }
-        p.limit = limits[i].clone()
+        if p.stopped is .Some(l) { p.limit = l }
         let g = Gauge { label: plain_line(p.label), used: if p.known { .Some(p.limit.usedPercent) } else { .None } }
         if p.limit.resetsAt is .Some(t) { g.notes.push(if t > now { "Resets ${countdown(t - now)}" } else { "Reset due" }) }
-        if p.limit.resetDescription is .Some(d) { g.notes.push(plain_line(d)) }
+        if p.limit.resetDescription is .Some(d) { if p.known { g.notes.push(plain_line(d)) } else { g.unknown = plain_line(d) } }
         if pace_of(w.kind(), p.limit, now) is .Some(x) { if x.early && p.known { g.notes.push("Runs out ${countdown(x.empty_in)}") } }
         out.gauges.push(g)
     }
@@ -83,15 +77,14 @@ priv fn sheet(r: Report, now: f64) -> Option<Sheet> {
     }
     for h in [shown_costs(r), u.costUsage.clone()] {
         let x = h ?? continue
-        let sum = 0.0
-        for e in x.entries { sum += e.cost }
-        out.rows.push((plain_line(x.historyLabel), money_in(sum, x.currency)))
+        out.rows.push((plain_line(x.historyLabel), history_cost(x)))
     }
+    if !costs_note(r).is_empty() { out.rows.push(("Costs", plain_line(costs_note(r)))) }
     let more: u64 = 0
     for d in u.details { for x in d.rows { if out.rows.len() < SHEET_ROWS { out.rows.push((plain_line(x.label), plain_line(x.value))) } else { more += 1 } } }
     if more > 0 { out.rows.push(("$more more", "bloodbar usage")) }
     if r.trouble is .Some(t) { out.trouble = plain_line(t.words) }
-    if !r.error.is_empty() || now - r.at > 900000.0 { out.rows.push(("Last updated", age(now - r.at))) }
+    if !r.error.is_empty() || now - r.seen() > 900000.0 { out.rows.push(("Last updated", age(now - r.seen()))) }
     .Some(out)
 }
 
@@ -135,7 +128,7 @@ priv fn card_lines(s: Sheet, width: u64, show_used: bool, t: Screen) -> Vec<str>
         if g.used is .Some(used) {
             out.push(ends(t, inner, g.label, "", "${percent_text(used, show_used)} ${if show_used { "used" } else { "left" }}", left_ink(used)))
             out.push(ends(t, inner, bar(if show_used { used } else { 100.0 - used }, inner), if used >= 75.0 || !t.rich { left_ink(used) } else { own }, "", ""))
-        } else { out.push(ends(t, inner, g.label, "", "Unavailable", "2")) }
+        } else { out.push(ends(t, inner, g.label, "", g.unknown, "2")) }
         if g.notes.len() > 0 { out.push(ends(t, inner, std.text.join(g.notes, " · "), "2", "", "")) }
     }
     for (label, value) in s.rows { out.push(ends(t, inner, label, "2", value, "")) }
@@ -220,7 +213,7 @@ priv fn wrapped(mut out: Vec<str>, text: str, width: u64, code: str, t: Screen) 
 }
 
 /// Everything `bloodbar cards` prints. Providers that failed are listed below the others.
-pub fn cards_text(reports: Vec<Report>, show_used: bool, brief: bool, screen: Screen, now: f64) -> str {
+pub fn cards_text(reports: Vec<Report>, show_used: bool, brief: bool, screen: Screen, now: f64, names: Veil = Veil {}) -> str {
     let t = screen
     if t.width < 20 { t.width = 20 }
     let sheets: Vec<Sheet> = []
@@ -229,12 +222,13 @@ pub fn cards_text(reports: Vec<Report>, show_used: bool, brief: bool, screen: Sc
     let soon: Option<(str, f64)> = .None
     let late: Vec<str> = []
     let said: Vec<str> = []
-    for r in reports {
-        let w = wiring(r.provider) ?? continue
+    for whole in reports {
+        let r = names.report(whole)
+        let w = names.wiring(r.provider) ?? continue
         let name = plain_line(w.name)
         if !r.error.is_empty() || r.usage.is_none() { failed.push("$name: ${if r.error.is_empty() { "No data yet" } else { plain_line(r.error) }}") }
         for x in r.switchers { if !x.note.is_empty() && !brief { said.push("${x.source}: ${plain_line(x.note)}") } }
-        if !brief { if sheet(r, now) is .Some(s) { sheets.push(s) }; for m in managed_sheets(r, now) { sheets.push(m.clone()) }; continue }
+        if !brief { if sheet(r, w, now) is .Some(s) { sheets.push(s) }; for m in managed_sheets(r, now) { sheets.push(m.clone()) }; continue }
         if r.usage.is_none() { continue }
         let need = report_quota(.Some(r.clone()), now)
         if need is .Some(q) {

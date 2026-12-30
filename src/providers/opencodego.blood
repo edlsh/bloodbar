@@ -128,7 +128,7 @@ priv fn opencodego_web(ctx: Ctx) -> OpencodegoUse needs { Net } fails { Failure 
 
 // --- what OpenCode keeps on this Mac ---
 
-/// What a query prints, or the reason it did not run: "missing", "no table" or "failed".
+/// What a query prints, or the reason it did not run: "missing", "no table", "locked", "damaged" or "failed".
 priv fn opencodego_query(path: str, sql: str, limit: u64) -> (str, str) needs { Tool } {
     let run = Tool.run("/usr/bin/sqlite3", ["-readonly", "-batch", path.clone(), ".timeout 250", sql.clone()], 20, limit)
     if run.code != 0 && run.err.contains("unable to open") {
@@ -137,28 +137,59 @@ priv fn opencodego_query(path: str, sql: str, limit: u64) -> (str, str) needs { 
         if !trim(Tool.run("/bin/ls", ["-d", "$path-wal", "$path-shm"], 5, 4096).out).is_empty() { return ("", "failed") }
         run = Tool.run("/usr/bin/sqlite3", ["-readonly", "-batch", "file:${encode(path).replace("%2F", "/")}?immutable=1", sql.clone()], 20, limit)
     }
-    if run.code == 0 { (run.out.clone(), "") } else { ("", if run.err.contains("no such table") { "no table" } else { "failed" }) }
+    if run.code == 0 { return (run.out.clone(), "") }
+    for (words, problem) in [("no such table", "no table"), ("is locked", "locked"), ("not a database", "damaged"), ("malformed", "damaged")] { if run.err.contains(words) { return ("", problem.clone()) } }
+    ("", "failed")
 }
 priv const OPENCODEGO_MESSAGES: str = r#"SELECT id AS messageID, CAST(COALESCE(json_extract(data, '$.time.created'), time_created) AS INTEGER) AS createdMs, CAST(json_extract(data, '$.cost') AS REAL) AS cost,
-  json_type(data, '$.cost') IN ('integer', 'real') AS hasCost FROM message
+  json_type(data, '$.cost') IN ('integer', 'real') AS hasCost, json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens, json_extract(data, '$.tokens.input', '$.tokens.output', '$.tokens.reasoning', '$.tokens.cache.read', '$.tokens.cache.write') AS counts,
+  json_extract(data, '$.time.completed') AS done FROM message
   WHERE json_valid(data) AND json_extract(data, '$.providerID') = 'opencode-go' AND json_extract(data, '$.role') = 'assistant'"#
-// Finished steps carry the cost when there are any; otherwise the message does.
-priv const OPENCODEGO_STEPS: str = r#"SELECT CASE WHEN p.message_id IS NULL THEN m.createdMs ELSE CAST(COALESCE(json_extract(p.data, '$.time.created'), p.time_created, m.createdMs) AS INTEGER) END AS createdMs,
-  CASE WHEN p.message_id IS NULL THEN m.cost ELSE CAST(json_extract(p.data, '$.cost') AS REAL) END AS cost, m.messageID AS messageID
+// A forked session starts with copies of the old answers under new IDs. Everything else stays the same: start, end, model, cost and the counts
+// of tokens. An answer that has not ended is no copy.
+// Without the CAST sqlite3 makes no index for the ID, and the newer table takes seconds.
+priv const OPENCODEGO_ONCE: str = "SELECT CAST(min(messageID) AS TEXT) AS messageID, createdMs, cost, hasCost, model, tokens, counts, done FROM (MESSAGES) WHERE createdMs >= SINCE GROUP BY createdMs, done, model, cost, counts, CASE WHEN done IS NULL THEN messageID END"
+// Finished steps carry the cost when there are any; otherwise the message does. Copied steps have the time of the fork, which is after the answer's end.
+priv const OPENCODEGO_STEPS: str = r#"SELECT CASE WHEN p.message_id IS NULL THEN m.createdMs ELSE CAST(COALESCE(json_extract(p.data, '$.time.created'), min(p.time_created, m.done), p.time_created, m.createdMs) AS INTEGER) END AS createdMs,
+  CASE WHEN p.message_id IS NULL THEN m.cost ELSE CAST(json_extract(p.data, '$.cost') AS REAL) END AS cost, m.messageID AS messageID,
+  m.model AS model, CASE WHEN p.message_id IS NULL THEN m.tokens ELSE json_extract(p.data, '$.tokens') END AS tokens, m.createdMs AS made, m.done AS done, m.cost AS paid, m.counts AS counts
   FROM (MESSAGES) m LEFT JOIN part p ON m.messageID = p.message_id AND CASE WHEN substr(p.data, 1, 15) IN ('{"type":"tool",', '{"type":"text",') THEN 0
     WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') = 'step-finish' AND json_type(p.data, '$.cost') IN ('integer', 'real') ELSE 0 END
   WHERE p.message_id IS NOT NULL OR m.hasCost"#
-// Newer versions write another table; a message that is in both counts once.
-priv const OPENCODEGO_NEWER: str = r#"UNION ALL SELECT CAST(COALESCE(json_extract(s.data, '$.time.created'), s.time_created) AS INTEGER), CAST(json_extract(s.data, '$.cost') AS REAL) FROM session_message s
+// Newer versions write another table. It can have the same messages, which count once.
+priv const OPENCODEGO_NEWER: str = r#"SELECT s.id AS messageID, CAST(COALESCE(json_extract(s.data, '$.time.created'), s.time_created) AS INTEGER) AS createdMs, CAST(json_extract(s.data, '$.cost') AS REAL) AS cost,
+    json_extract(s.data, '$.model.id') AS model, json_extract(s.data, '$.tokens') AS tokens, json_extract(s.data, '$.tokens.input', '$.tokens.output', '$.tokens.reasoning', '$.tokens.cache.read', '$.tokens.cache.write') AS counts,
+    json_extract(s.data, '$.time.completed') AS done, s.type AS type FROM session_message s
   WHERE s.type IN ('assistant', 'compaction') AND json_valid(s.data) AND json_extract(s.data, '$.model.providerID') = 'opencode-go' AND json_type(s.data, '$.cost') IN ('integer', 'real')
-    AND NOT EXISTS (SELECT 1 FROM old WHERE old.messageID = s.id AND old.createdMs > 0 AND old.cost BETWEEN 0 AND 1.7976931348623157e308)"#
-/// Prints the first use ever, then "time|cost" since `from`, then "end".
+    AND NOT EXISTS (SELECT 1 FROM OLD WHERE messageID = s.id AND GOOD)"#
+// Copies in that table. Moving a database there gives a copy the time of the fork as its end, so the end tells nothing here. A compaction
+// has none. An answer in the old table is compared by its own cost and counts, not by those of its steps.
+priv const OPENCODEGO_NEWER_ONCE: str = r#"SELECT min(messageID), createdMs, cost, model, tokens FROM (NEWER) n WHERE createdMs >= SINCE AND NOT EXISTS (SELECT 1 FROM old WHERE old.made = n.createdMs AND old.counts = n.counts AND old.paid = n.cost AND old.model IS n.model AND old.done IS NOT NULL AND n.done IS NOT NULL AND GOOD)
+  GROUP BY createdMs, model, cost, counts, CASE WHEN done IS NULL AND type != 'compaction' THEN messageID END"#
+// A count of tokens; anything but a positive number is 0.
+priv fn opencodego_count(name: str) -> str { "CASE WHEN json_valid(tokens) THEN max(0, CAST(COALESCE(json_extract(tokens, '$$.$name'), 0) AS INTEGER)) ELSE 0 END" }
+/// Prints the first use ever, then "time|cost" since `from`, then "time|cost|input|output|requests|those with tokens but a cost of 0|model" for each quarter of an hour, which
+/// is enough to split days in every time zone, then "end". sqlite3 keeps only the answers since `from` in memory, as the history can be years long.
 priv fn opencodego_sql(tables: Vec<str>, from: f64) -> str {
-    let messages = tables.contains("message")
-    let old = if !messages { "SELECT NULL AS createdMs, NULL AS cost, NULL AS messageID WHERE 0" } else if tables.contains("part") { OPENCODEGO_STEPS.replace("MESSAGES", OPENCODEGO_MESSAGES) } else { "SELECT createdMs, cost, messageID FROM ($OPENCODEGO_MESSAGES) WHERE hasCost" }
-    let newer = if tables.contains("session_message") { OPENCODEGO_NEWER } else { "" }
     let good = "createdMs > 0 AND cost BETWEEN 0 AND 1.7976931348623157e308"
-    "WITH old AS MATERIALIZED ($old), used AS MATERIALIZED (SELECT * FROM (SELECT createdMs, cost FROM old $newer) WHERE $good) SELECT 'first', min(createdMs) FROM used UNION ALL SELECT createdMs, cost FROM used WHERE createdMs >= ${show_num(from)} UNION ALL SELECT 'end', 0"
+    let none = "SELECT NULL AS createdMs, NULL AS cost, NULL AS messageID, NULL AS model, NULL AS tokens, NULL AS made, NULL AS done, NULL AS paid, NULL AS counts WHERE 0"
+    let plain = "SELECT createdMs, cost, messageID, model, tokens, createdMs AS made, done, cost AS paid, counts FROM (MESSAGES) WHERE hasCost"
+    let rows = if !tables.contains("message") { none } else if tables.contains("part") { OPENCODEGO_STEPS } else { plain }
+    let every = rows.replace("MESSAGES", OPENCODEGO_MESSAGES)
+    let first = "SELECT createdMs, cost FROM ($every)"
+    let used = "SELECT createdMs, cost, model, tokens FROM old"
+    if tables.contains("session_message") {
+        first = "$first UNION ALL SELECT createdMs, cost FROM (${OPENCODEGO_NEWER.replace("OLD", "($every)")})"
+        used = "$used UNION ALL SELECT createdMs, cost, model, tokens FROM (${OPENCODEGO_NEWER_ONCE.replace("NEWER", OPENCODEGO_NEWER.replace("OLD", "old"))})"
+    }
+    let input = "${opencodego_count("input")} + ${opencodego_count("cache.read")} + ${opencodego_count("cache.write")}"
+    let output = "${opencodego_count("output")} + ${opencodego_count("reasoning")}"
+    // A line break in a name would end the row.
+    let model = "replace(replace(COALESCE(model, ''), char(10), ' '), char(13), ' ')"
+    let quarters = "SELECT (createdMs / 900000 * 900000) || '|' || total(cost) || '|' || total($input) || '|' || total($output) || '|' || count(*) || '|' || total(cost = 0 AND $input + $output > 0), $model AS name FROM used GROUP BY createdMs / 900000, name"
+    let sql = "WITH old AS MATERIALIZED (${rows.replace("MESSAGES", OPENCODEGO_ONCE.replace("MESSAGES", OPENCODEGO_MESSAGES))}), used AS MATERIALIZED (SELECT * FROM ($used) WHERE GOOD AND createdMs >= ${show_num(from)}) SELECT 'first', min(createdMs) FROM ($first) WHERE GOOD UNION ALL SELECT createdMs, cost FROM used UNION ALL SELECT * FROM ($quarters) UNION ALL SELECT 'end', 0"
+    // An answer can start before `from` and have steps after it.
+    sql.replace("GOOD", good).replace("SINCE", show_num(from - DAY))
 }
 // The same day and time in a month, or the month's last day at that time.
 priv fn opencodego_month(year: i64, month: i64, anchor: f64) -> f64 {
@@ -202,14 +233,33 @@ priv fn opencodego_estimate(out: str, now: f64) -> Option<OpencodeQuota> {
     let by_week = OpencodeWindow { used: opencodego_share(weekly, 30.0), seconds: .Some(opencode_wait(week + 7.0 * DAY, now)) }
     .Some(OpencodeQuota { rolling, weekly: .Some(by_week), monthly: .Some(OpencodeWindow { used: opencodego_share(monthly, 60.0), seconds: .Some(opencode_wait(end, now)) }) })
 }
-priv fn opencodego_local(ctx: Ctx) -> Option<OpencodeQuota> needs { Tool } {
+/// What OpenCode wrote down for each day and model. These are its own prices, the ones that the plan's limits count.
+priv fn opencodego_days(out: str, now: f64) -> Option<History> needs { std.sys.Clock } {
+    let today = iso_day(now + offset(now))
+    let first = iso_day(now + offset(now) - 29.0 * DAY)
+    let spent = LocalDays {}
+    for line in out.split("\n") {
+        let p = line.split("|")
+        if p.len() < 7 { continue }
+        let t = opencode_decimal(p[0]) ?? continue
+        let day = iso_day(t + offset(t))
+        if day < first || day > today { continue }
+        let model = std.text.join(p.slice(6, p.len()), "|")
+        // OpenCode writes 0 for free models and for those that it has no price for.
+        spent.add(day, model, LocalUse { cost: to_number(p[1]), input: to_number(p[2]), output: to_number(p[3]), requests: to_number(p[4]), unpriced: if free_model(model) { 0.0 } else { to_number(p[5]) } })
+    }
+    spent.history(today)
+}
+priv struct OpencodegoLocal { quota: OpencodeQuota, spent: Option<History> }
+priv fn opencodego_local(ctx: Ctx) -> Option<OpencodegoLocal> needs { Tool, std.sys.Clock } {
     if ctx.setting("HOME").is_empty() { return .None }
     let path = "${ctx.setting("HOME")}/.local/share/opencode/opencode.db"
     let (names, _) = opencodego_query(path, "SELECT name FROM sqlite_master WHERE name IN ('message', 'part', 'session_message')", 4096)
     let tables = trim(names).split("\n")
     if !tables.contains("message") && !tables.contains("session_message") { return .None }
     let (out, _) = opencodego_query(path, opencodego_sql(tables, ctx.now - 32.0 * DAY), 8388608)
-    opencodego_estimate(out, ctx.now)
+    let quota = opencodego_estimate(out, ctx.now) ?? return .None
+    .Some(OpencodegoLocal { quota, spent: opencodego_days(out, ctx.now) })
 }
 
 priv fn opencodego_token(raw: str) -> str fails { Failure } {
@@ -226,7 +276,13 @@ priv fn opencodego_cli(ctx: Ctx) -> str needs { Tool } fails { Failure } {
     let path = if name.is_empty() { "$folder/opencode.db" } else if name.starts_with("/") { name } else { "$folder/$name" }
     let sql = "SELECT json_object('id', integration_id, 'text', typeof(value) = 'text', 'value', value) FROM credential WHERE active = 1 AND integration_id IN ('opencode-go', 'opencode') ORDER BY integration_id = 'opencode-go' DESC LIMIT 2"
     let (out, problem) = opencodego_query(path, sql, 262144)
-    if problem == "failed" { fail bad }
+    // None of these says anything about the sign-in, so a new one would not help.
+    match problem {
+        "locked" => fail down("Another program is using OpenCode's database. BloodBar tries again at the next check.")
+        "damaged" => fail api("OpenCode's database is damaged, so BloodBar cannot read the sign-in in it. Add an API key in BloodBar, or sign in at opencode.ai in your browser.")
+        "failed" => fail api("BloodBar could not read OpenCode's database. Add an API key in BloodBar, or sign in at opencode.ai in your browser.")
+        _ => ()
+    }
     if problem.is_empty() {
         let lines = trim(out).split("\n")
         if lines[0].is_empty() { return "" }
@@ -243,7 +299,7 @@ priv fn opencodego_cli(ctx: Ctx) -> str needs { Tool } fails { Failure } {
         match v.get("type").str() ?? "" {
             "key" => { return opencodego_token(v.get("key").str() ?? "")? }
             "oauth" => {
-                if (v.get("expires").count() ?? fail bad) <= ctx.now { fail expired("OpenCode's sign-in has expired. Open OpenCode once to renew it.") }
+                if (v.get("expires").count() ?? fail bad) <= ctx.now { fail idle("OpenCode's sign-in has expired. Open OpenCode once to renew it.") }
                 return opencodego_token(v.get("access").str() ?? "")?
             }
             _ => fail bad
@@ -268,45 +324,47 @@ priv fn opencodego_result(u: OpencodegoUse, now: f64, estimated: bool) -> Snapsh
 }
 priv fn opencodego_keyed(ctx: Ctx, explicit: bool) -> Snapshot needs { Net } fails { Failure } {
     let key = ctx.setting("OPENCODE_API_KEY")
-    if key.is_empty() && !explicit { key = opencodego_cli(ctx)? }
+    let way = "api"
+    if key.is_empty() && !explicit { key = opencodego_cli(ctx)?; way = "cli" }
     if key.is_empty() { fail missing("Set OPENCODE_API_KEY, or sign in at opencode.ai.") }
-    opencodego_result(OpencodegoUse { quota: .Some(opencodego_api(ctx, key)?) }, ctx.now, false)
+    opencodego_result(OpencodegoUse { quota: .Some(opencodego_api(ctx, key)?) }, ctx.now, false).by(way)
 }
 // Real numbers replace the estimate; the balance is added to either.
 priv fn opencodego_mixed(ctx: Ctx, local: OpencodeQuota) -> Snapshot needs { Net } {
     let key = ctx.setting("OPENCODE_API_KEY")
     let use = OpencodegoUse {}
+    let way = "api"
     if !key.is_empty() { if (try opencodego_api(ctx, key)) is .Ok(q) { use.quota = .Some(q) } }
-    if (try opencodego_web(ctx)) is .Ok(web) { if use.quota.is_none() { use.quota = web.quota }; use.zen = web.zen }
+    if (try opencodego_web(ctx)) is .Ok(web) { if use.quota.is_none() && web.quota.is_some() { use.quota = web.quota; way = "web" }; use.zen = web.zen }
     if use.quota.is_none() && use.zen.is_none() && key.is_empty() {
         let token = opencodego_cli(ctx) ?? ""
-        if !token.is_empty() { if (try opencodego_api(ctx, token)) is .Ok(q) { use.quota = .Some(q) } }
+        if !token.is_empty() { if (try opencodego_api(ctx, token)) is .Ok(q) { use.quota = .Some(q); way = "cli" } }
     }
-    if use.quota.is_some() { return opencodego_result(use, ctx.now, false) }
+    if use.quota.is_some() { return opencodego_result(use, ctx.now, false).by(way) }
     use.quota = .Some(local.clone())
-    opencodego_result(use, ctx.now, true)
+    opencodego_result(use, ctx.now, true).by("local")
 }
 pub fn opencodego(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     let manual = ctx.setting("COOKIE_MODE") == "manual"
     let explicit = manual || !ctx.setting("OPENCODE_GO_WORKSPACE_ID").is_empty()
-    if mode == "web" { return opencodego_result(opencodego_web(ctx)?, ctx.now, false) }
+    if mode == "web" { return opencodego_result(opencodego_web(ctx)?, ctx.now, false).by("web") }
     if mode == "api" { return opencodego_keyed(ctx, explicit)? }
     if explicit {
         // A chosen account is never swapped for another one on this Mac, unless its session is gone.
         match try opencodego_web(ctx) {
-            .Ok(u) => return opencodego_result(u, ctx.now, false)
+            .Ok(u) => return opencodego_result(u, ctx.now, false).by("web")
             .Err(f) => { if manual || (f.kind != "authentication-expired" && f.kind != "missing-credential") { fail f } }
         }
     }
-    if opencodego_local(ctx) is .Some(q) { return opencodego_mixed(ctx, q) }
+    if opencodego_local(ctx) is .Some(x) { let out = opencodego_mixed(ctx, x.quota); out.costUsage = x.spent.clone(); return out }
     if !ctx.setting("OPENCODE_API_KEY").is_empty() {
         match try opencodego_keyed(ctx, explicit) { .Ok(out) => return out, .Err(f) => { if explicit { fail f } } }
-        return opencodego_result(opencodego_web(ctx)?, ctx.now, false)
+        return opencodego_result(opencodego_web(ctx)?, ctx.now, false).by("web")
     }
     if !explicit {
         match try opencodego_web(ctx) {
-            .Ok(u) => return opencodego_result(u, ctx.now, false)
+            .Ok(u) => return opencodego_result(u, ctx.now, false).by("web")
             .Err(f) => { if f.kind != "authentication-expired" && f.kind != "missing-credential" { fail f } }
         }
     }

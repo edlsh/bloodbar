@@ -10,23 +10,69 @@ namespace bloodbar
 /// include them. `unpriced`: those without a known price; `requests` and the tokens do include them.
 pub struct CostDay { day: str, model: str, input: f64, cached: f64, written: f64, output: f64, reasoning: f64, requests: f64, cost: Option<f64>, left_out: f64 = 0.0, unpriced: f64 = 0.0 }
 pub fn CostDay.tokens(d: CostDay) -> f64 { d.input + d.cached + d.written + d.output }
-/// `partial`: the time ran out before all files were read; the next scan goes on from there.
-pub struct CostReport { days: Vec<CostDay> = [], partial: bool = false, note: str = "" }
+/// `partial`: the time ran out before all files were read; the next scan goes on from there. `missing`: what else people should know about
+/// the sums. `short`: they leave use out that BloodBar could not read.
+pub struct CostReport { days: Vec<CostDay> = [], partial: bool = false, note: str = "", folders: Vec<u64> = [], missing: str = "", short: bool = false }
 
 priv const COST_BLOCK: u64 = 262144
 // Resume points of files that were touched this recently are kept; an older file that grows is read again from its start.
 priv const COST_WARM: f64 = 172800000.0
-// The sums of days that have left the period stay for a longer one, but never for more than this.
-priv const COST_LONGEST: f64 = 34560000000.0
+/// The sums of days that have left the period stay for a longer one, but only those of today and this many days before. A view of more
+/// days must say that costs of deleted logs can be missing.
+pub const COST_KEPT_DAYS: u64 = 400
+
+/// What a scan found, also when it could not be saved. `old`: what an older BloodBar knew, until all logs were read again. `saved`: the file
+/// has all of it, because nothing was new or the scan could not run. `book` may then lack its rows, which cost_with_rows takes from there.
+/// `note`: why there was no scan. `partial`: another scan would find more now. `short` and `missing`: see CostReport. `lines`: the days of
+/// the scan, when it did not keep its rows.
+pub struct CostScan { book: CostBook = CostBook {}, old: Option<CostBook> = .None, partial: bool = false, saved: bool = false, note: str = "", lines: Vec<CostLine> = [], folders: Vec<u64> = [], short: bool = false, missing: str = "" }
 
 /// `mark` is the name of an added account, whose sums have a file of their own.
 /// Adds up the last `days` days, today included, for "codex" or "claude". `env` holds CODEX_HOME and CLAUDE_CONFIG_DIR when they
 /// are set; `folder` is BloodBar's own data folder; `now` is in milliseconds; `zone` is a name such as "America/New_York".
-pub fn cost_scan(provider: str, mark: str, home: str, folder: str, env: Vec<Header>, now: f64, zone: str, days: u64, budget_ms: f64) -> CostReport needs { std.sys.Fs, std.sys.Clock } {
-    if provider != "codex" && provider != "claude" { return CostReport { note: "Costs are not available for $provider." } }
-    if home.is_empty() || !home.starts_with("/") { return CostReport { note: "The home folder is unknown." } }
-    let source = "$provider${if mark.is_empty() { "" } else { "@$mark" }}"
-    let roots = if provider == "codex" { codex_roots(home, env) } else { claude_roots(home, env) }
+pub fn cost_scan(provider: str, mark: str, home: str, folder: str, env: Vec<Header>, now: f64, zone: str, days: u64, budget_ms: f64, owners: CostOwn = CostOwn {}) -> CostReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let CostScan { book, old, partial, note, lines, folders, short, missing, .. } = cost_scan_now(provider, mark, home, folder, env, now, zone, days, budget_ms, false, owners)
+    if !note.is_empty() { return CostReport { note } }
+    let z = cost_zone(zone)
+    let today = z.day(now)
+    let since = today - (if days == 0 { 0 } else { days.to_i64() - 1 })
+    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+    let lost = book.lost
+    let report = CostReport { partial, folders, short, missing }
+    let ask = CostAsk { from: iso_day(since.to_f64() * DAY), to: iso_day(today.to_f64() * DAY), zone: z, by: [.Day, .Model], served: [provider.clone()] }
+    report.days = cost_days(lines)
+    if old is .Some(x) { x.flatten(); report.days = cost_higher(report.days, cost_days(cost_table([x], list, ask))) }
+    if lost > 0 && !more_costs(provider) { report.note = "$lost continued Codex ${if lost == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if lost == 1 { "it continues" } else { "they continue" }} is missing." }
+    report
+}
+/// The scan of `cost_scan`, for whoever needs more than its days: `book` has all rows, and for Codex the logs.
+pub fn cost_scan_book(provider: str, mark: str, home: str, folder: str, env: Vec<Header>, now: f64, zone: str, days: u64, budget_ms: f64, owners: CostOwn = CostOwn {}) -> CostScan needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    cost_with_rows(cost_scan_now(provider, mark, home, folder, env, now, zone, days, budget_ms, true, owners), provider, folder, cost_source(provider, mark, home, folder, env))
+}
+priv fn cost_with_rows(move c: CostScan, provider: str, folder: str, source: CostSource) -> CostScan needs { std.sys.Fs } {
+    if !c.saved || !c.book.total.is_empty() || !c.book.logs.is_empty() { return c }
+    let found = if provider == "codex" { cost_load(cost_path(folder, source)) } else { cost_open(folder, source) }
+    // Without the file, nobody knows what is missing.
+    let .Some(book) = found else { c.partial = true; return c }
+    if !more_costs(provider) { c.partial = c.partial || book.partial || !book.whole }
+    c.book = book
+    c
+}
+priv fn cost_scan_now(provider: str, mark: str, home: str, folder: str, env: Vec<Header>, now: f64, zone: str, days: u64, budget_ms: f64, keep_rows: bool = true, owners: CostOwn = CostOwn {}) -> CostScan needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if provider != "codex" && provider != "claude" && !more_costs(provider) { return CostScan { note: "Costs are not available for $provider." } }
+    if home.is_empty() || !home.starts_with("/") { return CostScan { note: "The home folder is unknown." } }
+    let source = cost_source(provider, mark, home, folder, env)
+    let standing = if mark.is_empty() { "" } else { cost_standing(folder, "$provider@$mark") }
+    // A variable that names the usual folder changes nothing, so a start from the terminal shows the same as one from the Dock.
+    let named: Vec<Header> = if source.name == provider { [] } else { env.clone() }
+    let roots = if provider == "codex" { codex_roots(home, named) } else if provider == "claude" { claude_roots(home, named) } else { more_roots(provider, home, named) }
+    let owner_id = "$provider${if mark.is_empty() { "" } else { "@$mark" }}"
+    let folders: Vec<u64> = []
+    let mine: Vec<str> = []
+    for r in roots {
+        if owners.claims.is_empty() || owners.owner(r.clone()) == owner_id { mine.push(r.clone()); folders.push(owner_tag(r)) }
+    }
+    roots = mine
     let z = cost_zone(zone)
     let today = z.day(now)
     let since = today - (if days == 0 { 0 } else { days.to_i64() - 1 })
@@ -41,43 +87,97 @@ pub fn cost_scan(provider: str, mark: str, home: str, folder: str, env: Vec<Head
     defer free_settings(move lock)
     let budget = (clamp(budget_ms, 0.0, 86400000.0) * 1000000.0).to_u64()
     // The day before is read too, as CodexBar does, so files are kept for one more day than they are shown.
-    let run = CostRun { home: home.clone(), until: std.sys.Clock.now() + budget, least: budget / 4, now, oldest: z.start(since - 1) }
-    let book = cost_load(path, roots) ?? CostBook { source: source.clone(), from: run.oldest }
-    let old: Option<CostBook> = if book.whole { .None } else { cost_old(folder, source, provider, roots) }
-    if book.from < run.oldest { run.oldest = most(book.from, least(run.oldest, now - COST_LONGEST)) }
+    let run = CostRun { home: home.clone(), until: std.sys.Clock.now() + budget, least: budget / 4, now, oldest: z.start(since - 1), file: path.clone(), owner: if owners.claims.is_empty() { "" } else { owner_id.clone() }, claim: owners.clone() }
+    let scans = budget_ms > 0.0 && !busy
+    if lock.is_some() && cost_forgotten(path) { let _ = cost_drop(folder, source.name) }
+    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+    let ask = CostAsk { from: iso_day(since.to_f64() * DAY), to: iso_day(today.to_f64() * DAY), zone: z.clone(), by: [.Day, .Model], served: [provider.clone()] }
+    let (book, lines) = cost_glance(folder, source, list, ask) ?? (CostBook { source: source.name.clone(), from: run.oldest }, [])
+    // An older BloodBar can have run since the last scan, and read logs that were compressed or deleted in the meantime.
+    let usual = cost_source(provider, mark, home, folder, []).name
+    let state = cost_old_state(folder, usual)
+    let fresh = budget_ms > 0.0 && state != 0 && state != book.before
+    // The start of a day, because a limit that moves with the clock would make every scan write the file.
+    let limit = least(run.oldest, z.start(today - COST_KEPT_DAYS.to_i64()))
+    if book.from < run.oldest { run.oldest = most(book.from, limit) }
+    // What the other programs write is not a list of Codex or Claude logs, so their scan looks every time.
+    let sight = if scans && !more_costs(provider) { cost_sight(provider, roots, run) } else { 0 }
+    // When no log changed, the sums are all that is needed. They are a small part of the file.
+    let quiet = !more_costs(provider) && !fresh && book.whole && !book.partial && book.seen != 0 && book.seen == sight && !book.shut.any({ x => cost_opens(x) })
+    if scans && !quiet {
+        book = cost_load(path) ?? CostBook { source: source.name.clone(), from: run.oldest }
+        // The rest of the file can be damaged although the sums are not.
+        fresh = state != 0 && state != book.before
+    }
+    let old: Option<CostBook> = if (book.whole && !fresh) || cost_forgotten(path) { .None } else { cost_old(folder, usual, provider, roots, cost_places(provider, home, named)) }
     run.first = z.day(run.oldest)
     run.models = std.mem.take(mut book.models)
-    if budget_ms > 0.0 && !busy {
-        if provider == "codex" { codex_scan(mut run, mut book, roots, old) } else { claude_scan(mut run, mut book, roots) }
-        run.changed = run.changed || book.whole == run.partial || book.from != run.oldest
+    if scans && !quiet {
+        let before: Option<CostBook> = if fresh { old.clone() } else { .None }
+        // What the last scan saved. `whole` stays true once all logs were read, so it cannot tell whether a partial scan was saved before.
+        let was_partial = book.partial
+        if provider == "codex" { codex_scan(mut run, mut book, roots, before) } else if provider == "claude" { claude_scan(mut run, mut book, roots, before) } else { more_scan(provider, mut run, mut book, roots) }
+        run.changed = run.changed || fresh || was_partial != run.partial || (!book.whole && !run.partial) || book.from != run.oldest
+        // When the time ran out, the next scan looks at the old sums again, or a log that is deleted until then would be lost.
+        if fresh && !run.partial { book.before = state }
         book.whole = book.whole || !run.partial
         book.from = run.oldest
         book.models = run.models.clone()
-        if run.changed && !folder.is_empty() {
-            if lock.is_some() { let _ = cost_sweep(folder, source) }
-            let _ = try cost_save(path, roots, mut book)
-        }
-    } else { run.partial = true; book.models = run.models.clone() }
-    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
-    let lost = book.lost
-    let report = CostReport { partial: run.partial || book.partial }
-    let ask = CostAsk { from: iso_day(since.to_f64() * DAY), to: iso_day(today.to_f64() * DAY), zone: z, by: [.Day, .Model], served: [provider.clone()] }
-    let whole = book.whole
-    book.flatten()
-    report.days = cost_days([book], list, ask)
-    if !whole { if old is .Some(x) { x.flatten(); report.days = cost_higher(report.days, cost_days([x], list, ask)) } }
-    if lost > 0 { report.note = "$lost continued Codex ${if lost == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if lost == 1 { "it continues" } else { "they continue" }} is missing." }
-    report
+        // Taken before the logs were read, so whatever changes in the meantime makes the next scan look at them.
+        let seen: u64 = if run.partial || book.again || book.logs.any({ f => !f.kept && !f.done && !f.shut }) { 0 } else { sight }
+        book.shut = book.logs.filter({ f => f.shut && !f.kept }).map { f => f.name.clone() }
+        if seen != book.seen { run.changed = true; book.seen = seen }
+        if run.changed && !folder.is_empty() && (mark.is_empty() || cost_account(folder, "$provider@$mark", home, standing)) { cost_keep(folder, source.name, lock.is_some(), mut book) }
+    } else { run.partial = !quiet; run.again = !quiet; book.models = run.models.clone() }
+    let left: Option<CostBook> = if book.whole { .None } else { old }
+    // A log that is there but cannot be read is tried at the next refresh. Trying it again at once would change nothing.
+    let more = more_costs(provider)
+    let stuck = more && run.partial && !run.again
+    let missing = if more { more_missing(provider, book, stuck) } else { "" }
+    // What may count twice can be more than what is missing, so then it is not "over" the sum.
+    let short = more && (stuck || book.lost > 0) && more_twice(provider, book) == 0
+    let partial = if more { run.partial && !stuck } else { run.partial || book.partial }
+    if scans && !quiet && !keep_rows {
+        // The days, then the rows go: a refresh keeps only the sums in memory.
+        let thin = CostBook { source: source.name.clone(), lost: book.lost, whole: book.whole, partial, from: book.from }
+        book.flatten()
+        lines = cost_table([book], list, ask)
+        book = thin
+    }
+    CostScan { partial, old: left, saved: !run.changed, book, lines, folders, short, missing }
 }
-priv fn cost_days(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<CostDay> {
-    cost_table(books, list, ask).map { l => CostDay { day: l.day.clone(), model: l.model.clone(), input: l.input, cached: l.cached, written: l.written, output: l.output, reasoning: l.reasoning, requests: l.requests, cost: l.cost, left_out: l.left_out, unpriced: l.unpriced } }
+/// The state of all logs in these folders, and the first moment that counts. Whatever a scan could find new changes it.
+priv fn cost_sight(provider: str, roots: Vec<str>, run: CostRun) -> u64 needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for r in roots { if r.ends_with(".jsonl") { paths.push(r.clone()) } else { cost_walk(r, if provider == "codex" { 8 } else { 32 }, mut paths) } }
+    let paths = owned_paths(paths, run)
+    paths.sort()
+    let h = cost_mix(19, run.oldest.to_i64().to_u64())
+    for p in paths {
+        let s = cost_stat(p) ?? continue
+        for x in [cost_hash(p), s.size, s.time.to_u64(), s.inode] { h = cost_mix(h, x) }
+    }
+    if h == 0 { 1 } else { h }
+}
+// Whether a log can be read again changes neither its size nor its date.
+priv fn cost_opens(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+priv fn cost_days(lines: Vec<CostLine>) -> Vec<CostDay> {
+    lines.map { l => CostDay { day: l.day.clone(), model: l.model.clone(), input: l.input, cached: l.cached, written: l.written, output: l.output, reasoning: l.reasoning, requests: l.requests, cost: l.cost, left_out: l.left_out, unpriced: l.unpriced } }
 }
 
-/// The state of one scan. Requests before `oldest` are of no interest; `first` is its day.
+/// The state of one scan. Requests before `oldest` are of no interest; `first` is its day. `file` is the cache file.
 pub struct CostRun {
-    home: str, until: u64 = 0, least: u64 = 0, now: f64 = 0.0, oldest: f64 = 0.0, first: i64 = 0
+    home: str, file: str = "", until: u64 = 0, least: u64 = 0, now: f64 = 0.0, oldest: f64 = 0.0, first: i64 = 0
     stop: bool = false, read: bool = false, partial: bool = false, changed: bool = false
+    // The sums are partial, and a scan right after this one would find more. Not used for Codex and Claude.
+    again: bool = false
     models: Vec<CostName> = [], last: u32 = 0, repos: Map<str, str> = Map.new()
+    // Which account's logs this scan may count, and who owns every folder.
+    owner: str = "", claim: CostOwn = CostOwn {}
 }
 /// Called when the files are listed: a quarter of the time is always left for reading.
 pub fn CostRun.begin(mut r: CostRun) needs { std.sys.Clock } {
@@ -413,8 +513,6 @@ pub fn CostLines.view(l: CostLines) -> [u8] from { l } { l.b.view_range(l.from, 
 
 @derive(Copy)
 pub struct CostStat { size: u64, time: i64, inode: u64 }
-pub struct CostFound { path: str, stat: CostStat }
-pub fn CostFound.time_ms(f: CostFound) -> f64 { f.stat.time.to_f64() / 1000000.0 }
 
 priv fn cost_stat(path: str) -> Option<CostStat> needs { std.sys.Fs } {
     let .Ok(s) = try std.sys.Fs.stat(path) else { return .None }

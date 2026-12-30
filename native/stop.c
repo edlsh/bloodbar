@@ -3,12 +3,14 @@
 // program. One that made a session of its own is not found once the program that started it has ended.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -17,11 +19,10 @@
 #include <libproc.h>
 #include <sys/proc.h>
 #else
-#include <fcntl.h>
 #include <sys/syscall.h>
 #endif
 
-enum { MOST_LISTED = 16384, MOST_MINE = 512, STEP_MS = 100, AFTER_TERM_MS = 2000 };
+enum { MOST_LISTED = 16384, MOST_MINE = 512, MOST_HEARD = 16, STEP_MS = 100, AFTER_TERM_MS = 2000 };
 struct member {
     pid_t pid, parent, group;
     // `ended`: nobody has collected it yet, so its number and its group are still its own.
@@ -36,6 +37,9 @@ struct family {
     // Another thread can be in the signal handler while this changes.
     _Atomic uint32_t patience_ms;
     long files;
+    // Where a program that is seen off writes its output. Without a reader, its next word would end it in the middle of anything.
+    bool listens;
+    int heard[MOST_HEARD], ears;
     // `theirs` are children that this process already had when it began, as after `server & exec bloodbar usage`.
     struct member mine[MOST_MINE], theirs[MOST_MINE], all[MOST_LISTED];
     pid_t pids[MOST_LISTED];
@@ -184,6 +188,23 @@ static int64_t clock_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+static void drop_output(const struct family *f) {
+    char text[4096];
+    for (int i = 0; i < f->ears; i++)
+        while (read(f->heard[i], text, sizeof text) > 0) {}
+}
+
+// Closes everything but the ends of pipes that this process reads, and only when it listens. Whoever reads the caller's output waits
+// until nobody holds it any more, and a server's port must be free again.
+static void close_files(struct family *f) {
+    for (int fd = 0; fd < f->files; fd++) {
+        struct stat st;
+        int how = f->listens && fd > 2 && f->ears < MOST_HEARD ? fcntl(fd, F_GETFL) : -1;
+        if (how >= 0 && (how & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && fcntl(fd, F_SETFL, how | O_NONBLOCK) == 0) f->heard[f->ears++] = fd;
+        else close(fd);
+    }
+}
+
 static void see_off(struct family *f) {
     const int signals[] = {0, SIGTERM, SIGKILL};
     for (int step = 0; step < 3; step++) {
@@ -192,6 +213,7 @@ static void see_off(struct family *f) {
         int64_t end = clock_ms() + (step == 0 ? f->patience_ms : AFTER_TERM_MS);
         while (clock_ms() < end) {
             nap(STEP_MS);
+            drop_output(f);
             grow(f);
             if (!tell(f->mine, f->n, step == 2 ? SIGKILL : 0)) return;
         }
@@ -235,8 +257,7 @@ static bool leave_behind(struct family *f, int from) {
         sigprocmask(SIG_SETMASK, &none, NULL);
         alarm((f->patience_ms + 2 * AFTER_TERM_MS) / 1000 + 6);
         change_command();
-        // Whoever reads the caller's output waits until nobody holds it any more, and a server's port must be free again.
-        for (int fd = 0; fd < f->files; fd++) close(fd);
+        close_files(f);
         if (chdir("/") != 0) _exit(0);
         see_off(f);
         _exit(0);
@@ -276,6 +297,7 @@ int32_t bb_end_family(const uint32_t *copies, uint64_t count, uint32_t patience_
 int32_t bb_see_off(uint32_t program, uint32_t patience_ms) {
     struct family *f = new_family(patience_ms);
     if (!f) return 0;
+    f->listens = true;
     if (program > 1 && look((pid_t)program, &f->mine[0]) && f->mine[0].parent == getpid()) f->n = 1;
     grow(f);
     int left = tell(f->mine, f->n, 0);

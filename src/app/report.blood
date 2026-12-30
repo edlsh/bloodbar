@@ -31,12 +31,19 @@ pub struct Report {
     @std.Json(omit_empty) owner: str = ""
     // The key's turn when the check began, see turn_key, and after a "|" the mark of a key from the environment.
     @std.Json(omit_empty) turn: str = ""
+    // The session at an earlier check, while these figures do not say it or name nobody. See kept_session.
+    @std.Json(omit_empty) session: Option<LastSession> = .None
     // The other app whose sign-in brought these figures.
     @std.Json(omit_empty) lender: str = ""
     // What is missing next to these figures, see hints.blood.
     @std.Json(omit_empty) hint: str = ""
     // Claude accounts that claude-swap or tcr manages, see switchers.blood.
     @std.Json(omit_empty) switchers: Vec<Switcher> = []
+    // What the last check did, see check_steps.blood.
+    @std.Json(omit_empty) details: Option<CheckRecord> = .None
+    // What helps when the sign-in is missing or has ended and signing in again is not the answer: "use" the tool,
+    // "settings" for a key or another value there, or "other".
+    @std.Json(omit_empty) remedy: str = ""
 }
 /// When the service was last asked for what this says.
 pub fn Report.asked(r: Report) -> f64 { r.tried ?? r.at }
@@ -91,6 +98,8 @@ priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str) -> str {
         "transport" => "Could not reach ${w.name}: ${f.message}."
         "invalid-snapshot" => "${w.name} returned an answer BloodBar does not understand."
         "missing-credential" if locked => if std.os.target_os() == 0u8 { "Unlock your desktop keyring, then refresh." } else { ACCESS_HINT }
+        // The usual advice to sign in would be wrong here. A command in it would say something about the main account.
+        "missing-credential" if f.way == .Other => if w.added() && f.message.contains("`") { "${f.message.split(". ")[0]}." } else { f.message.clone() }
         "missing-credential" if !hint.is_empty() => hint.clone()
         // A new sign-in would not help here, but another source does.
         "missing-credential" if f.message.contains("as the source") => f.message.clone()
@@ -176,7 +185,8 @@ pub fn Report.take_costs(mut r: Report, c: CostReport, today: str) {
     if r.activity.is_empty() && !r.activityTokens.is_empty() { r.activity = r.activityTokens.map { _ => 0.0 } }
 }
 /// `by_hand` means that the user asked for new figures now, also where an answer costs money.
-pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt } {
+/// Call fetch_report, which also keeps the notes.
+pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt, Notes } {
     let out = Report { provider: id.clone(), at: now_ms() }
     let .Some(w) = wiring(id) else { out.kind = "missing-credential"; out.error = "Unknown provider"; return out }
     // Its key could also manage the organization, so no check looks for it before the user turned this on.
@@ -193,14 +203,18 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
         if !words.is_empty() { r.refused = .Some(api(words)) }
     }
     let found = if r.refused.is_none() && !key_first(w.kind(), r) { find_sessions(w, s, mut r, at, mut keys) } else { Found {} }
+    note_browsers(found.browsers)
     out.approvals = r.items.clone()
     for item in r.older { out.approvals.push(item.clone()) }
     // A value that must not be used stops everything: no key or cookie leaves this Mac.
-    if r.refused is .Some(f) { out.kind = f.kind.clone(); out.error = f.message.clone(); return out }
+    if r.refused is .Some(f) { out.kind = f.kind.clone(); out.error = f.message.clone(); out.remedy = "settings"; return out }
     let single = if w.site is .Some(site) { site.single } else { false }
     let worst: Option<Failure> = .None
     for route in chosen_routes(w, s.modes.lookup(id) ?? "auto", r) {
-        match try run_route(route.id, single, out.at, r, found.sessions) {
+        let started = std.sys.Clock.now()
+        let got = try run_route(route.id, single, out.at, r, found.sessions)
+        note_source(route.id, got, started)
+        match got {
             .Ok(x) => {
                 out.hint = missing_hint(w, s, r, found, x, cookies_on(w, s))
                 // A browser that is still locked can have better figures than these.
@@ -221,6 +235,7 @@ pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: boo
     let f = worst ?? missing("")
     out.kind = f.kind.clone()
     out.owner = f.owner.clone()
+    out.remedy = match f.way { .SignIn => if r.typed { "settings" } else { "" }, .Use => "use", .Other => "other" }
     if f.retry is .Some(seconds) { out.retry = .Some(out.at + seconds * 1000.0) }
     out.error = explain(f, w, r.locked, if found.hint.is_empty() { key_hint(w.kind(), r.get("SOURCE_MODE")) } else { found.hint })
     out
@@ -322,6 +337,19 @@ pub struct Decision {
     decision: str = "unknown"
     exitCode: u8 = 69
     unavailableReason: Option<str> = .None
+    // The longer window that is used up, by its title, and when this one can be used again, if that is known.
+    @std.Json(omit_empty) blockedBy: Option<str> = .None
+    @std.Json(omit_empty) blockedUntil: Option<str> = .None
+}
+/// What `bloodbar guard` prints for people.
+pub fn guard_line(d: Decision, now: f64) -> str {
+    let out = "${d.provider} ${d.window}: ${d.decision}"
+    if d.blockedBy is .Some(name) {
+        out.push(" (${plain_line(name)} is used up")
+        if d.blockedUntil is .Some(t) { if parse_date(t, 0.0) is .Some(end) { out.push(", available again ${countdown(end - now)}") } }
+        out.push(")")
+    }
+    out
 }
 /// Whether enough quota is left to start work. Anything uncertain is "unknown", never "ok".
 pub fn guard_quota(r: Report, window: str, minimum: f64, fail_open: bool, now: f64) -> Decision {
@@ -330,10 +358,23 @@ pub fn guard_quota(r: Report, window: str, minimum: f64, fail_open: bool, now: f
     d.unavailableReason = .Some("window-unavailable")
     if now - r.seen() > 900000.0 || r.at - now > 60000.0 { return d }
     let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
-    for s in slots {
-        let .Some(w) = s else { continue }
+    for i in 0..3 {
+        let .Some(w) = slots[i] else { continue }
         if (w.windowMinutes == .Some(10080.0)) != (window == "weekly") { continue }
-        if (w.resetsAt ?? std.f64.INFINITY) <= now { return d }
+        let over = (w.resetsAt ?? std.f64.INFINITY) <= now
+        // As in the menu: whatever is left of this window, a used-up longer one stops the work.
+        if stopping_limit(wiring(r.provider) ?? return d, u, i, now) is .Some((name, until)) {
+            if !over { d.remainingPercent = .Some(clamp(100.0 - w.usedPercent, 0.0, 100.0)) }
+            d.unavailableReason = .None
+            // Nothing is left of it, which is enough for someone who asks for nothing.
+            if minimum <= 0.0 { d.decision = "ok"; d.exitCode = 0; return d }
+            d.decision = "blocked"
+            d.exitCode = 1
+            d.blockedBy = .Some(name)
+            if until is .Some(t) { d.blockedUntil = .Some(iso(t)) }
+            return d
+        }
+        if over { return d }
         let left = clamp(100.0 - w.usedPercent, 0.0, 100.0)
         d.remainingPercent = .Some(left)
         d.decision = if left >= minimum { "ok" } else { "blocked" }

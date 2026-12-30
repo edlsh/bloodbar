@@ -1,0 +1,124 @@
+namespace bloodbar
+
+// What Groq costs, from the signed-in console. The Enterprise metrics of an API key are in native_keys.blood.
+
+priv const GROQ_CONSOLE: str = "https://console.groq.com"
+// Fixed addresses: GROQ_API_URL is for the key, and a browser's sign-in must not follow it.
+priv const GROQ_EXCHANGE: str = "https://api.stytchb2b.groq.com/sdk/v1/b2b/sessions/authenticate"
+priv const GROQ_PLATFORM: str = "https://api.groq.com/platform/v1/organizations"
+// Names the console's project at its sign-in service. Every visitor of the console gets it, so it is no secret.
+priv const GROQ_PROJECT: str = "public-token-live-58df57a9-a1f5-4066-bc0c-2ff942db684f"
+priv const GROQ_SDK: str = "{\"app\":{\"identifier\":\"console.groq.com\"},\"sdk\":{\"identifier\":\"Stytch.js Javascript SDK\",\"version\":\"5.43.0\"}}"
+priv const GROQ_ENDED: str = "The Groq console session has ended. Sign in at console.groq.com again."
+priv const GROQ_DAYS: f64 = 30.0
+
+priv fn groq_base64(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s), .Standard) }
+/// The organization whose use the console shows, or "". Only what fits into an address counts.
+pub fn groq_organization(jwt: str) -> str {
+    let text = token_claims(jwt)
+    let .Ok(d) = try std.json.Doc.parse(text) else { return "" }
+    let id = or_text(J.of(d).get("https://groq.com/organization").get("id").text(), J.of(d).get("https://stytch.com/organization").get("slug").text()) ?? ""
+    if has("^[A-Za-z0-9_-]{1,128}$", id) { id } else { "" }
+}
+priv fn new_cookie(r: Reply, name: str) -> Option<str> {
+    for h in r.headers { if h.name == "set-cookie" && h.value.starts_with("$name=") { return some(cookie(h.value, name)) } }
+    .None
+}
+/// Trades the console's long session for a token that lives a few minutes. Returns the token and the email address.
+priv fn groq_exchange(ctx: Ctx, session: str) -> (str, str) needs { Net } fails { Failure } {
+    // Without session_duration_minutes: by Stytch's reference it sets the end of the session, which is the browser's own sign-in.
+    let a = post_json(GROQ_EXCHANGE, "{\"session_token\":${std.json.encode(session)}}").within(20).with("Content-Type", "application/json").with("Accept", "application/json")
+        .with("Authorization", "Basic ${groq_base64("$GROQ_PROJECT:$session")}").with("Origin", GROQ_CONSOLE).with("X-SDK-Parent-Host", GROQ_CONSOLE).with("X-SDK-Client", groq_base64(GROQ_SDK))
+    let r = ctx.reach(a, "Groq")?
+    if refused(r, GROQ_ENDED, "Groq's sign-in service returned HTTP ${r.status}.") is .Some(f) { fail f }
+    let d = r.json(garbled("Groq's sign-in service gave an answer that cannot be read."))?
+    let data = J.of(d).get("data")
+    // The service can leave the body empty and give the token only as a cookie.
+    let jwt = or_text(data.get("session_jwt").text(), new_cookie(r, "stytch_session_jwt")) ?? ""
+    if jwt.is_empty() { fail garbled("Groq's sign-in service gave no token.") }
+    (jwt, data.get("member").get("email_address").text() ?? "")
+}
+priv fn groq_activity(ctx: Ctx, jwt: str, email: str) -> Snapshot needs { Net } fails { Failure } {
+    let organization = groq_organization(jwt)
+    if organization.is_empty() { fail expired("The Groq console session names no organization. Sign in at console.groq.com again.") }
+    // Groq adds up whole days in UTC. Days of this Mac would put a part of each one on the wrong day.
+    let today = std.f64.floor(ctx.now / DAY) * DAY
+    let from = show_num((today - (GROQ_DAYS - 1.0) * DAY) / 1000.0)
+    let to = show_num((today + DAY) / 1000.0)
+    let r = ctx.reach(ask("$GROQ_PLATFORM/$organization/activity?start_date=$from&end_date=$to").within(20).with("Authorization", "Bearer $jwt").with("Accept", "application/json"), "Groq")?
+    if refused(r, GROQ_ENDED, "Groq console API error: HTTP ${r.status}.") is .Some(f) { fail f }
+    let bad = garbled("Groq's console gave an answer that cannot be read.")
+    let d = r.json(bad)?
+    if !J.of(d).get("data").is_list() { fail bad }
+    let h = History { historyDays: GROQ_DAYS, historyLabel: "Last 30 days", windowEnd: iso_day(today) }
+    let name = ""
+    let total = 0.0
+    let requests = 0.0
+    let cached = 0.0
+    let unpriced = 0.0
+    for x in J.of(d).get("data").list() {
+        let at = x.get("timestamp").num() ?? fail bad
+        if !valid_date(at * 1000.0) { fail bad }
+        if name.is_empty() { name = x.get("organization_name").text() ?? "" }
+        let input = most(0.0, x.get("n_context_tokens_total").num() ?? 0.0)
+        let fresh = most(0.0, x.get("n_non_cached_context_tokens_total").num() ?? input)
+        let e = Entry {
+            date: iso_day(at * 1000.0), model: .Some(x.get("model").text() ?? "unknown"), inputTokens: input, outputTokens: most(0.0, x.get("n_generated_tokens_total").num() ?? 0.0)
+            requests: most(0.0, x.get("num_requests").num() ?? 0.0), cost: x.get("cost").loose() ?? -1.0
+        }
+        if e.cost < 0.0 {
+            // Unknown is not free.
+            e.cost = 0.0
+            let n = if e.requests >= 1.0 { std.f64.floor(least(e.requests, 1000000000000.0)) } else if e.inputTokens + e.outputTokens > 0.0 { 1.0 } else { 0.0 }
+            e.unpricedRequestCount = some_count(n.to_u64())
+            unpriced += n
+        }
+        total += e.cost
+        requests += e.requests
+        cached += most(0.0, input - fresh)
+        h.entries.push(e)
+    }
+    // Spend, tokens, models and days come from the history. These two are not in it.
+    let rows: Vec<Row> = [Row { secondaryValue: .Some("Last 30 days"), ..row("Requests", number(requests)) }]
+    if unpriced > 0.0 { rows.push(row("No known price", "${number(unpriced)} request${if unpriced == 1.0 { "" } else { "s" }}")) }
+    if cached > 0.0 { rows.push(row("Cached input", "${number(cached)} tokens")) }
+    Snapshot {
+        cost: if total == 0.0 && unpriced > 0.0 { .None } else { .Some(Cost { used: total, period: .Some("Last 30 days (UTC)"), note: if unpriced > 0.0 { .Some("some use has no known price") } else { .None }, short: if unpriced > 0.0 { .Some(true) } else { .None } }) }, costUsage: .Some(h), details: [section("Usage summary", rows)]
+        identity: .Some(Identity { loginMethod: .Some("Console"), organization: some(name), email: some(email), accountID: .Some(organization) })
+    }
+}
+priv fn groq_console(ctx: Ctx, session: str, direct: str) -> Snapshot needs { Net } fails { Failure } {
+    if session.is_empty() { return groq_activity(ctx, direct, "")? }
+    match try groq_exchange(ctx, session) {
+        .Ok(x) => groq_activity(ctx, x.0, x.1)?
+        // The browser renews its own short token while the console is open.
+        .Err(f) => {
+            if direct.is_empty() { fail f }
+            // An old short token says nothing about the sign-in, so the first reason counts then.
+            groq_activity(ctx, direct, "") catch { g => fail if g.kind == "authentication-expired" { f } else { g } }
+        }
+    }
+}
+/// What stays the same for a session. The short token is a new one every few minutes, but it names the organization.
+priv fn groq_who(cookies: str) -> str { or_text(some(cookie(cookies, "stytch_session")), some(groq_organization(cookie(cookies, "stytch_session_jwt")))) ?? "" }
+pub fn groq_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    // The key had its turn before.
+    let tried: Vec<str> = if ctx.setting("GROQ_API_KEY").is_empty() { [] } else { [ctx.setting("GROQ_API_KEY")] }
+    let all = ctx.sessions.map { s => groq_who(s.header) }
+    let last = missing("No Groq console session was found. Sign in at console.groq.com in your browser.")
+    for s in ctx.sessions {
+        let session = cookie(s.header, "stytch_session")
+        let direct = cookie(s.header, "stytch_session_jwt")
+        if session.is_empty() && direct.is_empty() {
+            if ctx.setting("COOKIE_MODE") == "manual" { last = expired("The pasted header has neither the cookie stytch_session nor stytch_session_jwt.") }
+            continue
+        }
+        tried.push(groq_who(s.header))
+        match try groq_console(ctx, session, direct) {
+            .Ok(x) => { figures_by("groq", tried); return x }
+            // Another browser profile can still be signed in.
+            .Err(f) => { if f.kind != "authentication-expired" { fail failed_by("groq", tried, all, f) }; last = f }
+        }
+    }
+    fail last
+}

@@ -112,7 +112,7 @@ Settings › Advanced › Web Dashboard runs the same server while BloodBar is i
 | `GET /` | no | The page. It asks for the token and holds no data itself. |
 | `GET /icons/ID.png` | no | A provider's icon, the same for everybody. Black where it is solid; the page gives it the provider's colour. |
 | `GET /health` | no | `{"status":"ok","version":"…"}` |
-| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. |
+| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. Its `settingsSince` changes when the settings do: forget older answers then, because the same ID can stand for another account. |
 | `GET /usage` | yes | The raw reports, as in `usage --json`. `?provider=ID`, and with it `&allAccounts=true`. |
 | `GET /cost` | yes | Costs from the session logs of Codex and Claude. Disabled (403) with `--no-cost`. |
 | `GET /accounts`, `/accounts/ID` | yes | The accounts of providers that have more than one. |
@@ -134,7 +134,9 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `staleAfterSeconds`: three times the refresh interval, at least 180.
 - `providers[]`: `id`, `name`, `enabled`, `source`, `status`, `identity` (`accountEmail`, `plan`), `windows`, `credits`, `cost`, `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
   own `reason`), `updatedAt`, `pluginDetails`, and `accounts` with `--all-accounts`.
-- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. Two counts say that a cost is too low, and
+- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. `todayUSD` is null when the logs were last
+  read before today. No day is later than today on this computer: what a service that counts in UTC dates one day ahead is in today's, and
+  later dates are left out. Two counts say that a cost is too low, and
   are absent when it is complete. `incompleteRequestCount`: requests of Claude that never finished, which no figure includes.
   `unpricedRequestCount`: requests without a known price; their tokens are counted elsewhere. For the sums they are called
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When

@@ -1,0 +1,177 @@
+namespace bloodbar
+
+// Kilo's organizations from the settings to the card. The sign-in, the organizations and all answers are invented.
+
+priv fn kilo_batch(used: u64, total: u64, pass: str) -> str {
+    "[{\"result\":{\"data\":{\"json\":{\"creditBlocks\":[{\"amount_mUsd\":${total}000000,\"balance_mUsd\":${total - used}000000}]}}}},{\"result\":{\"data\":{\"json\":$pass}}},{\"result\":{\"data\":{\"json\":{\"enabled\":false}}}}]"
+}
+priv const KILO_LISTED: str = "[{\"result\":{\"data\":{\"json\":[{\"id\":\"org_a\",\"name\":\"Night Club\",\"role\":\"owner\"},{\"id\":\"org_b\",\"name\":\"Day Club\"},{\"id\":\"org_c\",\"name\":\"Empty Club\"},{\"id\":\"bad id\\r\\nX: 1\",\"name\":\"Odd\"}]}}}]"
+/// Kilo's server. It gives each organization its own figures and keeps every request.
+layer Http.Kilo(folder: str, list: Reply, profile: Reply): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { src_note(folder, a); kilo_answer(a, list, profile)? }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { src_note(folder, a); out.push(try kilo_answer(a, list, profile)) }; out }
+}
+priv fn kilo_answer(a: Ask, list: Reply, profile: Reply) -> Reply fails { Failure } {
+    if a.url.contains("user.getOrganizations") { return list.clone() }
+    if a.url == "https://api.kilo.ai/api/profile" { return profile.clone() }
+    let team = ""
+    for h in a.headers { if h.name == "X-KILOCODE-ORGANIZATIONID" { team = h.value.clone() } }
+    match team {
+        "" => Reply { status: 200, body: kilo_batch(8, 20, "{\"subscription\":null}") }
+        "org_a" => Reply { status: 200, body: kilo_batch(75, 100, "{\"subscription\":{\"tier\":\"tier_49\",\"currentPeriodUsageUsd\":10,\"currentPeriodBaseCreditsUsd\":40}}") }
+        "org_b" => Reply { status: 403, body: "{}" }
+        "org_c" => Reply { status: 200, body: "[{\"result\":{\"data\":{\"json\":{\"creditBlocks\":[]}}}},{\"result\":{\"data\":{\"json\":null}}},{\"result\":{\"data\":{\"json\":null}}}]" }
+        "org_d" => fail offline("no answer")
+        _ => Reply { status: 503, body: "" }
+    }
+}
+priv struct KiloTry { id: str = "kilo", teams: str = "", hand: bool = false, list: Reply = Reply { status: 200, body: KILO_LISTED }, profile: Reply = Reply { status: 404, body: "{}" } }
+/// One check. Returns the report and the requests.
+priv fn KiloTry.at(c: KiloTry, folder: str) -> (Report, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let s = Settings { providers: [c.id.clone()], accounts: ["kilo@Work"] }
+    if !c.teams.is_empty() { s.values.insert(secret_name(c.id, KILO_TEAMS), c.teams.clone()) }
+    let at = account_place(Place { home: folder.clone(), folder: folder.clone(), env: ["KILO_API_KEY=invented-key"] }, c.id, s)
+    let files: Vec<CaseHeader> = [CaseHeader { name: "${at.home}/.local/share/kilo/auth.json", value: "{\"kilo\":{\"access\":\"invented-key\"}}" }]
+    let r = provide { Http.Kilo(folder, c.list, c.profile), Keys.Fixed(Map.new()), Tool.Fixed(files, []), Memory.File(folder, account_of(c.id)) } { let k = BrowserKeys {}; fetch_report(c.id, s, at, "", c.hand, mut k) }
+    (r, file_text("$folder/sent.txt"))
+}
+priv fn kilo_extra(r: Report, title: str) -> str {
+    if r.usage is .Some(u) { for e in u.extraWindows { if e.title == title { return if e.usageKnown { "${fixed(e.window.usedPercent, 0)}%" } else { e.window.resetDescription.clone() ?? "" } } } }
+    "none"
+}
+priv fn kilo_known(folder: str, who: str) -> KiloTeams needs { std.sys.Fs, std.sys.Clock } { provide { Memory.File(folder, who) } { kept_kilo_teams() } }
+
+test "Kilo shows the chosen organizations next to the personal account" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar kilo")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // Without a choice nothing changes: one request, and no organization in it.
+        let (plain, one) = KiloTry {}.at(f)
+        let mine = (plain.usage ?? Snapshot {}).primary ?? Limit { usedPercent: -1.0 }
+        assert mine.usedPercent == 40.0 && one.lines().len() == 1 && !one.contains("ORGANIZATIONID") && kilo_known(f, "").at == 0.0
+        // A check by hand brings the list, and still no figures of anyone else.
+        let (listed, two) = KiloTry { hand: true }.at(f)
+        assert two.lines().len() == 2 && (listed.usage ?? Snapshot {}).extraWindows.is_empty() && kilo_known(f, "").list.len() == 3
+        let (r, sent) = KiloTry { teams: "org_a,org_b,org_c,org_d,org_e" }.at(f)
+        let u = r.usage ?? Snapshot {}
+        assert (u.primary ?? Limit { usedPercent: -1.0 }).usedPercent == 40.0 && r.error.is_empty()
+        assert kilo_extra(r, "Night Club credits") == "75%" && kilo_extra(r, "Night Club Kilo Pass") == "25%" && row_of(u, "Night Club") == "Pro · Auto top-up: off"
+        // Trouble with one organization concerns only that one. An unknown name shows as its ID.
+        assert kilo_extra(r, "Day Club") == "No access" && kilo_extra(r, "Empty Club") == "No credits" && kilo_extra(r, "org_d") == "No answer" && kilo_extra(r, "org_e") == "Unavailable"
+        let all = sent.lines()
+        assert all.len() == 6 && !all[0].contains("ORGANIZATIONID") && all[1].contains("| X-KILOCODE-ORGANIZATIONID: org_a")
+        for line in all { assert line.starts_with("GET https://app.kilo.ai/api/trpc/") && line.contains("Bearer invented-key") }
+    }
+}
+test "Kilo's list of organizations has several shapes, and a bad answer keeps the last one" {
+    for (body, count) in [
+        (KILO_LISTED.clone(), 3u64), ("[{\"result\":{\"data\":[{\"id\":\"a\"}]}}]", 1), ("{\"organizations\":[{\"id\":\"a\"},{\"id\":\"a\"},{\"id\":\"\"},{\"id\":7}]}", 1)
+        ("{\"result\":{\"data\":{\"json\":[{\"id\":\"a\"}]}}}", 1), ("{\"result\":{\"data\":{\"json\":{\"organizations\":[{\"id\":\"a\"},{\"id\":\"b\"}]}}}}", 2), ("[{\"result\":{\"data\":{\"json\":[]}}}]", 0)
+    ] {
+        let d = std.json.Doc.parse(body)?
+        let list = desk_need(kilo_team_list(J.of(d)))?
+        assert list.len() == count
+        if count == 1 { assert list[0].name == "a" }
+    }
+    for body in ["{}", "[]", "[{\"error\":{}}]", "{\"organizations\":7}"] { let d = std.json.Doc.parse(body)?; assert kilo_team_list(J.of(d)).is_none() }
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar kilo")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = KiloTry { hand: true }.at(f)
+        for bad in [Reply { status: 500, body: "" }, Reply { status: 200, body: "x" }, Reply { status: 200, body: "{}" }, Reply { status: 401, body: "{\"organizations\":[{\"id\":\"org_x\"}]}" }] {
+            let (r, _) = KiloTry { hand: true, list: bad.clone() }.at(f)
+            assert r.usage.is_some() && kilo_known(f, "").list.len() == 3
+        }
+        // Older servers have the list only in the profile.
+        let (_, sent) = KiloTry { hand: true, list: Reply { status: 404, body: "" }, profile: Reply { status: 200, body: "{\"organizations\":[{\"id\":\"org_p\",\"name\":\"Profile Club\"}]}" } }.at(f)
+        assert sent.lines().len() == 3 && kilo_known(f, "").list.len() == 1 && kilo_known(f, "").find("org_p").is_some()
+    }
+}
+test "Kilo's organizations are switches in the settings, for each account its own" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar kilo")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["kilo", "kilo@Work"], accounts: ["kilo@Work"] })
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: f.clone(), folder: f.clone() }, "/test/BloodBar", "kilo", DESK_NOW)
+            assert desk_need(line_of(desk_page(d, DESK_NOW), "no-org"))?.note.contains("Check Now")
+            let _ = KiloTry { hand: true }.at(f)
+            look_up(mut d)
+            let page = desk_page(d, DESK_NOW)
+            for (id, name) in [("org_a", "Night Club"), ("org_b", "Day Club"), ("org_c", "Empty Club")] {
+                let line = desk_need(line_of(page, "org/kilo/$id"))?
+                assert line.title == name && line.control is .Switch { on } && !on
+            }
+            // The bare text field stays away.
+            assert line_of(page, "value/kilo/$KILO_TEAMS").is_none() && carries("org/kilo/org_a") is .State
+            for id in ["org_a", "org_c", "org_a"] { let _ = perform(mut d, desk_need(wanted("org/kilo/$id", true, ""))?, "") }
+            assert desk_need(load_settings(f))?.values.lookup("kilo/$KILO_TEAMS") == .Some("org_a,org_c")
+            assert desk_need(line_of(desk_page(d, DESK_NOW), "org/kilo/org_a"))?.control is .Switch { on } && on
+            // The other account has a list and a choice of its own.
+            let _ = perform(mut d, .Pane { key: "kilo@Work" }, "")
+            assert line_of(desk_page(d, DESK_NOW), "no-org").is_some() && line_of(desk_page(d, DESK_NOW), "org/kilo@Work/org_a").is_none()
+            let _ = perform(mut d, .Pane { key: "kilo" }, "")
+            // One that has left the list can still be turned off.
+            let _ = KiloTry { hand: true, list: Reply { status: 200, body: "{\"organizations\":[]}" } }.at(f)
+            look_up(mut d)
+            assert desk_need(line_of(desk_page(d, DESK_NOW), "org/kilo/org_a"))?.note == "Not in this sign-in" && line_of(desk_page(d, DESK_NOW), "org/kilo/org_b").is_none()
+            for id in ["org_a", "org_c"] { let _ = perform(mut d, desk_need(wanted("org/kilo/$id", false, ""))?, "") }
+            assert desk_need(load_settings(f))?.values.lookup("kilo/$KILO_TEAMS").is_none()
+            assert desk_need(line_of(desk_page(d, DESK_NOW), "no-org"))?.title == "No organizations"
+        }
+    }
+}
+test "only plain organization IDs count, and not too many" {
+    let s = Settings { providers: ["kilo", "codex"] }
+    assert !choose_team(mut s, "codex", "org_a", true).is_empty() && !choose_team(mut s, "kilo", "a b", true).is_empty() && !choose_team(mut s, "kilo@Nobody", "org_a", true).is_empty()
+    for i in 0..KILO_MOST { assert choose_team(mut s, "kilo", "org_$i", true).is_empty() }
+    assert choose_team(mut s, "kilo", "org_more", true).contains("at most") && kilo_chosen(s.values.lookup("kilo/$KILO_TEAMS") ?? "").len() == KILO_MOST
+    assert kilo_chosen(" org_a , org_a,,x\r\ny: 1,b/c,org_b") == ["org_a", "org_b"]
+    for (text, fine) in [("org_a,org_b", true), ("", true), ("org_a, org_b", true), ("org_a,org_a", false), ("a b", false)] { assert changed(mut s, .Value { id: "kilo", name: KILO_TEAMS, text: text.clone() }).is_empty() == fine }
+}
+test "Kilo's organizations have numbers while names are hidden, the same in the menu and in Settings" {
+    let extra: fn(str, str) -> Extra = { id, title => Extra { id: "organization-$id", title: title.clone(), window: Limit { usedPercent: 10.0, windowMinutes: .Some(43200.0), resetsAt: .Some(DESK_NOW + 86400000.0) } } }
+    let lost = Extra { usageKnown: false, ..extra("org_b", "Day Club") }
+    let r = Report { provider: "kilo", at: DESK_NOW, usage: .Some(Snapshot {
+        primary: .Some(Limit { usedPercent: 40.0 }), extraWindows: [extra("org_a-credits", "Night Club credits"), extra("org_a-pass", "Night Club Kilo Pass"), lost, extra("org_x-credits", "org_x credits")]
+        details: [section("Organizations", [row("Night Club", "Pro"), row("org_x", "Starter"), row("Gone Club", "Pro")])]
+    }) }
+    for on in [false, true] {
+        let s = Settings { providers: ["kilo"], hidePersonal: on }
+        // In the order of the choice, which is not the one of the list.
+        s.values.insert("kilo/$KILO_TEAMS", "org_a,org_b,org_x")
+        let v = veil_of(s)
+        let u = v.report(r).usage ?? Snapshot {}
+        let titles = u.extraWindows.map { e => e.title.clone() }
+        let rows = u.details[0].rows.map { x => x.label.clone() }
+        assert titles == (if on { ["Organization 1 credits", "Organization 1 Kilo Pass", "Organization 2", "Organization 3 credits"] } else { ["Night Club credits", "Night Club Kilo Pass", "Day Club", "org_x credits"] })
+        assert rows == (if on { ["Organization 1", "Organization 3", "Another organization"] } else { ["Night Club", "org_x", "Gone Club"] })
+        let d = desk_with(["kilo"])
+        d.pane = "kilo"
+        d.settings = s
+        d.reports = [r.clone()]
+        d.teams = KiloTeams { at: DESK_NOW, list: [KiloTeam { id: "org_c", name: "Empty Club" }, KiloTeam { id: "org_b", name: "Day Club" }, KiloTeam { id: "org_a", name: "Night Club", role: "owner" }, KiloTeam { id: "org_d", name: "Late Club" }] }
+        let page = desk_page(d, DESK_NOW)
+        for (id, name, hidden) in [("org_a", "Night Club", "Organization 1"), ("org_b", "Day Club", "Organization 2"), ("org_x", "org_x", "Organization 3"), ("org_c", "Empty Club", "Organization 4"), ("org_d", "Late Club", "Organization 5")] {
+            assert desk_need(line_of(page, "org/kilo/$id"))?.title == (if on { hidden } else { name })
+        }
+        let said = ""
+        for g in page.groups { for l in g.lines { said.push(veil_line(l)) } }
+        assert said.contains("Club") != on
+        // The charts keep their quota, and one that is gone has no name either.
+        let all: Vec<Track> = []
+        note_reports(mut all, [r.clone(), Report { provider: "kilo", at: DESK_NOW, usage: .Some(Snapshot { extraWindows: [extra("org_g-credits", "Gone Club credits")] }) }])
+        let labels = v.tracks(all, [r.clone()]).map { t => t.label.clone() }
+        assert labels.contains(titles[0]) && labels.contains(titles[3]) && labels.contains(if on { "Another organization" } else { "Gone Club credits" })
+        for x in labels { assert !on || (!x.contains("Club") && !x.contains("org_")) }
+    }
+}
+test "Kilo's organizations of the same name can be told apart" {
+    let d = std.json.Doc.parse("{\"organizations\":[{\"id\":\"org_1a2b\",\"name\":\"Night Club\"},{\"id\":\"org_3c4d\",\"name\":\"Night Club\"},{\"id\":\"org_5e6f\",\"name\":\"Day Club\"},{\"id\":\"a_same\",\"name\":\"Late Club\"},{\"id\":\"b_same\",\"name\":\"Late Club\"}]}")?
+    let list = desk_need(kilo_team_list(J.of(d)))?
+    assert list.map({ x => x.name.clone() }) == ["Night Club (1a2b)", "Night Club (3c4d)", "Day Club", "Late Club (a_same)", "Late Club (b_same)"]
+}

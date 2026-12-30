@@ -63,9 +63,15 @@ func window(_ w: RateWindow?) -> Any {
     let plain = w.resetsAt.map { [UsageFormatter.resetDescription(from: $0), "Resets " + UsageFormatter.resetDescription(from: $0)].contains(w.resetDescription ?? "") } ?? false
     return ["usedPercent": w.usedPercent, "windowMinutes": opt(w.windowMinutes), "resetsAt": ms(w.resetsAt), "resetDescription": plain ? NSNull() : opt(w.resetDescription)] as [String: Any]
 }
+// CodexBar's menu writes this next to a quota that the weekly limit blocks. The port keeps the words with the quota.
+func extra(_ e: NamedRateWindow) -> [String: Any] {
+    var w = window(e.window)
+    if e.isBlockedByWeeklyLimit, var fields = w as? [String: Any] { fields["resetDescription"] = "Weekly limit reached"; w = fields }
+    return ["id": e.id, "title": e.title, "window": w, "usageKnown": e.usageKnown]
+}
 func shown(_ u: UsageSnapshot) -> [String: Any] {
     var out: [String: Any] = ["primary": window(u.primary), "secondary": window(u.secondary), "tertiary": window(u.tertiary)]
-    out["extraWindows"] = (u.extraRateWindows ?? []).map { ["id": $0.id, "title": $0.title, "window": window($0.window), "usageKnown": $0.usageKnown] as [String: Any] }
+    out["extraWindows"] = (u.extraRateWindows ?? []).map(extra)
     if let c = u.providerCost { out["cost"] = ["used": c.used, "limit": c.limit, "currency": c.currencyCode, "period": opt(c.period), "resetsAt": ms(c.resetsAt), "balance": opt(c.balance)] as [String: Any] }
     if let i = u.identity { out["identity"] = ["email": opt(i.accountEmail), "organization": opt(i.accountOrganization), "loginMethod": opt(i.loginMethod)] as [String: Any] }
     out["details"] = u.details.map { s in

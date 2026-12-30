@@ -36,15 +36,22 @@ layer Keys.Shut(folder: str, saved: bool): Keys needs { std.sys.Fs } {
     }
     fn internet(server: str, prompt: bool) -> Secret { .Missing }
 }
-priv struct SrcTry { id: str, mode: str = "auto", env: Vec<str> = [], replies: Vec<CaseReply> = [], files: Vec<CaseHeader> = [], shut: bool = false }
+priv struct SrcTry { id: str, mode: str = "auto", env: Vec<str> = [], replies: Vec<CaseReply> = [], files: Vec<CaseHeader> = [], shut: bool = false, also: Vec<str> = [], cookies: str = "", keeps: bool = false }
 /// One check as the app makes it. Returns the report and the requests.
 priv fn SrcTry.at(c: SrcTry, folder: str) -> (Report, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
     let _ = try std.sys.write_text("$folder/sent.txt", "")
     let at = Place { home: folder.clone(), folder: "$folder/data", env: c.env.clone() }
     let s = Settings { providers: [c.id.clone()] }
+    // Other providers that are on, and what the user chose for this one's browser sign-in.
+    for x in c.also { s.providers.push(x.clone()) }
+    if !c.cookies.is_empty() { s.cookies.insert(c.id.clone(), c.cookies.clone()) }
     assert set_mode(mut s, wiring(c.id) ?? Wiring { id: "", name: "", labels: [] }, c.mode)
     let _ = try std.sys.write_text("$folder/looked.txt", "")
-    let r = provide { Http.Sourced(folder, c.replies), Keys.Shut(folder, c.shut), Tool.Fixed(c.files, []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(c.id, s, at, "", false, mut k) }
+    let k = BrowserKeys {}
+    let r = provide { Http.Sourced(folder, c.replies), Keys.Shut(folder, c.shut), Tool.Fixed(c.files, []) } {
+        // With `keeps`, this check knows what the ones before it noted.
+        if c.keeps { provide { Memory.File(folder, "") } { fetch_report(c.id, s, at, "", false, mut k) } } else { provide { Memory.Fixed([]) } { fetch_report(c.id, s, at, "", false, mut k) } }
+    }
     (r, file_text("$folder/sent.txt"))
 }
 /// The same for other test files, which cannot reach a method of this one.
@@ -328,7 +335,7 @@ test "with API as the source and no key, the message is about the key" {
     provide { std.sys.Host, Crypt } {
         let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
         defer t.close_quiet()
-        for (id, other) in [("commandcode", "Automatic"), ("venice", "Browser session"), ("mimo", "Automatic")] {
+        for (id, other) in [("commandcode", "Automatic"), ("venice", "Browser session"), ("mimo", "Automatic"), ("groq", "Automatic")] {
             let (r, sent) = SrcTry { id: id.clone(), mode: "api" }.at(t.path())
             assert r.kind == "missing-credential" && r.error.contains("API key") && r.error.contains("choose $other as the source") && !r.error.contains("Sign in at") && sent.is_empty()
             assert SrcTry { id: id.clone() }.at(t.path()).0.error == desk_need(wiring(id))?.sign_in
@@ -400,4 +407,107 @@ test "the source and the browser choice are offered, and saving a sign-in turns 
     }
     assert sign_in_page(desk_need(wiring("mimo"))?, Settings {}) == "https://mimo.mi.com/api/v1/genLoginUrl?currentPath=%2Fplatform%2Fconsole%2Fbalance"
     assert sign_ins(desk_need(wiring("mimo"))?, [], [], "", Settings {})[0].way == "web"
+}
+/// Whether the figures of one check still show after the next one.
+priv fn src_stays(good: Result<Snapshot, Failure>, bad: Result<Snapshot, Failure>, kind: str) -> bool {
+    let .Ok(s) = good else { assert false; return false }
+    let .Err(f) = bad else { assert false; return false }
+    assert brief_trouble(f.kind)
+    let list: Vec<Report> = [Report { provider: kind.clone(), at: SRC_NOW, usage: .Some(s.clone()) }]
+    let next: Vec<Report> = [Report { provider: kind.clone(), at: SRC_NOW + 300000.0, kind: f.kind.clone(), error: f.message.clone(), owner: f.owner.clone() }]
+    merge(mut list, next, SRC_NOW + 300000.0)
+    list[0].usage.is_some()
+}
+test "a brief failure keeps the last figures only for the sign-in that brought them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let down_now: Vec<CaseReply> = [src_answer("https://", 503, "")]
+        let rates = src_answer("/metrics/prometheus", 200, "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[1798470000.1,\"0.5\"]}]}}")
+        let summary = src_answer("/api/usage-summary", 200, "{\"membershipType\":\"pro\",\"individualUsage\":{\"plan\":{\"totalPercentUsed\":41}}}")
+        let page: Vec<CaseReply> = [groq_trade(groq_mine()), groq_used()]
+        // Provider, a setting or a cookie of the same sign-in, one of another, and the answers of the good check.
+        let cases: Vec<(str, str, str, str, str, Vec<CaseReply>)> = [
+            ("groq", "GROQ_API_KEY", "key-one", "key-one", "key-two", [rates])
+            ("groq-web", "", "stytch_session=one; stytch_session_jwt=a.a.a", "stytch_session=one; stytch_session_jwt=b.b.b", "stytch_session=two", page)
+            ("cursor", "", "WorkosCursorSessionToken=user_a%3A%3Aold", "theme=dark; WorkosCursorSessionToken=user_a%3A%3Anew", "WorkosCursorSessionToken=user_b%3A%3Aold", [summary.clone()])
+            ("cursor", "", "wos-session=one", "wos-session=one; theme=dark", "wos-session=two", [summary])
+            ("augment", "", "_session=one", "theme=dark; _session=one", "_session=two", aug_site(200, "{}"))
+            ("kilo", "KILO_API_KEY", "key-one", "key-one", "key-two", [src_answer("https://app.kilo.ai", 200, kilo_batch(8, 20, "{\"subscription\":null}"))])
+        ]
+        for (route, name, first, same, other, answers) in cases {
+            let kind = if route == "groq-web" { "groq" } else { route.clone() }
+            let good = src_as(f, route, name, first, answers)
+            assert src_stays(good, src_as(f, route, name, same, down_now), kind)
+            assert !src_stays(good, src_as(f, route, name, other, down_now), kind)
+            // Only its hash is kept.
+            for word in ["key-one", "one", "user_a"] { assert !file_text("$f/state.json").contains(word) }
+        }
+        // Another program's figures name no sign-in, so nothing is known about the next one.
+        let cli = provide { Http.Sourced(f, []), Tool.Fixed([], [CaseHeader { name: "auggie account status", value: AUG_CLI }]), Memory.File(f, "") } { try run_provider("augment", SRC_NOW, "UTC", [], []) }
+        assert src_stays(cli, src_as(f, "augment", "", "_session=two", down_now), "augment")
+        // Each account remembers its own sign-in.
+        let _ = src_as(f, "kilo", "KILO_API_KEY", "key-one", [src_answer("https://app.kilo.ai", 200, kilo_batch(8, 20, "{\"subscription\":null}"))])
+        let work = provide { Http.Sourced(f, down_now), Tool.Fixed([], []), Memory.File(f, "Work") } { try run_provider("kilo", SRC_NOW, "UTC", set_of([("KILO_API_KEY", "key-two")]), []) }
+        assert work is .Err(x) && x.owner.is_empty()
+    }
+}
+/// One check with this key, or with these cookies when `name` is empty.
+priv fn src_as(folder: str, route: str, name: str, value: str, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let sessions: Vec<Session> = if name.is_empty() { [Session { id: "Chrome/Default/x", header: value.clone() }] } else { [] }
+    let set: Vec<(str, str)> = if name.is_empty() { [] } else { [(name.clone(), value.clone())] }
+    provide { Http.Sourced(folder, replies), Tool.Fixed([], []), Memory.File(folder, "") } { try run_provider(route, SRC_NOW, "UTC", set_of(set), sessions) }
+}
+/// Refuses every request with one of these words in a header or in its body, and answers the others like `Http.Sourced`.
+layer Http.Ended(folder: str, ended: Vec<str>, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { src_note(folder, a); if src_ended(a, ended) { Reply { status: 401, body: "{}", url: a.url.clone() } } else { src_reply(a, replies)? } }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { src_note(folder, a); out.push(if src_ended(a, ended) { .Ok(Reply { status: 401, body: "{}", url: a.url.clone() }) } else { try src_reply(a, replies) }) }; out }
+}
+priv fn src_ended(a: Ask, ended: Vec<str>) -> bool { ended.any { word => a.body.contains(word) || a.headers.any({ h => h.value.contains(word) }) } }
+/// One check with several sign-ins, of which some have ended.
+priv fn src_many(folder: str, route: str, set: Vec<(str, str)>, cookies: Vec<str>, files: Vec<CaseHeader>, ended: Vec<str>, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let sessions: Vec<Session> = []
+    for c in cookies { sessions.push(Session { id: "Chrome/Profile ${sessions.len()}/x", header: c.clone() }) }
+    provide { Http.Ended(folder, ended, replies), Tool.Fixed(files, []), Memory.File(folder, "") } { try run_provider(route, SRC_NOW, "UTC", set_of(set), sessions) }
+}
+test "a short outage keeps the figures also when another sign-in is tried before the one that brought them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let summary = src_answer("/api/usage-summary", 200, "{\"membershipType\":\"pro\",\"individualUsage\":{\"plan\":{\"totalPercentUsed\":41}}}")
+        // Cookies of an ended sign-in, of the one that works, and of a new one.
+        let cases: Vec<(str, str, str, str, str, Vec<CaseReply>)> = [
+            ("groq-web", "groq", "stytch_session=ended", "stytch_session=works", "stytch_session=fresh", [groq_trade(groq_mine()), groq_used()])
+            ("cursor", "cursor", "wos-session=ended", "wos-session=works", "wos-session=fresh", [summary])
+            ("augment", "augment", "_session=ended", "_session=works", "_session=fresh", aug_site(200, "{}"))
+        ]
+        for (route, kind, ended_one, works_one, fresh_one, answers) in cases {
+            let (ended, works, fresh) = (ended_one.clone(), works_one.clone(), fresh_one.clone())
+            for trouble in [CaseReply { matches: "https://", error: "no answer" }, src_answer("https://", 503, "")] {
+                let good = src_many(f, route, [], [ended.clone(), works.clone()], [], ["ended"], answers)
+                // The first one tried cannot be told to have ended now.
+                assert src_stays(good, src_many(f, route, [], [ended.clone(), works.clone()], [], [], [trouble.clone()]), kind)
+                assert src_stays(good, src_many(f, route, [], [works.clone()], [], [], [trouble.clone()]), kind)
+                // Another account in the place of either of them.
+                assert !src_stays(good, src_many(f, route, [], [ended.clone(), fresh.clone()], [], [], [trouble.clone()]), kind)
+                assert !src_stays(good, src_many(f, route, [], [fresh.clone(), works.clone()], [], [], [trouble.clone()]), kind)
+                assert !src_stays(good, src_many(f, route, [], [ended.clone()], [], [], [trouble.clone()]), kind)
+                assert !src_stays(good, src_many(f, route, [], [ended.clone(), fresh.clone()], [], ["ended"], [trouble.clone()]), kind)
+            }
+        }
+        // Kilo's key has ended, and its tool is signed in.
+        let tool: fn(str) -> Vec<CaseHeader> = { who => [CaseHeader { name: "/home/ada/.local/share/kilo/auth.json", value: "{\"kilo\":{\"access\":\"$who\"}}" }] }
+        let set: Vec<(str, str)> = [("HOME", "/home/ada"), ("KILO_API_KEY", "ended")]
+        let good = src_many(f, "kilo", set, [], tool("works"), ["ended"], [src_answer("https://app.kilo.ai", 200, kilo_batch(8, 20, "{\"subscription\":null}"))])
+        let gone: Vec<CaseReply> = [src_answer("https://", 503, "")]
+        assert src_stays(good, src_many(f, "kilo", set, [], tool("works"), [], gone), "kilo")
+        assert !src_stays(good, src_many(f, "kilo", set, [], tool("fresh"), [], gone), "kilo")
+        assert !src_stays(good, src_many(f, "kilo", [("HOME", "/home/ada"), ("KILO_API_KEY", "fresh")], [], tool("works"), [], gone), "kilo")
+        let api = set.clone()
+        api.push(("SOURCE_MODE", "api"))
+        assert !src_stays(good, src_many(f, "kilo", api, [], tool("works"), [], gone), "kilo")
+        assert !file_text("$f/state.json").contains("works") && !file_text("$f/state.json").contains("ended")
+    }
 }

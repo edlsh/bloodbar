@@ -131,6 +131,10 @@ When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days
 of each answer, Codex' by session, where whichever has more tokens counts. When `CODEX_HOME` or `CLAUDE_CONFIG_DIR` names a folder other
 than the usual one, that folder has a file of its own, so `cost_open` only takes what `cost_source` returns.
 
+The Grok CLI, Muse Code and Antigravity are counted the same way once the user turns on `LOCAL_COSTS` in their settings; until then none
+of their logs is opened. `cost_more.blood` has their scans, and each reader has a file of its own. An Antigravity conversation that
+Tokscale copied counts from the copy until all of its own database could be read, and never from both.
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

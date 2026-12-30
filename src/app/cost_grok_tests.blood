@@ -1,0 +1,99 @@
+namespace bloodbar
+
+// Invented sessions of the Grok CLI. The expected numbers were worked out by hand.
+
+priv const GROK_AT: str = "2026-11-09T15:00:00.123176+00:00"
+priv const GROK_MS: f64 = 1794236400123.0
+priv fn grok_doc(turns: Vec<str>) -> str { "{\"sessionId\":\"s\",\"turns\":[${std.text.join(turns, ",")}]}" }
+priv fn grok_part_text(p: GrokPart) -> str { "${p.model} ${show_num(p.input)} ${show_num(p.cached)} ${show_num(p.output)} ${show_num(p.reasoning)}" }
+priv fn grok_text(all: Vec<GrokTurn>) -> str {
+    let out: Vec<str> = []
+    for t in all { if !t.gone { out.push("${show_num(t.total)} [${std.text.join(t.parts.map { p => grok_part_text(p) }, ", ")}]") } }
+    std.text.join(out, "; ")
+}
+priv fn grok_plain(at: f64, total: f64, model: str, priced: bool) -> GrokTurn {
+    let t = GrokTurn { at, total, models: [model.clone()] }
+    if priced { t.parts.push(GrokPart { model: model.clone(), input: total }) }
+    t
+}
+priv fn grok_sum(all: Vec<GrokSession>) -> f64 { let n = 0.0; for s in all { for t in s.turns { if !t.gone { n += t.total } } }; n }
+priv fn grok_priced(all: Vec<GrokSession>) -> f64 { let n = 0.0; for s in all { for t in s.turns { if !t.gone { for p in t.parts { n += p.input } } } }; n }
+
+test "Grok CLI: a turn's tokens, cached ones apart, and what can have a price" {
+    let one = "\"endedAt\":\"$GROK_AT\""
+    let turns = grok_turns(grok_doc([
+        // Its own sum, with one long call. The cost that Grok wrote down can have a discount, so it is not used.
+        "{$one,\"totalTokens\":1050000,\"inputTokens\":1000000,\"cachedReadTokens\":900000,\"outputTokens\":50000,\"reasoningTokens\":40000,\"modelCalls\":1,\"costUsdTicks\":34,\"modelUsage\":{\"grok-4.7-build\":{\"costUsdTicks\":34}}}"
+        // Two models with a sum each.
+        "{$one,\"modelUsage\":{\"grok-4.7\":{\"inputTokens\":10,\"cachedReadTokens\":4,\"outputTokens\":2},\"grok-4.5\":{\"inputTokens\":20,\"cachedReadTokens\":0,\"outputTokens\":0}}}"
+        // Only a total, more cached than read, and a long prompt that was several calls: tokens without a price.
+        "{$one,\"totalTokens\":7,\"primaryModelId\":\"grok-4.7\"}"
+        "{$one,\"totalTokens\":10,\"primaryModelId\":\"grok-4.7\",\"inputTokens\":10,\"cachedReadTokens\":11,\"outputTokens\":0}"
+        "{$one,\"totalTokens\":200000,\"primaryModelId\":\"grok-4.7\",\"inputTokens\":200000,\"cachedReadTokens\":0,\"outputTokens\":0,\"modelCalls\":2}"
+        // No turns: without an end, and with a total that is no number.
+        "{\"totalTokens\":5}", "{$one,\"totalTokens\":true}"
+    ]))
+    assert grok_text(turns) == "1050000 [grok-4.7-build 100000 900000 50000 40000]; 32 [grok-4.7 6 4 2 0, grok-4.5 20 0 0 0]; 7 []; 10 []; 200000 []"
+    assert turns[0].at == GROK_MS && turns[1].models == ["grok-4.5", "grok-4.7"]
+    for bad in ["", "not json", "{\"session\":{}}", "{\"turns\":[]}", "{\"turns\":[{\"totalTokens\":5}]}"] { assert grok_turns(bad).is_empty() }
+}
+
+test "Grok CLI: a session that was moved to the new folder counts once" {
+    let into = GrokSession { id: "s", turns: [grok_plain(1.0, 5.0, "grok-4.7", false), grok_plain(1.0, 5.0, "grok-4.7", false)] }
+    // One copy with a price, and one turn that only the old folder has.
+    grok_join(mut into, GrokSession { id: "s", parent: "p", turns: [grok_plain(1.0, 5.0, "grok-4.7", true), grok_plain(2.0, 9.0, "grok-4.7", false)] })
+    assert grok_text(into.turns) == "5 [grok-4.7 5 0 0 0]; 5 []; 9 []" && into.parent == "p"
+}
+
+test "Grok CLI: a subagent's work that is in its parent's turn counts once" {
+    let m = "grok-4.7"
+    // 400 tokens contain the 100 that ended ten seconds before. The 20 that ended later are the subagent's own.
+    let all: Vec<GrokSession> = [GrokSession { id: "p", turns: [grok_plain(100000.0, 400.0, m, false)] }, GrokSession { id: "c", parent: "p", turns: [grok_plain(90000.0, 100.0, m, true), grok_plain(110000.0, 20.0, m, false)] }]
+    grok_fold(mut all)
+    // The price of the 100 is known, so they stay with their price and leave the parent's turn.
+    assert grok_sum(all) == 420.0 && grok_priced(all) == 100.0 && all[0].turns[0].total == 300.0 && all[1].turns[0].at == 100000.0
+    // Too small a turn, another model, half an hour later, and a parent with only an estimate: nothing is folded.
+    for (parent, whole) in [(grok_plain(100000.0, 20.0, m, false), true), (grok_plain(100000.0, 400.0, "grok-4.5", false), true), (grok_plain(2000000.0, 400.0, m, false), true), (grok_plain(100000.0, 400.0, m, false), false)] {
+        let some: Vec<GrokSession> = [GrokSession { id: "p", whole, turns: [parent.clone()] }, GrokSession { id: "c", parent: "p", turns: [grok_plain(90000.0, 100.0, m, false)] }]
+        grok_fold(mut some)
+        assert grok_sum(some) == parent.total + 100.0
+    }
+}
+
+test "Grok CLI: subagents of subagents, with a price at the top or only at the bottom" {
+    let m = "grok-4.7"
+    for top in [true, false] {
+        let all: Vec<GrokSession> = [
+            GrokSession { id: "leaf", parent: "middle", turns: [grok_plain(80000.0, 10000.0, m, true)] }
+            GrokSession { id: "middle", parent: "root", turns: [grok_plain(90000.0, 50000.0, m, false)] }
+            GrokSession { id: "root", turns: [grok_plain(100000.0, 100000.0, m, top)] }
+        ]
+        grok_fold(mut all)
+        assert grok_sum(all) == 100000.0 && grok_priced(all) == (if top { 100000.0 } else { 10000.0 })
+    }
+    // Sessions that name each other or themselves neither hang nor lose anything.
+    let ring: Vec<GrokSession> = [GrokSession { id: "a", parent: "b", turns: [grok_plain(1.0, 5.0, m, false)] }, GrokSession { id: "b", parent: "a", turns: [grok_plain(2.0, 7.0, m, false)] }, GrokSession { id: "c", parent: "c", turns: [grok_plain(3.0, 1.0, m, false)] }]
+    grok_fold(mut ring)
+    assert grok_sum(ring) == 13.0
+}
+
+test "Grok CLI: the estimate of an old session only when it has no turns" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("grok")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let signals = "{\"totalTokensBeforeCompaction\":60,\"contextTokensUsed\":40,\"primaryModelId\":\"grok-4.7\"}"
+        costs_put("$d/a/signals.json", [signals])?
+        costs_put("$d/a/summary.json", ["{\"session_kind\":\"subagent_fork\",\"parent_session_id\":\"p\"}"])?
+        let guess = grok_session("$d/a", "a", true, 0.0) ?? GrokSession { id: "" }
+        assert !guess.whole && guess.parent == "p" && grok_text(guess.turns) == "100 []"
+        // The new folder has no such file, so nothing there is one.
+        assert grok_session("$d/a", "a", false, 0.0).is_none()
+        costs_put("$d/a/usage.json", [grok_doc(["{\"endedAt\":\"$GROK_AT\",\"totalTokens\":5000}"])])?
+        let sure = grok_session("$d/a", "a", true, 0.0) ?? GrokSession { id: "" }
+        assert sure.whole && grok_text(sure.turns) == "5000 []"
+        // Everything was written before the period.
+        assert grok_session("$d/a", "a", true, 9.0e15).is_none()
+        for bad in ["not json", grok_doc([])] { costs_put("$d/a/usage.json", [bad.clone()])?; assert grok_text((grok_session("$d/a", "a", true, 0.0) ?? GrokSession { id: "" }).turns) == "100 []" }
+    }
+}

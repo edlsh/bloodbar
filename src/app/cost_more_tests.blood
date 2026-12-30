@@ -1,0 +1,304 @@
+namespace bloodbar
+
+// The scans of the sources that the user can turn on, with invented logs in a temporary folder. The line builders are in the tests of each
+// reader. The expected numbers were worked out by hand.
+
+priv const MUSE_MS: f64 = 1784179200123.0   // 2026-07-16 05:20 UTC
+priv fn more_ask(kind: str, d: str, env: Vec<Header>, now: f64) -> CostReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } { cost_scan(kind, "", d, "$d/data", env, now, "UTC", 30, 60000.0) }
+priv fn more_seen(r: CostReport) -> str { "${costs_text(r)}${if r.partial { " (partial)" } else { "" }}${if r.note.is_empty() { "" } else { " ${r.note}" }}" }
+
+test "more costs: only what the user turned on is read, and only for the main account" {
+    let on = Settings { providers: ["codex", "claude", "grok", "muse", "antigravity"], accounts: ["grok@Work"] }
+    assert counts_logs("codex", on) && counts_logs("claude", on)
+    for id in ["grok", "muse", "antigravity", "pi", "deepseek"] { assert !counts_logs(id, on) }
+    for id in ["grok", "muse", "antigravity", "pi", "grok@Work"] { on.values.insert(secret_name(id, LOCAL_COSTS), "on") }
+    for id in ["grok", "muse", "antigravity"] { assert counts_logs(id, on) }
+    for id in ["pi", "grok@Work"] { assert !counts_logs(id, on) }
+    on.values.insert(secret_name("grok", LOCAL_COSTS), "off")
+    assert !counts_logs("grok", on)
+    let w = wiring("antigravity@Work") ?? wiring("codex") ?? fail_wiring()
+    assert !w.fields.any({ f => f.name == LOCAL_COSTS || f.name == GEMINI_PROFILES })
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = std.sys.Clock.wall().ns / 1000000
+        costs_put("$d/.local/share/muse/sessions/2026/12/30/s/session.jsonl", [muse_event("a", "model_completed", "\"muse-wonder-1.0\"", "\"input_tokens\":100,\"output_tokens\":0").replace("1784179200123456", "${now}000")])?
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        let set = Settings { providers: ["muse"] }
+        for (value, found) in [("", false), ("off", false), ("on", true)] {
+            if !value.is_empty() { set.values.insert(secret_name("muse", LOCAL_COSTS), value.clone()) }
+            let r = Report { provider: "muse", at: 0.0 }
+            provide { Http.Script([], "") } { scan_costs(mut r, at, set) }
+            assert r.costs.is_some() == found && std.sys.Fs.exists("$d/data/costs2-muse.bin")? == found
+        }
+    }
+}
+priv fn fail_wiring() -> Wiring { Wiring { id: "", name: "", labels: [] } }
+
+test "Muse Code costs: a copy counts once, a log grows, and a folder that cannot be listed loses nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = MUSE_MS + HOUR_MS
+        let n = "\"input_tokens\":100,\"output_tokens\":20,\"cached_tokens\":60,\"cache_write_tokens\":10"
+        let a = muse_event("a", "model_completed", "\"muse-wonder-1.0\"", n)
+        let b = muse_event("b", "model_completed", "\"muse-new\"", "\"input_tokens\":7,\"output_tokens\":0")
+        let old = muse_event("o", "model_completed", "\"muse-wonder-1.0\"", n).replace("1784179200", "1774179200")
+        let root = "$d/.local/share/muse/sessions"
+        let one = "$root/2026/07/16/s1/session.jsonl"
+        let two = "$root/2026/07/16/s2/session.jsonl"
+        costs_put(one, [old, a.clone()])?
+        costs_put(two, [a.clone(), b.clone()])?
+        // 30 x $4 + 60 x $0.20 + 10 x $4 + 20 x $20, per million. Nobody knows the price of the other model.
+        let first = "2026-07-16 muse-wonder-1.0 30 60 10 20 1 0.000572; 2026-07-16 muse-new 7 0 0 0 1 none"
+        assert more_seen(more_ask("muse", d, [], now)) == first
+        assert more_seen(more_ask("muse", d, [], now)) == first
+        let c = muse_event("c", "model_completed", "\"muse-new\"", "\"input_tokens\":5,\"output_tokens\":0")
+        costs_into(one, "${muse_event("o", "model_completed", "\"muse-wonder-1.0\"", n).replace("1784179200", "1774179200")}\n$a\n$c\n")?
+        assert more_seen(more_ask("muse", d, [], now)) == first.replace("muse-new 7 0 0 0 1", "muse-new 12 0 0 0 2")
+        // The folder is there but cannot be listed: what is known stays, and the total says that it may be incomplete.
+        std.sys.Fs.rename(root, "$d/away")?
+        std.sys.write_text(root, "a file")?
+        assert more_seen(more_ask("muse", d, [], now)) == "${first.replace("muse-new 7 0 0 0 1", "muse-new 12 0 0 0 2")} (partial)"
+        std.sys.Fs.remove(root)?
+        std.sys.Fs.rename("$d/away", root)?
+        // The sums of a deleted log stay. When it comes back under another name, nothing counts twice.
+        let all = first.replace("muse-new 7 0 0 0 1", "muse-new 12 0 0 0 2")
+        std.sys.Fs.make_dir_all("$root/2026/07/17/s1")?
+        std.sys.Fs.rename(one, "$d/gone")?
+        for _ in 0..2 { assert more_seen(more_ask("muse", d, [], now)) == all }
+        std.sys.Fs.rename("$d/gone", "$root/2026/07/17/s1/session.jsonl")?
+        for _ in 0..2 { assert more_seen(more_ask("muse", d, [], now)) == all }
+        std.sys.Fs.remove("$root/2026/07/17/s1/session.jsonl")?
+        assert more_seen(more_ask("muse", d, [], now)) == all
+        // Another folder has sums of its own.
+        assert more_seen(more_ask("muse", d, [header("MUSE_SESSIONS_DIR", "$d/nothing")], now)) == ""
+        // Tokens that nobody can place.
+        costs_put(two, [b, muse_event("x", "something_new", "null", n)])?
+        assert more_seen(more_ask("muse", d, [], now)) == "$all (partial) 1 request could not be read, so the total is too low."
+        // After 400 days the kept sums go too.
+        std.sys.Fs.remove(two)?
+        assert more_seen(more_ask("muse", d, [], std.sys.Clock.wall().ns.to_f64() / 1000000.0 + 500.0 * DAY)) == ""
+        assert (cost_open("$d/data", CostSource { name: "muse" }) ?? CostBook { source: "missing" }).total.is_empty()
+    }
+}
+
+priv fn grok_log_turn(id: str, more: str) -> str { "{\"endedAt\":\"$GROK_AT\",\"primaryModelId\":\"$id\",\"modelCalls\":1$more}" }
+priv fn grok_n(input: i64, cached: i64, output: i64) -> str { ",\"totalTokens\":${input + output},\"inputTokens\":$input,\"cachedReadTokens\":$cached,\"outputTokens\":$output" }
+test "Grok CLI costs: both layouts, forks and subagents count once, with xAI's price from 200,000 tokens on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = GROK_MS + HOUR_MS
+        let fresh = "$d/.grok/agent-host/sessions"
+        let old = "$d/.grok/sessions/%2Ftmp%2Fmy%20app"
+        let long = grok_log_turn("grok-4.7-build", grok_n(200000, 100000, 1000))
+        costs_put("$fresh/s1/usage.json", [grok_doc([long.clone()])])?
+        // The same session in the older folder, with a turn that only it has.
+        costs_put("$old/s1/usage.json", [grok_doc([long.clone(), grok_log_turn("grok-4.5", grok_n(199999, 0, 0))])])?
+        // A fork with the old turn.
+        costs_put("$fresh/s2/usage.json", [grok_doc([long])])?
+        // A subagent whose work is also in its parent's turn.
+        costs_put("$old/p/usage.json", [grok_doc([grok_log_turn("grok-4.6", grok_n(500, 0, 0))])])?
+        costs_put("$old/c/usage.json", [grok_doc([grok_log_turn("grok-4.6", grok_n(100, 0, 0))])])?
+        costs_put("$old/c/summary.json", ["{\"session_kind\":\"subagent\",\"parent_session_id\":\"p\"}"])?
+        // No list has this model, and here only the total is known.
+        costs_put("$fresh/s3/usage.json", [grok_doc([grok_log_turn("grok-9", grok_n(5, 0, 0)), grok_log_turn("grok-4.7", ",\"totalTokens\":3")])])?
+        // 100000 x $4 + 100000 x $1 + 1000 x $12 and 199999 x $2, per million.
+        let want = "2026-11-09 grok-4.7-build 100000 100000 0 1000 1 0.512000; 2026-11-09 grok-4.5 199999 0 0 0 1 0.399998; 2026-11-09 grok-4.6 500 0 0 0 1 0.001000; 2026-11-09 grok-4.7 3 0 0 0 1 none; 2026-11-09 grok-9 5 0 0 0 1 none"
+        for _ in 0..2 { assert more_seen(more_ask("grok", d, [], now)) == want }
+        let book = cost_open("$d/data", CostSource { name: "grok" }) ?? CostBook {}
+        assert book.sessions.any({ s => s.id == "p" && s.folder == "/tmp/my app" })
+        // A deleted parent still contains the work of its subagent, and a deleted session the turns that its fork copied.
+        for gone in ["$old/p", "$fresh/s1", "$old/s1"] { std.sys.Fs.remove("$gone/usage.json")?; assert more_seen(more_ask("grok", d, [], now)) == want }
+        assert more_seen(more_ask("grok", d, [header("GROK_HOME", "$d/nothing")], now)) == ""
+    }
+}
+
+test "Antigravity costs: prices of the base model, other profiles, copies, and a database that cannot be read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        let now = AGY_BEFORE.to_f64() * 1000.0 + 30000.0
+        let main = "$d/.gemini/antigravity-cli/conversations"
+        std.sys.Fs.make_dir_all("$d/data")?
+        let rate = "\t1\t10\t0.1\t-1\t0\t-1\t-1\t-1\t-1"
+        std.sys.write_text("$d/data/prices.txt", "bloodbar-prices 1\ngoogle\tgemini-x\tgemini-x$rate\ngoogle-vertex\topenai/gpt-oss-120b-maas\topenai/gpt-oss-120b-maas$rate")?
+        let one = pb_turn(PbTurn { at: AGY_BEFORE, model: "gemini-x-low", answer: "r1" })
+        agy_db("$main/a.db", [one.clone(), pb_turn(PbTurn { at: AGY_BEFORE, model: "gpt-oss-120b-medium", answer: "r2" })], [], "")
+        // A conversation that was copied under a new name, with one more answer.
+        agy_db("$main/b.db", [one, pb_turn(PbTurn { at: AGY_BEFORE, model: "nobody-knows", answer: "r3" })], [], "")
+        // 100 x $1 + 50 x $0.10 + 37 x $10, per million.
+        let want = "2026-08-27 gemini-x-low 100 50 0 37 1 0.000475; 2026-08-27 gpt-oss-120b-medium 100 50 0 37 1 0.000475; 2026-08-27 nobody-knows 100 50 0 37 1 none"
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == want }
+        // The folder of another Gemini profile, which only counts when the user names it.
+        agy_db("$d/work/antigravity/conversations/w.db", [pb_turn(PbTurn { at: AGY_BEFORE, model: "gemini-x", answer: "r4" })], [], "")
+        assert more_seen(more_ask("antigravity", d, [header(GEMINI_PROFILES, "~/none, ~/work")], now)).contains("gemini-x 100 50 0 37 1 0.000475")
+        assert more_seen(more_ask("antigravity", d, [], now)) == want
+        // The sums of a deleted database stay.
+        std.sys.Fs.rename("$main/b.db", "$d/b.db")?
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == want }
+        std.sys.Fs.rename("$d/b.db", "$main/moved.db")?
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == want }
+        // What was known of a database stays while it cannot be read, and the others go on.
+        std.sys.write_text("$main/a.db", "no database at all, only a text that is long enough")?
+        agy_db("$main/c.db", [pb_turn(PbTurn { at: AGY_BEFORE, model: "nobody-knows", answer: "r5" })], [], "")
+        let more = "${want.replace("nobody-knows 100 50 0 37 1", "nobody-knows 200 100 0 74 2")} (partial)"
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == more }
+        assert more_seen(more_ask("antigravity", d, [header("GEMINI_CLI_HOME", "$d/work")], now)) == "2026-08-27 gemini-x 100 50 0 37 1 0.000475"
+    }
+}
+
+test "Muse Code costs: a log that grows is read on from where it stopped, and requests before the period are not stored" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let n = "\"input_tokens\":1,\"output_tokens\":0"
+        let one = "$d/.local/share/muse/sessions/2026/07/16/s1/session.jsonl"
+        let long_ago = muse_event("o", "model_completed", "\"muse-new\"", n).replace("1784179200", "1674179200")
+        let first = "$long_ago\n${muse_event("x", "something_new", "null", n)}\n${muse_event("a", "model_completed", "\"muse-new\"", n)}\n"
+        std.sys.Fs.make_dir_all(std.path.parent(one) ?? "/")?
+        std.sys.write_text(one, first)?
+        let _ = more_ask("muse", d, [], MUSE_MS + 3600000.0)
+        costs_into(one, "$first${muse_event("b", "model_completed", "\"muse-new\"", n)}\n")?
+        // Read twice, the line that nobody understands would count as two.
+        assert more_seen(more_ask("muse", d, [], MUSE_MS + 3600000.0)) == "2026-07-16 muse-new 2 0 0 0 2 none (partial) 1 request could not be read, so the total is too low."
+        assert (cost_open("$d/data", CostSource { name: "muse" }) ?? CostBook {}).total.len() == 1
+    }
+}
+
+test "Grok CLI costs: a moved subagent, an estimate next to the real turns, a folder that cannot be listed, and a damaged cache" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = GROK_MS + 3600000.0
+        let fresh = "$d/.grok/agent-host/sessions"
+        let old = "$d/.grok/sessions"
+        costs_put("$old/a/p/usage.json", [grok_doc([grok_log_turn("grok-4.6", grok_n(500, 0, 0))])])?
+        // Only the older copy of the subagent says whose it is.
+        costs_put("$fresh/c/usage.json", [grok_doc([grok_log_turn("grok-4.6", grok_n(100, 0, 0))])])?
+        costs_put("$old/a/c/usage.json", [grok_doc([grok_log_turn("grok-4.6", grok_n(100, 0, 0))])])?
+        costs_put("$old/a/c/summary.json", ["{\"session_kind\":\"subagent\",\"parent_session_id\":\"p\"}"])?
+        // The first project has only an estimate of this session.
+        costs_put("$old/a/e/signals.json", ["{\"contextTokensUsed\":9000,\"primaryModelId\":\"grok-4.5\"}"])?
+        costs_put("$old/b/e/usage.json", [grok_doc([grok_log_turn("grok-4.5", grok_n(1000, 0, 0))])])?
+        let want = "2026-11-09 grok-4.5 1000 0 0 0 1 0.002000; 2026-11-09 grok-4.6 500 0 0 0 1 0.001000"
+        assert more_seen(more_ask("grok", d, [], now)) == want
+        std.sys.Fs.rename(fresh, "$d/away")?
+        std.sys.write_text(fresh, "a file")?
+        assert more_seen(more_ask("grok", d, [], now)) == "$want (partial)"
+        std.sys.Fs.remove(fresh)?
+        std.sys.Fs.rename("$d/away", fresh)?
+        // What the scan remembers of the logs is at the end of the file. One damaged byte there costs one more reading, and no sums.
+        let cache = "$d/data/costs2-grok.bin"
+        let b = std.sys.Fs.read(cache)?
+        let last = b.len() - 1
+        b[last] = b[last] ^ 255
+        std.sys.Fs.write(cache, b)?
+        costs_put("$fresh/n/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(50, 0, 0))])])?
+        assert more_ask("grok", d, [], now).partial
+        assert more_seen(more_ask("grok", d, [], now)) == "$want; 2026-11-09 grok-4.7 50 0 0 0 1 0.000100"
+    }
+}
+
+/// A line of Tokscale's copy of this conversation.
+priv fn agy_copy_of(id: str, at: u64, input: i64, answer: str) -> str { agy_copied(",\"modelId\":\"copy\",\"responseId\":\"$answer\"").replace("1787832000250", "${at}250").replace("\"sessionId\":\"s\"", "\"sessionId\":\"$id\"").replace("\"input\":100", "\"input\":$input") }
+test "Antigravity costs: a conversation counts from Tokscale's copy until its database could be read, and never from both" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        let now = AGY_AFTER.to_f64() * 1000.0 + 60000.0
+        let main = "$d/.gemini/antigravity-cli/conversations"
+        let copies = "$d/.config/tokscale/antigravity-cache/sessions"
+        // "old" is in no database. The copy of "a" puts its request on the other side of midnight.
+        costs_put("$copies/old-1.jsonl", [agy_copy_of("old", AGY_BEFORE, 7, "o1")])?
+        costs_put("$copies/a-1.jsonl", [agy_copy_of("a", AGY_BEFORE, 100, "r1")])?
+        let both = "2026-08-27 copy 107 0 0 60 2 none"
+        let old = "2026-08-27 copy 7 0 0 30 1 none"
+        assert more_seen(more_ask("antigravity", d, [], now)) == both
+        // A database that is damaged or empty takes nothing away.
+        jar_folder(main)
+        std.sys.write_text("$main/a.db", "no database at all, only a text that is long enough")?
+        assert more_seen(more_ask("antigravity", d, [], now)) == "$both (partial)"
+        std.sys.Fs.remove("$main/a.db")?
+        agy_db("$main/a.db", [], [], "")
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == both }
+        std.sys.Fs.remove("$main/a.db")?
+        // Two of its three records cannot be read, so the copy still knows more.
+        let one = pb_turn(PbTurn { at: AGY_AFTER, answer: "r1", n: [10, 0, 0, 1] })
+        agy_db("$main/a.db", [one.clone(), [255], [255]], [], "")
+        assert more_seen(more_ask("antigravity", d, [], now)) == both
+        // One of its two records cannot be read, but the other one alone has more than the copy.
+        std.sys.Fs.remove("$main/a.db")?
+        agy_db("$main/a.db", [pb_turn(PbTurn { at: AGY_AFTER, answer: "r1", n: [9000, 0, 0, 1] }), [255]], [], "")
+        assert more_seen(more_ask("antigravity", d, [], now)).starts_with("$old; 2026-08-28 m 9000 0 0 1 1 none")
+        // Now all of it can be read, and it counts, although it has fewer tokens. The conversation without a database stays.
+        std.sys.Fs.remove("$main/a.db")?
+        agy_db("$main/a.db", [one], [], "")
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == "$old; 2026-08-28 m 10 0 0 1 1 none" }
+        // Another program is in the middle of writing to a database that BloodBar never read. The copy counts until that is over.
+        costs_put("$copies/b-1.jsonl", [agy_copy_of("b", AGY_BEFORE, 1000, "r8")])?
+        agy_db("$main/b.db", [pb_turn(PbTurn { at: AGY_BEFORE, answer: "r8", n: [500, 0, 0, 1] })], [], "")
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = ["-init", "/dev/null", "-batch", "$main/b.db"]
+        let holder = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let heard = std.bytes.Bytes.new()
+        let sent = (try holder.write_all("BEGIN EXCLUSIVE;\nDELETE FROM gen_metadata;\nSELECT 'locked';\n")).is_ok() && (try holder.read_stdout_within(mut heard, 10000000000)).is_ok()
+        let locked = more_seen(more_ask("antigravity", d, [], now))
+        std.sys.IoChild.abort(move holder)
+        assert sent && (heard.to_str() ?? "").contains("locked")
+        assert locked == "2026-08-27 copy 1007 0 0 60 2 none; 2026-08-28 m 10 0 0 1 1 none (partial)"
+        let free = more_seen(more_ask("antigravity", d, [], now))
+        assert free == "2026-08-27 m 500 0 0 1 1 none; 2026-08-27 copy 7 0 0 30 1 none; 2026-08-28 m 10 0 0 1 1 none" || free == "2026-08-27 copy 7 0 0 30 1 none; 2026-08-27 m 500 0 0 1 1 none; 2026-08-28 m 10 0 0 1 1 none"
+        for left in ["$main/b.db", "$copies/b-1.jsonl"] { std.sys.Fs.remove(left)? }
+        std.sys.Fs.remove("$d/data/costs2-antigravity.bin")?
+        assert more_seen(more_ask("antigravity", d, [], now)) == "$old; 2026-08-28 m 10 0 0 1 1 none"
+        // It is deleted: its sums stay, and the copy does not come back. The deleted copy's sums stay too.
+        std.sys.Fs.remove("$main/a.db")?
+        std.sys.Fs.remove("$copies/old-1.jsonl")?
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == "$old; 2026-08-28 m 10 0 0 1 1 none" }
+        // A conversation that was copied under a new name has the request of "old".
+        agy_db("$main/fork.db", [pb_turn(PbTurn { at: AGY_BEFORE, n: [7, 0, 0, 30] })], [], "")
+        assert more_seen(more_ask("antigravity", d, [], now)) == "2026-08-27 m 7 0 0 30 1 none; 2026-08-28 m 10 0 0 1 1 none"
+    }
+}
+
+test "Antigravity costs: requests without an ID" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        let now = AGY_BEFORE.to_f64() * 1000.0 + 30000.0
+        let main = "$d/.gemini/antigravity-cli/conversations"
+        // Two alike requests without an ID are two.
+        let same = pb_turn(PbTurn { at: AGY_BEFORE })
+        agy_db("$main/a.db", [same.clone(), same], [], "")
+        let want = "2026-08-27 m 200 100 0 74 2 none"
+        assert more_seen(more_ask("antigravity", d, [], now)) == want
+        // The database is deleted and comes back: the kept sums and the database are the same two requests.
+        std.sys.Fs.rename("$main/a.db", "$d/a.db")?
+        assert more_seen(more_ask("antigravity", d, [], now)) == want
+        std.sys.Fs.rename("$d/a.db", "$main/a.db")?
+        for _ in 0..2 { assert more_seen(more_ask("antigravity", d, [], now)) == want }
+    }
+}
+
+priv fn more_stamp(size: u64, time: i64) -> CostStat { CostStat { size, time, inode: 1 } }
+test "more costs: a log that could not be read before waits until the others are done" {
+    let run = CostRun { home: "/h" }
+    let found: Vec<MoreFound> = [MoreFound { name: "slow", stat: more_stamp(1, 30) }, MoreFound { name: "old", stat: more_stamp(2, 10) }, MoreFound { name: "new", stat: more_stamp(3, 20) }]
+    let book = CostBook { logs: [CostLog { name: "slow" }] }
+    assert more_logs(mut run, mut book, mut found) == [0, 2, 1]
+    more_missed(mut run, mut book.logs[0], more_stamp(1, 30))
+    assert run.partial && more_logs(mut run, mut book, mut found) == [2, 1, 0]
+    // It has changed, so it may be readable now.
+    found[0].stat = more_stamp(5, 40)
+    assert more_logs(mut run, mut book, mut found) == [0, 2, 1]
+}

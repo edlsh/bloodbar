@@ -311,12 +311,6 @@ int64_t bb_hear(int32_t ear, uint8_t *to, uint64_t size, int32_t wait_ms) {
 }
 void bb_hang_up(int32_t end) { close(end); }
 
-// Does not collect it. After that, nobody could find what it started.
-bool bb_has_ended(uint32_t program) {
-    struct member x;
-    return !look((pid_t)program, &x) || x.ended;
-}
-
 // The same for one program that this process started itself, in a group of its own, and does not want to wait for any longer. It is not
 // halted. `ears` are the ends from bb_pipe in which it writes. 0 when nothing runs any more, or when nobody could see to it later.
 int32_t bb_see_off(uint32_t program, uint32_t patience_ms, const int32_t *ears, uint64_t count) {

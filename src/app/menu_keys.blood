@@ -3,7 +3,14 @@ namespace bloodbar
 // Keys that work the menu: two shortcuts from any app, and those that count while the menu is open. shortcuts.blood has the rules,
 // native/keys.c talks to macOS, keys_desk.blood has the page in Settings.
 
-pub extern service KeySystem {
+pub service KeySystem {
+    fn set(id: u32, on: bool, code: u32, mods: u32, hit: std.ffi.CFn<fn(u64, u32) -> ()>, to: u64) -> i32
+    fn used(code: u32, mods: u32, apps: bool) -> i32
+    fn waits() -> bool
+    fn count() -> u64
+    fn watch(each: std.ffi.CFn<fn(u64) -> ()>, to: u64)
+}
+pub extern service KeySystemC {
     fn set(id: u32, on: bool, code: u32, mods: u32, hit: std.ffi.CFn<fn(u64, u32) -> ()>, to: u64) -> i32 = "bb_set_hot_key"
     fn used(code: u32, mods: u32, apps: bool) -> i32 = "bb_key_use"
     fn waits() -> bool = "bb_key_waits"
@@ -11,6 +18,13 @@ pub extern service KeySystem {
     fn watch(each: std.ffi.CFn<fn(u64) -> ()>, to: u64) = "bb_watch_menu"
     @c_symbol("bloodbar_key_hit") fn hit_fn() -> std.ffi.CFn<fn(u64, u32) -> ()>
     @c_symbol("bloodbar_key_pass") fn pass_fn() -> std.ffi.CFn<fn(u64) -> ()>
+}
+pub layer KeySystem.Mac: KeySystem needs { KeySystemC } {
+    fn set(id: u32, on: bool, code: u32, mods: u32, hit: std.ffi.CFn<fn(u64, u32) -> ()>, to: u64) -> i32 { KeySystemC.set(id, on, code, mods, hit, to) }
+    fn used(code: u32, mods: u32, apps: bool) -> i32 { KeySystemC.used(code, mods, apps) }
+    fn waits() -> bool { KeySystemC.waits() }
+    fn count() -> u64 { KeySystemC.count() }
+    fn watch(each: std.ffi.CFn<fn(u64) -> ()>, to: u64) { KeySystemC.watch(each, to) }
 }
 pub extern service KeyEvents {
     @objc("type") fn kind(event: Obj) -> u64
@@ -34,7 +48,9 @@ pub fn key_press(event: Obj) -> Option<KeyPress> needs { Cocoa, KeyEvents } {
     let mods: u64 = 0
     for (bit, own) in [(1u64 << 18, WITH_CONTROL), (1u64 << 19, WITH_OPTION), (1u64 << 17, WITH_SHIFT), (1u64 << 20, WITH_COMMAND)] { if flags & bit != 0 { mods |= own } }
     let key = if KeyEvents.letters(event, 0) is .Some(s) { (Cocoa.chars(s).to_str() ?? "").upper() } else { "" }
-    .Some(KeyPress { code: KeyEvents.code(event).to_u64(), mods, key, down: kind == 10, again: KeyEvents.again(event) })
+    // The letter of the same key with Command, which is Latin on a Russian, Greek or Hebrew layout.
+    let cmd = if KeyEvents.letters(event, 1u64 << 20) is .Some(s) { (Cocoa.chars(s).to_str() ?? "").upper() } else { "" }
+    .Some(KeyPress { code: KeyEvents.code(event).to_u64(), mods, key, down: kind == 10, again: KeyEvents.again(event), cmd })
 }
 
 // ---- From any app ----
@@ -46,16 +62,22 @@ pub service HotKeys {
     /// Calls `bloodbar_key_pass` with `to` each time before an open menu looks for events.
     fn watch(to: u64)
 }
-pub layer HotKeys.Mac: HotKeys needs { KeySystem } {
+/// The number that macOS knows a shortcut by. They must differ.
+pub fn hot_number(id: str) -> u32 { if id == OPEN_KEYS { 0 } else { 1 } }
+pub layer HotKeys.Mac: HotKeys needs { KeySystem, KeySystemC } {
     fn set(id: str, keys: Option<Chord>, to: u64) -> bool {
-        let n: u32 = if id == OPEN_KEYS { 0 } else { 1 }
-        if keys is .Some(c) { KeySystem.set(n, true, c.code.to_u32(), c.mods.to_u32(), KeySystem.hit_fn(), to) == 0 } else { KeySystem.set(n, false, 0, 0, KeySystem.hit_fn(), to) == 0 }
+        let n = hot_number(id)
+        if keys is .Some(c) { KeySystem.set(n, true, c.code.to_u32(), c.mods.to_u32(), KeySystemC.hit_fn(), to) == 0 } else { KeySystem.set(n, false, 0, 0, KeySystemC.hit_fn(), to) == 0 }
     }
-    fn watch(to: u64) { KeySystem.watch(KeySystem.pass_fn(), to) }
+    fn watch(to: u64) { KeySystem.watch(KeySystemC.pass_fn(), to) }
 }
 /// What the callbacks know. The main loop stands still while the menu is open, so this lives in a box of its own.
 pub struct KeyWatch {
     keys: Shortcuts = Shortcuts {}
+    // The folder whose settings have the two shortcuts, and whose recording file pauses them.
+    folder: str = ""
+    // Whether the shortcuts are given back right now, while Settings records new ones.
+    recording: bool = false
     // The shortcuts that macOS gave us, and those that it refused, as `chord_mark` writes them. Nothing before the first try.
     set: Vec<(str, Chord)> = []
     refused: Option<str> = .None
@@ -78,12 +100,21 @@ pub fn KeyWatch.pause(mut w: KeyWatch, to: u64) needs { HotKeys } {
     w.set = []
 }
 /// The main loop runs again, so no menu is open any more.
-pub fn KeyWatch.closed(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys } { if w.open { w.gate = KeyGate {}; w.settle(s, to) } }
+pub fn KeyWatch.closed(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, std.sys.Process, std.sys.Fs } { if w.open { w.gate = KeyGate {}; w.settle(s, to) } }
 /// Brings macOS to the shortcuts of the settings. It asks again for one that was refused.
-pub fn KeyWatch.settle(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys } {
+pub fn KeyWatch.settle(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, std.sys.Process, std.sys.Fs } {
     w.open = false
     w.keys = shortcuts_of(s)
     let refused: Vec<str> = []
+    // Settings is recording a new shortcut: give both back, so the keys it records do not open menus.
+    if is_recording(w.folder) {
+        for x in w.set { let _ = HotKeys.set(x.0, .None, to) }
+        w.set = []
+        w.recording = true
+        w.refused = .Some("")
+        return
+    }
+    w.recording = false
     // First all that go, so that two can change places.
     for id in [OPEN_KEYS, ICON_KEYS] {
         let now = w.keys.of(id)
@@ -115,10 +146,10 @@ priv fn with_watch<R>(to: u64, work: (mut KeyWatch) -> R) -> Option<R> {
 /// Starts to listen. Returns the name of what the callbacks know, 0 when there is none.
 pub fn start_keys(mut state: State, folder: str) -> u64 needs { HotKeys, std.sys.Fs, std.sys.Clock } {
     state.turned = provide { Memory.File(folder, "") } { Memory.recall(ICON_SHOWS) }
-    match std.hot.try_box_new<KeyWatch>(KeyWatch {}) { .Ok(to) => { HotKeys.watch(to); to }, .Err(_) => 0 }
+    match std.hot.try_box_new<KeyWatch>(KeyWatch { folder: folder.clone() }) { .Ok(to) => { HotKeys.watch(to); to }, .Err(_) => 0 }
 }
 /// After each drawing of the menus: their new cards, and maybe other keys.
-pub fn renew_keys(to: u64, bars: Vec<Bar>, s: Settings, folder: str) needs { HotKeys, std.sys.Fs, std.sys.Clock } {
+pub fn renew_keys(to: u64, bars: Vec<Bar>, s: Settings, folder: str) needs { HotKeys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let cards: Vec<(str, Obj)> = []
     for b in bars { if b.card is .Some(v) { cards.push((b.group.clone(), v)) } }
     let (was, is_now) = with_watch(to) { mut w => let was = w.refused.clone(); w.cards = cards.clone(); w.settle(s, to); (was, w.refused.clone()) } ?? return
@@ -138,16 +169,19 @@ pub fn bar_to_open(groups: Vec<str>, last: str) -> Option<u64> {
     if groups.is_empty() { .None } else { .Some(0) }
 }
 /// Does what a shortcut asked for since the last call. `click` opens the menu of an icon and comes back when it is closed.
-pub fn follow_keys(to: u64, mut state: State, bars: Vec<Bar>, folder: str, click: |Obj| -> ()) -> str needs { Cocoa, Canvas, HotKeys, std.sys.Fs, std.sys.Clock } {
+pub fn follow_keys(to: u64, mut state: State, bars: Vec<Bar>, folder: str, click: |Obj| -> ()) -> str needs { Cocoa, Canvas, HotKeys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // Settings may have removed the shortcut or cleared the turned icon.
+    turn_back(mut state, state.settings.clone(), folder)
     let (asked, last) = with_watch(to) { mut w =>
-        w.closed(state.settings, to)
+        // Also after a notification that Settings started or stopped recording.
+        if w.open { w.closed(state.settings, to) } else { w.settle(state.settings, to) }
         (std.mem.replace(mut w.asked, ""), w.last.clone())
     } ?? return ""
     if asked == OPEN_KEYS { if bar_to_open(bars.map { b => b.group.clone() }, last) is .Some(i) {
         click(bars[i].status)
         let _ = with_watch(to) { mut w => w.closed(state.settings, to) }
     } }
-    if asked == ICON_KEYS && !state.settings.separateIcons && bars.len() > 0 { turn_icon(mut state, bars[0].card, folder) }
+    if asked == ICON_KEYS && turns_icon(state.settings) && bars.len() > 0 { turn_icon(mut state, bars[0].card, folder) }
     asked
 }
 /// Opens the menu as a click on the icon does.
@@ -155,8 +189,18 @@ pub fn click_status(status: Obj) needs { Cocoa, KeyEvents } { KeyEvents.click(Co
 
 /// The account in the icon: the one that the shortcut turned to, or the first.
 pub fn icon_account(s: Settings, turned: str) -> str { if s.providers.contains(turned) { turned.clone() } else { s.providers.get_cloned(0) ?? "" } }
-/// The account that an icon stands for. An icon of one provider shows the page of its menu.
-pub fn bar_account(state: State, group: str, pages: Vec<str>, page: u64) -> str { if group.is_empty() { icon_account(state.settings, state.turned) } else { pages[page - 1].clone() } }
+/// Whether the shortcut can turn the combined icon: one provider, and the icon shows the first provider in the list or the one chosen
+/// in the menu. With several providers in one icon, the app in front or the closest limit, it does nothing.
+pub fn turns_icon(s: Settings) -> bool { !s.separateIcons && s.providers.len() > 0 && bar_wall(s).is_empty() && (s.barSource == "first" || s.barSource == "chosen") }
+/// Whether the icon is on the provider that the shortcut turned to, and the shortcut is still there.
+pub fn icon_turned(s: Settings, turned: str) -> bool { !turned.is_empty() && s.providers.contains(turned) && turns_icon(s) && shortcuts_of(s).of(ICON_KEYS).is_some() }
+/// The provider that the shortcut turned the icon to, when Settings should show it, or "".
+pub fn turned_shown(folder: str, s: Settings) -> str needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 262144) else { return "" }
+    let .Ok(m) = try std.json.decode_bytes<Map<str, str>>(b) else { return "" }
+    let id = m.lookup(ICON_SHOWS) ?? ""
+    if icon_turned(s, id) { id } else { "" }
+}
 /// The next provider in the order of the list, with the account that the user chose in the menu.
 pub fn next_in_icon(s: Settings, now: str, selected: Vec<str>) -> str {
     let kinds = provider_groups(s.providers)
@@ -171,16 +215,29 @@ pub fn next_in_icon(s: Settings, now: str, selected: Vec<str>) -> str {
     }
     first
 }
-/// Somebody who puts another provider first wants to see that one in the icon.
-pub fn turn_back(mut state: State, new: Settings, folder: str) needs { std.sys.Fs, std.sys.Clock } { if state.settings.providers.get_cloned(0) != new.providers.get_cloned(0) { keep_turned(mut state, "", folder) } }
+/// The icon turns back when the shortcut is removed, its way of choosing changes, or the provider is off. Another first provider or
+/// another first-provider choice keeps the provider that the shortcut turned to.
+pub fn turn_back(mut state: State, new: Settings, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    let kept = provide { Memory.File(folder, "") } { Memory.recall(ICON_SHOWS) }
+    let want = if icon_turned(new, kept) { kept.clone() } else { "" }
+    if state.turned != want || kept != want { keep_turned(mut state, want, folder) }
+}
 priv fn keep_turned(mut state: State, id: str, folder: str) needs { std.sys.Fs, std.sys.Clock } {
     if state.turned == id { return }
     state.turned = id.clone()
     provide { Memory.File(folder, "") } { Memory.keep(ICON_SHOWS, id) }
 }
+priv fn shown_account(v: Obj) -> str needs { Cocoa, Canvas } {
+    let .Some(d) = card_deck_of(v) else { return "" }
+    let page = shown_page(v)
+    if page >= 1 && page <= d.pages.len() { d.pages[page - 1].clone() } else { "" }
+}
 priv fn turn_icon(mut state: State, card: Option<Obj>, folder: str) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
     let selected = if card is .Some(v) { menu_state(v).selected } else { [] }
-    let next = next_in_icon(state.settings, icon_account(state.settings, state.turned), selected)
+    // With "the one chosen in the menu", the page that the menu shows is the one that the shortcut turns from.
+    let shown = if card is .Some(v) { shown_account(v) } else { "" }
+    let now = if state.settings.barSource == "chosen" && state.settings.providers.contains(shown) { shown } else { icon_account(state.settings, state.turned) }
+    let next = next_in_icon(state.settings, now, selected)
     keep_turned(mut state, if next == icon_account(state.settings, "") { "" } else { next.clone() }, folder)
     // The menu opens with the same provider.
     if card is .Some(v) { if card_deck_of(v) is .Some(d) { for i in 0..d.pages.len() { if d.pages[i] == next { open_page(v, d, i + 1) } } } }
@@ -218,7 +275,12 @@ pub fn Shortcuts.in_menu(keys: Shortcuts, k: KeyPress, opens: bool) -> str {
 /// Does what a key means in the menu with this card. False leaves the key to macOS.
 pub fn press_in_menu(v: Obj, keys: Shortcuts, k: KeyPress) -> bool needs { Cocoa, Canvas, KeyEvents } {
     let menu = Canvas.item_menu(Canvas.own_item(v) ?? return false) ?? return false
-    let action = keys.in_menu(k, if KeyEvents.chosen(menu) is .Some(item) { Canvas.submenu(item).is_some() } else { false })
+    press_in_menu_with(v, keys, k, if KeyEvents.chosen(menu) is .Some(item) { Canvas.submenu(item).is_some() } else { false })
+}
+/// The same, with whether the chosen entry has a submenu. False leaves the key to macOS.
+pub fn press_in_menu_with(v: Obj, keys: Shortcuts, k: KeyPress, opens: bool) -> bool needs { Cocoa, Canvas, KeyEvents } {
+    let menu = Canvas.item_menu(Canvas.own_item(v) ?? return false) ?? return false
+    let action = keys.in_menu(k, opens)
     if action.is_empty() { return false }
     if action == OPEN_KEYS { Canvas.end_tracking(menu); return true }
     let d = card_deck_of(v) ?? return false
@@ -275,9 +337,11 @@ pub fn take_waiting(mut g: KeyGate, count: u64, waits: bool, act: |KeyPress| -> 
 pub fn open_card(cards: Vec<(str, Obj)>, seen: |Obj| -> bool) -> Option<(str, Obj)> { for c in cards { if seen(c.1) { return .Some((c.0.clone(), c.1)) } }; .None }
 priv fn on_screen(v: Obj) -> bool needs { KeyEvents } { if KeyEvents.window(v) is .Some(w) { KeyEvents.seen(w) } else { false } }
 // One look for keys, while a menu may be open.
-priv fn look_for_keys(to: u64) needs { Cocoa, Canvas, KeyEvents, KeySystem, HotKeys, KeyQueue } {
+priv fn look_for_keys(to: u64) needs { Cocoa, Canvas, KeyEvents, KeySystem, HotKeys, KeyQueue } { look_for_seen(to, { v => on_screen(v) }) }
+/// One look, with `seen` telling whether a card is on the screen.
+pub fn look_for_seen(to: u64, seen: |Obj| -> bool) needs { Cocoa, Canvas, KeyEvents, KeySystem, HotKeys, KeyQueue } {
     let _ = with_watch(to) { mut w =>
-        if open_card(w.cards, { v => on_screen(v) }) is .Some(c) {
+        if open_card(w.cards, seen) is .Some(c) {
             // It only just opened. Keys count from the next look on, when macOS is done with that.
             if !w.open { w.last = c.0.clone(); w.pause(to); return }
             let keys = std.mem.replace(mut w.keys, Shortcuts {})
@@ -288,9 +352,22 @@ priv fn look_for_keys(to: u64) needs { Cocoa, Canvas, KeyEvents, KeySystem, HotK
 }
 @c_fn("bloodbar_key_pass")
 pub fn key_pass(to: u64) {
-    provide { Cocoa, Canvas, KeyEvents, KeySystem } {
+    provide { Cocoa, Canvas, KeyEvents, KeySystemC, KeySystem.Mac } {
         let pool = Cocoa.pool()
         provide { HotKeys.Mac, KeyQueue.Mac(Cocoa.shared(Cocoa.application())) } { look_for_keys(to) }
         Cocoa.drain(pool)
     }
+}
+/// Wakes the menu loop when Settings starts or stops recording a shortcut.
+@c_fn("bloodbar_key_door")
+pub fn key_door(_me: Obj, _cmd: Obj, _note: Obj) { provide { Cocoa, KeyEvents } { let pool = Cocoa.pool(); end_wait(Cocoa.shared(Cocoa.application())); Cocoa.drain(pool) } }
+pub fn watch_keys(folder: str) -> Option<Obj> needs { Cocoa, Canvas } {
+    let cls = Cocoa.subclass(Cocoa.item(), c"BloodBarKeyDoor", 0) ?? return .None
+    if !Cocoa.method(cls, Cocoa.selector(c"bloodbarKeyDoor:"), Canvas.key_door_fn(), c"v@:@") { return .None }
+    Cocoa.register(cls)
+    let who = Cocoa.new_obj(cls)
+    Canvas.note_observe(Canvas.note_center(Canvas.note_center_class()), who, Cocoa.selector(c"bloodbarKeyDoor:"), ns(keys_note(folder)), .None)
+    // Kept at the app for as long as it runs.
+    Canvas.attach(Cocoa.shared(Cocoa.application()), Cocoa.selector(c"bloodbarKeyWatcher"), .Some(who), 1)
+    .Some(who)
 }

@@ -10,6 +10,10 @@ typedef void (*Pass)(uint64_t to);
 enum { MARK = 'BlBr', MOST = 8 };
 static EventHotKeyRef held[MOST];
 static bool pressed[MOST];
+// A key that was already down when its shortcut was registered again. It stays quiet until it comes up, so a held key that closed
+// the menu does not open it again.
+static bool quiet[MOST];
+static uint32_t code_of[MOST];
 static Hit tell;
 static uint64_t told;
 
@@ -24,6 +28,12 @@ static OSStatus heard(EventHandlerCallRef next, EventRef event, void *none) {
     // It counts when the keys are let go, as in CodexBar, but only after a press that came here too. The one that closes the menu does not:
     // while a menu is open, macOS gives the keys to the menu.
     bool down = GetEventKind(event) == kEventHotKeyPressed, was = pressed[key.id];
+    if (quiet[key.id]) {
+        pressed[key.id] = false;
+        // The key is up only when macOS says so, not just because one event said it was let go.
+        if (!down && !CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)code_of[key.id])) quiet[key.id] = false;
+        return noErr;
+    }
     pressed[key.id] = down;
     if (was && !down) tell(told, key.id);
     return noErr;
@@ -33,6 +43,7 @@ static OSStatus heard(EventHandlerCallRef next, EventRef event, void *none) {
 int32_t bb_set_hot_key(uint32_t id, bool on, uint32_t code, uint32_t mods, Hit hit, uint64_t to) {
     if (id >= MOST) return paramErr;
     pressed[id] = false;
+    quiet[id] = false;
     if (held[id]) { UnregisterEventHotKey(held[id]); held[id] = NULL; }
     if (!on) return noErr;
     if (!tell) {
@@ -42,6 +53,8 @@ int32_t bb_set_hot_key(uint32_t id, bool on, uint32_t code, uint32_t mods, Hit h
     }
     tell = hit;
     told = to;
+    code_of[id] = code;
+    quiet[id] = CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)code);
     return RegisterEventHotKey(code, carbon(mods), (EventHotKeyID){MARK, id}, GetEventDispatcherTarget(), kEventHotKeyNoOptions, &held[id]);
 }
 

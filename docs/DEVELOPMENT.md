@@ -86,7 +86,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `wiring_data`, `looks_data` and `masks_data` are generated.
   - `shortcuts` has the rules for keys, without macOS. `menu_keys` follows them: it gets the shortcuts for every app from macOS through
     `native/keys.c`, and looks for keys while a menu is open. Tests must use a stand-in for `HotKeys`, never `HotKeys.Mac`, because a
-    real shortcut takes its keys away from whoever uses this Mac. The menu gives its shortcuts back while it is open.
+    real shortcut takes its keys away from whoever uses this Mac. The menu gives its shortcuts back while it is open, and while Settings
+    records one (`keys.recording`, whose dead process no longer holds them). `turns_icon` says when the icon shortcut works with the icon
+    choices in `bar_icon.blood`; `turn_back` clears a turned icon when the shortcut, the provider or the icon choice goes.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
   `CONTRAST=1` draws the pages, but not the icons, as with more contrast. `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
@@ -158,7 +160,8 @@ from the logs in its own sign-in folder.
 The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
 quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
 and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
-loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+loads these files; the short-lived copies do. `cost_details.blood` has the other periods, groups and totals of `bloodbar cost`, and
+decides when a period is incomplete. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 

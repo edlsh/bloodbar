@@ -71,7 +71,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
   - `check_steps`, `check_notes`, `check_text`, `check_page`, `check_log`: what a check tried, and the log made from it. A step is `Copy`, so Blood refuses text in it. A new
     provider needs nothing, but a new source, browser, program or server shows as "another" until it is in `check_names`.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.

@@ -292,7 +292,8 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   use. With figures from `agy` itself they show all of them. Settings always does.
 - **Options → Fullest quota in the menu bar** shows the five-hour or weekly quota with the least left, of all families. It is off by
   default; then Gemini comes first. A quota that you chose under **Quota in the menu bar** counts more.
-- The chart of a quota that names no period shows what BloodBar saw, at most once an hour. It doesn't guess resets or fill gaps.
+- The chart of a quota that names no period shows what BloodBar saw, at most once an hour. It doesn't guess resets or fill gaps. It goes
+  when nothing new came for two weeks.
 - When there are no figures at all in **Automatic**, the error also says how many conversations with Antigravity are on your computer.
   BloodBar counts the files by name and never opens them. A conversation in two folders counts once.
 

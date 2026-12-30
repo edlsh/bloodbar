@@ -140,7 +140,7 @@ test "a check says that the chosen program cannot run, and hidden output does no
     }
 }
 test "a check gives its program nothing that opens a browser, and other starts are left alone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Family } {
         let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
         defer t.close_quiet()
         let f = t.path().clone()
@@ -171,6 +171,36 @@ test "a check gives its program nothing that opens a browser, and other starts a
         let found = look_for(at, "agy", [], [], .No) ?? return assert false
         for e in login_env(at, at, found.folders, false) { assert !e.1.contains("no-browser") && (e.0 != "BROWSER" || e.1 == "/usr/bin/open") }
         for e in tool_command(at, found, [], 1).env ?? [] { assert !e.contains("no-browser") }
+    }
+}
+priv fn age_shell(folder: str, minutes: f64) needs { std.sys.Fs, std.sys.Clock } {
+    provide { Memory.File(folder, "") } {
+        let kept = std.json.decode<ShellPath>(Memory.recall(SHELL_PATH)) ?? ShellPath { at: 0.0, shell: "", path: "" }
+        kept.at -= minutes * 60000.0
+        Memory.keep(SHELL_PATH, std.json.encode(kept))
+    }
+}
+test "a shell that takes too long is asked again after ten minutes, and what it said before still counts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        program_file("$f/node/bin/kiro-cli", "")?
+        program_file("$f/shell", "#!/bin/sh\necho x >> '$f/asked.txt'\n[ -e '$f/busy' ] && exec /bin/sleep 20\nexport PATH='$f/node/bin'\neval \"$$4\"\n")?
+        let at = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=$f/shell"] }
+        std.sys.write_text("$f/busy", "")?
+        // Once, or a shell that hangs would cost its time at every check.
+        for _ in 0..2 { assert tool_at(at, "kiro-cli", .Daily).is_empty() && times_asked(f) == 1 }
+        std.sys.Fs.remove("$f/busy")?
+        age_shell(at.folder, 9.0)
+        assert tool_at(at, "kiro-cli", .Daily).is_empty() && times_asked(f) == 1
+        age_shell(at.folder, 2.0)
+        assert tool_at(at, "kiro-cli", .Daily) == "node/bin/kiro-cli" && times_asked(f) == 2
+        // An answer counts for a day.
+        age_shell(at.folder, 60.0)
+        assert tool_at(at, "kiro-cli", .Daily) == "node/bin/kiro-cli" && times_asked(f) == 2
+        std.sys.write_text("$f/busy", "")?
+        assert tool_at(at, "kiro-cli", .Now) == "node/bin/kiro-cli" && times_asked(f) == 3
     }
 }
 /// A slow disk, so that all who are here at once are in the middle of it together. `notes` gets a file for every link that takes its
@@ -205,12 +235,14 @@ test "several checks at once each get the guard against the browser" {
         defer t.close_quiet()
         // As after an update, when all providers are asked for the first time.
         let turns: Vec<u64> = [1, 2, 3, 4]
-        let none: Vec<str> = ["", "", "", ""]
+        // A busy computer can make the one that holds the lock slow, so give the others time to wait for it.
+        let wait: u64 = 10000000000
         // All of them in the same moment, by a clock that would give them the same name.
         for locks in [true, false] {
             let data = "${t.path()}/slow-$locks"
             std.sys.Fs.make_dir_all("$data-notes")?
-            assert (provide { std.sys.Clock.Coarse, std.sys.Fs.Slow("$data-notes", locks) } { std.tasks.par_map(turns, { _ => browser_guard(data) }) }) == none
+            let got = provide { std.sys.Clock.Coarse, std.sys.Fs.Slow("$data-notes", locks) } { std.tasks.par_map(turns, { _ => browser_guard(data, wait) }) }
+            assert "$locks: ${std.text.join(got.filter { x => !x.is_empty() }, " | ")}" == "$locks: "
             // One makes both links, and the others only wait.
             assert (std.sys.Fs.list("$data-notes")?.len() == 2) == locks && std.sys.Fs.list("$data/no-browser")?.len() == 2
         }
@@ -219,14 +251,16 @@ test "several checks at once each get the guard against the browser" {
         for round in 0..150 {
             if std.sys.Clock.now() > until { break }
             let data = "${t.path()}/$round"
-            assert std.tasks.par_map(turns, { _ => browser_guard(data) }) == none
+            let got = std.tasks.par_map(turns, { _ => browser_guard(data, wait) })
+            assert "$round: ${std.text.join(got.filter { x => !x.is_empty() }, " | ")}" == "$round: "
             let left = std.sys.Fs.list("$data/no-browser")?.map { e => e.name.clone() }
-            assert left.len() == 2 && left.contains("open") && left.contains("xdg-open")
+            left.sort()
+            assert "$round: ${std.text.join(left, ",")}" == "$round: open,xdg-open"
         }
     }
 }
 test "without the guard against the browser no program starts, and the reason is known" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Family } {
         let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
         defer t.close_quiet()
         let f = t.path().clone()
@@ -239,6 +273,7 @@ test "without the guard against the browser no program starts, and the reason is
         std.sys.Fs.make_dir_all("$f/taken")?
         std.sys.write_text("$f/taken/no-browser", "")?
         assert browser_guard("$f/taken").starts_with("folder: ")
+        assert no_tools_words("$f/taken").starts_with(" BloodBar can't start any tools") && !no_tools_words("$f/taken").contains(f) && no_tools_words("$f/fine").is_empty()
         for data in ["shut", "file", "taken"] {
             let at = Place { home: f.clone(), folder: "$f/$data", env: ["SHELL=/nothing"] }
             assert run_found(at, Program { path: "$f/tool", folders: [] }, [], 5, 64).code == 126 && talk_with(at, Program { path: "$f/tool", folders: [] }, [], ["{}"], "1", 5).is_empty()
@@ -252,6 +287,33 @@ test "without the guard against the browser no program starts, and the reason is
         }
     }
 }
+test "a check that only waited for a busy lock says so and starts no tool" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        program_file("$f/tool", "#!/bin/sh\necho started > '$f/started'\n")?
+        std.sys.Fs.make_dir_all("$f/busy/no-browser")?
+        // Another check holds the lock for longer than this one waits.
+        let held = std.sys.Fs.lock_path_within("$f/busy/no-browser", std.time.seconds(5))?
+        let said = browser_guard("$f/busy", 100000000)
+        assert "${if said.starts_with("busy: ") && said.contains(".no-browser.lock") { "busy lock" } else { said }}" == "busy lock"
+        let until = std.sys.Clock.now() + 100000000
+        let words = no_tools_words("$f/busy", until)
+        assert "${if words.starts_with(" BloodBar can't start any tools") && words.contains("busy") && !words.contains("doesn't allow locks or links") { "busy words" } else { words }}" == "busy words"
+        let at = Place { home: f.clone(), folder: "$f/busy", env: ["SHELL=/nothing"] }
+        assert run_found(at, Program { path: "$f/tool", folders: [] }, [], 5, 64).code == 126
+        // Out of time by then, a check says late instead of that the tool cannot start.
+        let late = run_found(Place { until: std.sys.Clock.now() + 100000000, ..at.clone() }, Program { path: "$f/tool", folders: [] }, [], 5, 64)
+        assert late.code == 255 && late.late
+        assert talk_with(Place { until: std.sys.Clock.now() + 100000000, ..at.clone() }, Program { path: "$f/tool", folders: [] }, [], ["{}"], "1", 5).is_empty()
+        assert !(std.sys.Fs.exists("$f/started") ?? false)
+        // Once the other check is done, the guard is there and the tool starts.
+        std.sys.Fs.Lock.release(move held)
+        assert browser_guard("$f/busy", 100000000) == "" && no_tools_words("$f/busy", std.sys.Clock.now() + 100000000).is_empty()
+        assert run_found(Place { home: f.clone(), folder: "$f/busy", env: ["SHELL=/nothing"] }, Program { path: "$f/tool", folders: [] }, [], 5, 64).code == 0 && std.sys.Fs.exists("$f/started")?
+    }
+}
 test "the version of a chosen Claude Code counts, not that of another one" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
@@ -261,5 +323,48 @@ test "the version of a chosen Claude Code counts, not that of another one" {
         std.sys.Fs.make_dir_all("$f/bin")?
         std.sys.Fs.symlink("$f/claude/versions/2.1.300", "$f/bin/claude")?
         assert claude_code_in(["$f/bin"], "") == "2.1.300" && claude_code_in(["$f/bin"], "$f/claude/versions/2.1.400") == "2.1.400" && claude_code_in(["$f/bin"], "$f/gone").is_empty()
+    }
+}
+test "a program that could not start is no sign-in problem" {
+    // 127 is what a script ends with when the interpreter in its first line is missing.
+    for stuck in [Ran { found: true, code: 126 }, Ran { found: true, code: 127, err: "env: python3: No such file or directory" }] {
+    for (id, name, settings) in [("bedrock", "The AWS CLI", ("AWS_PROFILE", "work")), ("googleaiultra", "Hermes", ("X", "")), ("vertexai", "gcloud", ("GOOGLE_CLOUD_PROJECT", "demo")), ("doubao", "arkcli", ("SOURCE_MODE", "cli")), ("augment", "auggie", ("X", "")), ("amp", "The Amp CLI", ("SOURCE_MODE", "cli")), ("coderabbit", "The CodeRabbit CLI", ("X", "")), ("antigravity", "agy", ("SOURCE_MODE", "cli")), ("kiro", "The Kiro CLI", ("X", ""))] {
+        let got = provide { Http.Script([], ""), Tool.Answers(stuck), Memory.Fixed([]), std.sys.Host } { try run_provider(id, 1798468215000.0, "UTC", set_of([(settings.0.clone(), settings.1.clone())]), []) }
+        assert failure_of(got).message == "$name could not be started." && failure_of(got).kind == "api-failure"
+    }
+    assert (match try alibabatokenplan_ran(stuck, alibabatokenplan_place("intl")) { .Err(f) => f.message.clone(), .Ok(_) => "" }) == "The bl program could not be started."
+    assert read_tcr(stuck).note == "tcr could not be started."
+    }
+    assert (try Ran { found: true, code: 1 }.started("x")).is_ok() && (try Ran {}.started("x")).is_ok()
+}
+/// Every file is a Google sign-in, and every program ends like this.
+layer Tool.Answers(said: Ran): Tool {
+    fn read(path: str, limit: u64) -> str { "{\"type\":\"authorized_user\",\"client_id\":\"x\",\"client_secret\":\"x\",\"refresh_token\":\"x\"}" }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { .None }
+    fn there(path: str) -> bool { false }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran { said.clone() }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { [] }
+}
+test "looking around in Settings and starting claude-swap never ask the shell" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar tools")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        counting_shell(f)?
+        let at = Place { home: f.clone(), folder: "$f/data", env: ["SHELL=$f/shell"] }
+        std.sys.Fs.make_dir_all("$f/data")?
+        let s = Settings { providers: ["lumo", "claude"] }
+        let _ = sign_ins_here(wiring("lumo") ?? return assert false, at, s)
+        // A name that no computer has, so that nothing installed can answer.
+        s.values.insert("claude/CLAUDE_SWAP", "on")
+        s.values.insert("claude/CLAUDE_SWAP_PATH", "bloodbar-no-such-program")
+        assert switcher_program(s, at, SWAP) == "bloodbar-no-such-program"
+        std.sys.Fs.make_dir_all("$f/.claude-swap-backup")?
+        std.sys.write_text("$f/.claude-swap-backup/sequence.json", SWITCH_ROSTER)?
+        let SwapStart { why, child, .. } = start_swap(SwapWish {}, s, at, false, now_ms())
+        leave_swap(move child)
+        assert why.contains("was not found") && !(std.sys.Fs.exists("$f/asked.txt")?)
+        // The same shell does get asked where that is allowed.
+        assert look_for(at, "bloodbar-no-such-program", [], [], .Daily).is_none() && std.sys.Fs.exists("$f/asked.txt")?
     }
 }

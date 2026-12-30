@@ -2,10 +2,12 @@
 // QuickJS/WASM context without a module loader. The only host function computes dates and currencies.
 import {createHash} from "node:crypto";
 import {lookup} from "node:dns/promises";
+import {once as heard} from "node:events";
 import {readFileSync, openSync, closeSync, readSync, fstatSync, constants} from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 import * as module from "node:module";
 import variant from "@jitl/quickjs-singlefile-mjs-release-sync";
 import {newQuickJSWASMModuleFromVariant, newVariant} from "quickjs-emscripten-core";
@@ -59,6 +61,65 @@ async function destination(url, entered) {
   return address;
 }
 
+async function take(socket, count, signal) {
+  for (;;) {
+    const bytes = socket.read(count);
+    if (bytes) { requireThat(bytes.length === count); return bytes; }
+    requireThat(!socket.readableEnded && !socket.destroyed);
+    await heard(socket, "readable", {signal});
+  }
+}
+/** An address as SOCKS wants it: 4 or 16 bytes, or a name with its length. */
+function socksAddress(host) {
+  if (net.isIPv4(host)) return Buffer.from([1, ...host.split(".").map(Number)]);
+  if (net.isIPv6(host)) {
+    const [before, after] = host.split("::").map(part => part ? part.split(":") : []);
+    const groups = after ? [...before, ...Array(8 - before.length - after.length).fill("0"), ...after] : before;
+    return Buffer.from([4, ...groups.flatMap(x => [parseInt(x, 16) >> 8, parseInt(x, 16) & 255])]);
+  }
+  const name = Buffer.from(host);
+  requireThat(name.length < 256);
+  return Buffer.concat([Buffer.from([3, name.length]), name]);
+}
+// A connection to the service through the user's proxy, never around it. The proxy looks up the name, so no address can be pinned here.
+// What answers has to prove with its certificate that it is the approved service.
+async function tunnel(proxy, url, signal) {
+  const bare = name => name.replace(/^\[|\]$/g, "");
+  const secure = host => ({host, servername: net.isIP(host) ? "" : host});
+  const host = bare(url.hostname), port = Number(url.port || 443), at = {host: bare(proxy.host), port: proxy.port};
+  const raw = proxy.scheme === "https" ? tls.connect({...at, ...secure(at.host)}) : net.connect(at);
+  // Nobody listens between two steps, and an error without a listener would end the process.
+  raw.on("error", () => {});
+  signal.addEventListener("abort", () => raw.destroy(), {once: true});
+  try {
+    signal.throwIfAborted();
+    await heard(raw, proxy.scheme === "https" ? "secureConnect" : "connect", {signal});
+    if (proxy.scheme === "socks5") {
+      raw.write(Buffer.from([5, 1, 0]));
+      requireThat((await take(raw, 2, signal)).equals(Buffer.from([5, 0])));
+      raw.write(Buffer.concat([Buffer.from([5, 1, 0]), socksAddress(host), Buffer.from([port >> 8, port & 255])]));
+      const [version, code, , kind] = await take(raw, 4, signal);
+      requireThat(version === 5 && code === 0 && [1, 3, 4].includes(kind));
+      await take(raw, (kind === 1 ? 4 : kind === 4 ? 16 : (await take(raw, 1, signal))[0]) + 2, signal);
+    } else {
+      raw.write(`CONNECT ${url.hostname}:${port} HTTP/1.1\r\nHost: ${url.hostname}:${port}\r\n\r\n`);
+      let head = "";
+      while (!head.endsWith("\r\n\r\n")) {
+        requireThat(head.length < 16384);
+        head += (await take(raw, 1, signal)).toString("latin1");
+      }
+      requireThat(/^HTTP\/1\.[01] 2\d\d[ \r]/.test(head));
+    }
+    const socket = tls.connect({socket: raw, ...secure(host)}).on("error", () => {});
+    await heard(socket, "secureConnect", {signal});
+    return socket;
+  } catch {
+    raw.destroy();
+    // One error for all of it. Otherwise a plugin could learn whether something answers at an address in the proxy's network.
+    throw Object.assign(new Error("tunnel"), {code: "TUNNEL"});
+  }
+}
+
 function headersFor(call, manifest, secrets) {
   const headers = {accept: "application/json", "user-agent": "BloodBar"};
   for (const [key, value] of Object.entries(call.options?.headers ?? {})) {
@@ -94,12 +155,12 @@ function transport(error) {
     : ["ENOTFOUND", "EAI_AGAIN"].includes(code) ? ["dns", -1003, true]
     : ["ENETUNREACH", "ENETDOWN", "EHOSTUNREACH"].includes(code) ? ["offline", -1009, false]
     : code === "ECONNREFUSED" ? ["connection", -1004, true]
-    : ["ECONNRESET", "EPIPE"].includes(code) ? ["connection", -1005, true]
+    : ["ECONNRESET", "EPIPE", "TUNNEL"].includes(code) ? ["connection", -1005, true]
     : /TLS|SSL|CERT|SIGNED|VERIFY/.test(code) ? ["tls", -1200, false] : ["other", -1, false];
   const message = {timeout: "The service did not answer in time.", dns: "The address of the service was not found.",
     offline: "There is no connection to the service.", connection: "The connection to the service failed.",
     tls: "The service has no valid certificate.", other: "The request failed."}[transportClass];
-  return {message, kind: "network-failure", transportClass, transportCode, retryable};
+  return {message: code === "TUNNEL" ? "The service could not be reached through the proxy." : message, kind: "network-failure", transportClass, transportCode, retryable};
 }
 const transient = [408, 429, 500, 502, 503, 504];
 function refused(reply, replay) {
@@ -118,8 +179,8 @@ function delay(reply) {
 const unescaped = text => text.replace(/\\(?:u([0-9a-f]{4})|(.))/gi, (_, code, sign) => code ? String.fromCharCode(parseInt(code, 16)) : sign);
 const rest = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-/** One plugin run: its approved addresses, its keys and the time it has left. */
-function network({manifest, entered}, secrets, until) {
+/** One plugin run: its approved addresses, the proxies in front of them, its keys and the time it has left. */
+function network({manifest, entered}, secrets, proxies, until) {
   const stop = new AbortController();
   const secret = manifest.auth && secrets[manifest.auth.secret];
   let sent = 0;
@@ -141,12 +202,19 @@ function network({manifest, entered}, secrets, until) {
   }
   async function send({url, method, headers, body, limit}) {
     requireThat(++sent <= REQUESTS, `The plugin sent more than ${REQUESTS} requests`);
-    const address = await destination(url, entered.has(url.origin));
     const signal = within(Math.max(1, Math.min(limit, until - Date.now())));
-    const family = net.isIP(address);
+    let way;
+    if (Object.hasOwn(proxies, url.origin)) {
+      requireThat(url.protocol === "https:", "Without HTTPS no request goes through a proxy");
+      const socket = await tunnel(proxies[url.origin], url, signal);
+      way = {createConnection: () => socket, defaultPort: 443};
+    } else {
+      const address = await destination(url, entered.has(url.origin)), family = net.isIP(address);
+      way = {agent: false, family, lookup: (_host, _opts, cb) => cb(null, address, family)};
+    }
     return new Promise((resolve, reject) => {
       const req = (url.protocol === "https:" ? https : http).request(url, {
-        headers, method, agent: false, signal, family, lookup: (_host, _opts, cb) => cb(null, address, family),
+        headers, method, signal, ...way,
       }, res => {
         const bytes = [];
         let count = 0;
@@ -281,7 +349,7 @@ async function attempt(plugin, web, input, until) {
   }
 }
 
-async function fetchUsage(plugin, checked, {settings, secrets, values}) {
+async function fetchUsage(plugin, checked, {settings, secrets, values, proxies = {}}) {
   const {manifest} = checked, until = Date.now() + TOTAL;
   const plain = Object.create(null), readable = Object.create(null);
   for (const name of manifest.plain) if (Object.hasOwn(settings, name)) plain[name] = settings[name];
@@ -298,7 +366,7 @@ async function fetchUsage(plugin, checked, {settings, secrets, values}) {
   // Short values, such as a number that identifies an account, can occur anywhere by chance.
   const known = Object.values(secrets).filter(secret => secret.length >= 8);
   const clean = text => known.reduce((t, secret) => t.replaceAll(secret, "[key]"), String(text)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
-  const web = network(checked, secrets, until);
+  const web = network(checked, secrets, proxies, until);
   const out = {};
   try {
     let turn = await attempt(plugin, web, input, until);

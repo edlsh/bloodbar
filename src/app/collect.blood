@@ -23,31 +23,32 @@ pub fn copy_args(id: str, want: AskFor) -> Vec<str> {
     }
 }
 /// The question for every copy of one call. `check` leaves out everything that `guard` does not look at.
-pub struct CopyAsk { want: AskFor = .All, check: bool = false, fresh: bool = false, source: Option<str> = .None }
+pub struct CopyAsk { want: AskFor = .All, check: bool = false, fresh: bool = false, loud: bool = false, source: Option<str> = .None }
 pub fn CopyAsk.args(a: CopyAsk, id: str, left_ms: f64) -> Vec<str> {
     let all: Vec<str> = if a.check { ["guard", "--lines", "--provider", id.clone()] } else { copy_args(id, a.want) }
     // The provider stays last.
     let out = all.slice(0, all.len() - 2)
     if a.fresh { out.push("--fresh") }
+    if a.loud { out.push("--verbose") }
     if a.source is .Some(x) { out.push("--source"); out.push(x.clone()) }
     if left_ms > 0.0 { out.push("--timeout"); out.push(copy_limit(left_ms)) }
     out.push("--provider")
     out.push(id.clone())
     out
 }
-pub fn start_copy_for(program: str, at: Place, id: str, want: AskFor) -> Option<std.sys.IoChild> needs { std.sys.Process } { spawn_copy(program, at, copy_args(id, want)) }
-priv fn spawn_copy(program: str, at: Place, args: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+pub fn start_copy_for(program: str, at: Place, id: str, want: AskFor) -> Option<std.sys.IoChild> needs { std.sys.Process } { spawn_copy(program, at, copy_args(id, want), false) }
+priv fn spawn_copy(program: str, at: Place, args: Vec<str>, loud: bool) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.env = .Some(headless_place(at).env)
-    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: if loud { .Inherit } else { .Null }, own_group: true, reset_sigpipe: true })).ok()
 }
 pub fn timed_out(id: str, now: f64) -> Report { Report { provider: id.clone(), at: now, kind: "transport", error: LATE.clone() } }
 
 /// Asks these providers, a few at a time, and returns one report for each in the same order. A limit of 0 means none.
 /// Nothing when the user stopped the program; its copies are then gone too.
-pub fn collect_reports(program: str, at: Place, ids: Vec<str>, want: AskFor, limit_ms: f64) -> Option<Vec<Report>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } { collect_with(program, at, ids, CopyAsk { want }, limit_ms) }
-pub fn collect_with(program: str, at: Place, ids: Vec<str>, ask: CopyAsk, limit_ms: f64) -> Option<Vec<Report>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+pub fn collect_reports(program: str, at: Place, ids: Vec<str>, want: AskFor, limit_ms: f64) -> Option<Vec<Report>> needs { Family, std.sys.Process, std.sys.Clock, std.sys.Signals } { collect_with(program, at, ids, CopyAsk { want }, limit_ms) }
+pub fn collect_with(program: str, at: Place, ids: Vec<str>, ask: CopyAsk, limit_ms: f64) -> Option<Vec<Report>> needs { Family, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     // The copies are in groups of their own, so the terminal's Ctrl-C does not reach them.
     let watch = (try std.sys.Signals.open([.Int, .Term, .Hup])).ok()
     let since = std.sys.Clock.now()
@@ -73,17 +74,19 @@ pub fn collect_with(program: str, at: Place, ids: Vec<str>, ask: CopyAsk, limit_
         while open.len() < AT_ONCE && !queue.is_empty() {
             let id = queue[0].clone()
             queue = queue.slice(1, queue.len())
-            if spawn_copy(program, at, ask.args(id, if limit_ms > 0.0 { limit_ms - spent } else { 0.0 })) is .Some(c) { open.push_linear(Job { child: move c, id, since: now, text: std.bytes.Bytes.new() }) } else { found.push(unfinished(id, now)) }
+            if spawn_copy(program, at, ask.args(id, if limit_ms > 0.0 { limit_ms - spent } else { 0.0 }), ask.loud) is .Some(c) { open.push_linear(Job { child: move c, id, since: now, text: std.bytes.Bytes.new() }) } else { found.push(unfinished(id, now)) }
         }
         jobs = move open
         if jobs.len() > 0 && found.len() == before { std.sys.Clock.sleep(std.time.millis(15)) }
     }
     // A copy with a limit tells the quota first, so what is late is only the costs or the service's status.
+    let late = Vec.new_linear<std.sys.IoChild>()
     jobs.drain_with { move j =>
         let Job { child, text, .. } = move j
         for r in read_reports(text.view_of()) { found.push(r.clone()) }
-        std.sys.IoChild.abort(move child)
+        late.push_linear(move child)
     }
+    stop_copies(move late)
     match move watch { .Some(w) => { let _ = try std.sys.Signals.close(move w) }, .None => () }
     if stopped { return .None }
     let out: Vec<Report> = []

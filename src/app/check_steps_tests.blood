@@ -1,0 +1,116 @@
+namespace bloodbar
+
+// Invented keys, cookies, addresses and names. None of them may get into the record of a check.
+
+priv const STEP_SECRETS: [str; 6] = ["sk-ant-ada", "sid=ada-cookie", "ada@x.test", "/Users/ada/tools", "Ada Example", "evil.example"]
+
+test "a name that is not on the list shows as another one, also from a file" {
+    for word in STEP_SECRETS {
+        assert listed_name(word).is_other() && listed_name(word).text() == "another"
+        let text = "{\"at\":1,\"steps\":[{\"step\":\"source\",\"name\":${std.json.encode(word.clone())},\"end\":\"fine\",\"ms\":1}]}"
+        let r = std.json.decode<CheckRecord>(text)?
+        assert r.steps.len() == 1 && !std.json.encode(r).contains(word)
+    }
+    for i in 0..LISTED_NAMES.len() { assert listed_name(LISTED_NAMES[i]).text() == LISTED_NAMES[i] }
+}
+test "a request keeps the server and the status, never the address, the headers or the answer" {
+    provide { std.sys.Host } {
+        let book = std.sync.Shared.new_mutex(CheckRecord { at: 1.0 })
+        provide { Http.Script([CaseReply { matches: "/v1/ada", status: 401, body: "{\"email\":\"ada@x.test\"}" }], "") } {
+            provide { Notes.Quiet } { provide { Notes.Book(move std.sync.Shared.share(book)), Http.Seen } {
+                let a = ask("https://api.openai.com/v1/ada?key=sk-ant-ada").with("Cookie", "sid=ada-cookie")
+                let _ = try Http.send(a)
+                let _ = Http.send_all([a.clone(), ask("https://evil.example/v1/ada")])
+            } }
+        }
+        let r = std.sync.Shared.with_mutex(book) { mut x => std.mem.replace(mut x, CheckRecord { at: 0.0 }) }
+        std.sync.Shared.release_mutex(move book)
+        assert r.steps.len() == 3
+        assert r.steps[0] is .Request { host, status: 401, end: .Expired, .. } && host.text() == "api.openai.com"
+        assert r.steps[2] is .Request { host, .. } && host.is_other()
+        let text = std.json.encode(r)
+        for word in STEP_SECRETS { assert !text.contains(word) }
+        assert !text.contains("/v1") && std.json.decode<CheckRecord>(text)? == r
+    }
+}
+test "a check with very many steps keeps the first ones and counts the rest" {
+    let r = CheckRecord { at: 1.0 }
+    for i in 0..STEPS_MOST + 5 { r.add(.Folder { name: listed_name("/usr/bin") }) }
+    assert r.steps.len() == STEPS_MOST && r.left_out == 5
+    // Many requests leave room for how it ended and for the program.
+    let many = CheckRecord { at: 1.0 }
+    for i in 0..500 { many.add(.Request { host: listed_name("api.openai.com"), status: 200, end: .Fine, ms: 1 }) }
+    many.add(.Source { name: listed_name("codex"), end: .Service, ms: 9 })
+    many.add(.Uses { name: listed_name("codex"), folder: listed_name("/usr/bin"), found: true })
+    let titles = many.parts().map { p => p.title.clone() }
+    assert titles.contains("Sources tried") && titles.contains("Programs") && many.steps.len() < STEPS_MOST && many.left_out > 400
+}
+test "each status has its own words" {
+    for (status, words) in [(200u64, "worked"), (302, "the service reported an error"), (401, "the sign-in has ended"), (403, "no access"), (404, "the service reported an error"), (429, "asked too often"), (500, "the service has trouble"), (503, "the service has trouble")] {
+        assert step_words(status_end(status)) == words
+    }
+}
+/// Every answer takes a while.
+layer Http.Taking(ms: i64): Http needs { std.sys.Clock } {
+    fn send(a: Ask) -> Reply fails { Failure } { std.sys.Clock.sleep(std.time.millis(ms)); Reply { status: 200, url: a.url.clone() } }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { std.sys.Clock.sleep(std.time.millis(ms)); all.map { a => Result<Reply, Failure>.Ok(Reply { status: 200, url: a.url.clone() }) } }
+}
+test "a step has the time that it took" {
+    provide { std.sys.Host } {
+        let book = std.sync.Shared.new_mutex(CheckRecord { at: 1.0 })
+        provide { Http.Taking(120), Notes.Quiet } { provide { Notes.Book(move std.sync.Shared.share(book)), Http.Seen } {
+            let _ = try Http.send(ask("https://api.openai.com/"))
+            let _ = Http.send_all([ask("https://api.openai.com/")])
+            note_source("codex", .Ok(Snapshot {}), std.sys.Clock.now() - 120000000)
+        } }
+        let r = std.sync.Shared.with_mutex(book) { mut x => std.mem.replace(mut x, CheckRecord { at: 0.0 }) }
+        std.sync.Shared.release_mutex(move book)
+        assert r.steps.len() == 3
+        for x in r.steps { let ms = match x { .Request { ms, .. } => ms, .Source { ms, .. } => ms, _ => 0 }; assert ms >= 100 && ms < 60000 }
+    }
+    assert took(1250) == "1.3 s" || took(1250) == "1.2 s"
+}
+test "a program is named without its path, and the system's own ones are left out" {
+    assert called_program("/usr/bin/env", ["AGY_CLI_DISABLE_AUTO_UPDATE=true", "agy", "usage"]) == "agy"
+    assert called_program("/Users/ada/tools/coderabbit", []) == "coderabbit"
+    assert called_program("codex", ["app-server"]) == "codex"
+    for own in ["/usr/bin/sqlite3", "/bin/ls"] { assert called_program(own, []).is_empty() }
+}
+// What happens in which order, in a file of the test.
+layer Notes.Ordered(folder: str): Notes needs { std.sys.Fs } {
+    fn begin(name: ListedName) { noted(folder, "says ${name.text()}") }
+    fn add(step: CheckStep) { noted(folder, "keeps a step") }
+}
+layer Http.Ordered(folder: str): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { noted(folder, "asks one"); Reply { status: 200, body: "" } }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { noted(folder, "asks ${all.len()}"); all.map { _ => Result<Reply, Failure>.Ok(Reply { status: 200, body: "" }) } }
+}
+layer Tool.Ordered(folder: str): Tool needs { std.sys.Fs } {
+    fn read(path: str, limit: u64) -> str { "" }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { .None }
+    fn there(path: str) -> bool { false }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran { noted(folder, "runs"); Ran { found: true, code: 0, out: "", err: "" } }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { noted(folder, "talks"); [] }
+}
+test "what is asked is said before the wait, for each server and program" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar order")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        provide { Notes.Ordered(f), Http.Ordered(f), Tool.Ordered(f) } { provide { Http.Seen, Tool.Seen } {
+            let _ = Http.send_all([Ask { url: "https://api.openai.com/a" }, Ask { url: "https://api.anthropic.com/b" }])
+            let _ = try Http.send(Ask { url: "https://api.openai.com/c" })
+            let _ = Tool.run("/usr/bin/env", ["A=b", "agy", "usage"], 1, 10)
+            let _ = Tool.converse("codex", [], [], "", 1)
+        } }
+        assert file_text("$f/hands.txt").lines() == [
+            "says api.openai.com", "says api.anthropic.com", "asks 2", "keeps a step", "keeps a step", "says api.openai.com", "asks one", "keeps a step"
+            "says agy", "runs", "keeps a step", "says codex", "talks", "keeps a step"
+        ]
+    }
+}
+test "a check that falls back keeps its other steps and how many are not listed" {
+    let (own, other) = (listed_name("antigravity"), listed_name("claude"))
+    let r = CheckRecord { at: 5.0, steps: [.Source { name: other, end: .Fine, ms: 1 }, .Source { name: own, end: .Fine, ms: 2 }, .Folder { name: own }], left_out: 7 }
+    assert r.fell_back("antigravity", .Offline) == CheckRecord { at: 5.0, end: .Offline, steps: [.Source { name: other, end: .Fine, ms: 1 }, .Source { name: own, end: .Offline, ms: 2 }, .Folder { name: own }], left_out: 7 }
+}

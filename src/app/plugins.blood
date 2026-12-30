@@ -19,7 +19,11 @@ priv struct Plugin {
 @derive(std.Json)
 priv struct BoundKey { digest: str, value: str }
 @derive(std.Json)
-priv struct PluginInput { settings: Map<str, str> = Map.new(), secrets: Map<str, str> = Map.new(), values: Map<str, str> = Map.new() }
+priv struct PluginInput {
+    settings: Map<str, str> = Map.new(), secrets: Map<str, str> = Map.new(), values: Map<str, str> = Map.new()
+    // By origin. One that is missing goes there directly.
+    proxies: Map<str, Proxy> = Map.new()
+}
 @derive(std.Json)
 priv struct PluginAnswer {
     usage: Option<Snapshot> = .None, overage: bool = false, kind: str = "", error: str = ""
@@ -72,12 +76,18 @@ priv fn plugin_run(node: str, script: str, path: str, digest: str, input: Plugin
     let payload = std.json.encode(input)
     if payload.len() > 1048576 || (try c.write_all(std.bytes.of_str(payload).view_of())).is_err() { std.sys.IoChild.abort(move c); return .Err(.Failed) }
     c.close_stdin()
+    // A script that hangs is stopped together with anything it started. The budget on the command alone could leave it running.
+    match try c.wait_within(within) {
+        .Ok(.None) => { std.sys.IoChild.abort(move c); return .Err(.Slow) }
+        .Err(e) => { std.sys.IoChild.abort(move c); return .Err(if e.kind is .TimedOut { .Slow } else { .Failed }) }
+        .Ok(.Some(_)) => ()
+    }
     let result = match try std.sys.IoChild.close(move c) { .Ok(x) => x, .Err(e) => return .Err(if e.kind is .TimedOut { .Slow } else { .Failed }) }
     if result.status is .Code(n) { if n == PLUGIN_SLOW { return .Err(.Slow) } }
     if !(result.status is .Code(0)) || result.stdout.len() > 2097152 { return .Err(.Failed) }
     .Ok(result.stdout.clone())
 }
-test "a plugin that is read too slowly is not called invalid" {
+test "a plugin that is read too slowly is not called invalid, and it leaves no process behind" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar-slow")?
         defer t.close_quiet()
@@ -91,6 +101,13 @@ test "a plugin that is read too slowly is not called invalid" {
             let _ = std.sys.Process.run(allow)?
             assert plugin_run(node, "", "", "", PluginInput {}, within) == expected
         }
+        // The script writes its own number, and is gone when the time is up.
+        let pid = "${t.path()}/pid"
+        std.sys.write_text(node, "#!/bin/sh\n/bin/cat > /dev/null\necho $$$$ > '$pid'\nexec /bin/sleep 30\n")?
+        assert plugin_run(node, "", "", "", PluginInput {}, 200000000) == .Err(.Slow)
+        let number = std.num.parse_u64(trim(std.sys.Fs.read_text(pid) ?? "")) ?? 0
+        assert number > 1
+        assert (try std.sys.Process.kill(number, 0)).is_err()
     }
 }
 priv fn plugin_error(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); 1 }
@@ -232,6 +249,22 @@ priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { Security
     .Ok(out)
 }
 priv fn no_answer(kind: str, text: str) -> PluginAnswer { PluginAnswer { kind: kind.clone(), error: text.clone() } }
+// Which of the plugin's addresses are behind a proxy, by the same rules as BloodBar's own requests.
+priv fn plugin_proxies(base: str, p: Plugin) -> Result<Map<str, Proxy>, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let own = load_settings(base) ?? return .Err("Could not read $base/config.json.")
+    let at = Place { home: std.sys.Env.var("HOME") ?? "", folder: base.clone() }
+    for name in PROXY_VARIABLES { if std.sys.Env.var(name) is .Some(value) { at.env.push("$name=$value") } }
+    let rules = proxy_rules(own.proxy, at)
+    let out: Map<str, Proxy> = Map.new()
+    for origin in p.endpoints {
+        match rules.way(origin) {
+            .Direct => ()
+            .Through(x) => { out.insert(origin.clone(), x.clone()) }
+            .Refused(why) => return .Err("No request was sent: $why.")
+        }
+    }
+    .Ok(out)
+}
 // `file` is where the plugin's stored values are, or empty when it may not store any.
 priv fn plugin_ask(node: str, script: str, path: str, p: Plugin, input: PluginInput, file: str) -> PluginAnswer needs { std.sys.Process, std.sys.Fs } {
     let result = match plugin_run(node, script, path, p.digest, input, RUN_WITHIN) { .Ok(x) => x, .Err(why) => return no_answer(if why is .Slow { PLUGIN_LATE } else { "script" }, if why is .Slow { "The plugin took too long. No data was saved." } else { "Plugin refused or failed. No data was saved." }) }
@@ -256,6 +289,10 @@ priv fn plugin_fetch(base: str, node: str, script: str, path: str, p: Plugin) ->
     match plugin_secrets(p) {
         .Ok(all) => { input.secrets = all }
         .Err(reason) => return no_answer("missing-credential", reason)
+    }
+    match plugin_proxies(base, p) {
+        .Ok(all) => { input.proxies = all }
+        .Err(reason) => return no_answer("script", reason)
     }
     if !p.capabilities.contains("persistent-storage") { return plugin_ask(node, script, path, p, input, "") }
     let folder = "$base/plugin-storage"

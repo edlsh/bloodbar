@@ -1,0 +1,123 @@
+namespace bloodbar
+
+// Writes down what a check does while it runs. The layers here stand between a provider and the network or its programs, so that no
+// provider has to say what it tries, and none can forget to.
+
+pub shareable service Notes {
+    /// Before a server or a program is asked.
+    fn begin(name: ListedName)
+    fn add(step: CheckStep)
+}
+pub layer Notes.Quiet: Notes {
+    fn begin(name: ListedName) {}
+    fn add(step: CheckStep) {}
+}
+priv fn drop_notes(move book: std.sync.Shared<std.sync.Mutex<CheckRecord>>) { std.sync.Shared.release_mutex(move book) }
+/// Keeps the steps and passes them on.
+pub layer Notes.Book(move book: std.sync.Shared<std.sync.Mutex<CheckRecord>>): Notes needs { Notes } {
+    defer drop_notes(move book)
+    fn begin(name: ListedName) { Notes.begin(name) }
+    fn add(step: CheckStep) { std.sync.Shared.with_mutex(book) { mut r => r.add(step) }; Notes.add(step) }
+}
+pub fn ms_since(started: u64) -> u32 needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - started) / 1000000
+    if ms < 86400000 { ms.to_u32() } else { 86400000 }
+}
+
+/// What a status means before the provider has looked at the answer.
+pub fn status_end(status: u64) -> StepEnd {
+    if status >= 200 && status < 300 { return .Fine }
+    match status { 401 => .Expired, 403 => .Refused, 429 => .Limited, _ => if status >= 500 { .Down } else { .Service } }
+}
+priv fn note_reply(a: Ask, r: Result<Reply, Failure>, started: u64) needs { Notes, std.sys.Clock } {
+    let host = listed_name(host_of(a.url))
+    let ms = ms_since(started)
+    match r {
+        .Ok(x) => Notes.add(.Request { host, status: if x.status < 1000 { x.status.to_u16() } else { 0 }, end: status_end(x.status), ms })
+        .Err(f) => Notes.add(.Request { host, status: 0, end: step_end(f.kind), ms })
+    }
+}
+pub layer Http.Seen: Http needs { Http, Notes, std.sys.Clock } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        Notes.begin(listed_name(host_of(a.url)))
+        let started = std.sys.Clock.now()
+        let r = try Http.send(a)
+        note_reply(a, r, started)
+        r?
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> {
+        for a in all { Notes.begin(listed_name(host_of(a.url))) }
+        let started = std.sys.Clock.now()
+        let out = Http.send_all(all)
+        for i in 0..all.len() { note_reply(all[i], out[i], started) }
+        out
+    }
+}
+
+/// The program that a call is about, or "" for one of the system's own. `/usr/bin/env` only sets variables for another one.
+pub fn called_program(program: str, args: Vec<str>) -> str {
+    let name = program.clone()
+    if name == "/usr/bin/env" {
+        name = ""
+        for a in args { if name.is_empty() && !a.contains("=") { name = a.clone() } }
+    }
+    if name.starts_with("/usr/bin/") || name.starts_with("/bin/") { return "" }
+    let parts = name.split("/")
+    parts[parts.len() - 1].clone()
+}
+pub layer Tool.Seen: Tool needs { Tool, Notes, std.sys.Clock } {
+    fn read(path: str, limit: u64) -> str { Tool.read(path, limit) }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { Tool.find(path, limit)? }
+    fn there(path: str) -> bool { Tool.there(path) }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
+        let name = called_program(program, args)
+        if !name.is_empty() { Notes.begin(listed_name(name)) }
+        let started = std.sys.Clock.now()
+        let r = Tool.run(program, args, seconds, limit)
+        if !name.is_empty() { Notes.add(.Program { name: listed_name(name), found: r.found, answered: r.found && r.code == 0 && !r.late, code: r.code, late: r.late, ms: ms_since(started) }) }
+        r
+    }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
+        Notes.begin(listed_name(called_program(program, args)))
+        let started = std.sys.Clock.now()
+        let out = Tool.converse(program, args, lines, last, seconds)
+        // Without an answer nobody can tell here whether the program is missing. `Uses` tells it.
+        let answered = !out.is_empty()
+        Notes.add(.Program { name: listed_name(called_program(program, args)), found: answered, answered, code: 0, late: false, ms: ms_since(started) })
+        out
+    }
+}
+
+/// The installed browsers. The others would only fill the record.
+pub fn note_browsers(all: Vec<BrowserReport>) needs { Notes } { for b in all { if b.installed { Notes.add(.Browser { name: listed_name(b.browser), end: browser_end(b.state) }) } } }
+/// Adds what the browsers' local storage had. A sign-in in either place counts.
+pub fn note_storage(mut all: Vec<BrowserReport>, scan: StorageScan) {
+    let names = scan.looked.clone()
+    for e in scan.entries { if !names.contains(e.browser) { names.push(e.browser.clone()) } }
+    for x in scan.refused { if !names.contains(x) { names.push(x.clone()) } }
+    for name in names {
+        let state: BrowserState = if scan.entries.any({ e => e.browser == name }) { .Found } else if scan.refused.contains(name) || scan.unreadable.contains(name) { .Unreadable } else { .Absent }
+        let at = all.len()
+        for i in 0..all.len() { if all[i].browser == name { at = i } }
+        if at == all.len() { all.push(BrowserReport { browser: name.clone(), state, installed: true }) } else { all[at].installed = true; if state == .Found || all[at].state == .Absent { all[at].state = state } }
+    }
+}
+/// For programs that read BloodBar's JSON: the record is for people and changes with each version.
+pub fn without_details(all: Vec<Report>) -> Vec<Report> { all.map { r => Report { details: .None, ..r.clone() } } }
+pub fn note_source(id: str, r: Result<Snapshot, Failure>, started: u64) needs { Notes, std.sys.Clock } {
+    Notes.add(.Source { name: listed_name(id), end: match r { .Ok(_) => .Fine, .Err(f) => step_end(f.kind) }, ms: ms_since(started) })
+}
+/// Asks a provider and keeps what the check did next to its figures.
+pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt } { provide { Notes.Quiet } { fetch_aloud(id, s, at, approval, by_hand, mut keys) } }
+/// The same, and whoever listens to the notes hears each step at once.
+pub fn fetch_aloud(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt, Notes } {
+    let book = std.sync.Shared.new_mutex(CheckRecord { at: 0.0 })
+    let out = provide { Notes.Book(move std.sync.Shared.share(book)), Http.Seen, Tool.Seen } { report_with_notes(id, s, at, approval, by_hand, mut keys) }
+    let record = std.sync.Shared.with_mutex(book) { mut r => std.mem.replace(mut r, CheckRecord { at: 0.0 }) }
+    std.sync.Shared.release_mutex(move book)
+    record.at = out.at
+    record.end = if out.usage.is_some() { .Fine } else { step_end(out.kind) }
+    out.details = .Some(record)
+    out
+}
+pub fn browser_end(state: BrowserState) -> BrowserEnd { match state { .Found => .Found, .Locked => .Locked, .Unreadable => .Unreadable, .Absent => .Absent } }

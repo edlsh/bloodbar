@@ -5,9 +5,10 @@ bloodbar sessions
 bloodbar sessions --json
 bloodbar sessions --json-v2 --pretty
 bloodbar sessions focus ID
+bloodbar sessions --remote [--json]
 ```
 
-Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app. It opens the agent's own window only if you turn that on, and never picks a tab inside a window. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app. It opens the agent's own window only if you turn that on, and never picks a tab inside a window. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery; other computers are described below. Launchers that disguise their executable may not be recognised.
 
 `source` is `cli`, `desktopApp` or `ide`. Codex runs the sessions of its app and of editors in one process, so BloodBar lists the logs that this process has open and that changed in the last 30 minutes. `pid` is then the shared process.
 
@@ -26,6 +27,22 @@ Three more switches are next to it. All start switched off:
 - **Show names of their sessions** adds the name that you or the agent gave a session, also as `sessionName` in the JSON of `bloodbar sessions`. Names are inside the logs, so BloodBar then reads up to the first 64 KB and the last 256 KB of a running agent's log, and for Codex the end of its list of names, `session_index.jsonl`. While the menu runs, it then reads what a log gained, up to 4 MB at a time, and a name that it knows stays while the log only grows. After a restart, and in `bloodbar sessions`, a name between the first and the last part is not found. It looks only for lines that hold a name, keeps the names in memory and never saves them. A Codex session without a name shows only its folder, because Codex's own title for it would be your first message. While **Hide personal information** is on, the menu shows neither names nor folders and calls each agent by its tool, such as Claude Code, also in what VoiceOver reads. A click still finds the agent's own window. `bloodbar sessions` is not covered, like the rest of the command line.
 - **Open the agent's own window** brings the window to the front whose title has the session's name or, if none has it, the folder. If none or several fit, or the app does not answer within half a second, only the app comes to the front. This needs a macOS permission that also lets an app control other apps; BloodBar uses it only to read window titles and raise one window. Up to macOS 26 it is called Accessibility, in macOS 27.0 to 27.2 Device Control and Data Access, and macOS asks for it when you turn this on. In macOS 27.3 it is **Privacy & Security › System & App Protection Override**, and macOS may not ask: click **+**, choose BloodBar, then **Choose Apps**, and add only the apps that your agents run in. Next to each app you choose **Ask First** or **At Any Time**. With Ask First, macOS itself may ask you when you click an agent; At Any Time avoids that. A click on an agent in any other app still opens that app.
 - **Keep the Mac awake** stops the Mac from going to sleep by itself while an agent runs, also one that waits. If BloodBar cannot read the list of processes once, the Mac stays awake until the next look. It works without the list and then looks for agents every 30 seconds, too. The display can still turn off, and closing the lid still puts the Mac to sleep.
+
+## Agents on other computers
+
+Starts switched off. **Settings › Menu Bar & Menu › Show agents on other computers** adds them to the list in the menu. BloodBar has to be installed on those computers, too. `bloodbar sessions --remote` asks them once, whether the switch is on or not.
+
+- **Which computers:** those that you name under **Computers**, as you would type them after `ssh`. Ports, keys and jump hosts belong in `~/.ssh/config`.
+- **Hide personal information** gives the computers numbers in the menu, because their names and those of the users on them are personal. `bloodbar sessions --remote` and what you typed in Settings keep the names.
+- **Tailscale:** a second switch also asks your own Macs and Linux computers that are online there. Computers that others share with you and servers with a tag are left out. BloodBar uses only Tailscale's separate command line tool, because the one inside the Mac app can open the app and connect it.
+- **SSH:** BloodBar runs your `ssh` with your settings. It never asks for a password, never accepts an unknown or changed host key, forwards nothing, and gives up after 12 seconds. A program that keeps your SSH keys may still ask you to allow their use.
+- **Environment:** `ssh` has no terminal and gets only the usual variables for your account, language, folders and SSH agent. A `ProxyCommand` that needs another variable, such as a token, does not find it here.
+- **Jump hosts:** `ssh` reaches a jump host through a second `ssh` that follows only your own settings. If `~/.ssh/config` accepts unknown host keys, runs a `LocalCommand` or keeps a shared connection open, that also happens for the jump host here. Without a terminal it cannot ask you anything.
+- **How often:** every minute while you use the menu, and every ten minutes otherwise or while the Mac saves power.
+- **After a problem:** a computer that is switched off or not in the network is simply asked again the next time. One that drops the connection or does not answer in time rests for 2 minutes, then twice as long after each further failure, up to an hour. One whose host key is unknown, changed or revoked, or that refuses your SSH key, waits for you: it is asked again only after **Refresh** or a change of these settings.
+- **What comes back:** the kind of agent, its folder's name, where it runs, and whether it works. BloodBar does not keep the full paths and saves nothing. Session names show only if you turned them on here and on the other computer.
+
+An agent on another computer is only for reading: a click does nothing. `--json` prints one entry for each computer with `host`, `problem` and `agents`.
 
 ## Hooks
 

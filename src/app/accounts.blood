@@ -12,6 +12,16 @@ pub fn account_of(id: str) -> str {
     let at = id.find("@") ?? return ""
     id[at + 1..id.len()].clone()
 }
+/// Names that the web page and the hidden view use for an account, which nobody may take.
+pub fn reserved_name(name: str) -> bool {
+    let low = trim(name).lower()
+    low == "main" || low == "main account" || has(r"^account[ ]+[0-9]+$", low)
+}
+/// What an added account is called: its name from Settings, or else the one in its ID.
+pub fn shown_name(id: str, names: Map<str, str>) -> str {
+    if names.lookup(id) is .Some(name) { if id.contains("@") && account_problem(name).is_empty() && !reserved_name(name) { return name } }
+    account_of(id)
+}
 pub fn Wiring.kind(w: Wiring) -> str { kind_of(w.id) }
 pub fn Wiring.added(w: Wiring) -> bool { w.id.contains("@") }
 /// Why this cannot be an account's name, or "". Names are part of keys, addresses and lists.
@@ -65,8 +75,8 @@ pub fn wiring(id: str) -> Option<Wiring> {
         own.env = []
         w.site = .Some(own)
     }
-    // Sign-ins of other apps are in the home folder, so they are the main account's. A chosen program is for all accounts.
-    w.fields.retain { f => f.name != OTHER_SIGN_INS && f.name != "ANTIGRAVITY_CLI_PATH" && f.name != "GROK_CLI_PATH" && !f.name.starts_with("CLAUDE_SWAP") && !f.name.starts_with("CLAUDE_TCR") }
+    // Sign-ins of other apps and these logs are in the home folder, so they are the main account's. A chosen program is for all accounts.
+    w.fields.retain { f => f.name != OTHER_SIGN_INS && f.name != LOCAL_COSTS && f.name != GEMINI_PROFILES && f.name != "ANTIGRAVITY_CLI_PATH" && f.name != "GROK_CLI_PATH" && !f.name.starts_with("CLAUDE_SWAP") && !f.name.starts_with("CLAUDE_TCR") }
     if by_folder(w.id) { w.fields.push(Field { name: FOLDER.clone(), label: "Sign-in folder" }) }
     // A Mac-wide editor item can only identify the main account. An added one needs an explicit value.
     for i in 0..w.fields.len() {
@@ -100,23 +110,49 @@ pub fn add_account(mut s: Settings, kind: str, name: str) -> str {
     let who = trim(name)
     let problem = account_problem(who)
     if !problem.is_empty() { return problem }
+    if reserved_name(who) { return "That name is used for the main account or for the numbered names that hiding uses." }
     if kind.contains("@") || !takes_accounts(kind) { return "BloodBar cannot tell accounts of this provider apart." }
     let id = "$kind@$who"
-    for a in s.accounts { if a.lower() == id.lower() { return "There is already an account with this name." } }
+    for a in s.accounts { if a.lower() == id.lower() { return if shown_name(a, s.accountNames) == account_of(a) { "There is already an account with this name." } else { "The ID $a belongs to the account that is now called ${shown_name(a, s.accountNames)}." } } }
+    if name_taken(s, kind, "", who) { return "There is already an account with this name." }
     if s.accounts.len() >= 100 { return "BloodBar has room for 100 added accounts." }
     s.accounts.push(id.clone())
+    s.accountSerial = "${(std.num.parse_u64(s.accountSerial) ?? 0) + 1}"
+    s.accountTurns.insert(id.clone(), s.accountSerial.clone())
     lose_region(mut s, id)
     let at = s.providers.len()
     for i in 0..s.providers.len() { if kind_of(s.providers[i]) == kind { at = i + 1 } }
     if (try s.providers.insert(at, id.clone())).is_err() { s.providers.push(id) }
     ""
 }
+// Whether another account of the provider has this name, now or in its ID.
+priv fn name_taken(s: Settings, kind: str, but: str, who: str) -> bool {
+    for a in s.accounts { if a != but && kind_of(a) == kind && (account_of(a).lower() == who.lower() || shown_name(a, s.accountNames).lower() == who.lower()) { return true } }
+    false
+}
+/// Changes the name that is shown. An empty one brings back the name in the ID. Returns why not, or "".
+pub fn rename_account(mut s: Settings, id: str, name: str) -> str {
+    if !s.accounts.contains(id) { return "Only an added account can get another name." }
+    let who = trim(name)
+    if who.is_empty() || who == account_of(id) { let _ = s.accountNames.remove(id); return "" }
+    let problem = account_problem(who)
+    if !problem.is_empty() { return problem }
+    // The first account is called that everywhere.
+    if who.lower() == "main" || name_taken(s, kind_of(id), id, who) { return "There is already an account with this name." }
+    if reserved_name(who) { return "That name is used for the main account or for the numbered names that hiding uses." }
+    s.accountNames.insert(id.clone(), who)
+    ""
+}
 /// Forgets an added account's settings. Its keys are in the Keychain and go separately.
 pub fn remove_account(mut s: Settings, id: str) {
     if !id.contains("@") { return }
     s.accounts.retain { x => x != id }
+    let _ = s.accountTurns.remove(id)
     s.providers.retain { x => x != id }
     s.overviewProviders.retain { x => x != id }
+    let _ = s.accountNames.remove(id)
+    if s.barTop == id { s.barTop = "" }
+    if s.barBottom == id { s.barBottom = "" }
     s.spendingHidden.retain { x => x != id }
     let _ = s.modes.remove(id)
     let _ = s.cookies.remove(id)
@@ -127,8 +163,16 @@ pub fn remove_account(mut s: Settings, id: str) {
 }
 
 priv fn stranger(id: str, s: Settings) -> bool { is_plugin(id) && plugin_of(id, s.plugins).is_none() }
-/// Drops the figures of accounts that were removed, and of plugins that are off.
+/// Takes away the costs of logs that the user no longer wants to be counted. A check that fails would otherwise keep the old ones.
+pub fn only_counted(mut reports: Vec<Report>, s: Settings) {
+    for i in 0..reports.len() {
+        if !more_costs(kind_of(reports[i].provider)) || counts_logs(reports[i].provider, s) { continue }
+        reports[i] = Report { costs: .None, activity: [], activityTokens: [], activityUnpriced: [], activityUnfinished: [], ..reports[i].clone() }
+    }
+}
+/// Drops the figures of accounts that were removed, of plugins that are off, and costs that no longer count.
 pub fn forget_strangers(mut reports: Vec<Report>, mut history: Vec<Track>, s: Settings) {
+    only_counted(mut reports, s)
     reports.retain { r => (!r.provider.contains("@") || s.accounts.contains(r.provider)) && in_space(r, s) && !stranger(r.provider, s) }
     history.retain { t => (!t.provider.contains("@") || s.accounts.contains(t.provider)) && !stranger(t.provider, s) }
 }
@@ -139,8 +183,11 @@ pub fn same_shell(r: Report, at: Place) -> bool {
     for f in (wiring(kind_of(r.provider)) ?? return true).fields { if f.name == ADMIN_KEY { return mark == key_mark(at.first(f.env)) } }
     true
 }
-/// The workspace that the user chose for a Codex account, or "".
-pub fn chosen_space(id: str, s: Settings) -> str { if kind_of(id) == "codex" { clean(s.values.lookup(secret_name(id, WORKSPACE)) ?? "").lower() } else { "" } }
+/// The workspace that the user chose for a Codex account, or the organization for claude.ai, or "".
+pub fn chosen_space(id: str, s: Settings) -> str {
+    let name = match kind_of(id) { "codex" => WORKSPACE.clone(), "claude" => CLAUDE_ORG.clone(), _ => return "" }
+    clean(s.values.lookup(secret_name(id, name)) ?? "").lower()
+}
 /// Whether a report has no figures of another workspace than the chosen one, or of a key that is no longer used, as from a check that
 /// began before the change.
 pub fn in_space(r: Report, s: Settings) -> bool {
@@ -148,7 +195,10 @@ pub fn in_space(r: Report, s: Settings) -> bool {
     let want = chosen_space(r.provider, s)
     if want.is_empty() { return true }
     let u = r.usage ?? return true
-    (u.identity ?? Identity {}).accountID == .Some(want)
+    let i = u.identity.clone() ?? Identity {}
+    let who = i.accountID.clone() ?? ""
+    // Claude Code has its own organization, which this choice is not about.
+    if kind_of(r.provider) == "claude" { r.source != CLAUDE_WEB || who.ends_with("/$want") } else { who == want }
 }
 /// Whose figures a report has, for providers where that can change from one check to the next; "" when it names nobody.
 pub fn whose(r: Report) -> str { if kind_of(r.provider) == "codex" || kind_of(r.provider) == "claude" { person(r) } else { "" } }
@@ -220,6 +270,8 @@ priv fn person(r: Report) -> str {
     let i = u.identity ?? return ""
     // Codex names the workspace, which one email can have several of and which several people share. Without it nobody can tell.
     if kind_of(r.provider) == "codex" { return if i.accountID is .Some(id) { "${id.lower()} ${(i.email ?? "").lower()}" } else { "" } }
+    // Claude's name for it has the organization too, or nothing but that.
+    if kind_of(r.provider) == "claude" { if i.accountID is .Some(id) { if id.contains("/") { return if id.starts_with("/") { "" } else { id.lower() } } } }
     let who = i.accountID ?? i.email ?? return ""
     // One person can be in two organizations.
     "${who.lower()} ${i.organization ?? ""}"

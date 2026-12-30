@@ -23,7 +23,7 @@ bloodbar usage --provider openrouter
 
 Use a provider's own CLI login or a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
 
-The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
+The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. For Grok Build (Cursor), BloodBar uses the sign-in of the app, or else the one of `cursor-agent login`, in `$XDG_CONFIG_HOME` or `~/.config`. It only reads them. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
 
 ## Build
 

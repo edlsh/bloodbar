@@ -108,6 +108,8 @@ function openaiKnown(theirs, ours, test) {
   const a = theirs.snapshot, b = ours.snapshot;
   if (!a || !b) return;
   delete b.cost?.incomplete;
+  // CodexBar does not say whether OpenAI told the last minute.
+  if (b.tokensPerMinute) delete b.tokensPerMinute.told;
   for (const d of b.details ?? []) for (const p of d.chart?.points ?? []) delete p.incomplete;
   const partly = test.replies.some((r) => r.matches === "bucket_width=1m" && /"has_more":\s*true/.test(JSON.stringify(r.data ?? r.body ?? "").replaceAll("\\", "")));
   if (partly && a.tokensPerMinute && !b.tokensPerMinute) {

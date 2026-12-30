@@ -110,3 +110,26 @@ test("details are there on request, as text, and stay open when the page paints 
   await web.again();
   assert.equal(box().open, false);
 });
+
+test("a window that a used-up longer one blocks has nothing left, until that one starts again", async () => {
+  const later = (hours) => new Date(Date.now() + hours * 3600000 + 60000).toISOString();
+  const windows = [{ kind: "session", label: "Session", usedPercent: 20, remainingPercent: 80, resetAt: later(2), blocked: true, blockedUntil: later(50) }, { kind: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0, resetAt: later(50) }];
+  const { cards } = await open([row("codex", { windows }), row("claude", { windows: [{ ...windows[0], blocked: undefined, blockedUntil: undefined }] }), row("kimi", { windows: [{ ...windows[0], blockedUntil: undefined }] })]);
+  const [blocked, free, unknown] = cards().map((c) => c.textContent);
+  assert.ok(blocked.includes("Session0% leftResets in 2d 2h") && !blocked.includes("80%"));
+  assert.ok(free.includes("Session80% leftResets in 2h"));
+  // Nobody knows when, so it does not name the wrong time.
+  assert.ok(unknown.includes("Session0% left") && !unknown.includes("Resets"));
+});
+
+test("an account's forecast is left out while a longer window blocks that one", async () => {
+  const pace = { primary: { willLastToReset: false, summary: "Runs out in 1h" }, secondary: { willLastToReset: false, summary: "Runs out on Friday" } };
+  const session = { kind: "session", label: "Session", usedPercent: 60, remainingPercent: 40 };
+  const weekly = { kind: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0 };
+  const account = (id, blocked) => ({ id, label: id, identity: {}, pace, windows: [{ ...session, blocked }, weekly] });
+  const { cards } = await open([row("codex", { accounts: [account("a", true), account("b", undefined)] })]);
+  const text = cards()[0].textContent;
+  assert.equal(text.split("Runs out in 1h").length, 2, "only the account whose session is not blocked");
+  assert.ok(text.indexOf("Runs out in 1h") > text.lastIndexOf("Session"));
+  assert.equal(text.split("Runs out on Friday").length, 3);
+});

@@ -97,7 +97,8 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When
   every request of a day is of these kinds, its cost is `null`, not 0.
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
-- `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used.
+- `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used. `blocked`
+  says that a longer window is used up, so nothing is left of this one until `blockedUntil`, if that is known; `usedPercent` stays what the service said.
 - `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 

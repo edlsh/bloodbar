@@ -133,9 +133,10 @@ static void by_force_at_last(void) {
     check(until(none_left, AT_LAST_MS), "a program that ignores the request stayed");
 }
 
+enum { SAVES_MS = 900, FINISH_MS = 1000 };
 static void saves(void) {
     tell_mine();
-    nap(SOON_MS / 2);
+    nap(SAVES_MS);
     told->go = true;
     _exit(0);
 }
@@ -144,9 +145,10 @@ static void time_to_finish(void) {
     pid_t p = start(saves);
     check(until(told_one, 5000), "the stand-in did not start");
     int64_t began = clock_ms();
-    check(bb_see_off((uint32_t)p, SOON_MS, NULL, 0) == 1 && clock_ms() - began < SOON_MS / 2, "somebody waited for a late program");
+    // It still has a moment to save, and the caller must not wait for that, even on a busy computer.
+    check(bb_see_off((uint32_t)p, FINISH_MS, NULL, 0) == 1 && clock_ms() - began < FINISH_MS / 2, "somebody waited for a late program");
     check(until(none_left, AT_LAST_MS) && told->go, "a late program could not finish");
-    check(bb_see_off((uint32_t)p, SOON_MS, NULL, 0) == 0, "a program that has ended is still seen off");
+    check(bb_see_off((uint32_t)p, FINISH_MS, NULL, 0) == 0, "a program that has ended is still seen off");
     waitpid(p, NULL, 0);
 }
 

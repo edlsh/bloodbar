@@ -17,6 +17,7 @@
 #ifdef __APPLE__
 #include <crt_externs.h>
 #include <libproc.h>
+#include <pthread.h>
 #include <sys/proc.h>
 #else
 #include <sys/syscall.h>
@@ -326,16 +327,58 @@ int32_t bb_see_off(uint32_t program, uint32_t patience_ms, const int32_t *ears, 
 }
 
 static struct family *own;
-static void ended(int sig) {
-    static atomic_flag busy = ATOMIC_FLAG_INIT;
-    // A second signal in another thread. The first one ends this process.
-    while (atomic_flag_test_and_set(&busy)) pause();
-    if (own->patience_ms && look(getpid(), &own->mine[0])) {
+static pid_t own_pid;
+static void end_now(void) {
+    if (own && own->patience_ms && look(getpid(), &own->mine[0])) {
         own->mine[0].shares_group = true;
         own->n = 1;
         grow(own);
         if (tell(own->mine + 1, own->n - 1, 0)) leave_behind(own, 1);
     }
+}
+#ifdef __APPLE__
+// fork() waits for locks that another thread may hold, and the thread that the signal interrupted may hold one itself. So the handler
+// only wakes this thread, which starts the clean-up outside the signal.
+static int wake[2] = {-1, -1};
+static void *watch_signals(void *unused) {
+    (void)unused;
+    sigset_t handled;
+    sigemptyset(&handled);
+    const int all[] = {SIGINT, SIGTERM, SIGHUP};
+    for (int i = 0; i < 3; i++) sigaddset(&handled, all[i]);
+    pthread_sigmask(SIG_BLOCK, &handled, NULL);
+    for (;;) {
+        unsigned char b = 0;
+        ssize_t n = read(wake[0], &b, 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n != 1) return NULL;
+        end_now();
+        // The caller still sees which signal ended this program.
+        signal((int)b, SIG_DFL);
+        sigset_t one;
+        sigemptyset(&one);
+        sigaddset(&one, (int)b);
+        pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+        raise((int)b);
+        _exit(128 + (int)b);
+    }
+}
+#endif
+static void ended(int sig) {
+#ifdef __APPLE__
+    // A program that was forked and not executed has the handler too, and its own copy of the files. It ends at once.
+    if (getpid() != own_pid) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+    unsigned char b = (unsigned char)sig;
+    if (wake[1] >= 0 && write(wake[1], &b, 1) == 1) return;
+#endif
+    // A second signal in another thread. The first one ends this process.
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    while (atomic_flag_test_and_set(&busy)) pause();
+    end_now();
     // The caller still sees that the signal ended this program.
     signal(sig, SIG_DFL);
     raise(sig);
@@ -356,6 +399,21 @@ void bb_end_on_signal(uint32_t patience_ms) {
     f->patience_ms = patience_ms;
     if (own) return;
     own = f;
+    own_pid = getpid();
+#ifdef __APPLE__
+    if (wake[0] < 0 && pipe(wake) == 0) {
+        for (int i = 0; i < 2; i++) fcntl(wake[i], F_SETFD, FD_CLOEXEC);
+        fcntl(wake[1], F_SETFL, O_NONBLOCK);
+        pthread_attr_t attr;
+        pthread_t thread;
+        bool started = pthread_attr_init(&attr) == 0;
+        if (started) {
+            if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0 || pthread_create(&thread, &attr, watch_signals, NULL) != 0) started = false;
+            pthread_attr_destroy(&attr);
+        }
+        if (!started) { close(wake[0]); close(wake[1]); wake[0] = wake[1] = -1; }
+    }
+#endif
     struct sigaction act = {0}, old;
     act.sa_handler = ended;
     const int all[] = {SIGINT, SIGTERM, SIGHUP};

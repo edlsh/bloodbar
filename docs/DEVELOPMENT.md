@@ -72,6 +72,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
+    `bar_view` puts the result on the button, as a plain title unless a look was chosen.
   - `check_steps`, `check_notes`, `check_text`, `check_page`: what a check tried. A step is `Copy`, so Blood refuses text in it. A new
     provider needs nothing, but a new source, browser, program or server shows as "another" until it is in `check_names`.
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
@@ -152,6 +153,16 @@ and prices are worked out by `cost_table` when somebody looks, so a new price li
 loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
+
+When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days (`CostLog.kept`). The same requests in another
+log count once: Claude's are recognized by the hash of each answer, Codex' by session, where whichever has more tokens counts. When a
+continued Codex session goes on after the log that it continues is gone, what is new is added to its old sum. When `CODEX_HOME` or
+`CLAUDE_CONFIG_DIR` names a folder other than the usual one, that folder has a file of its own, so `cost_open` only takes what
+`cost_source` returns.
+
+Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,

@@ -95,3 +95,69 @@ test "only an event with a quota takes the place of the last one" {
         ("{\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":1.5}}}", false), ("{\"quota\":{\"credits\":{\"remaining_amount\":-1}}}", false), ("{\"quota\":{\"\":{\"remaining_fraction\":0.5}}}", false), ("{\"model\":\"x\"}", false), ("no json", false)
     ] { assert agy_quota_event(text) == counts }
 }
+test "figures from agy's status line keep the time when agy sent them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let then: Option<f64> = .Some(AGY_NOW - 3.0 * AGY_HOUR)
+        assert agy_asked(t.path(), "statusline", AGY_LINE, Ran {})?.seenAt == then
+        for (said, row) in [(Ran {}, ""), (agy_failed("dial tcp: no such host"), ""), (agy_failed("invalid_grant"), "Sign in again")] {
+            let u = agy_asked(t.path(), "auto", AGY_LINE, said)?
+            assert u.seenAt == then && row_of(u, "Signed out") == row
+        }
+        let fresh = agy_asked(t.path(), "auto", AGY_LINE, Ran { found: true, code: 0, out: agy_report("\"remaining_fraction\":0.5", "\"remaining_fraction\":0.5") })?
+        assert fresh.seenAt.is_none() && std.json.encode(fresh).contains("seenAt") == false
+        // From the file to the report.
+        let f = t.path().clone()
+        std.sys.write_text("$f/antigravity-statusline.json", AGY_LINE)?
+        let back = std.sys.command("/usr/bin/touch")
+        back.args = ["-t", "202612010000", "$f/antigravity-statusline.json"]
+        let _ = std.sys.Process.run(back)?
+        let s = Settings { providers: ["antigravity"] }
+        s.modes.insert("antigravity", "statusline")
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["SHELL=/nothing"] }
+        let keys = BrowserKeys {}
+        let r = provide { Http.Script([], ""), Keys.Fixed(Map.new()), Tool.Still(at), Memory.Fixed([]), Crypt } { fetch_report("antigravity", s, at, "", false, mut keys) }
+        assert r.usage.is_some() && iso(r.seen()).starts_with("2026-1") && r.seen() < r.at
+        // Everybody who shows an age means that time.
+        assert std.sys.Fs.stat("$f/antigravity-statusline.json")?.modified.ns.to_f64() / 1000000.0 == r.seen()
+    }
+}
+test "every view tells the age of figures that were old when they were read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agy")?
+        defer t.close_quiet()
+        let s = Settings { providers: ["antigravity"] }
+        let w = wiring("antigravity") ?? return assert false
+        let lane = Limit { usedPercent: 40.0, windowMinutes: .Some(300.0), resetsAt: .Some(AGY_NOW + AGY_HOUR) }
+        for (hours, old) in [(3.0f64, true), (0.0, false)] {
+            let seen = AGY_NOW - hours * AGY_HOUR
+            let u = Snapshot { primary: .Some(lane.clone()), extraWindows: [Extra { id: "antigravity-quota-summary-gemini-5h", title: "Gemini 5-hour", window: lane.clone() }], seenAt: if old { .Some(seen) } else { .None } }
+            let r = Report { provider: "antigravity", at: AGY_NOW, usage: .Some(u) }
+            assert std.text.join(lines_for(r, w, AGY_NOW, false).main, "\n").contains("Last updated 3h ago") == old
+            assert cards_text([r.clone()], false, false, Screen { width: 60 }, AGY_NOW).contains("Last updated") == old
+            let d = provide { Hands.Noted(t.path().clone(), true), Keys.Fixed(Map.new()) } { first_desk(Place { home: t.path().clone(), folder: t.path().clone() }, "/x", "antigravity", AGY_NOW) }
+            d.settings = s.clone()
+            d.reports = [r.clone()]
+            assert short_state(d, w, AGY_NOW).contains("3h ago") == old
+            let checked = desk_page(d, AGY_NOW).groups.map { g => g.lines.filter { l => l.title == "Checked just now" } }.filter { l => l.len() > 0 }
+            assert checked.len() == 1 && (checked[0][0].note == "These figures are from 3h ago.") == old
+            assert std.json.encode(side_rows(d, AGY_NOW).map { x => x.note.clone() }).contains("Figures from 3h ago") == old
+            let menu = provide { Ruler.Even } { menu_deck(["antigravity"], [r.clone()], [], AGY_NOW, s, false).scene(View {}) }
+            assert menu.items.map { i => if i.shape is .Words { text, .. } { text.clone() } else { "" } }.contains("3h ago") == old
+            assert widget_data(s, [r.clone()], AGY_NOW).items[0].at == seen.to_u64()
+            assert desktop_frame(s, [r.clone()], AGY_NOW).rows[0].seen == (if old { seen } else { 0.0 }) && desktop_frame(s, [r.clone()], AGY_NOW).rows[0].at == AGY_NOW
+            assert std.json.encode(board(s, ["antigravity"], [r.clone()], BoardOptions { sight: .Full }, AGY_NOW)).contains("\"updatedAt\":\"${iso(seen)}\"")
+            let feed = feed_accounts(s, [r.clone()], AGY_NOW).accounts[0].clone()
+            assert feed.windows.len() > 0 && feed.label.contains(" · from 3h ago") == old
+            // Nobody may start a long job because of old figures.
+            assert guard_quota(r, "session", 10.0, false, AGY_NOW).decision == (if old { "unknown" } else { "ok" })
+            // Reading the same figures again is no new point in the chart.
+            let tracks: Vec<Track> = []
+            for minutes in [0.0f64, 5.0, 10.0] { note_reports(mut tracks, [Report { at: AGY_NOW + minutes * 60000.0, ..r.clone() }]) }
+            let points: u64 = 0
+            for x in tracks { for p in x.samples { if p.at == seen { points += 1 } else { assert !old } } }
+            assert points == tracks.len()
+        }
+    }
+}

@@ -40,6 +40,11 @@ struct Tests {
         check("leaves no folder behind", !FileManager.default.fileExists(atPath: folder.path))
 
         check("is current for two hours", sample.staleSince(checked + 7199) == nil && sample.staleSince(checked + 7200) == checked)
+        // Another program can have noted a figure long before BloodBar read it.
+        let mixed = changed("\"used\":0,\"late\":false,\"at\":1798468215000", "\"used\":0,\"late\":false,\"at\":1798457415000")
+        let one = WidgetData(text: mixed)!
+        check("tells one old figure from the others", one.items.map { $0.isStale(checked) } == [false, false, false, true] && one.staleSince(checked) == checked - 10800)
+        check("does not date a figure that has no room", one.staleSince(checked, first: 3) == nil)
         // Claude's window resets 5385 seconds after the check, and the figures turn old at 7200.
         check("redraws at a reset", sample.moments(from: checked + 5000) == [checked + 5000, checked + 5385])
         check("redraws when the figures turn old", sample.moments(from: checked + 6000) == [checked + 6000, checked + 7200])

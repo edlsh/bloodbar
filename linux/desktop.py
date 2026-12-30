@@ -227,7 +227,9 @@ class Desktop(Gtk.Application):
             provider.get_style_context().add_class("bloodbar-provider")
             title.pack_start(provider, True, True, 0)
             if row["at"]:
-                when = label(datetime.fromtimestamp(row["at"] / 1000).strftime("Checked %H:%M"))
+                seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
+                day = "" if seen.date() == datetime.now().date() else "%d %b "
+                when = label(seen.strftime(("Figures from " if row["seen"] else "Checked ") + day + "%H:%M"))
                 when.get_style_context().add_class("bloodbar-secondary")
                 title.add(when)
             title.add(button("Configure", lambda ident=row["id"]: self.settings(ident)))

@@ -8,7 +8,7 @@ The widget shows the quotas that need attention first: three in the small size, 
 2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` to the App Group folder, and asks macOS to redraw the widget if something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
 3. `Contents/PlugIns/BloodBarWidget.appex` reads the file. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
-macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
+macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when a figure is two hours old (it turns pale, with the time of the oldest one below).
 
 ## What is shared
 
@@ -46,6 +46,6 @@ These need a Developer ID and a real desktop, so no test covers them:
 
 1. Install the signed app, open it, and add both sizes from the gallery. The figures match the menu, and macOS asks for no permission.
 2. Refresh after some use. The widget follows.
-3. Quit BloodBar for two hours. The widget turns pale and shows the time of the check.
+3. Quit BloodBar for two hours. The figures turn pale, and the widget shows from when the oldest one is.
 4. Update from the previous release. Saved sign-ins still work without a Keychain question.
 5. Do step 1 on macOS 14.4 and on an Intel Mac.

@@ -260,6 +260,20 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 </details>
 
 <details>
+<summary><strong>Antigravity: agy and its status line</strong></summary>
+
+- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. **Command line tool** and
+  **Status line** use only the one.
+- When `agy` fails, BloodBar says whether time was up, the network failed, the account is not eligible, or `agy` is signed out. It never
+  shows `agy`'s own words, because they can hold addresses of your account. For anything else, `agy usage` in a terminal tells more.
+- `agy` cannot use a check to update itself.
+- Figures from the status line are as old as `agy`'s last message with a quota, and BloodBar shows that age. A message without a quota
+  changes nothing. `bloodbar guard` doesn't count on figures older than 15 minutes.
+- **Weekly limit reached** next to the five hours means that they can't be used before the week starts again.
+
+</details>
+
+<details>
 <summary><strong>Where BloodBar looks for command line tools</strong></summary>
 
 Some providers need an installed tool, such as `codex`, `agy`, `grok` or `gcloud`. BloodBar looks in this order:

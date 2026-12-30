@@ -7,7 +7,7 @@ bloodbar sessions --json-v2 --pretty
 bloodbar sessions focus ID
 ```
 
-Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app, not a specific terminal tab. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app. It opens the agent's own window only if you turn that on, and never picks a tab inside a window. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
 
 `source` is `cli`, `desktopApp` or `ide`. Codex runs the sessions of its app and of editors in one process, so BloodBar lists the logs that this process has open and that changed in the last 30 minutes. `pid` is then the shared process.
 
@@ -17,9 +17,15 @@ Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop app
 - Otherwise an agent works if its log changed in the last two minutes. A long command without output can look like waiting.
 - When nothing shows which log belongs to an agent, for example with two in one folder, `state` is `active`, `lastActivityAt` is missing, and the menu and the table say `running`.
 
-BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It does not read what was said, and it stores nothing from these files.
+BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It stores nothing from these files, and it does not read what was said unless you turn on names, as described below.
 
 To see the agents in the menu, turn on **Settings › Menu Bar & Menu › Show running agents**. It starts switched off, and BloodBar then never looks for agents by itself. While it is on, BloodBar looks every 30 seconds. A click on an agent brings its app to the front.
+
+Three more switches are next to it. All start switched off:
+
+- **Show names of their sessions** adds the name that you or the agent gave a session, also as `sessionName` in the JSON of `bloodbar sessions`. Names are inside the logs, so BloodBar then reads up to the first 64 KB and the last 256 KB of a running agent's log, and for Codex the end of its list of names, `session_index.jsonl`. It looks only for lines that hold a name, keeps the names in memory and never saves them. A Codex session without a name shows only its folder, because Codex's own title for it would be your first message.
+- **Open the agent's own window** brings the window to the front whose title has the session's name or its folder. If none fits, only the app comes to the front. macOS asks for the Accessibility permission when you turn this on. That permission also lets an app control other apps; BloodBar uses it only to read window titles and raise one window.
+- **Keep the Mac awake** stops the Mac from going to sleep by itself while an agent runs, also one that waits. It works without the list and then looks for agents every 30 seconds, too. The display can still turn off, and closing the lid still puts the Mac to sleep.
 
 ## Hooks
 

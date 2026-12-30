@@ -18,6 +18,8 @@ struct WidgetItem: Codable, Equatable {
     static let unknown = "–"
 
     var reset: Date? { resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+    var seen: Date { Date(timeIntervalSince1970: at / 1000) }
+    func isStale(_ now: Date) -> Bool { now >= seen + WidgetData.stale }
 }
 
 extension WidgetData {
@@ -65,19 +67,15 @@ struct WidgetData: Codable, Equatable {
         return timeless(self) == timeless(other)
     }
 
-    /// The oldest check shown, once it is too old to pass for current.
-    func staleSince(_ now: Date) -> Date? {
-        guard let oldest = items.map(\.at).min() else { return nil }
-        let at = Date(timeIntervalSince1970: oldest / 1000)
-        return now >= at + Self.stale ? at : nil
-    }
+    /// The oldest of the first `count` figures, once it is too old to pass for current.
+    func staleSince(_ now: Date, first count: Int = mostItems) -> Date? { items.prefix(count).filter { $0.isStale(now) }.map(\.seen).min() }
     static let stale: TimeInterval = 2 * 3600
     static let reread: TimeInterval = 1800
 
     /// When the picture changes by itself before the file is read again.
     func moments(from now: Date) -> [Date] {
         var all = items.compactMap(\.reset)
-        if let oldest = items.map(\.at).min() { all.append(Date(timeIntervalSince1970: oldest / 1000) + Self.stale) }
+        all += items.map { $0.seen + Self.stale }
         return [now] + Set(all.filter { $0 > now && $0 < now + Self.reread }).sorted()
     }
 }

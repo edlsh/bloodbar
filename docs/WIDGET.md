@@ -21,13 +21,13 @@ A quota that is nearly used up, or that ends before its reset, is red and has a 
 2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` and `figures.json` to the App Group folder, and asks macOS for a redraw when something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
 3. `Contents/PlugIns/BloodBarWidget.appex` reads them. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
-macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The copy asks macOS which widgets are on the desktop and what each is set to, and redraws only the kinds that have one that would look different now. macOS redraws all widgets of a kind together. When macOS does not say what a widget is set to, or nothing is chosen yet, that kind is redrawn after every visible change, and when it lists no widgets, all kinds are. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
+macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The copy asks macOS which widgets are on the desktop and what each is set to, and redraws only the kinds that have one that would look different now. macOS redraws all widgets of a kind together. When macOS does not say what a widget is set to, or nothing is chosen yet, that kind is redrawn after every visible change, and when it lists no widgets, all kinds are. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when a figure is two hours old (it turns pale, with the time of the oldest one below).
 
 ## What is shared
 
 There are two files. Both are readable by the user only. The Switcher keeps the ID of the account that it shows in a third one, `page.txt`; all Switchers show the same.
 
-**`widget.json`** is for the small and medium widget with the most urgent quotas. `src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account (or "Account 2" while **Hide personal information** is on), BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
+**`widget.json`** is for the small and medium widget with the most urgent quotas. `src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account (or "Account 2" while **Hide personal information** is on), BloodBar's own label for the window, the percentage, whether it needs attention, the reset and when the figures were noted. `widget/sample.json` is a complete example.
 
 **`figures.json`** is for all others. `src/app/widget_figures.blood` writes every account that is on, in menu order, with up to eight quotas each. Besides the same facts as above it has an ID of the account that has a fingerprint instead of the name of an added one, such as `claude@30d071d20d62`, the length of each window, where its speed leads, which longer window blocks it and what it used itself, up to 60 points of how the current window was used, and the peaks of up to 30 windows before it. `widget/figures.json` is a complete example. The file has at most 256 KB. When that is not enough, the histories of the last accounts go first, and then whole accounts, which `more` counts.
 
@@ -76,7 +76,7 @@ These need a Developer ID and a real desktop, so no test covers them:
 
 1. Install the signed app, open it, and add every widget and size from the gallery. The figures match the menu, and macOS asks for no permission.
 2. Refresh after some use. The widget follows.
-3. Quit BloodBar for two hours. The widget turns pale and shows the time of the check.
+3. Quit BloodBar for two hours. The figures turn pale, and the widget shows from when the oldest one is.
 4. Update from the previous release. Saved sign-ins still work without a Keychain question.
 5. Edit One Account, All Accounts and Burn-Down. Their lists have exactly the accounts, providers and quotas that are on. Turn the chosen one off: the widget says so.
 6. Add Amount. It says that amounts are off. Turn them on: the balance shows. Turn them off: it is gone.

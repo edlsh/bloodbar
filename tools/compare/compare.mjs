@@ -390,6 +390,7 @@ for (const id of wanted) {
       // Only hooks use these. CodexBar keeps the plan next to its snapshot and has no used amount.
       if (right.snapshot) {
         delete right.snapshot.planSeen;
+        delete right.snapshot.quotasUnread;
         for (const w of [right.snapshot.primary, right.snapshot.secondary, right.snapshot.tertiary, ...(right.snapshot.extraWindows ?? []).map((e) => e.window)]) if (w) delete w.quotaUsed;
       }
       if (["transport", "invalid-snapshot"].includes(left.kind) || (left.kind === "error" && !left.message)) { delete left.message; delete right.message; }

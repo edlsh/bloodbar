@@ -334,29 +334,34 @@ pub fn claude_code_in(folders: Vec<str>, own: str) -> str needs { std.sys.Fs } {
     }
     ""
 }
+// `cut`: the shell took too long, and `path` is from an earlier answer.
 @derive(std.Json)
-priv struct ShellPath { at: f64, shell: str, path: str }
+priv struct ShellPath { at: f64, shell: str, path: str, @std.Json(omit_empty) cut: Option<bool> = .None }
 priv const SHELL_PATH: str = "shell.path"
 priv const PATH_MARK: str = "bloodbar-path"
 priv fn kept_path(at: Place) -> ShellPath needs { Machine } { provide { Memory.File(at.folder, "") } { std.json.decode<ShellPath>(Memory.recall(SHELL_PATH)) ?? ShellPath { at: 0.0, shell: "", path: "" } } }
 // Whether the last answer will not do.
 priv fn ShellPath.old(kept: ShellPath, shell: str, ask: AskShell, now: f64) -> bool {
-    let limit = match ask { .No => return false, .Daily => 86400000.0, .ByHand => 60000.0, .Now => 0.0 }
+    // A shell that hangs must not cost its time at every check, and a slow one must not hide a program for a day.
+    let limit = match ask { .No => return false, .Daily => if kept.cut.is_some() { 600000.0 } else { 86400000.0 }, .ByHand => 60000.0, .Now => 0.0 }
     kept.shell != shell || now < kept.at || now - kept.at >= limit
 }
 // The folders in the login shell's PATH. One answer counts for a day and for all programs, also when there was none.
 priv fn login_folders(at: Place, ask: AskShell) -> Vec<str> needs { Machine } {
     let shell = if at.var("SHELL").starts_with("/") { at.var("SHELL") } else { "/bin/zsh" }
     let kept = kept_path(at)
-    if kept.old(shell, ask, now_ms()) && !time_over(at.until) {
+    if kept.old(shell, ask, now_ms()) {
         let _ = try std.sys.Fs.make_dir_all(at.folder)
         // Several copies of BloodBar look for their programs at once. One asks, and the others wait for its answer.
         if (try std.sys.Fs.lock_path_within("${at.folder}/$SHELL_PATH", std.time.nanos(room(at.until, 5000000000)))) is .Ok(lock) {
             defer std.sys.Fs.Lock.release(move lock)
             kept = kept_path(at)
             if kept.old(shell, ask, now_ms()) && !time_over(at.until) {
-                if shell_path(at, shell) is .Some(path) {
-                    kept = ShellPath { at: now_ms(), shell: shell.clone(), path }
+                let answer = shell_path(at, shell)
+                // When the limit of the call cut the shell short, that says nothing about the shell.
+                if answer.is_some() || !time_over(at.until) {
+                    let known = if kept.shell == shell { kept.path.clone() } else { "" }
+                    kept = ShellPath { at: now_ms(), shell: shell.clone(), path: answer.clone() ?? known, cut: if answer.is_none() { .Some(true) } else { .None } }
                     provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
                 }
             }
@@ -384,10 +389,11 @@ priv fn marked_path(text: [u8]) -> str {
 }
 // Starts the shell as a new terminal window would, but in a session of its own, so that it cannot take over a terminal. What its
 // startup files print is before the marks, and may end without a line break. Whatever they started ends with it.
-// Nothing when the call had to end before the shell answered: remembered, that would hide the programs for a day.
+// Nothing when its time was over before it answered.
 priv fn shell_path(at: Place, shell: str) -> Option<str> needs { Machine } {
     if !can_run(shell) { return .Some("") }
     let limit = room(at.until, SHELL_LIMIT)
+    let until = std.sys.Clock.now() + limit
     let cmd = std.sys.command(shell)
     // csh and tcsh take "-l" only alone. Without it they skip ~/.login.
     let name = shell.split("/")[shell.split("/").len() - 1]
@@ -399,16 +405,15 @@ priv fn shell_path(at: Place, shell: str) -> Option<str> needs { Machine } {
     for name in ["USER", "LOGNAME", "TMPDIR", "LANG"] { let value = at.var(name); if !value.is_empty() { env.push("$name=$value") } }
     cmd.env = .Some(env)
     let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return .Some("") }
-    let until = std.sys.Clock.now() + limit
     let text = std.bytes.Bytes.new()
     let out = ""
-    while out.is_empty() && std.sys.Clock.now() < until && text.len() < 262144 {
-        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
+    while out.is_empty() && text.len() < 262144 {
+        let .Ok(n) = try child.read_stdout_some(mut text) else { break }
         out = marked_path(text.view_of())
         if n == 0 { break }
     }
     std.sys.IoChild.abort(move child)
-    if out.is_empty() && time_over(at.until) { .None } else { .Some(out) }
+    if out.is_empty() && time_over(until) { .None } else { .Some(out) }
 }
 priv const SHELL_LIMIT: u64 = 3000000000
 // Agents need the user's environment, with a PATH that finds their own helpers. They run in BloodBar's folder,
@@ -471,27 +476,55 @@ priv fn check_command(at: Place, program: Program, args: Vec<str>, seconds: u64)
     env.push("BROWSER=$folder/open")
     .Some(tool_command(Place { env, ..at.clone() }, Program { path: program.path.clone(), folders }, args, seconds))
 }
+priv const TOO_LATE: Ran = Ran { found: true, code: 255, late: true }
+// What went wrong before the program ran. Out of time says neither that it is missing nor that it cannot start.
+priv fn unless_late(at: Place, other: Ran) -> Ran needs { std.sys.Clock } { if time_over(at.until) { TOO_LATE } else { other.clone() } }
 /// Runs a program for a check. `/usr/bin/env` can set variables for one that has to be found first.
-pub fn run_tool(at: Place, name: str, folders: Vec<str>, apps: Vec<str>, ask: AskShell, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Machine } {
+pub fn run_tool(at: Place, name: str, folders: Vec<str>, apps: Vec<str>, ask: AskShell, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Family, Machine } {
     if name == "/usr/bin/env" {
         for i in 0..args.len() {
             if args[i].contains("=") { continue }
-            let found = look_for(at, args[i], folders, apps, ask) ?? return Ran {}
+            let found = look_for(at, args[i], folders, apps, ask) ?? return unless_late(at, Ran {})
             let all = args.clone()
             all[i] = found.path.clone()
             return run_found(at, Program { path: name.clone(), folders: found.folders.clone() }, all, seconds, limit)
         }
     }
-    run_found(at, look_for(at, name, folders, apps, ask) ?? return Ran {}, args, seconds, limit)
+    run_found(at, look_for(at, name, folders, apps, ask) ?? return unless_late(at, Ran {}), args, seconds, limit)
 }
-pub fn run_found(at: Place, program: Program, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Machine } {
-    let cmd = check_command(at, program, args, seconds) ?? return Ran { found: true, code: 126 }
-    let r = match try std.sys.run_bytes(cmd, limit) { .Ok(x) => x, .Err(e) => return if e.kind is .TimedOut { Ran { found: true, code: 255, late: true } } else { Ran { found: true, code: 126 } } }
-    // A program that was late is an error above.
-    let code: u8 = if r.truncated { 255 } else { match r.status { .Code(c) => c, _ => 255 } }
-    Ran { found: true, code, out: std.text.from_utf8(r.stdout) ?? "", err: std.text.from_utf8(r.stderr) ?? "" }
+pub fn run_found(at: Place, program: Program, args: Vec<str>, seconds: u64, limit: u64) -> Ran needs { Family, Machine } {
+    if time_over(at.until) { return TOO_LATE }
+    let cmd = check_command(at, program, args, seconds) ?? return unless_late(at, Ran { found: true, code: 126 })
+    // The library would stop a late program at once, in the middle of anything.
+    cmd.timeout_ns = 0
+    let .Some(out_wire) = new_wire() else { return Ran { found: true, code: 126 } }
+    defer hang_up(move out_wire)
+    let .Some(err_wire) = new_wire() else { return Ran { found: true, code: 126 } }
+    defer hang_up(move err_wire)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out_wire.stream(), stderr: err_wire.stream(), own_group: true, reset_sigpipe: true }) else { return Ran { found: true, code: 126 } }
+    out_wire.started()
+    err_wire.started()
+    let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let status: Option<std.sys.Exit> = .None
+    let open = true
+    // Its own end counts. What it started can hold the output for ever, and is left alone, because the program ended by itself.
+    while status.is_none() {
+        if std.sys.Clock.now() >= until { see_off(move child, [out_wire.ear, err_wire.ear]); return TOO_LATE }
+        if open { open = !(out_wire.hear(mut out, 20) is .End) }
+        err_wire.rest(mut err, limit)
+        if out.len() > limit || err.len() > limit { std.sys.IoChild.abort(move child); return Ran { found: true, code: 255, out: out.to_str() ?? "", err: err.to_str() ?? "" } }
+        status = match try child.wait_within(if open { 0 } else { 20000000 }) { .Ok(x) => x, .Err(_) => .Some(.Unknown) }
+    }
+    out_wire.rest(mut out, limit)
+    err_wire.rest(mut err, limit)
+    let _ = try std.sys.IoChild.close_exit(move child)
+    let much = out.len() > limit || err.len() > limit
+    Ran { found: true, code: match status { .Some(.Code(c)) if !much => c, _ => 255 }, out: out.to_str() ?? "", err: err.to_str() ?? "" }
 }
-pub layer Tool.Mac(at: Place, ask: AskShell): Tool needs { Machine } {
+/// Only files. No program starts through it.
+pub layer Tool.Files: Tool needs { std.sys.Fs } {
     fn read(path: str, limit: u64) -> str {
         let .Ok(b) = try std.sys.Fs.read_regular_bounded(path, limit) else { return "" }
         b.to_str() ?? ""
@@ -505,31 +538,41 @@ pub layer Tool.Mac(at: Place, ask: AskShell): Tool needs { Machine } {
         }
     }
     fn there(path: str) -> bool { match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(_) => true, .Err(e) => !(e.kind is .NotFound) } }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran { Ran {} }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { [] }
+}
+pub layer Tool.Mac(at: Place, ask: AskShell): Tool needs { Family, Machine } {
+    fn read(path: str, limit: u64) -> str { provide { Tool.Files } { Tool.read(path, limit) } }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { provide { Tool.Files } { Tool.find(path, limit)? } }
+    fn there(path: str) -> bool { provide { Tool.Files } { Tool.there(path) } }
     fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
-        if time_over(at.until) { return Ran { found: true, code: 255, late: true } }
         run_tool(at, program, program_folders(at.person(), at.var("PATH")), app_folders(at), ask, args, seconds, limit)
     }
-    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
-        if time_over(at.until) { return [] }
-        talk_with(at, find_tool(at, program, ask) ?? return [], args, lines, last, seconds)
-    }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { talk_with(at, find_tool(at, program, ask) ?? return [], args, lines, last, seconds) }
 }
 /// Sends lines to a program for a check and collects its lines until the answer with the last ID arrives.
-pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> needs { Machine } {
+pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> needs { Family, Machine } {
     let out: Vec<str> = []
+    if time_over(at.until) { return out }
     let cmd = check_command(at, found, args, seconds) ?? return out
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+    cmd.timeout_ns = 0
+    let .Some(wire) = new_wire() else { return out }
+    defer hang_up(move wire)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: wire.stream(), stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+    wire.started()
     let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
     let text = std.bytes.Bytes.new()
-    let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
-    let done = !sent
-    while !done && std.sys.Clock.now() < until && text.len() < 1048576 {
-        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
-        if n == 0 { break }
-        let all = text.to_str() ?? continue
-        if has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", all) { done = true }
+    let done = false
+    let ended = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_err()
+    while !done && !ended && std.sys.Clock.now() < until && text.len() < 1048576 {
+        // Not until the program has ended: a launcher can be gone long before what it started answers.
+        let word = wire.hear(mut text, 200)
+        if word is .None { continue }
+        ended = word is .End
+        done = has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", text.to_str() ?? "")
     }
-    std.sys.IoChild.abort(move child)
+    // It may be renewing its sign-in although it did not answer. After an answer nothing is left to wait for.
+    if done { std.sys.IoChild.abort(move child) } else { see_off(move child, [wire.ear]) }
     for line in (text.to_str() ?? "").split("\n") { if line.starts_with("{") { out.push(line.clone()) } }
     out
 }

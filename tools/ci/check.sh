@@ -6,6 +6,9 @@ node tools/generate.mjs --all
 git diff --exit-code -- src/app/licences_data.blood src/app/wiring_data.blood src/app/looks_data.blood src/app/check_names.blood src/providers/registry.blood
 blood check
 blood lint
+mkdir -p build
+cc -Wall -Wextra -Werror -pthread native/stop_test.c -o build/stop_test
+build/stop_test
 tools/test.sh
 tools/widget.sh test
 tools/package.sh

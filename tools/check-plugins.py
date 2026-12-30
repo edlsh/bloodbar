@@ -1,89 +1,504 @@
 """Check the bundled host through the public CLI. No live accounts or external HTTP."""
+import base64
+import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
+import resource
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 class Data(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
+    def answer(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        headers = {name.lower(): value for name, value in self.headers.items()}
         self.server.received.append(self.path)
+        self.server.requests.append({"method": self.command, "headers": headers, "body": body})
+        status, text = 200, '{"used":17.5}'
+        extra = {}
         if self.path == "/redirect":
-            self.send_response(302)
-            self.send_header("Location", "/unexpected")
-        else:
-            self.send_response(200)
+            status, extra = 302, {"Location": "/unexpected"}
+        elif self.path == "/busy":
+            status = 503 if self.server.received.count("/busy") % 2 else 200
+            extra = {"Retry-After": "0"}
+        elif self.path == "/limited":
+            status, extra = 429, {"Retry-After": "0"}
+        elif self.path == "/slow":
+            time.sleep(1.5)
+        elif self.path == "/reflect":
+            text = headers.get("authorization", "")
+        elif self.path == "/echo":
+            extra = {"X-Echo": "you sent " + headers.get("authorization", "")}
+        elif self.path == "/escaped":
+            text = json.dumps({"got": headers.get("authorization", "")}).replace("/", "\\/")
+        elif self.path == "/page":
+            text = '<meta name="plan" content="Team"><b>12 of 40</b>'
+        self.send_response(status)
+        for name, value in extra.items():
+            self.send_header(name, value)
+        self.send_header("Set-Cookie", "session=invented")
         self.end_headers()
-        self.wfile.write(b'{"used":17.5}')
+        self.wfile.write(text.encode())
+
+    do_GET = do_POST = answer
 
     def log_message(self, *args):
         pass
 
 
-def verify(binary, home, server):
-    env = {"HOME": home, "BLOODBAR_HOME": home, "PATH": "/bin:/usr/bin",
-           "UNRELATED": "do not inherit", "NODE_OPTIONS": "--invalid-option"}
-    folder = Path(home, "providers")
-    folder.mkdir()
-    plugin = folder / "unit.js"
-    origin = f"http://127.0.0.1:{server.server_port}"
+class Plugins:
+    """One invented plugin, `unit`, and the commands a user would type for it."""
 
-    def cli(*args, ok=True):
-        result = subprocess.run([binary, "plugins", *args], text=True, capture_output=True,
-                                env=env, timeout=6, stdin=subprocess.DEVNULL)
+    def __init__(self, binary, home, server):
+        self.binary, self.server = binary, server
+        self.env = {"HOME": home, "BLOODBAR_HOME": home, "PATH": "/bin:/usr/bin",
+                    "UNRELATED": "do not inherit", "NODE_OPTIONS": "--invalid-option"}
+        self.folder = Path(home, "providers")
+        self.folder.mkdir()
+        self.source = self.folder / "unit.js"
+        self.values = Path(home, "plugin-storage", "unit.json")
+        self.origin = f"http://127.0.0.1:{server.server_port}"
+        # A key in the environment, even an empty one, keeps every check away from the Keychain.
+        for name in ["SERVICE_KEY", "SECOND_KEY", "SPARE_KEY"]:
+            self.key(name, "")
+
+    def run(self, *args, ok=True):
+        result = subprocess.run([self.binary, "plugins", *args], text=True, capture_output=True,
+                                env=self.env, timeout=30, stdin=subprocess.DEVNULL)
         if (result.returncode == 0) != ok:
-            raise AssertionError((args[0], result.returncode, result.stderr[:200]))
-        return result.stdout
+            raise AssertionError((args[0], result.returncode, result.stderr[:300]))
+        return result
 
-    def approve():
-        info = json.loads(cli("inspect", "unit"))
-        assert info["endpoints"] == [origin]
-        cli("approve", "unit", info["digest"])
+    def cli(self, *args, ok=True):
+        return self.run(*args, ok=ok).stdout
 
-    def make(body):
-        plugin.write_text('defineProvider({ id: "unit", name: "Meter", endpoints: [' +
-                          json.dumps(origin) + '], settings: [{key:"TENANT",type:"plain"}], ' +
-                          'async fetchUsage(ctx) { ' + body + ' }});')
+    def refused(self, *args):
+        return self.run(*args, ok=False).stderr
 
-    make("""if ([typeof require, typeof process, typeof fetch].some(k => k !== 'undefined'))
-              throw Error('Unexpected global');
-            const r = await ctx.http.getJSON('%s/' + ctx.settings.TENANT);
-            return {primary:{usedPercent:r.json.used, windowMinutes:60}};""" % origin)
-    (folder / "unit.json").write_text('{"TENANT":"usage"}')
-    assert not json.loads(cli("list", "--json"))[0]["approved"]
-    cli("fetch", "unit", ok=False)
-    assert not server.received
-    approve()
-    assert json.loads(cli("fetch", "unit"))["usage"]["primary"]["usedPercent"] == 17.5
-    make(f'await ctx.http.get("{origin}/redirect"); return {{primary:{{usedPercent:4}}}}')
-    cli("fetch", "unit", ok=False)
-    assert server.received == ["/usage"]
-    approve()
-    cli("fetch", "unit", ok=False)
-    assert server.received == ["/usage", "/redirect"]
-    make(f'await ctx.http.get("{origin}/denied", {{headers:{{Authorization:"invalid"}}}});')
-    approve()
-    cli("fetch", "unit", ok=False)
-    make(f'await ctx.http.get("http://127.0.0.1:1/refused");')
-    approve()
-    cli("fetch", "unit", ok=False)
-    assert server.received == ["/usage", "/redirect"]
-    cli("disable", "unit")
-    assert not json.loads(cli("inspect", "unit"))["approved"]
-    plugin.write_text("while(true) {}")
-    cli("inspect", "unit", ok=False)
+    def inspect(self):
+        return json.loads(self.cli("inspect", "unit"))
+
+    def approve(self, *repeated):
+        return self.cli("approve", "unit", self.inspect()["digest"], *repeated)
+
+    def settings(self, **values):
+        (self.folder / "unit.json").write_text(json.dumps(values))
+
+    def key(self, name, value):
+        self.env[f"BLOODBAR_PLUGIN_4_UNIT_{name}"] = value
+
+    def make(self, body, **fields):
+        manifest = {"id": "unit", "name": "Meter", "endpoints": [self.origin],
+                    "settings": [{"key": "TENANT", "type": "plain"}], **fields}
+        self.source.write_text("defineProvider({..." + json.dumps(manifest) + ", async fetchUsage(ctx) { " + body + " }});")
+
+    def usage(self):
+        return json.loads(self.cli("fetch", "unit"))["usage"]
+
+    def rows(self):
+        return {row["label"]: json.loads(row["value"]) for part in self.usage()["details"] for row in part["rows"]}
+
+
+def verify_isolation(p):
+    received = p.server.received
+    p.make("""if ([typeof require, typeof process, typeof fetch].some(k => k !== 'undefined'))
+                throw Error('Unexpected global');
+              const r = await ctx.http.getJSON('%s/' + ctx.settings.TENANT);
+              return {primary:{usedPercent:r.json.used, windowMinutes:60}};""" % p.origin)
+    p.settings(TENANT="usage")
+    assert not json.loads(p.cli("list", "--json"))[0]["approved"]
+    p.cli("fetch", "unit", ok=False)
+    assert not received
+    info = p.inspect()
+    assert info["endpoints"] == [p.origin]
+    # An approval from BloodBar 0.11 and earlier stays valid, as long as a plugin asks for nothing new.
+    before = [p.source.read_text(), {"id": "unit", "name": "Meter", "endpoints": [p.origin], "auth": None,
+                                     "plain": ["TENANT"], "capabilities": []}]
+    assert info["digest"] == hashlib.sha256(json.dumps(before, separators=(",", ":")).encode()).hexdigest()
+    p.approve()
+    assert p.usage()["primary"]["usedPercent"] == 17.5
+    p.make(f'await ctx.http.get("{p.origin}/redirect"); return {{primary:{{usedPercent:4}}}}')
+    p.cli("fetch", "unit", ok=False)
+    assert received == ["/usage"]
+    p.approve()
+    p.cli("fetch", "unit", ok=False)
+    assert received == ["/usage", "/redirect"]
+    for header in ["Authorization", "Host", "Cookie", "Accept-Encoding"]:
+        p.make(f'await ctx.http.get("{p.origin}/denied", {{headers:{{"{header}":"invalid"}}}});')
+        p.approve()
+        assert "header" in p.refused("fetch", "unit")
+    p.make('await ctx.http.get("http://127.0.0.1:1/refused");')
+    p.approve()
+    assert "does not declare" in p.refused("fetch", "unit")
+    assert received == ["/usage", "/redirect"]
+    p.cli("disable", "unit")
+    assert not p.inspect()["approved"]
+    p.source.write_text("while(true) {}")
+    p.cli("inspect", "unit", ok=False)
+
+
+HELPERS = """
+const rows = [], row = (label, value) => rows.push({label, value: JSON.stringify(value ?? null)});
+const caught = f => { try { f(); return "nothing"; } catch (e) { return e.message; } };
+const at = ORIGIN;
+row("plain", [ctx.settings.get("TENANT"), ctx.setting("TENANT"), ctx.settings.TENANT, ctx.settings.get("EMPTY")]);
+row("undeclared", caught(() => ctx.settings.get("OTHER")));
+row("numbers", [ctx.pct(1, 4), ctx.pct(9, 4), ctx.pct(1, 0), ctx.amountFromPercent(25, 80), ctx.finiteNumber(" 1.5 "), ctx.finiteNumber(true)]);
+row("labels", [ctx.isDetailLabel("Plan"), ctx.isDetailLabel(" "), ctx.isDetailLabel("x".repeat(121)), ctx.isDetailLabel(4)]);
+row("money", [ctx.format.currency(49.585, "USD"), ctx.format.currency(-0, "USD"), ctx.format.currency(1234.5, "CNY"), ctx.format.usd(-1234.5)]);
+row("figures", [ctx.format.number(1234567.891), ctx.format.number(2, {minimumFractionDigits: 2}), ctx.format.monthDay("2026-08-10T12:00:00Z")]);
+row("months", ctx.date.addMonths(ctx.date.iso("2026-01-31T12:00:00Z"), 1, "UTC"));
+const reset = ctx.date.nextDailyReset("UTC", 9);
+row("reset", [reset.getUTCHours(), reset > ctx.date.now(), reset - ctx.date.now() <= 86400000]);
+row("bad zone", caught(() => ctx.date.nextDailyReset("Not/A_Zone", 9)) !== "nothing");
+row("zone", typeof ctx.env.timeZone);
+row("token", ctx.jwt.decode(TOKEN));
+ctx.cache.set("k", {n: 1}, 60); ctx.cache.set("gone", 1, 0);
+row("cache", [ctx.cache.get("k"), ctx.cache.get("gone") ?? "none"]);
+const page = (await ctx.http.get(at + "/page")).bodyText;
+row("page", [ctx.html.metaContent(page, "plan"), ctx.html.matchFirst(page, "(\\\\d+) of"), ctx.html.matchFirst(page, "absent")]);
+const form = await ctx.http.post(at + "/form", {form: {a: "1 & 2", "b": "ü"}});
+const sent = await ctx.http.postJSON(at + "/json", {body: {q: 1}, headers: {"User-Agent": "unit", "X-Version": "2"}});
+row("posts", [form.status, form.url === at + "/form", sent.json.used, "set-cookie" in form.headers]);
+row("status", [caught(() => ctx.http.checkStatus(204)), caught(() => ctx.http.checkStatus(204, {only200: true})), caught(() => ctx.http.checkStatus(429, {rateLimitMessage: "Later"}))]);
+row("again", (await ctx.http.get(at + "/busy", {retryPolicy: "transientIdempotent"})).status);
+const both = await ctx.http.getWithOptional(at + "/usage", at + "/page", {optionalBudgetSeconds: 5});
+const one = await ctx.http.getWithOptional(at + "/usage", {url: at + "/slow", method: "POST", body: {}});
+row("optional", [both.optional.bodyText === page, one.status, one.optional]);
+const [x, y] = await Promise.all([ctx.http.getJSON(at + "/usage"), ctx.http.getJSON(at + "/usage")]);
+row("together", x.json.used + y.json.used);
+const failed = await ctx.http.get(at + "/limited").catch(e => [e instanceof Error, e.status, e.transportClass, e.retryable]);
+row("failure", failed);
+ctx.log("noted", {n: 2});
+return {details: [{title: "All", rows}]};
+"""
+
+
+def verify_helpers(p):
+    payload = base64.urlsafe_b64encode(json.dumps({"plan": "Plüs"}, ensure_ascii=False).encode()).decode().rstrip("=")
+    p.make(HELPERS.replace("ORIGIN", json.dumps(p.origin)).replace("TOKEN", json.dumps(f"e30.{payload}.sig")),
+           settings=[{"key": "TENANT", "type": "plain"}, {"key": "EMPTY", "type": "plain"}])
+    p.approve()
+    del p.server.requests[:]
+    rows = p.rows()
+    assert rows["plain"] == ["usage", "usage", "usage", None]
+    assert "not declared" in rows["undeclared"]
+    assert rows["numbers"] == [25, 100, 100, 20, 1.5, None]
+    assert rows["labels"] == [True, False, False, False]
+    assert rows["money"] == ["$49.58", "-$0.00", "CN¥1,234.50", "-$1,234.50"]
+    assert rows["figures"] == ["1,234,567.891", "2.00", "Aug 10"]
+    assert rows["months"] == "2026-02-28T12:00:00.000Z"
+    assert rows["reset"] == [9, True, True]
+    assert rows["bad zone"] is True and rows["zone"] == "string"
+    assert rows["token"] == {"plan": "Plüs"}
+    assert rows["cache"] == [{"n": 1}, "none"]
+    assert rows["page"] == ["Team", "12", None]
+    assert rows["posts"] == [200, True, 17.5, False]
+    assert rows["status"] == ["nothing", "HTTP 204", "Later"]
+    assert rows["again"] == 200
+    assert rows["optional"] == [True, 200, None]
+    assert rows["together"] == 35
+    assert rows["failure"] == [True, 429, "http", True]
+    form, sent = [r for r in p.server.requests if r["method"] == "POST"][:2]
+    assert form["headers"]["content-type"] == "application/x-www-form-urlencoded"
+    assert form["body"] == "a=1%20%26%202&b=%C3%BC"
+    assert json.loads(sent["body"]) == {"q": 1}
+    assert (sent["headers"]["user-agent"], sent["headers"]["x-version"]) == ("unit", "2")
+    assert 'unit: noted {"n":2}' in p.run("fetch", "unit", "--log").stderr
+    # A failure that the plugin names is shown. Any other error can contain an answer of the service.
+    p.make('throw ctx.fail.rateLimited("Too many checks");')
+    p.approve()
+    assert p.refused("fetch", "unit").strip() == "Too many checks"
+    p.make('throw new Error("private detail");')
+    p.approve()
+    assert "private detail" not in p.refused("fetch", "unit")
+    assert "private detail" in p.refused("fetch", "unit", "--log")
+    # One repetition of the whole run, when the plugin asks for it.
+    p.make('if ((await ctx.http.get("%s/busy")).status) return {primary: {usedPercent: 3}};' % p.origin)
+    p.approve()
+    assert p.usage()["primary"]["usedPercent"] == 3
+
+
+FIGURES = {
+    "primary": {"usedPercent": 140, "title": "Requests", "resetDescription": "every Monday", "quotaLimit": 500, "quotaUnit": "requests"},
+    "extraWindows": [{"id": "daily", "title": "Daily", "window": {"usedPercent": 12}},
+                     {"id": "team", "title": "Team", "usedPercent": 0, "usageKnown": False}],
+    "cost": {"used": 8.5, "limit": 20, "currency": "EUR", "period": "This month", "balance": 11.5},
+    "costUsage": {"currency": "USD", "historyDays": 7, "windowEnd": "2026-12-28", "entries": [
+        {"date": "2026-12-28", "model": "a", "inputTokens": 10, "outputTokens": 5, "cacheReadTokens": 4, "requests": 1, "cost": 0.5},
+        {"date": "2026-12-28", "model": "a", "inputTokens": 20, "outputTokens": 5, "requests": 2, "cost": 1, "estimatedCost": 1},
+        {"date": "2026-12-22", "inputTokens": 1, "outputTokens": 1, "requests": 1, "cost": 0.25}]},
+    "identity": {"email": "someone@example.com", "loginMethod": "Team"},
+    "subscriptionRenewsAt": "2027-01-15T00:00:00Z",
+    "dataConfidence": "estimated",
+    "details": [{"title": "Pools", "rows": [{"label": "Pool", "value": "8 of 10", "secondaryValue": "2 left", "progress": 0.8,
+                                              "pace": 0.5, "severity": "critical", "usageValue": 8}],
+                 "chart": {"kind": "line", "title": "Spend", "unit": "USD", "points": [{"label": "Mon", "value": 1.5}]}}],
+}
+
+
+def verify_figures(p):
+    def answer(data, **fields):
+        p.make("return " + json.dumps(data), **fields)
+        p.approve()
+
+    answer(FIGURES)
+    got = p.usage()
+    assert (got["primary"]["usedPercent"], got["primary"]["resetDescription"], got["primary"]["quotaLimit"]) == (100, "every Monday", 500)
+    assert [(e["id"], e["window"]["usedPercent"], e["usageKnown"]) for e in got["extraWindows"]] == [("daily", 12, True), ("team", 0, False)]
+    assert (got["cost"]["currency"], got["cost"]["period"], got["cost"]["balance"]) == ("EUR", "This month", 11.5)
+    spent = got["costUsage"]
+    assert [(e["date"], e.get("model"), e["inputTokens"], e["requests"], e["cost"]) for e in spent["entries"]] == [
+        ("2026-12-22", None, 1, 1, 0.25), ("2026-12-28", "a", 30, 3, 1.5)]
+    assert spent["historyLabel"] == "Last 7 days"
+    assert got["identity"]["email"] == "someone@example.com"
+    assert got["subscriptionRenewsAt"] == 1799971200000
+    assert got["dataConfidence"] == "estimated"
+    row, chart = got["details"][0]["rows"][0], got["details"][0]["chart"]
+    assert (row["secondaryValue"], row["progress"], row["pace"], row["severity"], row["usageValue"]) == ("2 left", 0.8, 0.5, "critical", 8)
+    assert (chart["kind"], chart["points"][0]["value"]) == ("line", 1.5)
+    answer(FIGURES, snapshotPolicy={"percent": "preserve-overage"})
+    assert p.usage()["primary"]["usedPercent"] == 140
+    answer({"usage": {"identity": {"organization": "Acme"}}})
+    assert p.usage()["identity"]["organization"] == "Acme"
+    answer({"empty": True})
+    assert p.usage()["empty"] is True
+    wrong = [({}, "must contain"), ({"primary": {"usedPercent": "4"}}, "primary.usedPercent"),
+             ({"primary": {"usedPercent": 4, "resetsAt": "soon"}}, "primary.resetsAt"),
+             ({"details": [{"rows": [{"label": "a", "value": "b", "severity": "bad"}]}]}, "severity"),
+             ({"costUsage": {**FIGURES["costUsage"], "historyDays": 3}}, "declared days"),
+             ({"cost": {"used": 1, "currency": "euro"}}, "currency")]
+    for data, reason in wrong:
+        answer(data)
+        assert reason in p.refused("fetch", "unit"), data
+
+
+def verify_address_and_keys(p):
+    entered = {"setting": "BASE_URL", "policy": "https-or-private-network-http"}
+    service = dict(endpoints=[entered], auth={"type": "bearer", "secret": "SERVICE_KEY"},
+                   settings=[{"key": "BASE_URL", "type": "plain"}, {"key": "SERVICE_KEY"}, {"key": "SECOND_KEY"}, {"key": "SPARE_KEY"}])
+    body = """const second = ctx.settings.getSecret("SECOND_KEY"), own = ctx.settings.getSecret("SERVICE_KEY");
+              await ctx.http.get(ctx.settings.get("BASE_URL") + "/usage", {headers: {"X-Second": second}});
+              ctx.log(second, own);
+              return {identity: {loginMethod: own, organization: String(ctx.settings.getSecret("SPARE_KEY"))}};"""
+    p.make(body, **service)
+    p.settings()
+    assert p.inspect()["missingSettings"] == ["BASE_URL"]
+    assert "BASE_URL" in p.refused("approve", "unit", p.inspect()["digest"])
+    for address in ["http://example.com", "http://0.0.0.0", "ftp://10.0.0.1", "http://user:word@10.0.0.1", "nothing"]:
+        p.settings(BASE_URL=address)
+        assert p.inspect()["missingSettings"] == ["BASE_URL"], address
+    for address, local in [("https://example.com/path", []), ("http://10.1.2.3:8080", ["http://10.1.2.3:8080"]), ("http://box.local", ["http://box.local"])]:
+        p.settings(BASE_URL=address)
+        assert p.inspect().get("localEndpoints", []) == local, address
+    p.settings(BASE_URL=p.origin + "/")
+    info = p.inspect()
+    assert (info["endpoints"], info["localEndpoints"], info["readableKeys"]) == ([p.origin], [p.origin], ["SECOND_KEY", "SPARE_KEY"])
+    assert "Repeat" in p.refused("approve", "unit", info["digest"])
+    assert "Repeat" in p.refused("approve", "unit", info["digest"], "http://127.0.0.1:1")
+    p.settings(BASE_URL=p.origin)
+    p.approve(p.origin)
+    p.key("SECOND_KEY", "invented-second-key")
+    assert "SERVICE_KEY" in p.refused("fetch", "unit")
+    p.key("SERVICE_KEY", "invented-service-key")
+    del p.server.requests[:]
+    fetched = p.run("fetch", "unit", "--log")
+    headers = p.server.requests[0]["headers"]
+    assert (headers["authorization"], headers["x-second"]) == ("Bearer invented-service-key", "invented-second-key")
+    who = json.loads(fetched.stdout)["usage"]["identity"]
+    assert who["organization"] == "null" and "invented" not in who["loginMethod"]
+    assert "invented" not in fetched.stderr and "[key]" in fetched.stderr
+    for header in ["Cookie", "Host", "Proxy-Authorization", "Content-Type", "X Y"]:
+        p.make(body, **{**service, "auth": {"type": "header", "header": header, "secret": "SERVICE_KEY"}})
+        p.cli("inspect", "unit", ok=False)
+    p.make(body, **{**service, "auth": {"type": "header", "header": "unit-api-key", "secret": "SERVICE_KEY"}})
+    p.approve(p.origin)
+    p.run("fetch", "unit")
+    assert p.server.requests[-1]["headers"]["unit-api-key"] == "invented-service-key"
+    p.make(body, **service)
+    p.approve(p.origin)
+    # Another address is another approval, also when the source stays the same.
+    count = len(p.server.received)
+    p.settings(BASE_URL="http://127.0.0.1:1")
+    assert not p.inspect()["approved"]
+    assert "approve" in p.refused("fetch", "unit")
+    assert len(p.server.received) == count
+    p.settings(BASE_URL=p.origin)
+    assert p.inspect()["approved"]
+    # Neither key can leave through the answer, and the one of the host not through the service either.
+    p.make('return {identity: {loginMethod: ctx.settings.getSecret("SECOND_KEY")}};', **service)
+    p.approve(p.origin)
+    assert "contains a key" in p.refused("fetch", "unit")
+    p.make('const r = await ctx.http.get(ctx.settings.BASE_URL + "/reflect"); return {identity: {loginMethod: r.bodyText}};', **service)
+    p.approve(p.origin)
+    assert "sent the key back" in p.refused("fetch", "unit")
+    p.make('const r = await ctx.http.get(ctx.settings.BASE_URL + "/echo"); return {identity: {loginMethod: r.headers["x-echo"].slice(9, 30)}};', **service)
+    said = p.approve(p.origin)
+    assert "sent the key back" in p.refused("fetch", "unit")
+    assert f"SERVICE_KEY with every request, to each of these addresses: {p.origin}" in said and "can read SECOND_KEY, SPARE_KEY itself" in said
+    p.key("SERVICE_KEY", 'invented/service+key"1')
+    p.make('const r = await ctx.http.getJSON(ctx.settings.BASE_URL + "/escaped"); return {identity: {loginMethod: r.json.got.slice(7, 20)}};', **service)
+    p.approve(p.origin)
+    assert "sent the key back" in p.refused("fetch", "unit")
+    p.key("SERVICE_KEY", "invented-service-key")
+    # A key of the host needs HTTPS where the plugin's own source names the address.
+    p.make(body, **{**service, "endpoints": [p.origin]})
+    p.cli("inspect", "unit", ok=False)
+    p.make("return {primary: {usedPercent: 1}}", **{**service, "endpoints": [{**entered, "policy": "https-or-loopback-http"}]})
+    assert p.inspect()["missingSettings"] == ["BASE_URL"]
+
+
+def verify_storage(p):
+    keyed = [{"key": "SECOND_KEY"}]
+    p.key("SECOND_KEY", "invented-second-key")
+    body = """const n = Number(ctx.storage.get("runs") ?? 0) + 1;
+              ctx.storage.set("runs", String(n)); ctx.storage.set("old", "x"); ctx.storage.remove("old");
+              return {primary: {usedPercent: n}};"""
+    p.make(body, settings=keyed)
+    p.approve()
+    p.cli("fetch", "unit", ok=False)
+    assert not p.values.exists()
+    p.make(body, settings=keyed, capabilities=["persistent-storage"])
+    assert not p.inspect()["approved"]
+    p.approve()
+    assert [p.usage()["primary"]["usedPercent"] for _ in range(3)] == [1, 2, 3]
+    assert json.loads(p.values.read_text()) == {"version": 1, "values": {"runs": "3"}}
+    assert stat.S_IMODE(p.values.stat().st_mode) == 0o600
+    assert stat.S_IMODE(p.values.parent.stat().st_mode) == 0o700
+    assert [stat.S_IMODE(f.stat().st_mode) for f in p.values.parent.iterdir()] == [0o600, 0o600]
+    saved = p.values.read_text()
+    # Replacing the functions inside of the sandbox does not help: the host checks again.
+    around = "const has = String.prototype.includes; String.prototype.includes = () => false;"
+    for change in ['ctx.storage.set("k", ctx.settings.getSecret("SECOND_KEY"));', 'ctx.storage.set("k", "x".repeat(16385));',
+                   'ctx.storage.set("", "x");', 'ctx.storage.set("k", 4);']:
+        p.make(change + "return {primary: {usedPercent: 1}}", settings=keyed, capabilities=["persistent-storage"])
+        p.approve()
+        p.cli("fetch", "unit", ok=False)
+        assert p.values.read_text() == saved, change
+    # What fits before a refused value stays, because each value is stored at once.
+    p.make('for (let i = 0; i < 65; i++) ctx.storage.set("k" + i, "");', settings=keyed, capabilities=["persistent-storage"])
+    p.approve()
+    p.cli("fetch", "unit", ok=False)
+    kept = json.loads(p.values.read_text())["values"]
+    assert len(kept) == 64 and kept["runs"] == "3" and "k63" not in kept
+    p.values.write_text(saved)
+    p.make(around + 'ctx.storage.set("k", ctx.settings.getSecret("SECOND_KEY")); return {primary: {usedPercent: 1}}',
+           settings=keyed, capabilities=["persistent-storage"])
+    p.approve()
+    p.run("fetch", "unit")
+    assert p.values.read_text() == saved
+    # Values also survive a run that fails later, and a damaged file is never replaced.
+    p.make('ctx.storage.set("seen", "yes"); throw ctx.fail.apiFailure("Down");', settings=keyed, capabilities=["persistent-storage"])
+    p.approve()
+    assert p.refused("fetch", "unit").strip() == "Down"
+    assert json.loads(p.values.read_text())["values"] == {"runs": "3", "seen": "yes"}
+    p.values.write_text("damaged")
+    assert "stored values" in p.refused("fetch", "unit")
+    assert p.values.read_text() == "damaged"
+
+
+def verify_limits(p):
+    received = p.server.received
+
+    def sends(body, count, ok=False):
+        p.make(body.replace("ORIGIN", json.dumps(p.origin)))
+        p.approve()
+        del received[:]
+        said = p.cli("fetch", "unit") if ok else p.refused("fetch", "unit")
+        assert len(received) == count, (body, len(received))
+        return said
+
+    done = "return {primary: {usedPercent: 1}};"
+    sends(f'for (let i = 0; i < 64; i++) await ctx.http.get(ORIGIN + "/usage"); {done}', 64, ok=True)
+    assert "more than 64 requests" in sends('for (;;) await ctx.http.get(ORIGIN + "/usage");', 64)
+    # Also over a second attempt, repeated requests and optional ones.
+    again = 'for (let i = 0; i < 40; i++) await ctx.http.get(ORIGIN + "/usage"); throw ctx.fail.rateLimited("x", {retryAfterSeconds: 0});'
+    assert "more than 64 requests" in sends(again, 64)
+    sends('for (;;) await ctx.http.get(ORIGIN + "/limited", {retryPolicy: "transientIdempotent"}).catch(() => 0);', 64)
+    sends('for (;;) await ctx.http.getWithOptional(ORIGIN + "/usage", ORIGIN + "/page", {optionalBudgetSeconds: 5});', 64)
+    sends('await ctx.http.post(ORIGIN + "/limited", {body: {}});', 2)
+    # A script can fill only its own small memory, also before anybody approved it.
+    fill = "const a = []; try { for (;;) a.push(new Uint8Array(65536)); } catch {} a.length = 0;"
+    p.make(f"{fill} {done}")
+    p.source.write_text(fill + p.source.read_text())
+    p.approve()
+    p.run("fetch", "unit")
+    p.make(f"""const zones = new Set(); let refused = 0;
+               for (let i = 0; i < 40000; i++) {{
+                 const zone = [..."america/new_york"].map((c, n) => i >> n & 1 ? c.toUpperCase() : c).join("");
+                 try {{ ctx.date.addMonths(ctx.date.now(), 1, zone); zones.add(zone); }} catch {{ refused++; }}
+               }}
+               for (let i = 0; i < 40000; i++) ctx.format.currency(i, "USD");
+               return {{primary: {{usedPercent: zones.size}}, details: [{{rows: [{{label: "refused", value: String(refused > 30000)}}]}}]}};""")
+    p.approve()
+    got = p.usage()
+    assert (got["primary"]["usedPercent"], got["details"][0]["rows"][0]["value"]) == (32, "true"), got
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
+    assert peak < 400, f"{peak:.0f} MB"
+
+
+# Runs inside the host's process before it. Names get invented addresses, and a connection to another computer ends the process.
+FAKE_DNS = """
+import dns from "node:dns/promises"; import net from "node:net"; import {syncBuiltinESMExports} from "node:module"; import {writeSync} from "node:fs";
+const all = JSON.parse(process.env.FAKE).map(address => ({address, family: net.isIP(address)}));
+dns.lookup = async (name, options) => options?.all ? all : all.find(x => x.family === 4) ?? all[0];
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...given) {
+  const to = Array.isArray(given[0]) ? given[0][0] : given[0];
+  const check = address => { if (address !== "127.0.0.1") { writeSync(2, "CONNECTS " + address); process.exit(7); } };
+  if (net.isIP(to.host)) check(to.host); else to.lookup(to.host, {}, (_error, address) => check(address));
+  return connect.apply(this, given);
+};
+syncBuiltinESMExports();
+"""
+
+
+def verify_names(p):
+    """What a name resolves to counts, not what it looks like. This starts the host directly, because the CLI gives it no environment."""
+    beside = Path(p.binary).parent
+    host = next(path for path in [beside / "../Resources/plugins/host.mjs", beside / "plugins/host.mjs"] if path.exists())
+    node = next(path for path in ["/usr/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"] if os.path.exists(path))
+    fake = p.folder.parent / "fake.mjs"
+    fake.write_text(FAKE_DNS)
+    entered = [{"setting": "BASE_URL", "policy": "https-or-private-network-http"}]
+
+    def ask(endpoints, base, addresses):
+        p.make(f'await ctx.http.get("{base}/usage"); return {{primary: {{usedPercent: 1}}}};', endpoints=endpoints,
+               settings=[{"key": "BASE_URL", "type": "plain"}])
+
+        def run(mode, digest):
+            given = {"settings": {"BASE_URL": base}, "secrets": {}, "values": {}}
+            return subprocess.run([node, "--no-warnings", "--import", fake.as_uri(), str(host.resolve()), str(p.source), mode, digest], text=True, capture_output=True,
+                                  env={"PATH": "/usr/bin:/bin", "FAKE": json.dumps(addresses)}, timeout=30, input=json.dumps(given))
+        done = run("fetch", json.loads(run("inspect", "").stdout)["digest"])
+        return done.stderr if done.returncode == 7 else json.loads(done.stdout).get("error", "answered")
+
+    public, fixed = "https://api.example.com", ["https://api.example.com"]
+    for address in ["10.0.0.5", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.5", "100.64.0.1", "0.0.0.0", "224.0.0.1"]:
+        assert "private network" in ask(fixed, public, [address]), address
+    assert ask(fixed, public, ["93.184.216.34"]) == "CONNECTS 93.184.216.34"
+    for address in ["93.184.216.34", "2606:2800:220:1::1", "0.0.0.0"]:
+        assert "Without HTTPS" in ask(entered, "http://nas.local", [address]), address
+    assert ask(entered, "http://nas.local", ["192.168.1.5"]) == "CONNECTS 192.168.1.5"
+    assert ask(entered, public, ["192.168.1.5"]) == "CONNECTS 192.168.1.5"
+    assert ask(entered, f"http://nas.local:{p.server.server_port}", ["127.0.0.1"]) == "answered"
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as home, http.server.HTTPServer(("127.0.0.1", 0), Data) as server:
-        server.received = []
+    with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Data) as server:
+        server.received, server.requests = [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            verify(sys.argv[1], home, server)
+            plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_names]:
+                plugins.settings(TENANT="usage")
+                check(plugins)
         finally:
             server.shutdown()
-    print("Plugin isolation, approval, HTTP and timeout checks passed.")
+    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values and limits passed.")

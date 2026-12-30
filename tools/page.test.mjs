@@ -121,3 +121,15 @@ test("a window that a used-up longer one blocks has nothing left, until that one
   // Nobody knows when, so it does not name the wrong time.
   assert.ok(unknown.includes("Session0% left") && !unknown.includes("Resets"));
 });
+
+test("an account's forecast is left out while a longer window blocks that one", async () => {
+  const pace = { primary: { willLastToReset: false, summary: "Runs out in 1h" }, secondary: { willLastToReset: false, summary: "Runs out on Friday" } };
+  const session = { kind: "session", label: "Session", usedPercent: 60, remainingPercent: 40 };
+  const weekly = { kind: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0 };
+  const account = (id, blocked) => ({ id, label: id, identity: {}, pace, windows: [{ ...session, blocked }, weekly] });
+  const { cards } = await open([row("codex", { accounts: [account("a", true), account("b", undefined)] })]);
+  const text = cards()[0].textContent;
+  assert.equal(text.split("Runs out in 1h").length, 2, "only the account whose session is not blocked");
+  assert.ok(text.indexOf("Runs out in 1h") > text.lastIndexOf("Session"));
+  assert.equal(text.split("Runs out on Friday").length, 3);
+});

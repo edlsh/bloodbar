@@ -9,6 +9,8 @@ cd "$(dirname "$0")/.."
 real() { [ -n "$1" ] && (cd "$1" && pwd -P); }
 repo=$(pwd -P)
 home=$(real "$HOME")
+# HOME can name another folder. macOS still saves preferences in the home folder of the account, and the real files are there.
+account=$(real "$(/usr/bin/python3 -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')")
 # The version that package.blood names, because Blood would look for it in the home folder.
 version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)
 compiler="$HOME/.blood/toolchains/v$version"
@@ -58,7 +60,7 @@ rules() { cat <<END
 (allow signal (target same-sandbox))
 
 ; The Keychain is a file in the home folder, which each program reads itself.
-(deny file-read* file-write*$(places "$home" /Applications /opt /usr/local))
+(deny file-read* file-write*$(places "$home" "$account" /Applications /opt /usr/local))
 (allow file-read*$(places "${ours[@]}" "$around" "$temp" "$1/std-store" "$1/share") (literal "$1/blood") (literal "$1/blood-dev") (literal "$(dirname "$cache")"))
 (allow file-read-metadata$(above "${ours[@]}" "$1/blood" "$chosen" "$around" "$temp"))
 (allow file-write*$(places "$cache" "$temp"))
@@ -107,9 +109,9 @@ for way in "/bin/ps -p $$" /usr/bin/open "/usr/bin/osascript -e 1" "/bin/launchc
     inside $way >/dev/null 2>&1 || code=$?
     [ "$code" = 71 ] || leak "a program that works outside of the sandbox starts with: $way"
 done
-folders=("$home" /Applications /opt /usr/local)
+folders=("$home" "$account" /Applications /opt /usr/local)
 # Elsewhere the rules do not hide what is next to the compiler.
-case "$compiler" in "$home"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
+case "$compiler" in "$home"/* | "$account"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
 for folder in "${folders[@]}"; do
     if inside /bin/ls "$folder" >/dev/null 2>&1; then leak "$folder can be read"; fi
 done
@@ -143,10 +145,11 @@ invented="invented.bloodbar-tests.$(basename "$temp")"
 inside /usr/bin/defaults write "$invented" probe invented >/dev/null 2>&1 || true
 if clean /usr/bin/defaults read "$invented" >/dev/null 2>&1; then
     clean /usr/bin/defaults delete "$invented" || true
-    rm -f "$home/Library/Preferences/$invented.plist"
+    rm -f "$account/Library/Preferences/$invented.plist"
     leak "a preference can be saved"
 fi
 # The user's clipboard is behind the same service as a test's own, so only the source can tell.
+command -v node >/dev/null || { echo "Node is not installed. It checks that no test can reach your clipboard. No test ran." >&2; exit 1; }
 node tools/clipboard.mjs || exit 1
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
 echo "Installed programs, the home folder with its Keychain and preferences, and other computers are out of the tests' reach."

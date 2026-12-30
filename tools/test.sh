@@ -149,6 +149,7 @@ if clean /usr/bin/defaults read "$invented" >/dev/null 2>&1; then
     leak "a preference can be saved"
 fi
 # The user's clipboard is behind the same service as a test's own, so only the source can tell.
+command -v node >/dev/null || { echo "Node is not installed. It checks that no test can reach your clipboard. No test ran." >&2; exit 1; }
 node tools/clipboard.mjs || exit 1
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
 echo "Installed programs, the home folder with its Keychain and preferences, and other computers are out of the tests' reach."

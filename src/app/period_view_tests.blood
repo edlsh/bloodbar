@@ -108,9 +108,11 @@ test "Settings keeps a period, a number of days and a time zone" {
     }
 }
 test "a name that could leave the folder of time zones is refused" {
+  provide { std.sys.Host } {
     let s = Settings {}
-    for name in ["../../etc/hosts", "/etc/hosts", "America/../../x", "a b", "x\ny"] { assert set_cost_zone(mut s, name) == NO_SUCH_ZONE && s.costZone == "" }
+    for name in ["../../etc/hosts", "/etc/hosts", "America/../../x", "a b", "x\ny", "America", "Nowhere/City"] { assert set_cost_zone(mut s, name) == NO_SUCH_ZONE && s.costZone == "" }
     assert set_period(mut s, "rolling:9999") != "" && s.costPeriod == ""
+  }
 }
 test "only another period or time zone asks for the logs again, and only of providers with logs" {
     let a = Settings { providers: ["codex", "exa", "claude@Work"] }
@@ -228,4 +230,139 @@ test "a provider's own report goes before its logs, also in a long period" {
     r.usage = .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30", entries: [Entry { date: "2026-12-10", model: .Some("billed"), cost: 9.0, inputTokens: 5.0 }] }) })
     let l = ledger_of(Settings { providers: ["codex"], costPeriod: "rolling:365" }, [r.clone()], "2026-12-30") ?? Ledger { sources: [], first: 0, last: 0 }
     assert l.models(l.period, 0).map { m => m.name.clone() } == ["billed"]
+}
+
+
+test "turning local costs off or hiding cost history also removes a chosen period" {
+    provide { std.sys.Host } {
+        let r = view_report(view_scan(), "rolling:365")
+        assert r.period.is_some()
+        // Hidden costs-by-day: the card and the spending page no longer see the period.
+        let hidden = without_hidden(r.clone(), ["costs-by-day".clone()])
+        assert hidden.period.is_none() && hidden.costs.is_none() && view_card(hidden.clone(), 0).items.is_empty()
+        // A period-only report can still be hidden in Settings.
+        let only = r.clone(); only.costs = .None
+        let w = wiring("codex") ?? return assert false
+        assert figure_items(w, only, 0.0).any { x => x.0 == "costs-by-day" }
+        // LOCAL_COSTS off for a provider whose costs come from logs drops its period too.
+        let g = r.clone(); g.provider = "grok".clone()
+        let off = Settings { providers: ["grok".clone()] }
+        let rs: Vec<Report> = [g.clone()]
+        only_counted(mut rs, off)
+        assert rs[0].period.is_none() && rs[0].costs.is_none() && view_card(rs[0].clone(), 0).items.is_empty()
+        let on = off.clone(); on.values.insert(secret_name("grok", LOCAL_COSTS), "on")
+        let rs2: Vec<Report> = [g.clone()]
+        only_counted(mut rs2, on)
+        assert rs2[0].period.is_some()
+        // The spending page gets nothing for a report whose local costs were turned off.
+        let set = Settings { providers: ["grok".clone()], costPeriod: "rolling:365" }
+        assert (provide { Ruler.Even } { spending_scene(set, rs.clone(), "2026-12-30") }).is_none()
+    }
+}
+test "period and time zone settings cover every provider whose costs come from logs" {
+    provide { std.sys.Host } {
+        let empty = Settings { providers: ["grok".clone(), "muse".clone(), "codex".clone()] }
+        assert log_ids(empty) == ["codex"]
+        let s = empty.clone(); s.values.insert(secret_name("grok", LOCAL_COSTS), "on")
+        assert log_ids(s) == ["grok", "codex"]
+        s.values.insert(secret_name("muse", LOCAL_COSTS), "on")
+        assert log_ids(s) == ["grok", "muse", "codex"]
+        let only_grok = Settings { providers: ["grok".clone()], values: s.values.clone() }
+        let g = cost_group(only_grok, ["UTC".clone()], "UTC".clone(), .None) ?? return assert false
+        assert g.lines[0].note.contains("logs") && !g.lines[0].note.contains("Codex and Claude")
+        // The page of a chosen period ignores a stale report of another period.
+        let last = day_number("2026-12-30") ?? 0
+        let r1 = view_report(CostReport { days: [view_day("2026-11-10", "own", .Some(20.0), 200.0)] }, "rolling:90")
+        r1.provider = "codex".clone()
+        let r2 = view_report(CostReport { days: [view_day("2026-11-10", "stale", .Some(70.0), 700.0)] }, "rolling:365")
+        r2.provider = "grok".clone()
+        let set = Settings { providers: ["codex".clone(), "grok".clone()], costPeriod: "rolling:90" }
+        assert page_period(set, ["codex".clone(), "grok".clone()], [r1.clone(), r2.clone()], last).days == 30
+        // And a long period does not add the other report's sums.
+        let set365 = set.clone(); set365.costPeriod = "rolling:365"
+        let o1 = view_report(CostReport { days: [view_day("2026-08-05", "own", .Some(50.0), 500.0)] }, "rolling:365")
+        o1.provider = "codex".clone()
+        let o2 = view_report(CostReport { days: [view_day("2026-08-05", "stale", .Some(70.0), 700.0)] }, "rolling:90")
+        o2.provider = "grok".clone()
+        let per = period_of("rolling:365", last)
+        let l = Ledger { sources: [], first: per.first, last, period: Stretch { from: per.first, days: 365 } }
+        o1.activity = []; o2.activity = []
+        add_period(mut l, set365, ["codex".clone(), "grok".clone()], [o1, o2])
+        assert l.sum(l.period, 0).cost == 50.0 && l.models(l.period, 0).map { m => m.name.clone() } == ["own"]
+    }
+}
+test "a long period keeps over and no-price markers for unreadable logs and unpriced models" {
+    // An unreadable log makes the whole period a lower bound.
+    let short = CostReport { days: [view_day("2026-08-05", "old", .Some(74.0), 740.0)] }
+    short.short = true
+    let words = view_words(view_card(view_report(short, "rolling:365"), 0))
+    assert words.contains("over $$74.00") && !words.contains("$$74.00")
+    // A model with priced and unpriced days is a lower bound too, even when its priced part is not zero.
+    let mixed = CostReport { days: [view_day("2026-08-05", "mixed", .Some(0.5), 50.0), view_day("2026-08-06", "mixed", .None, 50.0)] }
+    let page = view_card(view_report(mixed, "rolling:365"), 0)
+    let over: u64 = 0
+    for w in view_words(page) { if w.contains("over $$0.50") { over += 1 } }
+    assert over == 2 && view_words(page).contains("mixed") && !view_words(page).contains("$$0.00")
+    let said = false
+    for z in 0..page.zones.len() { if shown_words(page, z + 1).contains("Aug 1 – 31  ·  over $$0.50") { said = true } }
+    assert said
+}
+test "long periods count shared folders once, in period sums and the activity map" {
+    let c = CostReport { days: [view_day("2026-08-05", "old", .Some(50.0), 500.0), view_day("2026-12-29", "new", .Some(1.0), 10.0)] }
+    c.folders = [123u64]
+    let a = view_report(c, "rolling:365")
+    let b = a.clone(); b.provider = "claude@Work".clone()
+    let set = Settings { providers: ["codex".clone(), "claude@Work".clone()], costPeriod: "rolling:365" }
+    let l = ledger_of(set, [a, b], "2026-12-30", 0.0) ?? Ledger { sources: [], first: 0, last: 0 }
+    assert l.sources.len() == 1 && l.sum(l.period, 0).cost == 51.0
+    let uses = Spent {}
+    for x in l.uses { uses.add(x) }
+    assert uses.cost == 51.0
+}
+test "a chosen cost zone begins its day at the zone's own midnight when summer time ends" {
+    provide { std.sys.Host } {
+        let now = parse_date("2026-11-02T04:30:00Z", 0.0) ?? return assert false
+        let expected = parse_date("2026-11-01T04:00:00Z", 0.0) ?? 0.0
+        let s = Settings { costZone: "America/New_York" }
+        let (day, began) = cost_day_start(s.clone(), now) ?? return assert false
+        assert day == "2026-11-01" && began == expected
+        let w = Wall { zone: -18000000.0 }
+        w.for_cost_zone(s, now)
+        assert w.day(now) == "2026-11-01" && w.began(now) == expected && w.began(now) != day_began(now, -18000000.0)
+    }
+}
+test "the command groups days in the chosen cost zone, the same as reports" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar zone")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone(); let data = "$d/data"
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.write_text("$data/prices.txt", "")?
+        std.sys.write_text("$data/prices.tried", "")?
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let today = day_number(iso(now)[0..10].clone()) ?? return assert false
+        let utc_day = day_text(today - 5)
+        let tokyo_day = day_text(today - 4)
+        // 20:00 UTC on one day is 05:00 the next day in Tokyo.
+        let at_ms = parse_date("${utc_day}T20:00:00Z", 0.0) ?? return assert false
+        costs_put("$d/.codex/sessions/2026/11/09/rollout-2026-11-09T10-00-00-a.jsonl", [cx_meta(iso(at_ms), "a", ""), cx_turn(iso(at_ms + 1000.0), "t1", "gpt-5.5"), cx_count(iso(at_ms + 2000.0), [200000, 0, 10000, 0], [200000, 0, 10000, 0])])?
+        let at = Place { home: d.clone(), folder: data.clone() }
+        for (zone, day, other) in [("Asia/Tokyo".clone(), tokyo_day.clone(), utc_day.clone()), ("UTC".clone(), utc_day, tokyo_day)] {
+            let s = Settings { providers: ["codex".clone()], costZone: zone.clone() }
+            let flags = CostFlags { days: .Some("365"), breakdown: true }
+            let out = match provide { Http.Script([], "") } { cost_details(["codex".clone()], s.clone(), at.clone(), flags) } { .Ok(x) => x.0.clone(), .Err(_) => "" }
+            assert out.contains("$day:") && !out.contains("$other:")
+            let r = Report { provider: "codex".clone(), at: 0.0 }
+            provide { Http.Script([], "") } { scan_costs(mut r, at.clone(), at.clone(), s) }
+            assert r.costs is .Some(h) && h.entries.any { e => e.date == day }
+        }
+    }
+}
+test "a single day is named once, and 7 days is not added twice" {
+    let s = Settings { costPeriod: "rolling:1".clone() }
+    assert page_name(s, Stretch { from: 0, days: 1 }) == "1 day"
+    let page = view_page("rolling:7", [view_report(view_scan(), "rolling:7")])
+    let seven: u64 = 0
+    for i in page.items { if i.shape is .Words { text, .. } { if text.starts_with("7 days") { seven += 1 } } }
+    assert seven == 1
 }

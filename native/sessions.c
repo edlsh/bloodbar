@@ -266,7 +266,8 @@ int64_t bb_live_sessions(char *out, uint64_t cap) {
     pid_t *pids = calloc(1, (size_t)count + 4096);
     if (!pids) return -1;
     int n = proc_listpids(PROC_UID_ONLY, geteuid(), pids, count + 4096);
-    if (n < 0) { free(pids); return -1; }
+    // It answers 0 when it fails. This process itself is always in the list.
+    if (n <= 0) { free(pids); return -1; }
     for (int i = 0; i < n / (int)sizeof(pid_t); i++)
         if (pids[i] > 1) used += emit(pids[i], out + used, cap - used);
     free(pids);

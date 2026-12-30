@@ -1,0 +1,103 @@
+namespace bloodbar
+
+// The web dashboard of the menu app: `bloodbar serve` in a small copy of its own, which the menu starts and which ends with it.
+// The access key is in the Keychain. The settings have only its digest, so the copy needs no key in its arguments or environment.
+
+@derive(std.Json)
+pub struct WebServer {
+    on: bool = false
+    // feed_digest of the access key, never the key.
+    key: str = ""
+    host: str = "127.0.0.1"
+    port: u64 = 8080
+    // The user accepts that the key and the figures cross the network unencrypted. Counts for this address only.
+    plain: bool = false
+    identity: str = "redacted"
+    allAccounts: bool = false
+}
+pub fn WebServer.near(w: WebServer) -> bool { if bind_address(w.host) is .Some(ip) { ip.octets()[0] == 127 } else { false } }
+/// Where the page is for a browser on this Mac.
+pub fn WebServer.url(w: WebServer) -> str { "http://${if w.host == "0.0.0.0" { "127.0.0.1" } else { w.host }}:${w.port}/" }
+/// Why the server must not start like this, or "".
+pub fn web_problem(w: WebServer) -> str {
+    if bind_address(w.host).is_none() { return "The address must be an IPv4 address, such as 127.0.0.1." }
+    if w.port < 1024 || w.port > 65535 || w.port == FEED_PORT.to_u64() { return "Choose another port, from 1024 to 65535." }
+    if !w.near() && !w.plain { return "It stays off until you allow unencrypted access below." }
+    if w.key.len() != 64 { return "It has no access key. Choose New Key." }
+    ""
+}
+/// What to serve with, or nothing while it is off or must not run.
+pub fn web_options(w: WebServer) -> Option<ServeOptions> {
+    if !w.on || !web_problem(w).is_empty() { return .None }
+    .Some(ServeOptions { digest: w.key.clone(), host: w.host.clone(), port: w.port.to_u16(), allow_plain: w.plain, sight: sight_named(w.identity) ?? .Redacted, all_accounts: w.allAccounts, from_app: true })
+}
+/// The options that count for a request now. Those from the app are in the settings: when the user switches the page off, changes the
+/// key or the address, the server that still runs answers nobody any more, before the menu has even noticed.
+pub fn ServeOptions.current(o: ServeOptions, folder: str) -> Option<ServeOptions> needs { std.sys.Fs } {
+    if !o.from_app { return .Some(o.clone()) }
+    let s = load_settings(folder) ?? return .None
+    let now = web_options(s.web) ?? return .None
+    if now.host != o.host || now.port != o.port { .None } else { .Some(now) }
+}
+
+// What the last start came to, for the settings window. `place` is the address it was for.
+@derive(std.Json)
+priv struct WebTry { place: str, problem: str }
+priv const WEB_LOCK: str = "web.lock"
+priv const WEB_TRY: str = "web.json"
+priv fn WebServer.place(w: WebServer) -> str { "${w.host}:${w.port}" }
+priv fn hold_web(folder: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } { (try std.sys.Fs.lock_path_within("$folder/$WEB_LOCK", std.time.seconds(2))).ok() }
+/// `bloodbar web serve`, which only the menu app starts. It ends when the menu, which holds the other end of standard input, is gone.
+pub fn serve_web(program: str, at: Place) -> u8 needs { Housing } {
+    let s = load_settings(at.folder) ?? return 1
+    let o = web_options(s.web) ?? return 1
+    // Held as long as it runs, so the settings window can tell.
+    let lock = hold_web(at.folder) ?? return 1
+    defer std.sys.Fs.Lock.release(move lock)
+    let _ = try std.sys.Fs.remove("${at.folder}/$WEB_TRY")
+    o.leashed = true
+    let code = serve_board(program, at, o)
+    if code != 0 { let _ = try write_private("${at.folder}/$WEB_TRY", std.bytes.of_str(std.json.encode(WebTry { place: s.web.place(), problem: "It could not start at ${s.web.place()}. Another program may use this port, or this Mac does not have this address." })).view_of()) }
+    code
+}
+/// Whether the server runs, and why the last start failed.
+pub fn web_state(folder: str, w: WebServer) -> (bool, str) needs { std.sys.Fs } {
+    if !w.on { return (false, "") }
+    match try std.sys.Fs.try_lock_path("$folder/$WEB_LOCK", .Shared) {
+        .Ok(.None) => return (true, "")
+        .Ok(.Some(lock)) => std.sys.Fs.Lock.release(move lock)
+        .Err(_) => ()
+    }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/$WEB_TRY", 4096) else { return (false, "") }
+    let last = std.json.decode_bytes<WebTry>(b) ?? return (false, "")
+    (false, if last.place == w.place() { last.problem } else { "" })
+}
+
+// ---- In the menu ----
+
+pub linear struct WebCopy { child: std.sys.IoChild, place: str }
+priv const WEB_AGAIN: f64 = 30000.0
+/// Starts, ends or replaces the server, so that it is as the settings say. `due`: not before then after a start that failed.
+pub fn tend_web(move old: Vec<WebCopy>, mut due: f64, w: WebServer, program: str, at: Place, now: f64) -> Vec<WebCopy> needs { std.sys.Process } {
+    let wanted = web_options(w).is_some()
+    let out = Vec.new_linear<WebCopy>()
+    old.drain_with { move c =>
+        let over = match try c.child.try_wait() { .Ok(.None) => false, _ => true }
+        if over || !wanted || c.place != w.place() { stop_web(move c); due = if over { now + WEB_AGAIN } else { now } } else { out.push_linear(move c) }
+    }
+    if wanted && out.len() == 0 && now >= due {
+        let cmd = std.sys.command(program)
+        cmd.args = ["web", "serve"]
+        cmd.env = .Some(headless_place(at).env)
+        if (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })) is .Ok(c) { out.push_linear(WebCopy { child: move c, place: w.place() }) }
+        due = now + WEB_AGAIN
+    }
+    move out
+}
+/// Lets the server end the programs that it started before it goes itself.
+pub fn stop_web(move c: WebCopy) needs { std.sys.Process } {
+    let WebCopy { child, .. } = move c
+    child.close_stdin()
+    let _ = try child.wait_within(500000000)
+    std.sys.IoChild.abort(move child)
+}

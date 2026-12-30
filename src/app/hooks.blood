@@ -273,10 +273,12 @@ priv fn start_hook(a: Attempt, usual: Vec<str>) -> Option<RunningHook> needs { s
     command.cwd = "/"
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
     let .Ok(c) = try std.sys.spawn_io(command, opts) else { return .None }
-    if (try c.write_all(std.bytes.of_str(data).view_of())).is_err() { std.sys.IoChild.abort(move c); return .None }
+    if !hand_over(mut c, data) { std.sys.IoChild.abort(move c); return .None }
     c.close_stdin()
     .Some(RunningHook { child: move c, deadline: std.sys.Clock.now() + (a.rule.timeoutSeconds * 1e9).to_u64() })
 }
+// A program need not read the event, and can have ended before it was written. How it ended says whether it worked.
+priv fn hand_over(mut c: std.sys.IoChild, data: str) -> bool { match try c.write_all(std.bytes.of_str(data).view_of()) { .Ok(_) => true, .Err(e) => e.kind is .BrokenPipe } }
 // AppKit stops pumping the main loop while a menu is tracking. A worker must
 // enforce the hook's timeout even if no further click or refresh ever occurs.
 // It accepts only a rule ID and an observation, never an executable or environment.
@@ -405,7 +407,7 @@ priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, js
 
 pub fn hooks_command(args: Vec<str>) -> u8 needs { LocalAgents, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let folder = settings_place(home, std.sys.Env.var("BLOODBAR_HOME") ?? "", std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+    let folder = settings_folder(home, std.sys.Env.var("BLOODBAR_HOME") ?? "")
     let verb = args.get_cloned(1) ?? "list"
     let event = if verb == "test" { args.get_cloned(2) ?? "" } else { "" }
     let i: u64 = if verb == "test" { 3 } else if args.len() < 2 { 1 } else { 2 }
@@ -657,6 +659,20 @@ test "a delivery runs only the rule it was meant for, from the file that is appr
     for (name, provider) in [("quota_low", "codex"), ("usage_updated", "claude"), ("usage_updated", "../codex")] { assert Delivery { event: Event { name: name.clone(), provider: provider.clone(), at: HOOK_NOW }, ..d.clone() }.rule(list, "now").is_none() }
     rule.enabled = false
     assert d.rule(HookList { enabled: true, events: [rule] }, "now").is_none()
+}
+test "a program that ends without reading the event still counts by its own exit code" {
+    provide { std.sys.Host } {
+        for (path, code) in [("/usr/bin/true", 0u8), ("/usr/bin/false", 1)] {
+            let c = std.sys.spawn_io(std.sys.command(path), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            // Over before anything is written, which otherwise happens only on a busy Mac.
+            let first = try c.wait_within(10000000000)
+            let handed = hand_over(mut c, "{}")
+            c.close_stdin()
+            let end = try c.wait_within(1000000000)
+            std.sys.IoChild.abort(move c)
+            assert first is .Ok(.Some(_)) && handed && end == .Ok(.Some(.Code(code)))
+        }
+    }
 }
 test "a failed hook says why" {
     provide { std.sys.Host } {

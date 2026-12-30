@@ -15,6 +15,7 @@ tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-agents.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-cli.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-plugins.py build/BloodBar.app/Contents/MacOS/BloodBar
+python3 -I tools/check-web.py build/BloodBar.app/Contents/MacOS/BloodBar
 tools/check-update.sh
 tools/package.sh build/intel/BloodBar.app x86_64
 # GitHub's Macs have Xcode and also build the releases. Without it, a widget cannot offer its choices.
@@ -29,5 +30,5 @@ blood build settings_preview.main -o "$desk/MacOS/preview"
 python3 -I tools/desk_home.py "$temp/home"
 "$desk/MacOS/preview" "$temp/home" fill dark
 "$desk/MacOS/preview" "$temp/home" drive 2>&1 | tee "$temp/controls"
-awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 61)}' "$temp/controls"
+awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 70)}' "$temp/controls"
 git diff --exit-code -- package.lock

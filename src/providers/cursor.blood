@@ -4,14 +4,25 @@ priv const CURSOR: str = "https://cursor.com"
 priv const CURSOR_NAMES: [str; 7] = ["WorkosCursorSessionToken", "__Secure-next-auth.session-token", "next-auth.session-token", "wos-session"
     "__Secure-wos-session", "authjs.session-token", "__Secure-authjs.session-token"]
 
-/// The token of the desktop app, or "" when it is stored but cannot be read.
-priv fn cursor_token(ctx: Ctx) -> Option<str> needs { Net } {
-    let s = editor_item("${ctx.setting("HOME")}/Library/Application Support/Cursor/User/globalStorage/state.vscdb", "cursorAuth/accessToken") ?? return .None
+/// The token of the desktop app, or "" when it is stored but cannot be read. `folder` is where the system keeps apps' settings.
+priv fn cursor_token(ctx: Ctx, folder: str) -> Option<str> needs { Net } {
+    let s = editor_item("$folder/Cursor/User/globalStorage/state.vscdb", "cursorAuth/accessToken") ?? return .None
     if !s.starts_with("cursor-safe-storage:") { return .Some(s) }
     if !s.starts_with("cursor-safe-storage:v1:") { return .Some("") }
     let sealed = std.enc.base64_decode_vec(s[23..s.len()], .Standard) ?? return .Some("")
     let plain = safe_storage_open(ctx.setting("CURSOR_SAFE_STORAGE"), sealed) ?? return .Some("")
     .Some(std.text.from_utf8(plain) ?? return .Some(""))
+}
+/// The sign-ins of this computer's programs, best first. On Linux the command line tool keeps one of its own.
+priv fn cursor_tokens(ctx: Ctx) -> Vec<str> needs { Net } {
+    let config = ctx.setting("CURSOR_CONFIG_HOME")
+    let out: Vec<str> = []
+    if cursor_token(ctx, if config.is_empty() { "${ctx.setting("HOME")}/Library/Application Support" } else { config }) is .Some(t) { out.push(t) }
+    if !config.is_empty() {
+        let text = Tool.read("$config/cursor/auth.json", 1048576)
+        if (try std.json.Doc.parse(text)) is .Ok(d) { if J.of(d).get("accessToken").text() is .Some(t) { if !out.contains(t) { out.push(t) } } }
+    }
+    out
 }
 priv fn cursor_tail(subject: str) -> str {
     let last = ""
@@ -199,12 +210,34 @@ priv fn cursor_usage(ctx: Ctx, cookies: str, subject: str, mail: str) -> Snapsho
     out
 }
 
+/// The user that the cookie names before its token, which changes more often. Other cookies stand for themselves.
+priv fn cursor_who(cookies: str) -> str {
+    let own = cookie(cookies, "WorkosCursorSessionToken")
+    let end = own.find("%3A%3A") ?? own.find("::") ?? 0
+    if end > 0 { own[0..end].clone() } else { or_text(some(keep_cookies(cookies, CURSOR_NAMES)), some(cookies)) ?? "" }
+}
+priv fn cursor_user(token: str) -> str {
+    let text = token_claims(token)
+    let .Ok(d) = try std.json.Doc.parse(text) else { return "" }
+    cursor_tail(J.of(d).get("sub").str() ?? "")
+}
 pub fn cursor(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let r = try cursor_figures(ctx)
+    // Also when the figures came from the app: the names are for choosing a browser profile instead.
+    if r is .Err(f) { if brief_trouble(f.kind) { return r? } }
+    cursor_look(ctx)
+    r?
+}
+priv fn cursor_figures(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let manual = ctx.setting("COOKIE_MODE") == "manual"
     let refused = false
     let stale = false
+    let tried: Vec<str> = []
+    let all = ctx.sessions.map { s => cursor_who(s.header) }
     if !manual && ctx.setting("SOURCE_MODE") != "web" {
-        if cursor_token(ctx) is .Some(token) {
+        let tokens = cursor_tokens(ctx)
+        for t in tokens { all.push(cursor_user(t)) }
+        for token in tokens {
             let text = token_claims(token)
             let d = read(text, garbled(""))?
             let subject = J.of(d).get("sub").str() ?? ""
@@ -212,11 +245,12 @@ pub fn cursor(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
             let fine = !user.is_empty() && !has("[^A-Za-z0-9._-]", user)
             let end = (J.of(d).get("exp").num() ?? 0.0) * 1000.0
             if fine && end > ctx.now + 60000.0 {
+                tried.push(user.clone())
                 match try cursor_usage(ctx, "WorkosCursorSessionToken=$user%3A%3A$token", subject, J.of(d).get("email").str() ?? "") {
-                    .Ok(s) => return s
-                    .Err(f) => { if f.kind != "authentication-expired" { fail f }; refused = true }
+                    .Ok(s) => { figures_by("cursor", tried); return s.by("cli") }
+                    .Err(f) => { if f.kind != "authentication-expired" { fail failed_by("cursor", tried, all, f) }; refused = true }
                 }
-            } else { stale = fine && end > 0.0 }
+            } else if fine && end > 0.0 { stale = true }
         }
     }
     // Sessions with a known cookie come before those with only the site's other cookies.
@@ -224,9 +258,10 @@ pub fn cursor(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         for s in ctx.sessions {
             let named = !keep_cookies(s.header, CURSOR_NAMES).is_empty()
             if named != known { continue }
+            tried.push(cursor_who(s.header))
             match try cursor_usage(ctx, s.header, "", "") {
-                .Ok(out) => return out
-                .Err(f) => { if manual || f.kind != "authentication-expired" { fail f }; refused = true }
+                .Ok(out) => { figures_by("cursor", tried); return out.by("web") }
+                .Err(f) => { if manual || f.kind != "authentication-expired" { fail failed_by("cursor", tried, all, f) }; refused = true }
             }
         }
     }

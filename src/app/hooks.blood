@@ -152,6 +152,12 @@ priv fn HookRule.matches(rule: HookRule, id: str) -> bool {
 priv fn same_quota(a: Limit, b: Limit) -> bool {
     a.usedPercent == b.usedPercent && a.windowMinutes == b.windowMinutes && a.resetsAt == b.resetsAt
 }
+priv fn started_again(x: Limit, y: Limit, at: f64) -> bool { if x.resetsAt is .Some(t) { t <= at && (y.resetsAt ?? 0.0) > t } else { false } }
+// Whether this window went across the rule's limit between two checks, up or down, or began again.
+priv fn HookRule.turned(rule: HookRule, x: Limit, y: Limit, at: f64) -> bool {
+    let limit = if rule.event == "quota_low" { rule.threshold * 100.0 } else { 100.0 }
+    (x.usedPercent >= limit) != (y.usedPercent >= limit) || (rule.event == "quota_reset" && started_again(x, y, at))
+}
 priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event> {
     if !rule.matches(r.provider) { return [] }
     let e = Event { name: rule.event.clone(), provider: r.provider.clone(), at: r.at }
@@ -205,13 +211,11 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
     for i in 0..after.len() {
         let x = before[i].clone() ?? continue
         let y = after[i].clone() ?? continue
-        if x.windowMinutes != y.windowMinutes || (i < 3 && x.title != y.title) { continue }
-        let low = rule.threshold * 100.0
-        let reset = if x.resetsAt is .Some(t) { t <= r.at && (y.resetsAt ?? 0.0) > t } else { false }
-        let fire = match e.name {
-            "quota_low" => x.usedPercent < low && y.usedPercent >= low
-            "quota_reached" => i == 0 && x.usedPercent < 100.0 && y.usedPercent >= 100.0
-            "quota_reset" => reset || (x.usedPercent >= 100.0 && y.usedPercent < 100.0)
+        if !same_length(x.windowMinutes ?? 0.0, y.windowMinutes ?? 0.0) || (i < 3 && x.title != y.title) { continue }
+        let fire = rule.turned(x, y, r.at) && match e.name {
+            "quota_low" => y.usedPercent > x.usedPercent
+            "quota_reached" => i == 0 && y.usedPercent > x.usedPercent
+            "quota_reset" => y.usedPercent < 100.0 || started_again(x, y, r.at)
             _ => false
         }
         if fire {
@@ -226,15 +230,48 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
 pub struct HookState {
     last: Map<str, f64> = Map.new()
     confirmed: Map<str, Option<Trouble>> = Map.new()
+    // For each provider and rule the windows at the last check that had some, of the account that was named last.
+    windows: Map<str, Report> = Map.new()
 }
-priv struct Attempt { rule: HookRule, event: Event }
-priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>, now: f64) -> Vec<Attempt> {
+priv fn HookState.keep_windows(mut state: HookState, key: str, r: Report) {
+    let u = r.usage ?? return
+    if state.windows.lookup(key) is .Some(x) { if whose(r).is_empty() && !whose(x).is_empty() { return } }
+    let _ = state.windows.insert(key.clone(), Report { provider: r.provider.clone(), at: r.at, usage: .Some(Snapshot { primary: u.primary.clone(), secondary: u.secondary.clone(), tertiary: u.tertiary.clone(), extraWindows: u.extraWindows.clone(), identity: u.identity.clone() }) })
+}
+// What two checks without a name have told is not told again once the account is known: its window then goes on from there.
+priv fn HookState.take_over(mut state: HookState, key: str, rule: HookRule, b: Report, r: Report) {
+    let kept = state.windows.lookup(key) ?? return
+    if whose(kept).is_empty() || !whose(b).is_empty() || !whose(r).is_empty() { return }
+    let old = b.usage ?? return
+    let new = r.usage ?? return
+    let own = (kept.usage ?? return).clone()
+    own.primary = rule.told(own.primary, old.primary, new.primary, r.at)
+    own.secondary = rule.told(own.secondary, old.secondary, new.secondary, r.at)
+    own.tertiary = rule.told(own.tertiary, old.tertiary, new.tertiary, r.at)
+    for i in 0..own.extraWindows.len() {
+        let id = own.extraWindows[i].id.clone()
+        for x in old.extraWindows { for y in new.extraWindows { if x.id == id && y.id == id && x.usageKnown && y.usageKnown {
+            own.extraWindows[i].window = rule.told(.Some(own.extraWindows[i].window.clone()), .Some(x.window.clone()), .Some(y.window.clone()), r.at) ?? continue
+        } } }
+    }
+    let _ = state.windows.insert(key.clone(), Report { usage: .Some(own), ..kept.clone() })
+}
+priv fn HookRule.told(rule: HookRule, own: Option<Limit>, before: Option<Limit>, after: Option<Limit>, at: f64) -> Option<Limit> {
+    let o = own.clone() ?? return own.clone()
+    let x = before.clone() ?? return own.clone()
+    let y = after.clone() ?? return own.clone()
+    let alike = same_length(o.windowMinutes ?? 0.0, y.windowMinutes ?? 0.0) && same_length(x.windowMinutes ?? 0.0, y.windowMinutes ?? 0.0) && o.title == y.title && x.title == y.title
+    if alike && rule.turned(x, y, at) { .Some(y) } else { .Some(o) }
+}
+pub struct Attempt { rule: HookRule, event: Event }
+pub fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>, now: f64) -> Vec<Attempt> {
     let out: Vec<Attempt> = []
     if !rules.enabled { return out }
-    for r in fresh {
+    for heard in fresh {
+        let r = heard.clone()
         let old: Option<Report> = .None
         for b in before { if b.provider == r.provider { old = .Some(b.clone()); break } }
-        if old is .Some(b) { if b.asked() == r.asked() || b.outdates(r, now) { continue } }
+        if old is .Some(b) { if b.asked() == r.asked() || b.outdates(r, now) { continue }; r = heard.next_to(b, now) }
         // A failed fetch is not a change in service health. Keep the last
         // confirmed observation across missed checks, without retaining reports.
         let baseline = old.clone() ?? Report { provider: r.provider.clone(), at: 0.0 }
@@ -246,7 +283,15 @@ priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Re
         }
         if r.statusKnown { state.confirmed.insert(r.provider.clone(), r.trouble.clone()) }
         for rule in rules.events {
-            for e in candidates(rule, .Some(baseline.clone()), r) {
+            let was = baseline.clone()
+            let key = "${r.provider}/${rule.id}"
+            // A check without windows, or one that names nobody, must not swallow the change between those around it.
+            if old is .Some(b) {
+                state.keep_windows(key, b)
+                if b.usage.is_none() || changed_hands(b, r) { if state.windows.lookup(key) is .Some(x) { was.usage = x.usage.clone() } }
+                state.take_over(key, rule, b, r)
+            } else { let _ = state.windows.remove(key) }
+            for e in candidates(rule, .Some(was), r) {
                 if e.name == "usage_updated" || e.name == "refresh_failed" || e.name == "provider_unavailable" {
                     let key = "${e.provider}/${e.name}/${rule.id}"
                     if state.last.lookup(key) is .Some(t) { if r.at >= t && r.at - t < 600000.0 { continue } }
@@ -273,10 +318,12 @@ priv fn start_hook(a: Attempt, usual: Vec<str>) -> Option<RunningHook> needs { s
     command.cwd = "/"
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
     let .Ok(c) = try std.sys.spawn_io(command, opts) else { return .None }
-    if (try c.write_all(std.bytes.of_str(data).view_of())).is_err() { std.sys.IoChild.abort(move c); return .None }
+    if !hand_over(mut c, data) { std.sys.IoChild.abort(move c); return .None }
     c.close_stdin()
     .Some(RunningHook { child: move c, deadline: std.sys.Clock.now() + (a.rule.timeoutSeconds * 1e9).to_u64() })
 }
+// A program need not read the event, and can have ended before it was written. How it ended says whether it worked.
+priv fn hand_over(mut c: std.sys.IoChild, data: str) -> bool { match try c.write_all(std.bytes.of_str(data).view_of()) { .Ok(_) => true, .Err(e) => e.kind is .BrokenPipe } }
 // AppKit stops pumping the main loop while a menu is tracking. A worker must
 // enforce the hook's timeout even if no further click or refresh ever occurs.
 // It accepts only a rule ID and an observation, never an executable or environment.
@@ -377,6 +424,7 @@ pub fn hooks_off(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
 priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, json: bool) -> u8 needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let state = HookState {}
     let before: Vec<Report> = []
+    let book = LogBook {}
     loop {
         if !(hook_rules(at.folder) ?? return 1).0.enabled { return 1 }
         let s = load_settings(at.folder) ?? return 1
@@ -399,6 +447,7 @@ priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, js
             say(if json { std.json.encode(result) } else { "${result.id}  ${result.event}  ${result.provider}  ${result.line()}" })
         }
         for r in reports { if r.kind.is_empty() { merge(mut before, [r.clone()], now_ms()) } }
+        book.add(at.folder, s, reports)
         std.sys.Clock.sleep(std.time.seconds(interval.to_i64()))
     }
 }
@@ -525,6 +574,18 @@ test "threshold hooks match extra quotas by ID through reorder and ignore unknow
     a.usage = .Some(Snapshot { primary: .Some(low.window.clone()), extraWindows: [low] })
     b.usage = .Some(Snapshot { primary: .Some(high.window.clone()), extraWindows: [high] })
     assert candidates(rule, .Some(a), b).len() == 1
+}
+
+test "figures that only stand in for newer ones start no hook but that of the failure" {
+    let list = HookList { enabled: true }
+    for name in ["quota_low", "quota_reached", "quota_reset", "usage_updated", "refresh_failed"] { list.events.push(HookRule { enabled: true, id: name.clone(), event: name.clone(), executable: "/usr/bin/true" }) }
+    let lane = Limit { usedPercent: 100.0, windowMinutes: .Some(300.0), resetsAt: .Some(20000000.0) }
+    let old = Report { provider: "antigravity", at: 9000000.0, usage: .Some(Snapshot { primary: .Some(lane.clone()) }) }
+    for (seen, names) in [(5000000.0f64, "refresh_failed"), (9500000.0, "quota_reset usage_updated")] {
+        let state = HookState {}
+        let r = Report { provider: "antigravity", at: 10000000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 40.0, ..lane.clone() }), seenAt: .Some(seen), setback: .Some(Setback { kind: "api-failure", message: "x" }) }) }
+        assert std.text.join(state.attempts(list, [old.clone()], [r], 10000000.0).map { a => a.event.name.clone() }, " ") == names
+    }
 }
 
 test "real hook transitions are separate by account, consume throttle on attempt, and never include raw failures" {
@@ -657,6 +718,20 @@ test "a delivery runs only the rule it was meant for, from the file that is appr
     for (name, provider) in [("quota_low", "codex"), ("usage_updated", "claude"), ("usage_updated", "../codex")] { assert Delivery { event: Event { name: name.clone(), provider: provider.clone(), at: HOOK_NOW }, ..d.clone() }.rule(list, "now").is_none() }
     rule.enabled = false
     assert d.rule(HookList { enabled: true, events: [rule] }, "now").is_none()
+}
+test "a program that ends without reading the event still counts by its own exit code" {
+    provide { std.sys.Host } {
+        for (path, code) in [("/usr/bin/true", 0u8), ("/usr/bin/false", 1)] {
+            let c = std.sys.spawn_io(std.sys.command(path), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            // Over before anything is written, which otherwise happens only on a busy Mac.
+            let first = try c.wait_within(10000000000)
+            let handed = hand_over(mut c, "{}")
+            c.close_stdin()
+            let end = try c.wait_within(1000000000)
+            std.sys.IoChild.abort(move c)
+            assert first is .Ok(.Some(_)) && handed && end == .Ok(.Some(.Code(code)))
+        }
+    }
 }
 test "a failed hook says why" {
     provide { std.sys.Host } {

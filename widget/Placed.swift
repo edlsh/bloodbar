@@ -33,7 +33,7 @@ struct Placed {
         case ("BloodBarAccount", .account(let id)): return lines { .account(id, in: $0, size: size, date: date) }
         case ("BloodBarAccounts", .provider(let id)): return lines { .provider(id, in: $0, size: size, date: date) }
         case ("BloodBarBurnDown", .quota(let id)): return chart { .quota(id, .burn, in: $0, date: date) }
-        case ("BloodBarHistory", .quota(let id)): return chart { .quota(id, .past, in: $0, date: date) }
+        case ("BloodBarHistory", .quota(let id)): return chart { .past(id, in: $0, date: date) }
         case ("BloodBarTwoBurnDowns", .account(let id)): return chart { .two(id, in: $0, date: date) }
         case ("BloodBarAmount", .amount(let id, let kind)):
             return !AmountEntry.amount(id, kind, in: old, date: date).looksLike(.amount(id, kind, in: new, date: date))
@@ -48,7 +48,8 @@ extension Placed {
         case "BloodBarQuotas", "BloodBarSwitch": Choice.none
         case "BloodBarAccount", "BloodBarTwoBurnDowns": info.widgetConfigurationIntent(of: ChooseAccount.self).flatMap { $0.account.map { .account($0.id) } }
         case "BloodBarAccounts": info.widgetConfigurationIntent(of: ChooseProvider.self).flatMap { $0.provider.map { .provider($0.id) } }
-        case "BloodBarBurnDown", "BloodBarHistory": info.widgetConfigurationIntent(of: ChooseQuota.self).flatMap { $0.quota.map { .quota($0.id) } }
+        case "BloodBarHistory": info.widgetConfigurationIntent(of: ChooseHistory.self).flatMap { $0.history.map { .quota($0.id) } }
+        case "BloodBarBurnDown": info.widgetConfigurationIntent(of: ChooseQuota.self).flatMap { $0.quota.map { .quota($0.id) } }
         case "BloodBarAmount": info.widgetConfigurationIntent(of: ChooseAmount.self).flatMap { choice in choice.account.map { .amount($0.id, choice.kind) } }
         default: nil
         }
@@ -57,11 +58,11 @@ extension Placed {
 }
 
 // Whether two pictures are the same, but for the time of the check and the points of a course. See WidgetData.looksLike.
-private extension QuotaEntry.State {
+extension QuotaEntry.State {
     func looksLike(_ other: Self) -> Bool {
         switch (self, other) {
         case (.figures(let a), .figures(let b)): a.looksLike(b)
-        case (.off, .off), (.unlisted, .unlisted), (.noChart, .noChart), (.noAmount, .noAmount), (.waiting, .waiting), (.unsupported, .unsupported): true
+        case (.off, .off), (.unlisted, .unlisted), (.noChart, .noChart), (.noDays, .noDays), (.noAmount, .noAmount), (.waiting, .waiting), (.otherVersion, .otherVersion), (.unsupported, .unsupported): true
         default: false
         }
     }
@@ -82,6 +83,7 @@ private extension ChartEntry {
         }
         guard title == other.title else { return false }
         switch (state, other.state) {
+        case (.days(let a, _), .days(let b, _)): return a.timeless == b.timeless
         case (.chart(let a, _, _), .chart(let b, _, _)) where kind == .past: return samePast(a[0], b[0])
         case (.chart(let a, _, let used), .chart(let b, _, let otherUsed)): return used == otherUsed && pointless(a) == pointless(b)
         case (.other(let a), .other(let b)): return a.looksLike(b)

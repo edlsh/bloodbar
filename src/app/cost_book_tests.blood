@@ -294,7 +294,7 @@ test "Codex: the sums of a deleted log stay until the same session turns up with
     }
 }
 
-priv fn book_there(d: str, env: Vec<Header>) -> str needs { std.sys.Fs, std.sys.Clock } { costs_days(cost_scan("claude", "", d, "$d/data", env, NOV10, NY, 30, 60000.0)) }
+priv fn book_there(d: str, env: Vec<Header>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } { costs_days(cost_scan("claude", "", d, "$d/data", env, NOV10, NY, 30, 60000.0)) }
 test "kept sums show only for the folder that they came from" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("costs")?
@@ -332,7 +332,7 @@ test "a removed account takes its sums along, and no other's" {
     }
 }
 
-priv fn book_in(provider: str, d: str, base: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn book_in(provider: str, d: str, base: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let env: Vec<Header> = if base.is_empty() { [] } else { [header(if provider == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }, base)] }
     costs_days(cost_scan(provider, "", d, "$d/data", env, NOV10, NY, 30, 60000.0))
 }
@@ -1699,5 +1699,121 @@ test "Codex: the shorter of two copies takes over from the longer one that is go
             costs_put(long, book_steps(4, fork, newer))?
             for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=${base + 22500}" }
         } } }
+    }
+}
+
+priv fn book_allow(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/chmod")
+    c.args = [mode.clone(), path.clone()]
+    let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+}
+test "a log that grew while it could not be opened counts as soon as it can, and costs nothing until then" {
+    provide { std.sys.Host } {
+        for name in ["claude", "codex"] { for counted in [true, false] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let claude = name == "claude"
+            let log = if claude { "$d/.claude/projects/p/one.jsonl" } else { cx_file(d, "a") }
+            costs_put(if claude { "$d/.claude/projects/p/other.jsonl" } else { cx_file(d, "b") }, if claude { [book_answer(3)] } else { book_chat("b", 3) })?
+            if counted { costs_put(log, if claude { [book_answer(5)] } else { book_chat("a", 5) })? }
+            assert costs_days(costs_ask(name, d)) == "2026-11-09=${if counted { "8" } else { "3" }}"
+            if !counted { costs_put(log, if claude { [book_answer(5)] } else { book_chat("a", 5) })? }
+            let grown: Vec<str> = if claude { [book_answer(5)] } else { book_chat("a", 5) }
+            grown.push(if claude { book_answer(70) } else { cx_count("2026-11-09T15:02:00.000Z", [75, 0, 0, 0], [70, 0, 0, 0]) })
+            costs_into(log, "${std.text.join(grown, "\n")}\n")?
+            book_allow(log, "000")?
+            let file = cost_path("$d/data", CostSource { name: name.clone() })
+            let first = costs_days(costs_ask(name, d))
+            assert (cost_load(file) ?? CostBook {}).shut == [log.clone()]
+            // The rest of the file is not read while nothing changes, or damage there would be repaired.
+            book_harm(file)?
+            let inode = std.sys.Fs.stat(file)?.inode
+            for _ in 0..3 { let r = costs_ask(name, d); assert costs_days(r) == first && !r.partial }
+            assert std.sys.Fs.stat(file)?.inode == inode && cost_load(file).is_none()
+            book_allow(log, "600")?
+            for _ in 0..2 { assert costs_days(costs_ask(name, d)) == "2026-11-09=78" }
+            assert (cost_load(file) ?? CostBook { shut: ["x"] }).shut.is_empty()
+        } }
+    }
+}
+test "an account that is removed during its very first count leaves no sums" {
+    provide { std.sys.Host } {
+        // Its own folder, and one that the user chose, whose sums have another name.
+        for chosen in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            assert make_own_folder(d, "claude@Work")
+            let home = if chosen { "$d/elsewhere" } else { own_folder(d, "claude@Work") }
+            let env: Vec<Header> = if chosen { [Header { name: "CLAUDE_CONFIG_DIR", value: "$home/.claude" }] } else { [] }
+            costs_put("$home/.claude/projects/p/one.jsonl", [book_answer(5)])?
+            let source = cost_source("claude", "Work", home, d, env)
+            let path = cost_path(d, source)
+            assert source.name.contains("#") == chosen
+            // The scan holds its lock and has saved nothing yet.
+            let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(1))?
+            let new = !(std.sys.Fs.exists(path) ?? true)
+            let dropped = drop_own_folder(d, "claude@Work")
+            let marked = cost_forgotten(path)
+            // Then it saves, and looks for the mark.
+            let b = CostBook { source: source.name.clone(), whole: true }
+            cost_keep(d, source.name, true, mut b)
+            let left = (std.sys.Fs.exists(path) ?? true) || cost_forgotten(path)
+            std.sys.Fs.Lock.release(move lock)
+            assert new && dropped && marked && !left
+        }
+    }
+}
+test "a scan that begins after its account was removed saves nothing" {
+    provide { std.sys.Host } {
+        for (known, there, saves) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let t = std.r#test.TempDir.with_prefix("costs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let d = t.path().clone()
+            let home = "$d/elsewhere"
+            costs_put("$home/.claude/projects/p/one.jsonl", [book_answer(5)])?
+            if !there { std.sys.Fs.rename(home, "$d/moved")? }
+            assert save_settings(d, Settings { accounts: if known { ["claude@Work"] } else { [] } })
+            let _ = cost_scan("claude", "Work", home, d, [], NOV10, NY, 30, 60000.0)
+            assert std.sys.Fs.exists(cost_path(d, CostSource { name: "claude@Work" }))? == saves
+        }
+        // Settings that nobody can read say nothing about the account.
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put("$d/elsewhere/.claude/projects/p/one.jsonl", [book_answer(5)])?
+        std.sys.write_text("$d/config.json", "{")?
+        assert costs_days(cost_scan("claude", "Work", "$d/elsewhere", d, [], NOV10, NY, 30, 60000.0)) == "2026-11-09=5" && !std.sys.Fs.exists(cost_path(d, CostSource { name: "claude@Work" }))?
+    }
+}
+
+
+test "an account added again cannot take over the sums of the one before it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let s = Settings { providers: ["claude"] }
+        assert add_account(mut s, "claude", "Work") == "" && s.accountTurns.lookup("claude@Work") == .Some("1")
+        assert save_settings(d, s)
+        let first = cost_standing(d, "claude@Work")
+        assert first == "=1"
+        assert make_own_folder(d, "claude@Work")
+        let home = own_folder(d, "claude@Work")
+        assert cost_account(d, "claude@Work", home, first)
+        // Removed, and added again at once with the same name and folder.
+        remove_account(mut s, "claude@Work")
+        assert save_settings(d, s) && !cost_account(d, "claude@Work", home, first)
+        assert add_account(mut s, "claude", "Work") == "" && save_settings(d, s)
+        let second = cost_standing(d, "claude@Work")
+        assert second != first && !cost_account(d, "claude@Work", home, first) && cost_account(d, "claude@Work", home, second)
+        // Older settings without a turn still match until the account is added again.
+        let old = Settings { providers: ["claude"], accounts: ["claude@Work"] }
+        assert save_settings(d, old) && cost_standing(d, "claude@Work") == "=" && cost_account(d, "claude@Work", home, "=") && !cost_account(d, "claude@Work", home, first)
+        // Without a settings file, or with one that does not list the account, a scan of a test folder still saves.
+        let plain = "${t.path().clone()}/plain"
+        std.sys.Fs.make_dir_all(own_folder(plain, "claude@Work"))?
+        assert cost_account(plain, "claude@Work", own_folder(plain, "claude@Work"), "") && !cost_account(d, "claude@Work", home, "")
     }
 }

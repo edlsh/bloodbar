@@ -74,7 +74,10 @@ pub fn CostName.is(a: CostName, b: CostName) -> bool { a.name == b.name && a.who
 pub struct CostLog {
     name: str, size: u64 = 0, time: i64 = 0, inode: u64 = 0
     at: u64 = 0, mark: u64 = 0, done: bool = false, kept: bool = false
-    // Codex only: the session that decides which files belong together, and the one that this continues.
+    // It is there, but this scan could not open it.
+    shut: bool = false
+    // Codex only: the session that decides which files belong together, and the one that this continues. For the Grok CLI `mates` are the
+    // turns that may also be in another session.
     session: str = "", mates: u64 = 0
     wait: str = "", kin: str = "", kin_size: u64 = 0
     // `rows` count sessions by their place in `sessions`. They stay empty when requests can be in several logs; see CostBook.total.
@@ -121,9 +124,9 @@ pub fn CostLog.session_of(mut f: CostLog, mut run: CostRun, id: str, folder: str
 /// `total` has the sums of all logs together, for a source that repeats requests in several of them; its sessions are places in
 /// `sessions`. `whole`: every log was read at least once. `from`: requests before this moment were left out. `before`: which state of the
 /// older cache was taken over, see cost_old.blood. `seen`: the state of all logs that this was made from, see cost_sight; 0 = unknown. `again`:
-/// another scan would find more although no log changed.
+/// another scan would find more although no log changed. `shut`: the logs that could not be opened.
 pub struct CostBook {
-    source: str = "", from: f64 = 0.0, partial: bool = false, whole: bool = false, lost: u64 = 0, before: u64 = 0, seen: u64 = 0, again: bool = false
+    source: str = "", from: f64 = 0.0, partial: bool = false, whole: bool = false, lost: u64 = 0, before: u64 = 0, seen: u64 = 0, again: bool = false, shut: Vec<str> = []
     models: Vec<CostName> = [], sessions: Vec<CostSession> = [], total: Vec<CostRow> = [], logs: Vec<CostLog> = []
 }
 // The log named after a session knows it best, and a subagent's the least.
@@ -176,6 +179,7 @@ pub struct CostSource { name: str }
 /// The name of a source's sums: "codex", or "codex@Work" for an added account. When CODEX_HOME, CLAUDE_CONFIG_DIR or the account names a
 /// folder other than the usual one, that folder has sums of its own. Otherwise those of its deleted logs would show for another folder.
 pub fn cost_source(provider: str, mark: str, home: str, folder: str, env: Vec<Header>) -> CostSource needs { std.sys.Fs } {
+    if more_costs(provider) { return more_source(provider, home, env) }
     let name = "$provider${if mark.is_empty() { "" } else { "@$mark" }}"
     let codex = provider == "codex"
     let base = ""
@@ -247,6 +251,8 @@ priv fn cost_save(path: str, mut b: CostBook) needs { std.sys.Fs } fails { std.s
     } }
     // Behind the rows, where a version that does not know it never looks.
     o.h(b.seen)
+    o.u(b.shut.len())
+    for x in b.shut { o.s(x) }
     let more = CostOut {}
     more.u(b.total.len())
     more.u(b.logs.len())
@@ -320,7 +326,12 @@ priv fn cost_next(mut c: CostIn, b: CostBook, before: i64) -> Option<CostRow> {
     if c.bad || x.model.to_u64() >= b.models.len() || x.session.to_u64() >= b.sessions.len() { .None } else { .Some(x) }
 }
 // Behind the rows. The checksum of eight bytes comes after it.
-priv fn cost_seen(mut c: CostIn, mut b: CostBook) { if c.b.len() - c.at >= 16 { b.seen = c.h() } }
+priv fn cost_seen(mut c: CostIn, mut b: CostBook) {
+    if c.b.len() - c.at < 16 { return }
+    b.seen = c.h()
+    if c.b.len() - c.at > 8 { for _ in 0..c.size() { b.shut.push(c.s()) } }
+    if c.bad { b.seen = 0; b.shut = [] }
+}
 priv fn cost_part(mut c: CostIn) -> Option<CostBook> {
     let (b, n) = cost_head(mut c) ?? return .None
     // Growing step by step would need up to three times the memory for a moment.
@@ -589,7 +600,23 @@ priv fn cost_keep(folder: str, source: str, locked: bool, mut book: CostBook) ne
     if !locked && cost_forgotten(path) { return }
     if locked { let _ = cost_sweep(folder, source, false); cost_tidy(folder, source) }
     let _ = try cost_save(path, mut book)
-    if locked && cost_forgotten(path) { let _ = cost_drop(folder, source) }
+    if cost_forgotten(path) { let _ = cost_drop(folder, source) }
+}
+/// What the settings say about an added account when a scan starts. "" = there is no settings file. "?" = it does not list the account or
+/// cannot be read. Otherwise it starts with "=" and holds the account's turn, which changes when the account is added again.
+priv fn cost_standing(folder: str, id: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$folder/config.json") ?? false) { return "" }
+    let .Some(s) = load_settings(folder) else { return "?" }
+    if !is_known(id, s) { return "?" }
+    "=${s.accountTurns.lookup(id) ?? ""}"
+}
+/// Whether an added account is still there as it was when the scan began. A scan that starts after a removal, or after a new account took
+/// the same name, must not save what it counted.
+priv fn cost_account(folder: str, id: str, home: str, standing: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(home) ?? false) { return false }
+    let now = cost_standing(folder, id)
+    if standing.is_empty() { return now.is_empty() }
+    standing.starts_with("=") && standing == now
 }
 // A scan that crashed leaves the mark of a removed account behind. The next scan of any other source removes it, unless one is at work there.
 priv fn cost_tidy(folder: str, own: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -608,6 +635,21 @@ priv fn cost_tidy(folder: str, own: str) needs { std.sys.Fs, std.sys.Clock } {
 pub const CLEAR_COSTS_NOTE: str = "BloodBar counts all session logs again. The costs of logs that were deleted or compressed since then do not come back."
 /// Forgets every sum, for all sources and accounts. Returns "" or what went wrong. The next check reads all logs again.
 priv fn clear_costs(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } { forget_costs(folder, "", 20) }
+/// Forgets one source. While a scan is still counting it and `mark` is set, a mark tells that scan to do it. False when something stays.
+pub fn forget_source(folder: str, source: str, seconds: i64, mark: bool = true) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    // A scan that is still running would write the old sums back.
+    let path = cost_path(folder, CostSource { name: source.clone() })
+    let .Ok(lock) = try std.sys.Fs.lock_path_within(path, std.time.seconds(seconds)) else {
+        if !mark || (try std.sys.write_text(cost_forget_mark(path), "")).is_err() { return false }
+        let clean = true
+        // First the mark and then the sums, while the scan saves first and then looks for the mark. So they are gone either way.
+        for x in [path, "$folder/costs-$source.bin"] { if (try std.sys.Fs.remove(x)) is .Err(e) { if !(e.kind is .NotFound) { clean = false } } }
+        return clean
+    }
+    let clean = cost_drop(folder, source)
+    std.sys.Fs.Lock.release(move lock)
+    clean
+}
 /// Forgets the sums of one added account, or a new one with the same name would show them. That also holds when a scan is still counting
 /// them. "" = all sources and accounts.
 pub fn forget_costs(folder: str, id: str, seconds: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -615,22 +657,13 @@ pub fn forget_costs(folder: str, id: str, seconds: i64) -> str needs { std.sys.F
     let sources: Vec<str> = []
     for e in all { for front in ["costs-", "costs2-"] {
         let name = e.name[0..e.name.len() - (if e.name.ends_with(".bin.forget") { 7 } else { 0 })].clone()
-        let source = if name.starts_with(front) && name.ends_with(".bin") { name[front.len()..name.len() - 4].clone() } else { cost_leftover(name, front) }
+        // The first scan of a source has nothing but its lock until it is done.
+        let held = name.starts_with(".$front") && name.ends_with(".bin.lock")
+        let source = if held { name[front.len() + 1..name.len() - 9].clone() } else if name.starts_with(front) && name.ends_with(".bin") { name[front.len()..name.len() - 4].clone() } else { cost_leftover(name, front) }
         let mine = id.is_empty() || source.lower() == id.lower() || source.lower().starts_with("${id.lower()}#")
         if !source.is_empty() && mine && !sources.contains(source) { sources.push(source) }
     } }
     let left = false
-    for source in sources {
-        // A scan that is still running would write the old sums back.
-        let path = cost_path(folder, CostSource { name: source.clone() })
-        let .Ok(lock) = try std.sys.Fs.lock_path_within(path, std.time.seconds(seconds)) else {
-            if id.is_empty() || (try std.sys.write_text(cost_forget_mark(path), "")).is_err() { left = true; continue }
-            // First the mark and then the sums, while the scan saves first and then looks for the mark. So they are gone either way.
-            for x in [path, "$folder/costs-$source.bin"] { if (try std.sys.Fs.remove(x)) is .Err(e) { if !(e.kind is .NotFound) { left = true } } }
-            continue
-        }
-        if !cost_drop(folder, source) { left = true }
-        std.sys.Fs.Lock.release(move lock)
-    }
+    for source in sources { if !forget_source(folder, source, seconds, !id.is_empty()) { left = true } }
     if left { "Some costs could not be cleared, because BloodBar is still counting them. Try again in a moment." } else { "" }
 }

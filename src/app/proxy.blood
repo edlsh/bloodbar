@@ -1,0 +1,220 @@
+namespace bloodbar
+
+// The proxy for BloodBar's own requests: the user's entry, else the variables of a terminal, else what macOS uses. A proxy that fails is
+// an error. No request ever goes around it.
+
+@derive(std.Json)
+pub struct Proxy { scheme: str, host: str, port: u64 }
+/// As curl takes it. With socks5h the proxy looks up the names.
+pub fn Proxy.address(p: Proxy) -> str { "${if p.scheme == "socks5" { "socks5h" } else { p.scheme }}://${p.host}:${p.port}" }
+/// How a request leaves this computer.
+pub enum ProxyWay { Direct, Through(Proxy), Refused(str) }
+pub const PROXY_RULE: str = "Use http://host:port, https://host:port or socks5://host:port, without a name or password."
+
+/// In place of an address in Settings: no proxy at all, whatever a terminal or macOS says.
+pub const NO_PROXY: str = "direct"
+/// Whether Settings may hold this.
+pub fn proxy_entry(text: str) -> bool { text.is_empty() || text.lower() == NO_PROXY || (text.len() <= 300 && proxy_of(text, true).is_some()) }
+
+/// A proxy's address. Variables may leave out the port, as in CodexBar.
+pub fn proxy_of(raw: str, needs_port: bool) -> Option<Proxy> {
+    let text = trim(raw)
+    let g = groups(r"^(?:([A-Za-z][A-Za-z0-9+.-]*)://)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]{1,5}))?/?$", text)
+    if g.len() < 4 { return .None }
+    let scheme = if g[1].is_empty() { "http" } else { g[1].lower() }
+    // The proxy looks up the names in any case.
+    if scheme == "socks5h" { scheme = "socks5" }
+    if scheme != "http" && scheme != "https" && scheme != "socks5" { return .None }
+    if g[3].is_empty() && needs_port { return .None }
+    let port: u64 = if !g[3].is_empty() { to_number(g[3]).to_u64() } else if scheme == "https" { 443 } else { 1080 }
+    if port == 0 || port > 65535 { return .None }
+    .Some(Proxy { scheme, host: g[2].lower(), port })
+}
+priv fn ipv4(host: str) -> Option<u64> {
+    let p = host.split(".")
+    if p.len() != 4 { return .None }
+    let out: u64 = 0
+    for x in p {
+        if x.is_empty() || x.len() > 3 || !all_digits(x) || to_number(x) > 255.0 { return .None }
+        out = out * 256 + to_number(x).to_u64()
+    }
+    .Some(out)
+}
+priv fn ipv6(host: str) -> Option<std.sys.Ipv6Addr> {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if bare.contains(":") { (try std.sys.Ipv6Addr.parse(bare)).ok() } else { .None }
+}
+/// With `strict` as macOS does it: the range has to be its own first address, and 0 and 32 bits are none.
+priv fn in_subnet(host: str, range: str, strict: bool) -> bool {
+    let at = range.find("/") ?? return false
+    let text = range[at + 1..range.len()].clone()
+    if text.is_empty() || text.len() > 3 || !all_digits(text) { return false }
+    let bits = to_number(text).to_u64()
+    if range.contains(":") {
+        let a = ipv6(host) ?? return false
+        let b = ipv6(range[0..at].clone()) ?? return false
+        if bits > 128 { return false }
+        if bits <= 64 { return bits == 0 || a.hi >> (64 - bits) == b.hi >> (64 - bits) }
+        return a.hi == b.hi && a.lo >> (128 - bits) == b.lo >> (128 - bits)
+    }
+    // macOS writes 169.254/16.
+    let net = range[0..at].clone()
+    while net.split(".").len() < 4 { net.push(".0") }
+    let a = ipv4(host) ?? return false
+    let b = ipv4(net) ?? return false
+    if bits > 32 || (strict && (bits == 0 || bits == 32 || b >> (32 - bits) << (32 - bits) != b)) { return false }
+    a >> (32 - bits) == b >> (32 - bits)
+}
+priv fn dotless(name: str) -> str { if name.len() > 1 && name.ends_with(".") { name[0..name.len() - 1].clone() } else { name.clone() } }
+/// Whether `no_proxy` names this host. A name there also means everything below it.
+pub fn shell_excepts(host: str, list: str) -> bool {
+    for raw in list.split(",") {
+        let x = dotless(trim(raw).lower())
+        if x.starts_with("*.") { x = x[2..x.len()].clone() } else if x.starts_with(".") { x = x[1..x.len()].clone() }
+        if x.is_empty() { continue }
+        if x == "*" || x == host || host.ends_with(".$x") { return true }
+        if x.contains("/") { if in_subnet(host, x, false) { return true } }
+        else if ipv6(x) is .Some(a) { if ipv6(host) is .Some(b) { if a == b { return true } } }
+    }
+    false
+}
+// `*` stands for any number of whole parts of a name.
+priv fn parts_match(name: [str], pattern: [str]) -> bool {
+    if pattern.len() == 0 { return name.len() == 0 }
+    if pattern[0] == "*" {
+        for i in 0..name.len() + 1 { if parts_match(name[i..name.len()], pattern[1..pattern.len()]) { return true } }
+        return false
+    }
+    name.len() > 0 && name[0] == pattern[0] && parts_match(name[1..name.len()], pattern[1..pattern.len()])
+}
+/// Whether macOS's own list of exceptions names this host. Compared with what CFNetworkCopyProxiesForURL answers: `.example.com` means
+/// `*.example.com`, a `*` at the beginning needs at least one part, and one that stands alone means nothing.
+pub fn system_excepts(host: str, list: Vec<str>) -> bool {
+    for raw in list {
+        let x = dotless(raw.lower())
+        if x.contains("/") { if in_subnet(host, x, true) { return true }; continue }
+        if x.starts_with(".") { x = "*$x" }
+        if x.is_empty() || x == "*" || x == "*." { continue }
+        let name = host.split(".")
+        let pattern = x.split(".")
+        let from: u64 = if pattern[0] == "*" { 1 } else { 0 }
+        if parts_match(name.view_of()[from..name.len()], pattern.view_of()) { return true }
+    }
+    false
+}
+/// Addresses on this computer and its own network. A name counts only when it says so itself, because nothing looks it up here.
+pub fn never_by_proxy(host: str) -> bool {
+    if is_private(host) || host.ends_with(".localhost") || in_subnet(host, "169.254.0.0/16", false) { return true }
+    let a = ipv6(host) ?? return false
+    // fc00::/7 and fe80::/10, and an IPv4 address in an IPv6 one.
+    if (a.hi == 0 && a.lo == 1) || a.hi >> 57 == 0x7e || a.hi >> 54 == 0x3fa { return true }
+    a.hi == 0 && a.lo >> 32 == 0xffff && never_by_proxy("${a.lo >> 24 & 255}.${a.lo >> 16 & 255}.${a.lo >> 8 & 255}.${a.lo & 255}")
+}
+
+/// Where a request goes, as the user, a terminal or macOS set it up. Plain http is only for addresses here, so one proxy is enough.
+pub struct ProxyRules {
+    proxy: Option<Proxy> = .None
+    // `no_proxy`, and macOS's own exceptions.
+    except: str = ""
+    system: Vec<str> = []
+    // macOS sends names without a dot directly, if the user wants that.
+    short_names: bool = false
+    // macOS finds its proxy with a script (a PAC file), which BloodBar does not read, and has no other one.
+    automatic: bool = false
+    // Why nothing may be sent at all.
+    problem: str = ""
+}
+pub fn ProxyRules.way(p: ProxyRules, url: str) -> ProxyWay {
+    let host = dotless(host_of(url))
+    if never_by_proxy(host) || shell_excepts(host, p.except) || system_excepts(host, p.system) || (p.short_names && !host.contains(".") && !host.contains(":")) { return .Direct }
+    if !p.problem.is_empty() { return .Refused(p.problem.clone()) }
+    if p.proxy is .Some(x) { .Through(x.clone()) } else { .Direct }
+}
+pub const PROXY_VARIABLES: [str; 6] = ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"]
+priv fn first_var(at: Place, names: [str]) -> str {
+    for n in names { let x = trim(at.var(n)); if !x.is_empty() { return x } }
+    ""
+}
+/// The variables of a terminal: small names count before large ones.
+pub fn shell_proxy(at: Place) -> ProxyRules {
+    let out = ProxyRules { except: first_var(at, ["no_proxy", "NO_PROXY"]) }
+    let raw = first_var(at, ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"])
+    out.proxy = proxy_of(raw, false)
+    // The value itself can hold a password, so it never shows.
+    if !raw.is_empty() && out.proxy.is_none() { out.problem = "the proxy in the variable https_proxy or all_proxy is not usable. ${PROXY_RULE[0..PROXY_RULE.len() - 1]}" }
+    out
+}
+priv const NO_WORD: str = "macOS did not say which proxy it uses"
+/// What `scutil --proxy` prints. Only its outermost entries count: those of a single network connection are further inside.
+pub fn system_proxy(text: str) -> ProxyRules {
+    // Its words when macOS has no such settings at all.
+    if trim(text) == "No proxy configuration available" { return ProxyRules {} }
+    if !trim(text).starts_with("<dictionary> {") || !trim(text).ends_with("}") { return ProxyRules { problem: NO_WORD } }
+    let depth: u64 = 0
+    let said: Map<str, str> = Map.new()
+    let out = ProxyRules {}
+    let listing = false
+    for raw in text.lines() {
+        let line = trim(raw)
+        if line == "}" { if depth > 0 { depth -= 1 }; if depth < 2 { listing = false }; continue }
+        if line.ends_with("{") { depth += 1; if depth == 2 { listing = line.starts_with("ExceptionsList : ") }; continue }
+        let i = line.find(" : ") ?? continue
+        let value = line[i + 3..line.len()].clone()
+        if depth == 1 { said.insert(line[0..i].clone(), value) } else if depth == 2 && listing { out.system.push(value) }
+    }
+    out.short_names = said.lookup("ExcludeSimpleHostnames") == .Some("1")
+    for (kind, scheme) in [("HTTPS", "http"), ("SOCKS", "socks5")] {
+        if said.lookup("${kind}Enable") != .Some("1") { continue }
+        let host = said.lookup("${kind}Proxy") ?? ""
+        let name = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host }
+        out.proxy = proxy_of("$scheme://$name:${said.lookup("${kind}Port") ?? ""}", true)
+        if out.proxy.is_none() { out.problem = "the proxy in macOS's settings has no usable address" }
+        break
+    }
+    let script = said.lookup("ProxyAutoConfigEnable") == .Some("1") || said.lookup("ProxyAutoDiscoveryEnable") == .Some("1")
+    out.automatic = script && out.proxy.is_none() && out.problem.is_empty()
+    out
+}
+/// The user's own entry, else a terminal's variables, else macOS's settings.
+pub fn proxy_rules(own: str, at: Place) -> ProxyRules needs { std.sys.Process } { proxy_rules_by(own, at, if std.os.target_os() == 1u8 { "/usr/sbin/scutil" } else { "" }) }
+/// The same with another program in place of macOS's scutil. Without one there is nothing to ask.
+pub fn proxy_rules_by(own: str, at: Place, scutil: str) -> ProxyRules needs { std.sys.Process } {
+    if trim(own).lower() == NO_PROXY { return ProxyRules {} }
+    if !trim(own).is_empty() {
+        let p = proxy_of(own, true)
+        return ProxyRules { problem: if p.is_none() { "the proxy in Settings is not usable. ${PROXY_RULE[0..PROXY_RULE.len() - 1]}" } else { "" }, proxy: p }
+    }
+    let shell = shell_proxy(at)
+    if shell.proxy.is_some() || !shell.problem.is_empty() || scutil.is_empty() { return shell }
+    let cmd = std.sys.command(scutil)
+    cmd.args = ["--proxy"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 3000000000
+    // Without a clear answer nothing is sent. A request past the proxy would be worse than none.
+    let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { return ProxyRules { problem: NO_WORD } }
+    if r.truncated || !(r.status is .Code(0)) { return ProxyRules { problem: NO_WORD } }
+    ProxyRules { except: shell.except.clone(), ..system_proxy(std.text.from_utf8(r.stdout) ?? "") }
+}
+/// The lines for curl. Names are looked up by the proxy. Its own answer to the connection is no answer of the service.
+pub fn proxy_lines(way: ProxyWay) -> str fails { Failure } {
+    match way {
+        .Direct => ""
+        .Refused(why) => fail Failure { kind: "transport", message: why.clone() }
+        .Through(p) => "${curl_line("proxy", p.address())}proxytunnel\nsuppress-connect-headers\n"
+    }
+}
+/// The variables that send one step of update.sh through the proxy. Its curl reads nothing else, and never goes around one. A name in
+/// no_proxy also means everything below it there, so each step gets only the hosts that it asks.
+pub fn update_proxy(rules: ProxyRules, checks: bool) -> Vec<str> fails { Failure } {
+    let hosts: Vec<str> = if checks { ["api.github.com"] } else { ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"] }
+    let direct: Vec<str> = []
+    let through = ""
+    for host in hosts {
+        match rules.way("https://$host/") {
+            .Direct => direct.push(host.clone())
+            .Refused(why) => fail Failure { kind: "transport", message: why.clone() }
+            .Through(p) => { through = p.address() }
+        }
+    }
+    if through.is_empty() { [] } else { ["https_proxy=$through", "no_proxy=${std.text.join(direct, ",")}"] }
+}

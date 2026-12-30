@@ -9,8 +9,8 @@ pub const SPEND_SPACES: str = "CLAUDE_API_WORKSPACES"
 pub const SPACES_TITLE: str = "Spend by workspace, 30 days"
 priv const ANTHROPIC: str = "https://api.anthropic.com/v1/organizations"
 priv const HOUR_MS: f64 = 3600000.0
-// Rows on one page, and pages before BloodBar gives up. A part of the rows would be a total that is too low. An organization has 60
-// requests a minute for all its programs.
+// Rows on one page, and pages for one question before BloodBar gives up, new tries included. A part of the rows would be a total that is
+// too low. An organization has 60 requests a minute for all its programs.
 priv const SPEND_ROWS: str = "500"
 priv const SPEND_PAGES: u64 = 20
 priv const MOST_WORKSPACES: u64 = 20
@@ -27,7 +27,7 @@ priv fn spend_refused(ctx: Ctx, r: Reply) -> Failure {
         401 => expired("Anthropic does not accept this Admin API key. Create a new one at platform.claude.com and add it in BloodBar.")
         403 => denied("This key may not read what the organization spends. It takes an Admin API key, not a key for a workspace.")
         400 => api("Anthropic refused the spending report (error 400). The report is a beta that can change, and some organizations cannot use it.")
-        429 => limited("Anthropic limits how often an organization may ask for its spending.").after(r.wait(ctx.now) ?? 0.0)
+        429 => limited("Anthropic limits how often an organization may ask for its spending.").after(least(r.wait(ctx.now) ?? 0.0, DAY / 1000.0))
         s if s >= 500 => down("Anthropic's spending report is not available (error $s).")
         s => api("Anthropic's spending report failed (error $s).")
     }
@@ -67,11 +67,13 @@ priv fn spend_line(j: J, cost: bool) -> SpendRow fails { Failure } {
     out
 }
 // Every page of a report, or nothing when Anthropic renewed the figures meanwhile and the pages no longer belong together.
-priv fn spend_read(ctx: Ctx, what: str, query: str) -> Option<SpendRows> needs { Net } fails { Failure } {
+priv fn spend_read(ctx: Ctx, what: str, query: str, mut left: u64) -> Option<SpendRows> needs { Net } fails { Failure } {
     let out = SpendRows {}
     let page = ""
     let seen: Vec<str> = []
-    for i in 0..SPEND_PAGES {
+    let first = true
+    while left > 0 {
+        left -= 1
         let url = "$ANTHROPIC/analytics/$what?$query&limit=$SPEND_ROWS${if page.is_empty() { "" } else { "&page=${encode(page)}" }}"
         let r = ctx.send(spend_ask(url)) catch { f => fail if f.message.contains(TOO_LARGE) { spend_long() } else { offline("Anthropic could not be reached: ${f.message}.") } }
         if r.status == 410 { return .None }
@@ -81,7 +83,8 @@ priv fn spend_read(ctx: Ctx, what: str, query: str) -> Option<SpendRows> needs {
         let until = j.get("data_refreshed_at")
         if !j.get("data").is_list() || !j.get("has_more").is_bool() || !(j.get("next_page").absent() || j.get("next_page").is_str()) || !(until.absent() || until.is_str()) { fail spend_changed() }
         let reach: Option<f64> = if until.absent() { .None } else { .Some(timestamp(until.str() ?? "") ?? fail spend_changed()) }
-        if i > 0 && reach != out.until { return .None }
+        if !first && reach != out.until { return .None }
+        first = false
         out.until = reach
         for x in j.get("data").list() { out.rows.push(spend_line(x, what == "cost")?) }
         if j.get("has_more").is_false() { return .Some(out) }
@@ -92,7 +95,15 @@ priv fn spend_read(ctx: Ctx, what: str, query: str) -> Option<SpendRows> needs {
     fail spend_long()
 }
 priv fn spend_rows(ctx: Ctx, what: str, query: str) -> SpendRows needs { Net } fails { Failure } {
-    for _ in 0..3 { if spend_read(ctx, what, query)? is .Some(x) { return x } }
+    let left = SPEND_PAGES
+    for i in 0..3 {
+        match try spend_read(ctx, what, query, mut left) {
+            .Ok(.Some(x)) => return x
+            .Ok(.None) => { if left == 0 { break } }
+            // A new try had fewer pages left, so this says nothing about the length.
+            .Err(f) => { if i == 0 || left > 0 || f.kind != "api-failure" { fail f }; break }
+        }
+    }
     fail down("Anthropic renewed the spending report while BloodBar read it.")
 }
 

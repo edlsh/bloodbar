@@ -10,6 +10,8 @@ tools/test.sh
 tools/widget.sh test
 tools/package.sh
 build/Preview.app/Contents/MacOS/preview tools/samples.json tabs
+build/Preview.app/Contents/MacOS/preview tools/samples.json look
+build/Preview.app/Contents/MacOS/preview tools/samples.json front
 build/Preview.app/Contents/MacOS/preview tools/samples.json fail 3
 tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-agents.py build/BloodBar.app/Contents/MacOS/BloodBar

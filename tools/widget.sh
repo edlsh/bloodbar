@@ -171,6 +171,11 @@ choices:1) offers "$1/$appex" ;;
 test:0)
     compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Days,Amount,Placed,Tests}.swift
     "$temp/tests" "$source/sample.json" "$source/figures.json"
+    # Again in another language and calendar, because dates and amounts must not depend on English.
+    if ! other=$("$temp/tests" "$source/sample.json" "$source/figures.json" -AppleLanguages "(fa)" -AppleLocale "fa_IR@calendar=persian"); then
+        grep '^FAIL' <<< "$other" || true
+        fail "these tests fail in Persian with the Persian calendar"
+    fi
     ;;
 preview:1)
     mkdir -p "$1"

@@ -39,7 +39,7 @@ Email addresses, organizations, account IDs, keys, error messages and titles tha
 
 ### The use of each day
 
-Accounts with session logs or a daily report of their provider also have one bar for each day, in percent of the highest day, and that day's use in words. The chart needs no quota, so an account that is signed out can have it too. A day of which something is missing has an outline: requests that never finished, requests without a known price while the chart shows money, or logs that were not all read yet. A day of which nothing is known has a circle and is never shown as zero. When a report has months or other labels instead of days, there is no chart. In a full file the days go together with the histories.
+Accounts with session logs or a daily report of their provider also have one bar for each day, in percent of the highest day, and that day's use in words. The chart needs no quota, so an account that is signed out can have it too. A day of which something is missing has an outline: requests that never finished, requests without a known price while the chart shows money, or logs that were not all read yet. A day without any cost was free when it comes from the logs of Codex or Claude, because those count requests without a price. In a provider's own report it is not known. A day of which nothing is known has a circle and is never shown as zero. When a report has months or other labels instead of days, there is no chart. In a full file the days go together with the histories.
 
 ### Amounts of money
 
@@ -65,7 +65,7 @@ Each part takes the group from its own signature. A development build has none, 
 | `sign APP IDENTITY TEAM` | Signs both parts and then APP with the hardened runtime and a timestamp, and runs `verify`. |
 | `verify APP TEAM` | Fails unless all three have the team's Developer ID, exactly the expected entitlements, and the same version, processor and oldest macOS. |
 | `choices APP` | Fails unless macOS can offer the choices of APP's widgets. |
-| `test` | Tests the shared copy. |
+| `test` | Tests the shared copy, also in another language and calendar. |
 | `preview DIR` | Draws every state, light and dark, from `widget/sample.json`. Installs and reads nothing. |
 
 ### Where the release calls it

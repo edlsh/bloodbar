@@ -281,8 +281,14 @@ struct Tests {
         let look = chosen.look(d, utc)
         check("tells days that are too low and days that are not known from the others", look.bars[26] == .init(high: 50, mark: .low) && look.bars[21] == .init(high: 0, mark: .unknown) && look.bars[20] == .init(high: 0, mark: .whole) && look.legend == "outline: too low · circle: not known")
         check("speaks each day with its date", look.spoken.hasPrefix("Highest 1.6M tokens.") && look.spoken.contains("\(look.start) 0%") && look.spoken.contains(" over 50%") && look.spoken.components(separatedBy: "not known").count == 2 && look.spoken.hasSuffix("\(look.end) 25%"))
+        // In the words of the user's own language and calendar.
+        func short(_ day: String) -> String {
+            var style = Date.FormatStyle.dateTime.day().month(.abbreviated)
+            style.timeZone = utc.timeZone
+            return Day.date(day, utc)!.formatted(style)
+        }
         let noon = Day.date("2026-12-28", utc)!
-        check("has the dates of the first and the last day", Day.name(noon, utc) == "2026-12-28" && look.start.contains("29") && look.start.contains("Nov") && look.end.contains("28") && look.end.contains("Dec"))
+        check("has the dates of the first and the last day", Day.name(noon, utc) == "2026-12-28" && look.start == short("2026-11-29") && look.end == short("2026-12-28") && look.start != look.end)
         func on(_ day: String) -> DaysLook { ChartEntry(date: Day.date(day, utc)!, kind: .past, state: chosen.state).look(d, utc) }
         check("marks the last day only while it lasts", on("2026-12-28").isLastToday && !on("2026-12-29").isLastToday)
         var some = d
@@ -291,6 +297,14 @@ struct Tests {
         let old = ChartEntry.past("codex|per day", in: all, date: now + 7200)
         check("says how old the days are", old.corner == "Tokens per day · From \(QuotaView.moment(now - 60, now: now + 7200))")
         let late = utc.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 23, minute: 50))!
+        let early = utc.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 9))!
+        check("redraws the days once they are old", ChartEntry(date: early, kind: .past, state: chosen.state).dayMoments(early + 60 - WidgetData.stale, utc) == [early, early + 60])
+        var twice = all
+        twice.accounts[2].days!.at = now.timeIntervalSince1970 * 1000 - 9 * 3600000
+        check("dates the days by their own source before the account's figures", ChartEntry.past("codex|per day", in: twice, date: now).age == "From \(QuotaView.moment(now - 9 * 3600, now: now))" && chosen.age == nil)
+        var both = d
+        (both.low, both.unknown) = ([26], [26])
+        check("does not call a day too low when nothing is known about it", chosen.look(both, utc).bars[26].mark == .unknown)
         check("redraws the days at midnight", ChartEntry(date: late, kind: .past, state: chosen.state).dayMoments(late, utc) == [late, late + 600])
 
         var later = all, more = all
@@ -392,7 +406,7 @@ struct Tests {
         var dayOne = on, dayTwo = on
         dayOne.accounts[2].money = FigureMoney(today: "$0.00", day: "2026-12-28", sum: "$80.00", days: 30, listed: true)
         dayTwo.accounts[2].money = FigureMoney(today: "$0.00", day: "2026-12-29", sum: "$80.00", days: 30, listed: true)
-        let morning = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 9))!
+        let morning = Day.date("2026-12-29")!
         check("redraws the cost of today on a new day with the same amount", !dayTwo.costsLike(dayOne)
             && Placed.redrawn(amount("codex", .today), possible: ["BloodBarAmount"], quotas: false, from: dayOne, to: dayTwo, page: nil, date: morning) == ["BloodBarAmount"]
             && Placed.redrawn(amount("codex", .sum), possible: ["BloodBarAmount"], quotas: false, from: dayOne, to: dayTwo, page: nil, date: morning).isEmpty)

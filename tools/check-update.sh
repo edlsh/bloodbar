@@ -8,8 +8,8 @@ version=$(node tools/version.mjs)
 python3 tools/release_test.py
 python3 -I tools/check-restart.py
 python3 -I tools/check-install.py
-# A sign-in through the app or through the command's link holds an update back.
-for name in "$app/Contents/MacOS/BloodBar login codex" 'bloodbar allow'; do
+# A sign-in through the app or through the command's link holds an update back, and so does the spending window.
+for name in "$app/Contents/MacOS/BloodBar login codex" 'bloodbar allow' "$app/Contents/MacOS/BloodBar spending"; do
     (exec -a "$name" sleep 20) & busy=$!
     sleep 0.3
     code=0; /bin/bash "$worker" idle || code=$?

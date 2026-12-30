@@ -99,6 +99,7 @@ The chart icon shows it over time.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
 activity map that counts costs or tokens. Click the sums at the top for a window with all of it and a table of days. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
 looking at still shows up when it runs out early.
@@ -109,6 +110,14 @@ company set for you.
 **Notices.** When a session runs out or is back. An outage that a service reports shows in the menu, under its name.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
+
+**Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
+organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
+Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
+you typed in Settings.
+It is off at first.
+
+**Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
 
 **Made for scripts.** Everything as JSON, and `bloodbar guard` stops a job before a quota runs dry.
 
@@ -233,6 +242,12 @@ The tile shows the account you chose last, and any other one that runs out early
 
 For Droid, Command Code, Venice and Xiaomi MiMo, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
 **Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
+
+In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies. It uses
+that token last, when no other browser sign-in works.
+
+For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
+the other region, so that your key isn't sent there.
 
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
 dashboard.

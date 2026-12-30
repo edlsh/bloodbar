@@ -61,7 +61,7 @@ case "$1" in
         ;;
     idle)
         # Settings, a sign-in or a Keychain request may hold unsaved work. The command can also run through a link.
-        if pgrep -f '(^|/)(BloodBar|bloodbar) (settings|login|allow)( |$)' >/dev/null; then exit 23; fi
+        if pgrep -f '(^|/)(BloodBar|bloodbar) (settings|spending|login|allow)( |$)' >/dev/null; then exit 23; fi
         # With a version: that one must still be installed. Homebrew or another updater may have replaced it.
         if [[ -n ${3:-} ]]; then menu_parent "$3" || exit 23; fi
         [[ -z ${2:-} || $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist") == "$2" ]] || exit 25

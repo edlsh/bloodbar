@@ -26,8 +26,20 @@ pub fn Spent.tokens(a: Spent) -> f64 { a.input + a.output }
 /// Whether there was use whose cost nobody knows. It must never show as $0.
 pub fn Spent.unknown(a: Spent) -> bool { a.cost == 0.0 && a.unpriced + a.unfinished > 0.0 }
 pub fn Spent.any(a: Spent) -> bool { a.cost > 0.0 || a.unknown() || a.tokens() > 0.0 }
+/// Whether the cost leaves requests out, so that more was spent than it says.
+pub fn Spent.short(a: Spent) -> bool { a.unpriced + a.unfinished > 0.0 }
 pub const NO_PRICE: str = "no known price"
-pub fn Spent.money(a: Spent) -> str { if a.unknown() { NO_PRICE.clone() } else { money_in(a.cost, "USD") } }
+/// A sum of dollars, without cents from `whole` on. One that leaves requests out is "over" that much, so it is rounded down.
+pub fn spent_dollars(cost: f64, short: bool, whole: f64) -> str {
+    let bare = cost >= whole
+    if !short { return if bare { money_in(round(cost), "USD").replace(".00", "") } else { money_in(cost, "USD") } }
+    // A sum in binary can be a little below the cent that it stands for.
+    let low = if bare { std.f64.floor(cost + 0.000001) } else { std.f64.floor(cost * 100.0 + 0.000001) / 100.0 }
+    let text = money_in(low, "USD")
+    "over ${if bare { text.replace(".00", "") } else { text }}"
+}
+/// "$5.00", "over $5.00" or "no known price"
+pub fn Spent.money(a: Spent) -> str { if a.unknown() { if a.unpriced > 0.0 { NO_PRICE.clone() } else { "cost not known" } } else { spent_dollars(a.cost, a.short(), std.f64.INFINITY) } }
 /// "12.3M tokens", "1 request"
 priv fn count_words(n: f64, one: str) -> str { "${tally_text(n)} $one${if n == 1.0 { "" } else { "s" }}" }
 /// "$58.10  ·  12.3M tokens  ·  420 requests"
@@ -83,14 +95,24 @@ pub struct SpentPart { day: u64, source: u64, model: str, spent: Spent }
 /// `first` and `last` are the days of the chart. Parts can be older, for the activity map.
 pub struct Ledger { sources: Vec<Source>, first: u64, last: u64, parts: Vec<SpentPart> = [], use_first: u64 = 0, uses: Vec<Spent> = [] }
 pub fn Ledger.whole(l: Ledger) -> Stretch { Stretch { from: l.first, days: l.last - l.first + 1 } }
+/// The last days up to the newest one. The chart can begin later, at the first day with a cost, but a request that never finished can be
+/// older, and the sums say so.
+pub fn Ledger.last_days(l: Ledger, n: u64) -> Stretch { Stretch { from: if l.last >= n { l.last + 1 - n } else { 0 }, days: n } }
 /// The sum of these days, of all sources or of one, counted from 1.
 pub fn Ledger.sum(l: Ledger, days: Stretch, source: u64) -> Spent {
     let out = Spent {}
     for p in l.parts { if days.has(p.day) && (source == 0 || p.source + 1 == source) { out.add(p.spent) } }
     out
 }
+/// What is known only as a sum of the day, without its models.
+pub fn Ledger.nameless(l: Ledger, days: Stretch, source: u64) -> Spent {
+    let out = Spent {}
+    for p in l.parts { if p.model.is_empty() && days.has(p.day) && (source == 0 || p.source + 1 == source) { out.add(p.spent) } }
+    out
+}
 pub struct ModelSum { name: str, spent: Spent, sources: Vec<u64> }
-/// The models of these days, the most expensive first. Those without a known price come last.
+/// The models of these days, the most expensive first, then the free ones, then those without a known price. One of which no request
+/// finished is not among them.
 pub fn Ledger.models(l: Ledger, days: Stretch, source: u64) -> Vec<ModelSum> {
     let at: Map<str, u64> = Map.new()
     let out: Vec<ModelSum> = []
@@ -101,8 +123,8 @@ pub fn Ledger.models(l: Ledger, days: Stretch, source: u64) -> Vec<ModelSum> {
         out[i].spent.add(p.spent)
         if !out[i].sources.contains(p.source) { out[i].sources.push(p.source) }
     }
-    out.retain { m => m.spent.cost > 0.0 || m.spent.unknown() }
-    out.sort_by { a, b => if a.spent.cost != b.spent.cost { if a.spent.cost > b.spent.cost { .Less } else { .Greater } } else if a.spent.tokens() != b.spent.tokens() { if a.spent.tokens() > b.spent.tokens() { .Less } else { .Greater } } else if a.name < b.name { .Less } else { .Greater } }
+    out.retain { m => m.spent.cost > 0.0 || m.spent.tokens() > 0.0 || m.spent.requests > 0.0 }
+    out.sort_by { a, b => if a.spent.cost != b.spent.cost { if a.spent.cost > b.spent.cost { .Less } else { .Greater } } else if a.spent.unknown() != b.spent.unknown() { if b.spent.unknown() { .Less } else { .Greater } } else if a.spent.tokens() != b.spent.tokens() { if a.spent.tokens() > b.spent.tokens() { .Less } else { .Greater } } else if a.name < b.name { .Less } else { .Greater } }
     out
 }
 /// The most expensive one of these, counted from 1, or 0 when nothing has a cost.
@@ -113,18 +135,24 @@ pub fn Ledger.peak(l: Ledger, all: Vec<Stretch>, source: u64) -> u64 {
     best
 }
 
-/// What a share is a part of. Costs only when each model has one, or a share would claim more than is known. Tokens of different
-/// providers are not the same thing, so they count only within one.
+/// What a share is a part of. Costs only when every request has a price, or a share would claim more than is known. Requests that never
+/// finished are no part of either whole. Tokens of different providers are not the same thing, so they count only within one.
 @derive(Copy)
 pub enum Basis { Cost, Tokens, Nothing }
 pub fn share_basis(all: Vec<ModelSum>) -> Basis {
     let known = true
     let one = true
+    let sum = Spent {}
     for m in all {
-        if m.spent.unknown() { known = false }
+        sum.add(m.spent)
+        if m.spent.unpriced > 0.0 { known = false }
         if m.sources.len() != 1 || m.sources[0] != all[0].sources[0] { one = false }
     }
-    if known { .Cost } else if one { .Tokens } else { .Nothing }
+    if known && sum.cost > 0.0 { .Cost } else if one && sum.tokens() > 0.0 { .Tokens } else { .Nothing }
+}
+/// Why there are no shares, or "" when nothing could have one.
+pub fn no_shares(all: Vec<ModelSum>) -> str {
+    if all.any({ m => m.spent.unpriced > 0.0 }) { "No shares, because not every request has a known price." } else if all.any({ m => m.spent.tokens() > 0.0 }) { "No shares, because tokens of different providers can't be compared." } else { "" }
 }
 /// The part of all models, from 0 to 1. A shorter list never makes it larger.
 pub fn shares(all: Vec<ModelSum>) -> Vec<f64> {

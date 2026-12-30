@@ -459,8 +459,10 @@ bloodbar plugins list                                # local JavaScript and Type
 bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. The same goes for Kimi’s
-monthly total. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
+`bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or the month for a week.
+A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and
+`remainingPercent` stays what the service said. `--fail-open` only covers what isn’t known, so a used-up week still ends in exit code 1.
+Paid credits don’t count. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
 **Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 

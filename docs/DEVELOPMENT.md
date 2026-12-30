@@ -134,8 +134,8 @@ continued Codex session goes on after the log that it continues is gone, what is
 `cost_source` returns.
 
 Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
-form while a second copy stays as it was, the difference can count twice. When a continued session has two copies and one is deleted
-after the other was unused for days, an amount can go missing later.
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,

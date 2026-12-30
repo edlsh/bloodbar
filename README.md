@@ -481,6 +481,25 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 
 </details>
 
+## Behind a proxy
+
+BloodBar's own requests can go through an `http://`, `https://` or `socks5://` proxy. That covers the providers, prices, status pages,
+updates and plugins. The first of these that names a proxy counts:
+
+1. **Settings → Advanced → Proxy**, for example `http://proxy.example:8080`. In `config.json` it is `proxy`. The word `direct` there
+   means no proxy at all, whatever your environment or macOS says.
+2. `https_proxy` or `all_proxy` in the environment, for example of a terminal.
+3. The HTTPS or SOCKS proxy in macOS's network settings.
+
+Private addresses and names ending in `.local`, `.localhost` or `.ts.net` are always asked directly. `no_proxy` adds exceptions to the
+last two, and macOS's own list adds more to the third. Neither changes a proxy that you entered in Settings.
+
+- **BloodBar never goes around the proxy.** When the proxy fails, or macOS does not say which one it uses, you see an error.
+- **Automatic configuration (a PAC file) is not read.** If macOS uses only that, BloodBar connects directly, and Settings tells you to
+  enter the address yourself.
+- A proxy that needs a name and password does not work. BloodBar does not accept them in the address.
+- Programs that BloodBar starts, such as `codex`, or a browser for a sign-in, follow their own settings.
+
 ## Command line
 
 ```sh

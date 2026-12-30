@@ -287,6 +287,8 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 - Figures from the status line are as old as `agy`'s last message with a quota, and BloodBar shows that age. A message without a quota
   changes nothing. `bloodbar guard` doesn't count on figures older than 15 minutes.
 - **Weekly limit reached** next to the five hours means that they can't be used before the week starts again.
+- With figures from the status line, the menu leaves out a model family that you never used while another one is in use. With figures
+  from `agy` itself it shows all of them. Settings always does.
 
 </details>
 

@@ -110,7 +110,7 @@ Settings › Advanced › Web Dashboard runs the same server while BloodBar is i
 | `GET /` | no | The page. It asks for the token and holds no data itself. |
 | `GET /icons/ID.png` | no | A provider's icon, the same for everybody. Black where it is solid; the page gives it the provider's colour. |
 | `GET /health` | no | `{"status":"ok","version":"…"}` |
-| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. |
+| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. Its `settingsSince` changes when the settings do: forget older answers then, because the same ID can stand for another account. |
 | `GET /usage` | yes | The raw reports, as in `usage --json`. `?provider=ID`, and with it `&allAccounts=true`. |
 | `GET /cost` | yes | Costs from the session logs of Codex and Claude. Disabled (403) with `--no-cost`. |
 | `GET /accounts`, `/accounts/ID` | yes | The accounts of providers that have more than one. |

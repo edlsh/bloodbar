@@ -73,7 +73,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `canvas` draws it with Core Graphics.
   - `voice` turns a drawing into the stops of VoiceOver, without macOS, and `voice_view` hands them over as elements when somebody asks.
     A new part of the menu needs nothing if it has words. An icon or a color that says something alone needs `means` on its item.
-    `contrast` makes the same drawing stronger while macOS's "Increase contrast" is on.
+    `contrast` makes the same drawing stronger while macOS's "Increase contrast" is on; `ContrastAsk` is the setting the painter
+    asks, so tests paint with `ContrastAsk.Fixed` and never touch a live preference.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
     `bar_view` puts the result on the button, as a plain title unless a look was chosen.

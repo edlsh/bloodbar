@@ -7,7 +7,19 @@ bloodbar sessions --json-v2 --pretty
 bloodbar sessions focus ID
 ```
 
-Lists your live Codex, Claude Code, Pi and OMP command-line processes. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app, not a specific terminal tab. Projects come from working directories. JSON can contain full paths: keep it private. No transcripts or process environments are read. This is local discovery, not a measure of turn activity or a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app, not a specific terminal tab. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+
+`source` is `cli`, `desktopApp` or `ide`. Codex runs the sessions of its app and of editors in one process, so BloodBar lists the logs that this process has open and that changed in the last 30 minutes. `pid` is then the shared process.
+
+`state` is `active` for an agent that works and `idle` for one that waits:
+
+- Claude Code says so itself in `sessions/PID.json` in its folder. BloodBar uses that file when it is there and its start time shows that this process wrote it.
+- Otherwise an agent works if its log changed in the last two minutes. A long command without output can look like waiting.
+- With several agents of one kind in one folder, BloodBar does not guess whose log is whose. An agent that does not say itself what it does then has `state` `active` and no `lastActivityAt`, and the menu and the table say `running`. The same goes for Codex terminals that let one shared process do the work; its sessions in that folder are then not listed apart from the terminals.
+
+BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It does not read what was said, and it stores nothing from these files.
+
+To see the agents in the menu, turn on **Settings › Menu Bar & Menu › Show running agents**. It starts switched off, and BloodBar then never looks for agents by itself. While it is on, BloodBar looks every 30 seconds. A click on an agent brings its app to the front.
 
 ## Hooks
 
@@ -59,8 +71,8 @@ Programs receive JSON on stdin and `BLOODBAR_EVENT`, `BLOODBAR_PROVIDER`, `BLOOD
 
 Some values are there only when the service reports them, never as a guess or as 0:
 
-- `USED`, `LIMIT` and `UNIT` (`used`, `limit`, `unit`): the amount behind the percentage, such as 41.3 of 250 credits. For `usage_updated` of a provider without windows, what was spent and its budget, with the currency as the unit.
-- `PLAN`, `PLAN_SOURCE` and `PLAN_OBSERVED_AT` (`plan`, `planSource`, `planObservedAt`): the plan as the service names it, such as `pro`. Only Codex reports it. The source is `usage_response`, `oauth_claims`, `pat_whoami` or `local_rpc`.
+- `USED`, `LIMIT` and `UNIT` (`used`, `limit`, `unit`): the amounts of the quota that `USAGE_PERCENT` and `WINDOW` are about, such as 41.3 of 250. `UNIT` is what the service counts in, for example `credits`. `USED` can be more than `LIMIT`. A provider without quota windows but with a budget sends what was spent, the budget and its currency, such as `USD`, with `usage_updated` only. This is BloodBar's own addition: CodexBar names `CODEXBAR_USED` and `CODEXBAR_LIMIT` but sends no values, and has no unit.
+- `PLAN`, `PLAN_SOURCE` and `PLAN_OBSERVED_AT` (`plan`, `planSource`, `planObservedAt`): the plan as the service names it, such as `pro`, never its title, with `usage_updated` only. Only Codex reports it. The source is `usage_response`, `oauth_claims`, `pat_whoami` or `local_rpc`.
 
 Of BloodBar's own environment a program gets `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `TMPDIR`, as far as they are set. Nothing else is passed on, because it could be a key. macOS starts the app with a short `PATH`, so use whole paths in a script. No account names or provider credentials are passed. No shell expansion. stdout and stderr are discarded.
 

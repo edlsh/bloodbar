@@ -34,7 +34,7 @@ You can also use a supported environment variable. To save a key, the desktop se
 
 BloodBar uses [the proxy](../README.md#behind-a-proxy) in `https_proxy` or `all_proxy`. The desktop's own proxy settings don't count, and the window has no field for it. When you start BloodBar from the launcher and it doesn't get these variables, write `"proxy": "http://proxy.example:8080"` in `config.json`.
 
-The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
+The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. For Grok Build (Cursor), BloodBar uses the sign-in of the app, or else the one of `cursor-agent login`, in `$XDG_CONFIG_HOME` or `~/.config`. It only reads them. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
 
 ## Alpine and other musl systems
 

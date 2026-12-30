@@ -24,6 +24,8 @@ sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common gir1
 
 **Hide personal information** leaves out emails, names and organizations in the window, the tray, notices and the summary, for example while you share your screen. Added accounts then have numbers, and errors are shortened. It does not cover the command line, which also means the terminal that a sign-in opens, nor what you type yourself. It is off until you turn it on.
 
+**Notify when a quota is running low** warns once for each percentage that you choose, for sessions and for longer windows. It is off until you turn it on. After that, each provider's page has a choice for its own percentages or none. The percentages always mean what is left. BloodBar checks them at each refresh, so its window or tray icon has to be running. Whether a notice makes a sound is up to your desktop.
+
 For a terminal-only install:
 
 ```sh

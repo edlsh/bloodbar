@@ -278,6 +278,23 @@ def checks():
     until("the page again", lambda: shown("Percentages show"))
     press(app.prefs, "Notify when a session is used up or back", Gtk.CheckButton)
     until("no notices", lambda: settled() and not saved()["notify"])
+    # Warnings are off until the user turns them on. Then their percentages show, here and for each provider.
+    until("the page again", lambda: shown("Percentages show"))
+    assert not saved()["warn"] and not shown("warn at")
+    press(app.prefs, "Notify when a quota is running low", Gtk.CheckButton)
+    until("the percentages", lambda: settled() and saved()["warn"] and shown("Session: warn at"))
+    for typed, kept in (("70, 101", [50, 20]), ("70, 10", [70, 10])):
+        field = [x for x in under(app.prefs) if isinstance(x, Gtk.Entry) and x.get_placeholder_text() == "50, 20"][0]
+        field.set_text(typed)
+        field.activate()
+        until("an answer", lambda: settled() and shown("Session: warn at") and shown("whole numbers from 1 to 99") == (kept == [50, 20]))
+        assert saved()["warnSessionAt"] == kept, saved()["warnSessionAt"]
+    app.settings("claude")
+    until("the warnings of Claude", lambda: shown("As in General") or any(
+        isinstance(x, Gtk.ComboBoxText) and x.get_active_text() == "As in General (70, 10)" for x in under(app.prefs)))
+    [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText) and x.get_active_id() == "general"][0].set_active_id("off")
+    until("no warnings for Claude's session", lambda: settled() and saved()["warnOwn"] == {"claude/session": []})
+    app.settings()
     # None of these needs new figures.
     assert asked.read_text().split() == ["refresh", "fresh"]
     until("the page again", lambda: shown("Percentages show"))

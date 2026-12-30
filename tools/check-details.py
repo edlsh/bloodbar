@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 SECRETS = ["sk-ant-ada", "ada-cookie", "ada@x.test", "Ada Example", "evil.example", "Ada Private"]
 LOGIN = json.dumps({
@@ -94,6 +95,18 @@ def main():
         for words in ("codex: asking codex…", "codex: program codex: ", "claude: request api.anthropic.com: ", "claude: source claude: "):
             if words not in loud.stderr:
                 bad.append(f"--verbose lacks {words!r}: {loud.stderr[:400]}")
+        # A program that hangs: what BloodBar waits for is said before the answer.
+        usual = (tools / "codex").read_text()
+        (tools / "codex").write_text("#!/bin/sh\nexec /bin/sleep 4\n")
+        started = time.monotonic()
+        waiting = subprocess.Popen(["/usr/bin/sandbox-exec", "-f", str(rules), program, "usage", "--no-cost", "-v", "--provider", "codex"], env=env, cwd=temp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        first = waiting.stderr.readline()
+        told = time.monotonic() - started
+        waiting.communicate(timeout=120)
+        whole = time.monotonic() - started
+        if first != "codex: asking codex…\n" or told > whole - 2:
+            bad.append(f"--verbose said {first!r} after {told:.1f} of {whole:.1f} seconds")
+        (tools / "codex").write_text(usual)
         if run("cost", "--verbose").returncode != 1:
             bad.append("cost takes --verbose")
         # Many copies at once, as the menu starts them. Every line must be whole.
@@ -106,7 +119,7 @@ def main():
         clean("the log", text)
         lines = text.splitlines()
         for line in lines:
-            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (claude|codex|grok)(: [a-z ]+|  (source|request|browser|program|folder) .+)", line):
+            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (claude|codex|grok)(: [a-z -]+|  (source|request|browser|program|folder) .+)", line):
                 bad.append(f"the log has a damaged line: {line[:200]!r}")
         checks = sum(1 for line in lines if re.search(r"Z (claude|codex|grok): ", line))
         if not text.endswith("\n") or checks != 72:

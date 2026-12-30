@@ -6,9 +6,9 @@ namespace bloodbar
 // The menu's color in light and dark mode, as the previews draw it.
 priv const LIGHT_MENU: u32 = 0xF2F2F4
 priv const DARK_MENU: u32 = 0x2B2B2D
-// What WCAG asks for text, and for the parts of a figure.
+// What WCAG asks for text, and for the parts of a figure. The bar target leaves room for a 0.9 fill and its rounding.
 priv const ENOUGH: f64 = 4.5
-priv const APART_ENOUGH: f64 = 3.0
+priv const APART_ENOUGH: f64 = 3.3
 // How strong the text's color is in the empty part of a bar. It is a tenth without the setting.
 priv const EMPTY: f64 = 0.2
 priv fn part_of(rgb: u32, shift: u32) -> f64 { ((rgb >> shift) & 255).to_f64() / 255.0 }
@@ -33,14 +33,19 @@ pub fn apart(rgb: u32, dark: bool) -> bool {
     let menu = if dark { DARK_MENU } else { LIGHT_MENU }
     contrast_of(rgb, seen_through(if dark { 0xFFFFFF } else { 0 }, EMPTY, menu)) >= APART_ENOUGH
 }
+// The same color moved toward black in light mode or white in dark mode.
+priv fn toward_end(rgb: u32, dark: bool, t: f64) -> u32 {
+    let end = if dark { 255.0 } else { 0.0 }
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { let c = part_of(rgb, shift) * 255.0; out |= round(c + (end - c) * t).to_u32() << shift }
+    out
+}
 /// The same hue, as much darker or lighter as it takes to be read on the menu, and to be told from the empty part of a bar.
 pub fn strong_rgb(rgb: u32, dark: bool) -> u32 {
-    let end = if dark { 255.0 } else { 0.0 }
     let out = rgb
     for step in 1..=10 {
         if readable(out, dark) && apart(out, dark) { return out }
-        out = 0
-        for shift in [16u32, 8, 0] { let c = part_of(rgb, shift) * 255.0; out |= round(c + (end - c) * step.to_f64() / 10.0).to_u32() << shift }
+        out = toward_end(rgb, dark, step.to_f64() / 10.0)
     }
     out
 }
@@ -50,13 +55,42 @@ pub fn strong_alpha(alpha: f64) -> f64 { let more = alpha + 0.7 * alpha * (1.0 -
 priv fn strong_ink(ink: Ink, alpha: f64, dark: bool) -> (Ink, f64) {
     match ink { .Track => (.Label, EMPTY * alpha), .Rgb { rgb } => (.Rgb { rgb: strong_rgb(rgb, dark) }, strong_alpha(alpha)), .Clear => (ink, alpha), _ => (ink, strong_alpha(alpha)) }
 }
+// A color moved toward black or white until it contrasts enough with another one.
+priv fn lift_until(rgb: u32, dark: bool, against: u32, enough: f64) -> u32 {
+    for i in 1..=100 {
+        let out = toward_end(rgb, dark, i.to_f64() / 100.0)
+        if contrast_of(out, against) >= enough { return out }
+    }
+    if dark { 0xFFFFFF } else { 0 }
+}
+// The empty part is a readable red on the menu, leaving room for a full part that stands apart from it.
+priv fn drop_empty(dark: bool) -> u32 {
+    let menu = if dark { DARK_MENU } else { LIGHT_MENU }
+    if contrast_of(DROP, menu) >= 3.2 {
+        for i in 0..=100 {
+            let out = seen_through(DROP, i.to_f64() / 100.0, menu)
+            if contrast_of(out, menu) >= 3.2 { return out }
+        }
+    }
+    lift_until(DROP, dark, menu, 3.2)
+}
+priv fn strong_drop(dark: bool, full: bool) -> u32 {
+    let empty = drop_empty(dark)
+    if !full { return empty }
+    lift_until(DROP, dark, empty, 3.2)
+}
 /// The same drawing with more contrast. Nothing moves.
 pub fn Scene.strong(s: Scene, dark: bool) -> Scene {
     let out = s.clone()
     out.items = []
     for i in s.items {
         if i.shape is .Drop { at, level } {
-            for (points, alpha) in drop_parts(at, level) { out.items.push(Item { shape: .Path { points: points.clone(), width: 0.0, ink: .Rgb { rgb: strong_rgb(DROP, dark) }, alpha: strong_alpha(alpha) }, zone: i.zone, unless: i.unless }) }
+            let empty = strong_drop(dark, false)
+            let full = strong_drop(dark, true)
+            for (points, alpha) in drop_parts(at, level) {
+                let rgb = if alpha < 1.0 { empty } else { full }
+                out.items.push(Item { shape: .Path { points: points.clone(), width: 0.0, ink: .Rgb { rgb }, alpha: 1.0 }, zone: i.zone, unless: i.unless })
+            }
             continue
         }
         out.items.push(Item { zone: i.zone, unless: i.unless, means: i.means.clone(), shape: match i.shape {
@@ -73,12 +107,19 @@ pub fn Scene.strong(s: Scene, dark: bool) -> Scene {
 
 /// What a drawing needs: nothing special, or more contrast in light or dark mode. `look` is the name of macOS's appearance.
 pub fn contrast_for(more: bool, look: str) -> Option<bool> { if more { .Some(look.contains("Dark")) } else { .None } }
-/// The same for what is being drawn now. macOS has looks with high contrast, too, but gives them only while its setting is on.
-pub fn wanted_contrast() -> Option<bool> needs { Cocoa, Canvas } {
-    if !Canvas.more_contrast(Canvas.workspace(Canvas.workspace_class())) { return .None }
-    contrast_for(true, Cocoa.chars(Canvas.appearance_name(Canvas.appearance_now(Canvas.appearance_class()))).to_str() ?? "")
+/// What macOS says: its setting and the current drawing appearance. A service, so a test changes neither.
+pub service ContrastSeen { fn more() -> bool; fn look() -> str }
+pub layer ContrastSeen.Mac: ContrastSeen needs { Cocoa, Canvas } {
+    fn more() -> bool { Canvas.more_contrast(Canvas.workspace(Canvas.workspace_class())) }
+    fn look() -> str { Cocoa.chars(Canvas.appearance_name(Canvas.appearance_now(Canvas.appearance_class()))).to_str() ?? "" }
 }
+pub layer ContrastSeen.Fixed(more_asked: bool, look_name: str): ContrastSeen {
+    fn more() -> bool { more_asked }
+    fn look() -> str { look_name.clone() }
+}
+/// The same for what is being drawn now. macOS has looks with high contrast, too, but gives them only while its setting is on.
+pub fn wanted_contrast() -> Option<bool> needs { ContrastSeen } { contrast_for(ContrastSeen.more(), ContrastSeen.look()) }
 /// The contrast that the drawing uses. A service, so a test paints with both settings and opens no window.
 pub service ContrastAsk { fn wanted() -> Option<bool> }
-pub layer ContrastAsk.Mac: ContrastAsk needs { Cocoa, Canvas } { fn wanted() -> Option<bool> { wanted_contrast() } }
+pub layer ContrastAsk.Mac: ContrastAsk needs { ContrastSeen } { fn wanted() -> Option<bool> { wanted_contrast() } }
 pub layer ContrastAsk.Fixed(yes: Option<bool>): ContrastAsk { fn wanted() -> Option<bool> { yes } }

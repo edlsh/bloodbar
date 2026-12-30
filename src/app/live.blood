@@ -201,9 +201,7 @@ pub fn first_program(folders: Vec<str>, name: str) -> Option<str> needs { std.sy
 pub enum AskShell { No, Daily, Now }
 /// A program, and the PATH it needs for its own helpers.
 pub struct Program { path: str, folders: Vec<str> }
-pub fn find_tool(at: Place, name: str, may: AskShell) -> Option<Program> needs { Machine } {
-    // An answer that was cut short would count for a day.
-    let ask: AskShell = if room(at.until, SHELL_LIMIT) < SHELL_LIMIT { .No } else { may }
+pub fn find_tool(at: Place, name: str, ask: AskShell) -> Option<Program> needs { Machine } {
     let folders = program_folders(at.person(), at.var("PATH"))
     if name == "codex" { return find_codex(at, folders, ["${at.person()}/Applications", "/Applications"], ask) }
     .Some(Program { path: find_program(at, name) ?? return .None, folders })
@@ -291,9 +289,11 @@ priv fn login_folders(at: Place, ask: AskShell) -> Vec<str> needs { Machine } {
     let kept = provide { Memory.File(at.folder, "") } { std.json.decode<ShellPath>(Memory.recall(SHELL_PATH)) ?? ShellPath { at: 0.0, shell: "", path: "" } }
     let now = now_ms()
     let fresh = kept.shell == shell && now >= kept.at && now - kept.at < 86400000.0
-    if ask == .Now || (ask == .Daily && !fresh) {
-        kept = ShellPath { at: now, shell: shell.clone(), path: shell_path(at, shell) }
-        provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+    if (ask == .Now || (ask == .Daily && !fresh)) && !time_over(at.until) {
+        if shell_path(at, shell) is .Some(path) {
+            kept = ShellPath { at: now, shell: shell.clone(), path }
+            provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+        }
     }
     let out: Vec<str> = []
     if kept.shell == shell { for p in kept.path.split(":") { if p.starts_with("/") && !out.contains(p) { out.push(p.clone()) } } }
@@ -317,20 +317,22 @@ priv fn marked_path(text: [u8]) -> str {
 }
 // Starts the shell as a new terminal window would, but in a session of its own, so that it cannot take over a terminal. What its
 // startup files print is before the marks, and may end without a line break. Whatever they started ends with it.
-priv fn shell_path(at: Place, shell: str) -> str needs { Machine } {
-    if !can_run(shell) { return "" }
+// Nothing when the call had to end before the shell answered: remembered, that would hide the programs for a day.
+priv fn shell_path(at: Place, shell: str) -> Option<str> needs { Machine } {
+    if !can_run(shell) { return .Some("") }
+    let limit = room(at.until, SHELL_LIMIT)
     let cmd = std.sys.command(shell)
     // csh and tcsh take "-l" only alone. Without it they skip ~/.login.
     let name = shell.split("/")[shell.split("/").len() - 1]
     cmd.args = if name == "csh" || name == "tcsh" { ["-i", "-c"] } else { ["-l", "-i", "-c"] }
     cmd.args.push("echo; echo $PATH_MARK; /usr/bin/printenv PATH; echo $PATH_MARK")
     cmd.cwd = at.person()
-    cmd.timeout_ns = SHELL_LIMIT
+    cmd.timeout_ns = limit
     let env: Vec<str> = ["HOME=${at.person()}", "SHELL=$shell", "TERM=dumb", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
     for name in ["USER", "LOGNAME", "TMPDIR", "LANG"] { let value = at.var(name); if !value.is_empty() { env.push("$name=$value") } }
     cmd.env = .Some(env)
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return "" }
-    let until = std.sys.Clock.now() + SHELL_LIMIT
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return .Some("") }
+    let until = std.sys.Clock.now() + limit
     let text = std.bytes.Bytes.new()
     let out = ""
     while out.is_empty() && std.sys.Clock.now() < until && text.len() < 262144 {
@@ -339,7 +341,7 @@ priv fn shell_path(at: Place, shell: str) -> str needs { Machine } {
         if n == 0 { break }
     }
     std.sys.IoChild.abort(move child)
-    out
+    if out.is_empty() && time_over(at.until) { .None } else { .Some(out) }
 }
 priv const SHELL_LIMIT: u64 = 3000000000
 // Agents need the user's environment, with a PATH that finds their own helpers. They run in BloodBar's folder,
@@ -378,24 +380,27 @@ pub layer Tool.Mac(at: Place): Tool needs { Machine } {
         run_found(at, find_tool(at, program, .Daily) ?? return Ran {}, args, seconds, limit)
     }
     fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
-        let out: Vec<str> = []
-        if time_over(at.until) { return out }
-        let found = find_tool(at, program, .Daily) ?? return out
-        let .Ok(child) = try std.sys.spawn_io(tool_command(at, found, args, seconds), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
-        let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
-        let text = std.bytes.Bytes.new()
-        let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
-        let done = !sent
-        while !done && std.sys.Clock.now() < until && text.len() < 1048576 {
-            let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
-            if n == 0 { break }
-            let all = text.to_str() ?? continue
-            if has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", all) { done = true }
-        }
-        std.sys.IoChild.abort(move child)
-        for line in (text.to_str() ?? "").split("\n") { if line.starts_with("{") { out.push(line.clone()) } }
-        out
+        if time_over(at.until) { return [] }
+        talk_with(at, find_tool(at, program, .Daily) ?? return [], args, lines, last, seconds)
     }
+}
+/// Sends lines to a program and collects its lines until the answer with the last ID arrives.
+pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> needs { Machine } {
+    let out: Vec<str> = []
+    let .Ok(child) = try std.sys.spawn_io(tool_command(at, found, args, seconds), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
+    let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
+    let text = std.bytes.Bytes.new()
+    let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
+    let done = !sent
+    while !done && std.sys.Clock.now() < until && text.len() < 1048576 {
+        let .Ok(n) = try child.read_stdout_within(mut text, until - std.sys.Clock.now()) else { break }
+        if n == 0 { break }
+        let all = text.to_str() ?? continue
+        if has("(?m)^\\{.*\"id\" *: *\"?$last\"? *[,}].*\\}$", all) { done = true }
+    }
+    std.sys.IoChild.abort(move child)
+    for line in (text.to_str() ?? "").split("\n") { if line.starts_with("{") { out.push(line.clone()) } }
+    out
 }
 
 priv const STATE_ROOM: u64 = 262144

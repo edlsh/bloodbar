@@ -130,12 +130,21 @@ priv fn bedrock_spend(ctx: Ctx, k: BedrockKeys, mut heard: bool) -> f64 needs { 
     }
 }
 
-priv const BEDROCK_SPEND: str = "bedrock.spend"
+pub const BEDROCK_SPEND: str = "bedrock.spend"
+/// A paid request that is on its way, or whose answer nobody waited for.
+pub const BEDROCK_ASKED: str = "bedrock.asked"
 priv const BEDROCK_REUSE: f64 = 21600000.0
 // The last answer of Cost Explorer, good or bad. `key`, `account` and `role` are hashes: of these exact keys, of their AWS account,
 // and of the user or role in it. An account's number is short enough to be found from its hash, but it is no secret.
 @derive(std.Json)
 priv struct BedrockKept { key: str, account: str, role: str, month: str, at: f64, sum: f64 = 0.0, kind: str = "", message: str = "" }
+priv fn bedrock_kept(name: str) -> Option<BedrockKept> needs { Net } { (try std.json.decode<BedrockKept>(Memory.recall(name))).ok() }
+// Whether this answers the question of `now` too.
+priv fn BedrockKept.fits(x: BedrockKept, now: BedrockKept) -> bool {
+    let own = x.key == now.key
+    if now.at - x.at < 0.0 || now.at - x.at >= BEDROCK_REUSE { return false }
+    match x.kind { "" => (own || x.account == now.account) && x.month == now.month, "authentication-expired" => own, _ => own || x.role == now.role }
+}
 // The marks of the account and the role. AWS answers this for free and without any permission. When it does not, the keys stand for
 // themselves, so other keys count as another account.
 priv fn bedrock_owner(ctx: Ctx, k: BedrockKeys, key: str) -> (str, str) needs { Net } {
@@ -154,24 +163,29 @@ priv fn bedrock_owner(ctx: Ctx, k: BedrockKeys, key: str) -> (str, str) needs { 
 priv fn bedrock_spend_kept(ctx: Ctx, k: BedrockKeys) -> (f64, f64, str) needs { Net } fails { Failure } {
     let key = bedrock_hex(bedrock_mac(std.bytes.of_str(k.secret), k.id).view_of())[0..16].clone()
     let now = BedrockKept { key: key.clone(), account: "", role: "", month: iso_day(ctx.now)[0..7].clone(), at: ctx.now }
-    let old = (try std.json.decode<BedrockKept>(Memory.recall(BEDROCK_SPEND))).ok()
+    let old = bedrock_kept(BEDROCK_SPEND)
+    let cut = bedrock_kept(BEDROCK_ASKED)
     let known = false
-    if old is .Some(x) { if x.key == key { now.account = x.account.clone(); now.role = x.role.clone(); known = true } }
+    for one in [cut.clone(), old.clone()] { if one is .Some(x) { if x.key == key { now.account = x.account.clone(); now.role = x.role.clone(); known = true } } }
     // Asked again while AWS has not named the account, so that the next keys are recognized.
     if !known || now.account == key { let (account, role) = bedrock_owner(ctx, k, key); now.account = account; now.role = role }
-    if old is .Some(x) && ctx.setting("BY_HAND").is_empty() && ctx.now - x.at >= 0.0 && ctx.now - x.at < BEDROCK_REUSE {
-        let same = match x.kind { "" => (known || x.account == now.account) && x.month == now.month, "authentication-expired" => known, _ => known || x.role == now.role }
-        if same {
-            now.at = x.at
-            now.sum = x.sum
-            now.kind = x.kind.clone()
-            now.message = x.message.clone()
-            Memory.keep(BEDROCK_SPEND, std.json.encode(now))
-            return now.told()?
-        }
+    let by_hand = !ctx.setting("BY_HAND").is_empty()
+    if old is .Some(x) && !by_hand && x.fits(now) {
+        now.at = x.at
+        now.sum = x.sum
+        now.kind = x.kind.clone()
+        now.message = x.message.clone()
+        Memory.keep(BEDROCK_SPEND, std.json.encode(now))
+        return now.told()?
     }
+    let last = if old is .Some(x) { x.at } else { 0.0 }
+    if cut is .Some(x) && !by_hand && x.at > last && x.fits(now) { return BedrockKept { account: now.account.clone(), ..x.clone() }.told()? }
+    let mark = BedrockKept { kind: offline("").kind, message: "AWS Cost Explorer did not answer within the time limit of an earlier call.", ..now.clone() }
+    Memory.keep(BEDROCK_ASKED, std.json.encode(mark))
     let heard = false
-    match try bedrock_spend(ctx, k, mut heard) {
+    let answer = try bedrock_spend(ctx, k, mut heard)
+    Memory.keep(BEDROCK_ASKED, "")
+    match answer {
         .Ok(sum) => { now.sum = sum }
         .Err(f) => {
             if !heard { fail Failure { kind: f.kind.clone(), message: f.message.clone(), owner: now.account.clone() } }

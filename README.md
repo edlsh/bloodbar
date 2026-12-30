@@ -289,6 +289,8 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 - **Weekly limit reached** next to the five hours means that they can't be used before the week starts again.
 - With figures from the status line, the menu leaves out a model family that you never used while another one is in use. With figures
   from `agy` itself it shows all of them. Settings always does.
+- **Options → Fullest quota in the menu bar** shows the five-hour or weekly quota with the least left, of all families. It is off by
+  default; then Gemini comes first. A quota that you chose under **Quota in the menu bar** counts more.
 
 </details>
 

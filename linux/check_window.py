@@ -411,7 +411,8 @@ def checks():
         assert app.tray.get_menu().get_children()[2].get_label() == "Claude   50% used"
         [claude, _] = json.loads(script("window", "figures")[1])["providers"]
         assert (claude["old"], claude["kept"], claude["summary"]) == (False, True, "50% used")
-        reports[0].update(at=now - 5 * hour, tried=now, kind="network-failure", error="No answer.")
+        # Old, past 30 minutes, while its 5-hour reset is still inside the window from the figure's own time.
+        reports[0].update(at=now - 45 * 60000, tried=now, kind="network-failure", error="No answer.")
         (settings / "reports.json").write_text(json.dumps(reports))
         app.refresh()
         until("old figures", lambda: settled() and app.frame["rows"][0]["old"])

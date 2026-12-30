@@ -156,7 +156,7 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used. `blocked`
   says that a longer window is used up, so nothing is left of this one until `blockedUntil`, if that is known; `usedPercent` stays what the service said.
-- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap
+- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. `pace` counts the working days chosen in Settings. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
 `redacted` replaces the part before the @ of email addresses. Other names in `pluginDetails` stay visible, as in CodexBar: those of keys

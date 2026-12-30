@@ -16,6 +16,10 @@ pub struct FigureWindow {
     @std.Json(omit_empty) resetsAt: Option<u64> = .None
     // Where its present speed leads. See outlook_of.
     @std.Json(omit_empty) forecast: str = ""
+    // When nothing is left, or else the percentage used at the reset. Only where the working days count, because a widget draws a straight
+    // line by itself.
+    @std.Json(omit_empty) emptyAt: Option<u64> = .None
+    @std.Json(omit_empty) end: Option<u64> = .None
     // The longer window that blocks this one, which then counts as used up until that one ends, and what this one itself has used.
     @std.Json(omit_empty) blockedBy: str = ""
     @std.Json(omit_empty) own: Option<u64> = .None
@@ -157,13 +161,6 @@ priv fn cost_text(x: Option<f64>, missing: bool, code: str) -> str {
     let text = if missing { short_cost(cost, code) } else { money_in(cost, code) }
     if std.f64.is_finite(cost) && text.len() <= MOST_TEXT { text } else { NOT_KNOWN.clone() }
 }
-// See aged_quota. A moment that has passed is no forecast, and neither is a window that had just started then.
-priv fn aged_outlook(id: str, l: Limit, seen: f64, now: f64) -> str {
-    if (l.resetsAt ?? 0.0) <= now { return "" }
-    let text = outlook_of(id, l, seen)
-    if text == "short" { if pace_of(id, l, seen) is .Some(p) { if p.empty_in <= now - seen { return "" } } }
-    if text == "start" && outlook_of(id, l, now) != "start" { "" } else { text }
-}
 // For an account without figures it has what the logs say, as the card does.
 priv fn figure_money(kind: str, r: Report, today: str) -> Option<FigureMoney> {
     let out = FigureMoney {}
@@ -252,7 +249,7 @@ priv fn figure_days(r: Report, amounts: bool, today: str) -> Option<FigureDays> 
 pub fn widget_reports(folder: str, s: Settings, now: f64) -> Vec<Report> needs { std.sys.Fs } {
     shown_reports(folder, s).filter { r => (r.usage.is_some() || r.costs.is_some()) && r.at <= now && now - r.at < 604800000.0 }.map { r => menu_usage(r) }
 }
-priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64) -> FigureAccount {
+priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64, habit: Habit) -> FigureAccount {
     let out = FigureAccount { id: public_id(w.id, .Redacted), provider: w.kind(), name: short_name(w.kind()), account: veil_of(s).account(w.id) }
     for r in reports {
         if r.provider != w.id { continue }
@@ -262,7 +259,7 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
         let u = r.usage ?? continue
         out.at = .Some(r.seen().to_u64())
         let seen = least(r.seen(), now)
-        let all = widget_quotas(w, u, seen, now)
+        let all = widget_quotas(w, u, seen, now, habit)
         let best = first_quota(all.map { x => x.0.clone() }, now)
         let main = u.primary.is_some() || u.secondary.is_some() || u.tertiary.is_some()
         let named: Vec<Extra> = []
@@ -273,7 +270,7 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
             // Antigravity's main windows are the fullest of its named ones. One whose name is not known stays, or nobody would see it.
             if w.kind() == "antigravity" { all.retain { x => !named.any({ e => same_limit(e.window, x.0.limit) }) } }
             for i in 0..named.len() {
-                let q = aged_quota(w.kind(), plain(named[i].window), named[i].title.clone(), seen, now)
+                let q = quota_of(w.kind(), plain(named[i].window), named[i].title.clone(), seen, now, habit)
                 q.blocked = held[i]
                 all.push((q, named[i].title.clone()))
             }
@@ -304,9 +301,13 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
             if leads { out.first = .Some(out.windows.len()) }
             let x = FigureWindow {
                 label: q.label.clone(), figure: percent_text(q.limit.usedPercent, s.showUsed), used: percent_of(q.limit.usedPercent), late: q.late
-                resetsAt: whole_minute(q.limit.resetsAt), forecast: aged_outlook(w.kind(), q.limit, seen, now)
+                resetsAt: whole_minute(q.limit.resetsAt), forecast: outlook_of(w.kind(), q.limit, seen, now, habit)
             }
             if q.limit.windowMinutes is .Some(m) { if m > 0.0 { x.minutes = .Some(m.to_u64()) } }
+            if q.pace is .Some(p) && habit.counts(q.limit.windowMinutes ?? 0.0) {
+                if x.forecast == "short" { x.emptyAt = whole_minute(.Some(now + p.empty_in)) }
+                if x.forecast == "lasts" { x.end = .Some(percent_of(q.limit.usedPercent / p.expected * 100.0)) }
+            }
             let said = reported(w, u, now, title, q.limit.windowMinutes)
             if q.blocked {
                 x.blockedBy = blocker(all, q)
@@ -323,11 +324,11 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
 /// Every account that is on, in menu order, also one without figures yet. What does not fit is left out: histories first, those of the
 /// last accounts before the others, and then whole accounts, which `more` counts. `zone` is the local time's distance from UTC in
 /// milliseconds.
-pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64 = 0.0) -> Figures {
-    let order = ranked(s, reports, now)
+pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64, habit: Habit, zone: f64 = 0.0) -> Figures {
+    let order = ranked(s, reports, now, habit)
     let whole: Vec<FigureAccount> = []
     for id in s.providers {
-        let a = figure_account(s, wiring(id) ?? continue, reports, history, now, zone)
+        let a = figure_account(s, wiring(id) ?? continue, reports, history, now, zone, habit)
         for i in 0..order.len() { if order[i].1.provider == id { a.rank = .Some(i) } }
         whole.push(a)
     }

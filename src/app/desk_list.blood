@@ -1,0 +1,192 @@
+namespace bloodbar
+
+// The order of the providers and how to take a new one back, the pages that were open, and what a provider's page says beside its
+// quotas. desk_list_view.blood draws the buttons.
+
+/// The order before the last change of it, and the one that the change made.
+pub struct OrderUndo { before: Vec<str>, after: Vec<str>, by_name: bool }
+/// The usual order, in which a new install lists the providers. Accounts stay next to each other in their own order.
+pub fn usual_order(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for kind in provider_ids() { for id in list { if kind_of(id) == kind { out.push(id.clone()) } } }
+    for id in list { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+/// The providers that are on as the list shows them. Sorting by name is only a view of the list; the menu keeps its own order.
+pub fn listed_kinds(s: Settings) -> Vec<str> {
+    let out = provider_groups(s.providers)
+    if s.listByName { out.sort_by { a, b => by_name(provider_title(a), provider_title(b)) } }
+    out
+}
+priv fn provider_title(kind: str) -> str { if wiring(kind) is .Some(w) { w.name.clone() } else { kind.clone() } }
+/// Remembers how to take back a change of the order. The settings are those after the change.
+pub fn note_order(mut d: Desk, c: Change, old: Vec<str>, old_by_name: bool) {
+    match c {
+        .Before { .. } | .Shift { .. } | .First(_) | .UsualOrder => {
+            if old != d.settings.providers || old_by_name != d.settings.listByName { d.undo = .Some(OrderUndo { before: old.clone(), after: d.settings.providers.clone(), by_name: old_by_name }) }
+        }
+        .PutBack { .. } => { d.undo = .None }
+        // A choice that was made since then stays.
+        .ByName(on) => { if d.undo is .Some(u) { d.undo = .Some(OrderUndo { before: u.before.clone(), after: u.after.clone(), by_name: on }) } }
+        _ => ()
+    }
+}
+/// The change that takes the last new order back. None after the menu or the command line changed the list since then.
+pub fn order_back(d: Desk) -> Option<Change> {
+    let u = d.undo ?? return .None
+    if d.settings.providers != u.after { return .None }
+    .Some(.PutBack { before: u.before.clone(), after: u.after.clone(), by_name: u.by_name })
+}
+
+// ---- The pages that were open ----
+
+priv const PAGES_MOST: u64 = 50
+/// Call this before another page opens.
+pub fn leave_page(mut d: Desk) {
+    d.back.push(d.pane.clone())
+    if d.back.len() > PAGES_MOST { d.back = d.back.slice(1, d.back.len()) }
+    d.ahead = []
+}
+/// The page that Back or Forward opens, and the ones behind it. A page whose account is gone is left out.
+pub fn next_page(d: Desk, back: bool) -> Option<(str, Vec<str>)> {
+    let list = if back { d.back } else { d.ahead }
+    let n = list.len()
+    while n > 0 {
+        n -= 1
+        if list[n] != d.pane && (!list[n].contains("@") || is_known(list[n], d.settings)) { return .Some((list[n].clone(), list.slice(0, n))) }
+    }
+    .None
+}
+/// Opens the page before this one, or the one after it.
+pub fn turn_page(mut d: Desk, back: bool) needs { DeskWork } {
+    let (key, rest) = next_page(d, back) ?? return
+    let other = if back { d.ahead.clone() } else { d.back.clone() }
+    other.push(d.pane.clone())
+    let _ = perform(mut d, .Pane { key }, "")
+    if back { d.back = rest; d.ahead = other } else { d.ahead = rest; d.back = other }
+}
+
+// ---- What the buttons and menus of the list mean ----
+
+pub fn list_wanted(key: str) -> Option<Want> {
+    let p = key.split("/")
+    let id = p.get_cloned(1) ?? ""
+    .Some(match p[0] {
+        "by-name" => .Edit { change: .ByName { on: id == "on" } }
+        "usual-order" => .Edit { change: .UsualOrder }
+        "undo-order" | "undo-key" => .UndoOrder
+        "paid" => .Pane { key: id }
+        "turn-on" => .Edit { change: .Enable { id, on: true } }
+        "turn-off" => .Edit { change: .Enable { id, on: false } }
+        "back" => .Turn { back: true }
+        "forward" => .Turn { back: false }
+        _ => return .None
+    })
+}
+/// The menu of the button next to the search field.
+pub fn order_actions(d: Desk) -> Vec<RowAction> {
+    let s = d.settings
+    [
+        RowAction { key: if s.listByName { "by-name/off" } else { "by-name/on" }, title: "Sort This List by Name", icon: if s.listByName { "checkmark" } else { "" } }
+        RowAction { key: "usual-order", title: "Usual Order, Also in the Menu", icon: "", enabled: s.listByName || usual_order(s.providers) != s.providers }
+        RowAction { key: "undo-order", title: "Undo New Order", icon: "", enabled: order_back(d).is_some() }
+    ]
+}
+
+// ---- The state of a service ----
+
+/// What is known about a service: the newest answer of its status page among the provider's accounts, and when that was asked.
+priv struct Service { trouble: Option<Trouble> = .None, at: f64 }
+priv fn service_of(d: Desk, kind: str, own: str) -> Option<Service> {
+    if !d.settings.incidents { return .None }
+    let best: Option<Service> = .None
+    for r in d.reports {
+        if kind_of(r.provider) != kind || !(r.provider == own || d.settings.providers.contains(r.provider)) || !(r.statusKnown || r.trouble.is_some()) { continue }
+        if best is .Some(b) { if b.at >= r.asked() { continue } }
+        best = .Some(Service { trouble: if r.trouble is .Some(t) { .Some(Trouble { level: t.level.clone(), words: plain_line(t.words) }) } else { .None }, at: r.asked() })
+    }
+    best
+}
+// After this time an answer says how old it is, and "all is well" is no longer worth saying.
+priv const STATUS_FRESH: f64 = 7200000.0
+priv fn outage_words(t: Trouble, at: f64, now: f64) -> str { if now - at <= STATUS_FRESH { t.words.clone() } else { "${t.words}, ${age(now - at)}" } }
+/// Marks a row of the list. Trouble with the sign-in stays in its note, because only the user can end that.
+pub fn mark_outage(mut row: SideRow, d: Desk, busy: bool, now: f64) {
+    let s = service_of(d, row.key, "") ?? return
+    let t = s.trouble ?? return
+    row.outage = t.level.clone()
+    row.outage_words = outage_words(t, s.at, now)
+    if !busy && now - s.at <= STATUS_FRESH { row.note = t.words.clone() }
+}
+priv fn service_line(d: Desk, id: str, now: f64) -> Option<DeskLine> {
+    let s = service_of(d, kind_of(id), id) ?? return .None
+    if s.trouble is .Some(t) { return .Some(DeskLine { key: "service", title: "Service status", problem: outage_words(t, s.at, now), problem_ink: trouble_ink(t.level) }) }
+    if now - s.at <= STATUS_FRESH { .Some(DeskLine { key: "service", title: "Service status", control: .Value { text: "No known problems" } }) } else { .None }
+}
+
+// ---- Costs and details of a provider's page ----
+
+priv fn list_cost(h: History, from: str) -> str {
+    let cost = 0.0
+    let tokens = 0.0
+    let requests = 0.0
+    for e in h.entries { if e.date >= from { cost += e.cost; tokens += entry_tokens(e); requests += e.requests } }
+    let unpriced = h.entries.any { e => e.date >= from && (e.unpricedRequestCount ?? 0) > 0 }
+    let parts: Vec<str> = []
+    if cost >= 0.01 { parts.push(money_in(cost, h.currency)) } else if cost > 0.0 { parts.push("<${money_in(0.01, h.currency)}") } else if unpriced { parts.push("no known price") }
+    if tokens > 0.0 { parts.push("${tally_text(tokens)} tokens") }
+    // Requests without a price or tokens: the count is all there is to say.
+    if parts.is_empty() && requests > 0.0 { parts.push(list_requests(requests.to_u64(), "without a cost")) }
+    if parts.is_empty() { money_in(0.0, h.currency) } else { std.text.join(parts, " · ") }
+}
+priv fn list_requests(n: u64, what: str) -> str { "$n ${if n == 1 { "request" } else { "requests" }} $what" }
+/// What the logs on this Mac add up to. The day is named by its date, because the last check can be from yesterday.
+pub fn log_cost_lines(r: Report) -> Vec<DeskLine> {
+    let h = shown_costs(r) ?? return []
+    let unpriced: u64 = 0
+    let unfinished: u64 = 0
+    if r.costs is .Some(all) { for e in all.entries { unpriced += e.unpricedRequestCount ?? 0; unfinished += e.incompleteRequestCount ?? 0 } }
+    let missing: Vec<str> = []
+    if unpriced > 0 { missing.push(list_requests(unpriced, "without a known price")) }
+    if unfinished > 0 { missing.push(list_requests(unfinished, "that never finished")) }
+    [
+        DeskLine { key: "cost-day", title: "Cost on ${day_label(h.windowEnd)}", control: .Value { text: list_cost(h, h.windowEnd) } }
+        DeskLine { key: "cost-all", title: "Cost, ${h.historyLabel.replace("Last ", "last ")}", note: "At list prices, from the logs on this Mac.${if missing.is_empty() { "" } else { " Not counted: ${std.text.join(missing, " and ")}." }}", control: .Value { text: list_cost(h, "") } }
+    ]
+}
+/// The costs, the end of the plan and the state of the service, for the end of a provider's usage.
+pub fn further_lines(d: Desk, id: str, report: Option<Report>, now: f64) -> Vec<DeskLine> {
+    let out: Vec<DeskLine> = []
+    if report is .Some(r) {
+        let costs = log_cost_lines(r)
+        if r.usage is .Some(u) {
+            if u.costUsage is .Some(h) { costs = if h.entries.len() > 0 { [DeskLine { key: "cost-all", title: "Cost, ${h.historyLabel.replace("Last ", "last ")}", control: .Value { text: list_cost(h, "") } }] } else { [] } }
+        }
+        out = costs
+        if r.usage is .Some(u) {
+            if u.subscriptionRenewsAt is .Some(t) { if t > now { out.push(DeskLine { key: "renews", title: "Renews", control: .Value { text: countdown(t - now) } }) } }
+            let ending = ending_text(kind_of(id), u, d.wall, now)
+            if !ending.is_empty() { out.push(DeskLine { key: "ends", title: ending }) }
+        }
+    }
+    if service_line(d, id, now) is .Some(l) { out.push(l) }
+    out
+}
+priv fn detail_line(title: str, value: str) -> DeskLine { DeskLine { key: "detail", title: plain_line(title), control: .Value { text: plain_line(value) } } }
+/// Every section that the menu shows below the quotas, with all its rows. The page draws no charts, so one that comes without rows is
+/// listed day by day.
+pub fn detail_groups(report: Option<Report>) -> Vec<DeskGroup> {
+    let out: Vec<DeskGroup> = []
+    let u = (report ?? return out).usage ?? return out
+    for s in u.details {
+        let lines: Vec<DeskLine> = []
+        let title = s.title.clone() ?? ""
+        for x in s.rows { lines.push(detail_line(x.label, if x.secondaryValue is .Some(v) { "${x.value} · $v" } else { x.value.clone() })) }
+        if lines.is_empty() { if s.chart is .Some(c) {
+            if title.is_empty() { title = c.title.clone() ?? "" }
+            for p in c.points { lines.push(detail_line(day_label(p.label), figure_text(p.value, c.unit ?? ""))) }
+        } }
+        if lines.len() > 0 { out.push(DeskGroup { title: if title.is_empty() { "Details" } else { plain_line(title) }, lines }) }
+    }
+    out
+}

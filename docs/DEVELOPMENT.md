@@ -23,9 +23,11 @@ whether this Mac is light or dark.
 
 Tests can still write files in `/private/tmp` and other shared folders outside of your home folder. The sandbox also cannot protect your
 clipboard, because macOS has one service for all clipboards. A test or hidden preview must make its own with `pasteboardWithUniqueName`,
-and hand it to a function that would take yours. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
-line breaks this rule, so it needs Node. That follows calls by name. It misses a click or key that AppKit itself delivers, a function that
-is passed on without being called, and C code.
+and hand it to a function that would take yours. The hidden previews run outside of the sandbox, so they must not save a preference
+either, for example with `setFrameAutosaveName:`. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
+line breaks one of these rules, so it needs Node. A preview is every file or folder with "preview" in its name, and every program next to
+the app. The check follows calls by name. It misses a click or key that AppKit itself delivers, a function that is passed on without being
+called, and C code.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
 run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the
@@ -69,7 +71,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
@@ -91,7 +93,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
-| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard, and checks the rule itself with invented source. |
+| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard or save a preference, and checks the rules themselves with invented source. |
 | `node --test tools/leftovers.test.mjs` | Leaves programs running on purpose, in a small project of its own, and fails when `tools/test.sh` does not stop and name them. |
 | `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |

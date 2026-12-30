@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import resource
 import stat
 import subprocess
 import sys
@@ -27,11 +28,15 @@ class Data(http.server.BaseHTTPRequestHandler):
             status = 503 if self.server.received.count("/busy") % 2 else 200
             extra = {"Retry-After": "0"}
         elif self.path == "/limited":
-            status = 429
+            status, extra = 429, {"Retry-After": "0"}
         elif self.path == "/slow":
             time.sleep(1.5)
         elif self.path == "/reflect":
             text = headers.get("authorization", "")
+        elif self.path == "/echo":
+            extra = {"X-Echo": "you sent " + headers.get("authorization", "")}
+        elif self.path == "/escaped":
+            text = json.dumps({"got": headers.get("authorization", "")}).replace("/", "\\/")
         elif self.path == "/page":
             text = '<meta name="plan" content="Team"><b>12 of 40</b>'
         self.send_response(status)
@@ -80,7 +85,7 @@ class Plugins:
         return json.loads(self.cli("inspect", "unit"))
 
     def approve(self, *repeated):
-        self.cli("approve", "unit", self.inspect()["digest"], *repeated)
+        return self.cli("approve", "unit", self.inspect()["digest"], *repeated)
 
     def settings(self, **values):
         (self.folder / "unit.json").write_text(json.dumps(values))
@@ -333,6 +338,18 @@ def verify_address_and_keys(p):
     p.make('const r = await ctx.http.get(ctx.settings.BASE_URL + "/reflect"); return {identity: {loginMethod: r.bodyText}};', **service)
     p.approve(p.origin)
     assert "sent the key back" in p.refused("fetch", "unit")
+    p.make('const r = await ctx.http.get(ctx.settings.BASE_URL + "/echo"); return {identity: {loginMethod: r.headers["x-echo"].slice(9, 30)}};', **service)
+    said = p.approve(p.origin)
+    assert "sent the key back" in p.refused("fetch", "unit")
+    assert f"SERVICE_KEY with every request, to each of these addresses: {p.origin}" in said and "can read SECOND_KEY, SPARE_KEY itself" in said
+    p.key("SERVICE_KEY", 'invented/service+key"1')
+    p.make('const r = await ctx.http.getJSON(ctx.settings.BASE_URL + "/escaped"); return {identity: {loginMethod: r.json.got.slice(7, 20)}};', **service)
+    p.approve(p.origin)
+    assert "sent the key back" in p.refused("fetch", "unit")
+    p.key("SERVICE_KEY", "invented-service-key")
+    # A key of the host needs HTTPS where the plugin's own source names the address.
+    p.make(body, **{**service, "endpoints": [p.origin]})
+    p.cli("inspect", "unit", ok=False)
     p.make("return {primary: {usedPercent: 1}}", **{**service, "endpoints": [{**entered, "policy": "https-or-loopback-http"}]})
     assert p.inspect()["missingSettings"] == ["BASE_URL"]
 
@@ -353,6 +370,8 @@ def verify_storage(p):
     assert [p.usage()["primary"]["usedPercent"] for _ in range(3)] == [1, 2, 3]
     assert json.loads(p.values.read_text()) == {"version": 1, "values": {"runs": "3"}}
     assert stat.S_IMODE(p.values.stat().st_mode) == 0o600
+    assert stat.S_IMODE(p.values.parent.stat().st_mode) == 0o700
+    assert [stat.S_IMODE(f.stat().st_mode) for f in p.values.parent.iterdir()] == [0o600, 0o600]
     saved = p.values.read_text()
     # Replacing the functions inside of the sandbox does not help: the host checks again.
     around = "const has = String.prototype.includes; String.prototype.includes = () => false;"
@@ -384,15 +403,102 @@ def verify_storage(p):
     assert p.values.read_text() == "damaged"
 
 
+def verify_limits(p):
+    received = p.server.received
+
+    def sends(body, count, ok=False):
+        p.make(body.replace("ORIGIN", json.dumps(p.origin)))
+        p.approve()
+        del received[:]
+        said = p.cli("fetch", "unit") if ok else p.refused("fetch", "unit")
+        assert len(received) == count, (body, len(received))
+        return said
+
+    done = "return {primary: {usedPercent: 1}};"
+    sends(f'for (let i = 0; i < 64; i++) await ctx.http.get(ORIGIN + "/usage"); {done}', 64, ok=True)
+    assert "more than 64 requests" in sends('for (;;) await ctx.http.get(ORIGIN + "/usage");', 64)
+    # Also over a second attempt, repeated requests and optional ones.
+    again = 'for (let i = 0; i < 40; i++) await ctx.http.get(ORIGIN + "/usage"); throw ctx.fail.rateLimited("x", {retryAfterSeconds: 0});'
+    assert "more than 64 requests" in sends(again, 64)
+    sends('for (;;) await ctx.http.get(ORIGIN + "/limited", {retryPolicy: "transientIdempotent"}).catch(() => 0);', 64)
+    sends('for (;;) await ctx.http.getWithOptional(ORIGIN + "/usage", ORIGIN + "/page", {optionalBudgetSeconds: 5});', 64)
+    sends('await ctx.http.post(ORIGIN + "/limited", {body: {}});', 2)
+    # A script can fill only its own small memory, also before anybody approved it.
+    fill = "const a = []; try { for (;;) a.push(new Uint8Array(65536)); } catch {} a.length = 0;"
+    p.make(f"{fill} {done}")
+    p.source.write_text(fill + p.source.read_text())
+    p.approve()
+    p.run("fetch", "unit")
+    p.make(f"""const zones = new Set(); let refused = 0;
+               for (let i = 0; i < 40000; i++) {{
+                 const zone = [..."america/new_york"].map((c, n) => i >> n & 1 ? c.toUpperCase() : c).join("");
+                 try {{ ctx.date.addMonths(ctx.date.now(), 1, zone); zones.add(zone); }} catch {{ refused++; }}
+               }}
+               for (let i = 0; i < 40000; i++) ctx.format.currency(i, "USD");
+               return {{primary: {{usedPercent: zones.size}}, details: [{{rows: [{{label: "refused", value: String(refused > 30000)}}]}}]}};""")
+    p.approve()
+    got = p.usage()
+    assert (got["primary"]["usedPercent"], got["details"][0]["rows"][0]["value"]) == (32, "true"), got
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
+    assert peak < 400, f"{peak:.0f} MB"
+
+
+# Runs inside the host's process before it. Names get invented addresses, and a connection to another computer ends the process.
+FAKE_DNS = """
+import dns from "node:dns/promises"; import net from "node:net"; import {syncBuiltinESMExports} from "node:module"; import {writeSync} from "node:fs";
+const all = JSON.parse(process.env.FAKE).map(address => ({address, family: net.isIP(address)}));
+dns.lookup = async (name, options) => options?.all ? all : all.find(x => x.family === 4) ?? all[0];
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...given) {
+  const to = Array.isArray(given[0]) ? given[0][0] : given[0];
+  const check = address => { if (address !== "127.0.0.1") { writeSync(2, "CONNECTS " + address); process.exit(7); } };
+  if (net.isIP(to.host)) check(to.host); else to.lookup(to.host, {}, (_error, address) => check(address));
+  return connect.apply(this, given);
+};
+syncBuiltinESMExports();
+"""
+
+
+def verify_names(p):
+    """What a name resolves to counts, not what it looks like. This starts the host directly, because the CLI gives it no environment."""
+    beside = Path(p.binary).parent
+    host = next(path for path in [beside / "../Resources/plugins/host.mjs", beside / "plugins/host.mjs"] if path.exists())
+    node = next(path for path in ["/usr/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"] if os.path.exists(path))
+    fake = p.folder.parent / "fake.mjs"
+    fake.write_text(FAKE_DNS)
+    entered = [{"setting": "BASE_URL", "policy": "https-or-private-network-http"}]
+
+    def ask(endpoints, base, addresses):
+        p.make(f'await ctx.http.get("{base}/usage"); return {{primary: {{usedPercent: 1}}}};', endpoints=endpoints,
+               settings=[{"key": "BASE_URL", "type": "plain"}])
+
+        def run(mode, digest):
+            given = {"settings": {"BASE_URL": base}, "secrets": {}, "values": {}}
+            return subprocess.run([node, "--no-warnings", "--import", fake.as_uri(), str(host.resolve()), str(p.source), mode, digest], text=True, capture_output=True,
+                                  env={"PATH": "/usr/bin:/bin", "FAKE": json.dumps(addresses)}, timeout=30, input=json.dumps(given))
+        done = run("fetch", json.loads(run("inspect", "").stdout)["digest"])
+        return done.stderr if done.returncode == 7 else json.loads(done.stdout).get("error", "answered")
+
+    public, fixed = "https://api.example.com", ["https://api.example.com"]
+    for address in ["10.0.0.5", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.5", "100.64.0.1", "0.0.0.0", "224.0.0.1"]:
+        assert "private network" in ask(fixed, public, [address]), address
+    assert ask(fixed, public, ["93.184.216.34"]) == "CONNECTS 93.184.216.34"
+    for address in ["93.184.216.34", "2606:2800:220:1::1", "0.0.0.0"]:
+        assert "Without HTTPS" in ask(entered, "http://nas.local", [address]), address
+    assert ask(entered, "http://nas.local", ["192.168.1.5"]) == "CONNECTS 192.168.1.5"
+    assert ask(entered, public, ["192.168.1.5"]) == "CONNECTS 192.168.1.5"
+    assert ask(entered, f"http://nas.local:{p.server.server_port}", ["127.0.0.1"]) == "answered"
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Data) as server:
         server.received, server.requests = [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage]:
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_names]:
                 plugins.settings(TENANT="usage")
                 check(plugins)
         finally:
             server.shutdown()
-    print("Plugin isolation, approval, functions, figures, addresses, keys and stored values passed.")
+    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values and limits passed.")

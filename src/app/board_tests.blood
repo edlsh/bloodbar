@@ -1,0 +1,84 @@
+namespace bloodbar
+
+priv const LAST: str = "2026-12-28"
+priv fn board_entry(date: str, cost: f64, incomplete: u64, unpriced: u64) -> Entry { Entry { date: date.clone(), model: .Some("m"), requests: 2.0, cost, incompleteRequestCount: some_count(incomplete), unpricedRequestCount: some_count(unpriced) } }
+priv fn board_history(entries: Vec<Entry>) -> History { History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: LAST.clone(), entries: entries.clone() } }
+priv fn one_board(r: Report, sight: Sight, all: bool) -> Board { board(Settings { providers: [r.provider.clone()] }, [r.provider.clone()], [r.clone()], BoardOptions { sight, all_accounts: all }, 1798468215000.0) }
+
+test "a snapshot says which days and sums leave requests out, and why" {
+    let h = board_history([board_entry("2026-12-01", 3.0, 0, 0), board_entry("2026-12-26", 0.0, 2, 0), board_entry("2026-12-27", 0.0, 0, 4), board_entry(LAST, 2.0, 0, 0), board_entry(LAST, 0.0, 1, 3)])
+    let c = board_costs(h, true)
+    assert c.todayUSD == .Some(2.0) && c.todayIncompleteRequestCount == .Some(1) && c.todayUnpricedRequestCount == .Some(3)
+    assert c.last30DaysUSD == .Some(5.0) && c.last30DaysIncompleteRequestCount == .Some(3) && c.last30DaysUnpricedRequestCount == .Some(7)
+    assert c.daily.len() == 30 && c.daily[0].date == "2026-11-29" && c.daily[29].date == LAST
+    assert std.json.encode(c.daily[2]) == "{\"date\":\"2026-12-01\",\"costUSD\":3.0}"
+    assert std.json.encode(c.daily[3]) == "{\"date\":\"2026-12-02\",\"costUSD\":0.0}"
+    // Requests and not one known cost: that is unknown, not zero, whichever kind they are.
+    assert std.json.encode(c.daily[27]) == "{\"date\":\"2026-12-26\",\"costUSD\":null,\"incompleteRequestCount\":2}"
+    assert std.json.encode(c.daily[28]) == "{\"date\":\"2026-12-27\",\"costUSD\":null,\"unpricedRequestCount\":4}"
+    assert std.json.encode(c.daily[29]) == "{\"date\":\"2026-12-28\",\"costUSD\":2.0,\"incompleteRequestCount\":1,\"unpricedRequestCount\":3}"
+    // A service's last day need not be today here.
+    let theirs = board_costs(h, false)
+    assert theirs.todayUSD.is_none() && theirs.todayIncompleteRequestCount.is_none() && theirs.todayUnpricedRequestCount.is_none() && theirs.daily.len() == 30
+    let row = one_board(Report { provider: "claude", at: 0.0, costs: .Some(h) }, .Redacted, false).providers[0].clone()
+    assert std.json.encode(row).contains("\"todayIncompleteRequestCount\":1,\"last30DaysIncompleteRequestCount\":3,\"todayUnpricedRequestCount\":3,\"last30DaysUnpricedRequestCount\":7,\"daily\":[{\"date\":\"2026-11-29\"")
+}
+test "complete costs look as before, and days that do not add up are left out" {
+    let c = board_costs(board_history([board_entry(LAST, 2.0, 0, 0)]), true)
+    assert std.json.encode(c).starts_with("{\"todayUSD\":2.0,\"last30DaysUSD\":2.0,\"daily\":[")
+    assert board_costs(board_history([board_entry(LAST, 2.0, 0, 0), board_entry("Total", 1.0, 0, 0)]), true).daily.is_empty()
+    assert std.json.encode(board_costs(board_history([board_entry(LAST, 0.0, 0, 0)]), true)) == "{\"todayUSD\":0.0,\"last30DaysUSD\":0.0}"
+}
+test "requests that only had to be left out add nothing to the cards" {
+    let none = Entry { date: LAST.clone(), model: .Some("m"), incompleteRequestCount: .Some(3) }
+    assert !board_history([none.clone()]).counts() && board_history([none, board_entry(LAST, 0.0, 0, 0)]).counts()
+}
+test "a snapshot has the provider's details, as far as someone may see them" {
+    let r = Report { provider: "openrouter", at: 0.0, usage: .Some(Snapshot { details: [
+        Section { rows: [row("Rate limit", "20 a minute")] }
+        Section { title: .Some("Models"), rows: [Row { label: "model-a", value: "$$4.00", secondaryValue: .Some("9 requests"), usageValue: .Some(4.0) }, row("Key of ada@example.com", "$$1.00")] }
+        Section { title: .Some(SPACES_TITLE), rows: [row("Rocket Team", "$$3.00")] }
+        Section { title: .Some("Only a chart"), chart: .Some(Chart { points: [Point { label: "a", value: 1.0 }] }) }
+    ] }) }
+    let full = one_board(r, .Full, false).providers[0].clone()
+    assert full.pluginDetails.map { d => d.title.clone() } == ["Details", "Models", SPACES_TITLE]
+    assert std.json.encode(full.pluginDetails[1].rows[0]) == "{\"label\":\"model-a\",\"value\":\"$$4.00 · 9 requests\",\"amount\":4.0}"
+    let some = std.json.encode(one_board(r, .Redacted, true))
+    assert some.contains("Key of redacted@example.com") && some.contains("\"accounts\":[{") && !some.contains("ada@") && !some.contains("Rocket Team")
+    for all in [false, true] { assert !std.json.encode(one_board(r, .Hidden, all)).contains("pluginDetails") }
+    let accounts = one_board(r, .Redacted, true).providers[0].accounts.clone() ?? []
+    assert accounts.len() == 1 && accounts[0].pluginDetails.len() == 2
+}
+
+priv fn asked_for(path: str) -> ServeReply { match serve_gate("GET $path HTTP/1.1\r\nHost: 127.0.0.1:8080", ServeOptions { digest: feed_digest("0123456789abcdef0123456789abcdef") }) { .Closed { reply } => reply.clone(), .Open { .. } => ServeReply { status: 0 } } }
+priv fn png_number(b: Vec<u8>, at: u64) -> u64 { (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64() }
+test "the server has an icon for every provider, and nothing else, without the token" {
+    for id in provider_ids() {
+        let r = asked_for("/icons/$id.png")
+        assert r.status == 200 && r.kind == "image/png" && r.picture.len() > 60
+    }
+    for path in ["/icons/nobody.png", "/icons/codex.svg", "/icons/../codex.png", "/icons/codex@Client.png", "/icons/%63odex.png", "/icons/.png"] { let r = asked_for(path); assert (r.status == 404 || r.status == 401) && r.picture.is_empty() && !r.body.contains("Client") }
+    let whole = reply_bytes(asked_for("/icons/codex.png"))
+    let text = ""
+    for b in whole { if b >= ' ' && b < 0x7f || b == '\r' || b == '\n' { text.push(std.text.from_utf8([b]) ?? "") } }
+    assert text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: public, max-age=86400\r\n") && text.contains("Content-Length: ${asked_for("/icons/codex.png").picture.len()}\r\n")
+}
+test "an icon is a whole picture and shows the menu's shape the right way up" {
+    let b = icon_png("claude") ?? []
+    let mask = std.enc.base64_decode_vec(icon_mask("claude"), .Standard)?
+    assert png_number(b, 0) == 0x89504E47 && png_number(b, 16) == 32 && png_number(b, 20) == 32
+    // Every part ends with the checksum of its name and data.
+    let at: u64 = 8
+    let parts: u64 = 0
+    let pixels: Vec<u8> = []
+    while at < b.len() {
+        let n = png_number(b, at)
+        assert std.hash.crc32(b.slice(at + 4, at + 8 + n)).to_u64() == png_number(b, at + 8 + n)
+        if parts == 1 { pixels = std.compress.deflate.inflate_zlib(b.slice(at + 8, at + 8 + n), std.compress.deflate.Options {})? }
+        at += n + 12
+        parts += 1
+    }
+    assert parts == 3 && at == b.len() && pixels.len() == 32 * 65
+    for y in 0..32u64 { assert pixels[y * 65] == 0; for x in 0..32u64 { assert pixels[y * 65 + 1 + x * 2] == 0 && pixels[y * 65 + 2 + x * 2] == 255 - mask[(31 - y) * 32 + x] } }
+    assert icon_png("nobody").is_none()
+}

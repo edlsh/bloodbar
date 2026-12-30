@@ -1,0 +1,477 @@
+namespace bloodbar
+
+// What is known about the costs of one source: a file "costs2-<source>.bin" with sums, never a text from a session. Its first part has
+// every sum that counts, and views and commands read only that. The second has what the scan needs to go on. Prices, days, projects and
+// hours are worked out when it is read, so another price list or time zone needs no new scan.
+
+/// The day is known, but not the time. `slot` is then the first of that day in UTC, whatever the time zone.
+pub const COST_DAILY: u8 = 1
+/// Only a first estimate of a request that never finished. It is counted, but its tokens are not.
+pub const COST_UNFINISHED: u8 = 2
+/// The source states the cost itself, also when that is $0. It then replaces the list price.
+pub const COST_STATED: u8 = 4
+/// No price can be right, for example because one number covers several requests.
+pub const COST_UNPRICED: u8 = 8
+
+pub const COST_SLOT: f64 = 900000.0
+priv const COST_SLOTS: i64 = 96
+priv const COST_FORMAT: str = "bloodbar costs 2"
+priv const COST_ROOM: u64 = 268435456
+
+// Prompts between two of these limits cannot be told apart afterwards. When a price list brings a new limit, the higher price therefore
+// begins only at the next one here, and those requests look too cheap. Adding the limit here makes BloodBar read the logs again.
+priv const COST_BANDS: [f64; 5] = [128000.0, 200000.0, 256000.0, 272000.0, 512000.0]
+
+/// Requests that agree in everything up to `marks` are added up. `slot`: the quarter hour since 1970, on which every time zone in use
+/// begins its days. `speed`: 0 standard, 1 Fast, 2 Ultrafast, 3 free. `band`: how many of COST_BANDS the prompt was longer than.
+/// `input` leaves out cached and written tokens; `hour` is the part of `written` that is kept for an hour, `reasoning` a part of `output`.
+@derive(Copy)
+pub struct CostRow {
+    slot: i64 = 0, session: u32 = 0, model: u32 = 0, speed: u8 = 0, band: u8 = 0, marks: u8 = 0
+    input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, hour: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0, requests: f64 = 0.0
+    cost: f64 = 0.0
+}
+/// The row of a request at this moment, with the length of its prompt.
+pub fn CostRow.placed(r: CostRow, at: f64) -> CostRow {
+    let x = r
+    x.slot = std.f64.floor(clamp(at, 0.0, 8.64e15) / COST_SLOT).to_i64()
+    x.band = cost_band(r.input + r.cached + r.written)
+    x
+}
+priv fn cost_band(prompt: f64) -> u8 {
+    let n: u8 = 0
+    for b in COST_BANDS { if prompt > b { n += 1 } }
+    n
+}
+@derive(Copy, Eq, Hash)
+priv struct CostKey { slot: i64, session: u32, model: u32, kind: u32 }
+pub struct CostSums { list: Vec<CostRow> = [], at: Map<CostKey, u64> = Map.new() }
+pub fn CostSums.add(mut s: CostSums, x: CostRow) {
+    let key = CostKey { slot: x.slot, session: x.session, model: x.model, kind: (x.speed.to_u32() << 16) | (x.band.to_u32() << 8) | x.marks.to_u32() }
+    let i = s.at.lookup(key) ?? s.list.len()
+    if i == s.list.len() { s.at.insert(key, i); s.list.push(x); return }
+    let y = s.list[i]
+    y.input += x.input
+    y.cached += x.cached
+    y.written += x.written
+    y.hour += x.hour
+    y.output += x.output
+    y.reasoning += x.reasoning
+    y.requests += x.requests
+    y.cost += x.cost
+    s.list[i] = y
+}
+
+/// A conversation. `folder` is where it ran and `repo` that folder's main repository, if known. `log` is where its requests are.
+pub struct CostSession { id: str, folder: str = "", repo: str = "", log: str = "" }
+pub fn CostSession.project(s: CostSession) -> str { if s.repo.is_empty() { s.folder.clone() } else { s.repo.clone() } }
+/// A model. `whose` prices apply ("codex", "claude"), and `by` says who served it, such as "codex", "claude" or "vertex".
+pub struct CostName { whose: str, name: str, by: str }
+pub fn CostName.is(a: CostName, b: CostName) -> bool { a.name == b.name && a.whose == b.whose && a.by == b.by }
+
+/// One log, or one entry of a database: `name` is whatever its scan calls it. Only the scan knows whether it still exists. It leaves out
+/// a log whose sums are to go, and sets `kept` when the source is gone but the sums stay.
+pub struct CostLog {
+    name: str, size: u64 = 0, time: i64 = 0, inode: u64 = 0
+    at: u64 = 0, mark: u64 = 0, done: bool = false, kept: bool = false
+    // Codex only: the session that decides which files belong together, and the one that this continues.
+    session: str = "", mates: u64 = 0
+    wait: str = "", kin: str = "", kin_size: u64 = 0
+    // `rows` count sessions by their place in `sessions`. They stay empty when requests can be in several logs; see CostBook.total.
+    sessions: Vec<CostSession> = [], rows: Vec<CostRow> = []
+    // Whatever the scan needs to go on reading. Never a text from the log.
+    blob: Vec<u8> = []
+}
+pub fn CostLog.same(f: CostLog, s: CostStat) -> bool { f.done && f.size == s.size && f.time == s.time && f.inode == s.inode }
+/// The place of a session in this log. The first folder that is known for it counts.
+pub fn CostLog.session_of(mut f: CostLog, mut run: CostRun, id: str, folder: str) -> u32 needs { std.sys.Fs } {
+    let i = f.sessions.len()
+    // Nearly always the last one again.
+    while i > 0 { if f.sessions[i - 1].id == id { break }; i -= 1 }
+    if i == 0 { f.sessions.push(CostSession { id: id.clone() }); i = f.sessions.len() }
+    if f.sessions[i - 1].folder.is_empty() && !folder.is_empty() {
+        let at = cost_folder_name(folder, run.home)
+        f.sessions[i - 1].repo = run.repo(at)
+        f.sessions[i - 1].folder = at
+    }
+    (i - 1).to_u32()
+}
+
+/// `total` has the sums of all logs together, for a source that repeats requests in several of them; its sessions are places in
+/// `sessions`. `whole`: every log was read at least once. `from`: requests before this moment were left out.
+pub struct CostBook {
+    source: str = "", from: f64 = 0.0, partial: bool = false, whole: bool = false, lost: u64 = 0
+    models: Vec<CostName> = [], sessions: Vec<CostSession> = [], total: Vec<CostRow> = [], logs: Vec<CostLog> = []
+}
+// The log named after a session knows it best, and a subagent's the least.
+priv fn cost_rank(log: str, id: str) -> u64 { if log.ends_with("$id.jsonl") { 0 } else if log.contains("/subagents/") { 2 } else { 1 } }
+/// Makes one list of the sessions of all logs. Returns for each log the places of its own sessions in that list.
+pub fn CostBook.join_sessions(mut b: CostBook) -> Vec<Vec<u32>> {
+    let at: Map<str, u64> = Map.new()
+    let ranks: Vec<u64> = []
+    let homes: Vec<u64> = []
+    let all: Vec<CostSession> = []
+    let out: Vec<Vec<u32>> = []
+    for f in b.logs {
+        let mine: Vec<u32> = []
+        for s in f.sessions {
+            let rank = cost_rank(f.name, s.id)
+            let i = at.lookup(s.id) ?? all.len()
+            if i == all.len() {
+                at.insert(s.id.clone(), i)
+                all.push(CostSession { id: s.id.clone(), folder: s.folder.clone(), repo: s.repo.clone(), log: f.name.clone() })
+                ranks.push(rank)
+                homes.push(if s.folder.is_empty() { 9 } else { rank })
+            } else {
+                if rank < ranks[i] { ranks[i] = rank; all[i].log = f.name.clone() }
+                if !s.folder.is_empty() && rank < homes[i] { homes[i] = rank; all[i].folder = s.folder.clone(); all[i].repo = s.repo.clone() }
+            }
+            mine.push(i.to_u32())
+        }
+        out.push(mine)
+    }
+    b.sessions = all
+    out
+}
+/// Brings the rows of all logs into `total`, as they are in the first part of the file.
+pub fn CostBook.flatten(mut b: CostBook) {
+    let places = b.join_sessions()
+    for i in 0..b.logs.len() { for x in b.logs[i].rows { let y = x; y.session = places[i][x.session.to_u64()]; b.total.push(y) } }
+    b.logs = []
+}
+
+// ---- The file: COST_FORMAT, the length of the first part, that part, its checksum, the second part, its checksum.
+
+pub fn cost_path(folder: str, source: str) -> str { "$folder/costs2-$source.bin" }
+priv fn cost_put_row(mut o: CostOut, x: CostRow, before: i64) {
+    o.i(x.slot - before)
+    o.u(x.session.to_u64())
+    o.u(x.model.to_u64())
+    o.b.push_byte((x.speed << 3) | x.band)
+    o.b.push_byte(x.marks)
+    for v in [x.input, x.cached, x.written, x.hour, x.output, x.reasoning, x.requests] { o.u(clamp(v, 0.0, MAX_SAFE).to_u64()) }
+    if (x.marks & COST_STATED) != 0 { o.h(std.f64.to_bits(x.cost)) }
+}
+priv fn cost_got_row(mut c: CostIn, before: i64) -> CostRow {
+    let step = c.i()
+    if step > 1000000000 || step < -1000000000 { c.bad = true; return CostRow {} }
+    let x = CostRow { slot: before + step, session: c.place(), model: c.place() }
+    let k = c.byte()
+    x.speed = k >> 3
+    x.band = k & 7
+    x.marks = c.byte()
+    x.input = c.u().to_f64()
+    x.cached = c.u().to_f64()
+    x.written = c.u().to_f64()
+    x.hour = c.u().to_f64()
+    x.output = c.u().to_f64()
+    x.reasoning = c.u().to_f64()
+    x.requests = c.u().to_f64()
+    if (x.marks & COST_STATED) != 0 { x.cost = std.f64.from_bits(c.h()) }
+    if x.speed > 3 || x.band.to_u64() > COST_BANDS.len() || x.marks > 15 || x.slot < 0 || !std.f64.is_finite(x.cost) { c.bad = true }
+    x
+}
+// The bands mean nothing without the limits they were made with.
+priv fn cost_limits() -> str {
+    let limits: Vec<str> = []
+    for b in COST_BANDS { limits.push(show_num(b)) }
+    std.text.join(limits, " ")
+}
+priv fn cost_save(path: str, roots: Vec<str>, mut b: CostBook) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let places = b.join_sessions()
+    let o = CostOut {}
+    o.s(cost_limits())
+    o.s(b.source)
+    o.n(b.from)
+    o.flag(b.partial)
+    o.flag(b.whole)
+    o.u(b.lost)
+    o.u(b.models.len())
+    for m in b.models { o.s(m.whose); o.s(m.name); o.s(m.by) }
+    o.u(b.sessions.len())
+    for s in b.sessions { o.s(s.id); o.s(s.folder); o.s(s.repo); o.s(s.log) }
+    let n = b.total.len()
+    for f in b.logs { n += f.rows.len() }
+    o.u(n)
+    let before: i64 = 0
+    for x in b.total { cost_put_row(mut o, x, before); before = x.slot }
+    for i in 0..b.logs.len() { for x in b.logs[i].rows {
+        let y = x
+        y.session = places[i][x.session.to_u64()]
+        cost_put_row(mut o, y, before)
+        before = x.slot
+    } }
+    let more = CostOut {}
+    more.s(std.text.join(roots, "|"))
+    more.u(b.total.len())
+    more.u(b.logs.len())
+    for i in 0..b.logs.len() {
+        let f = b.logs[i].clone()
+        more.s(f.name)
+        more.u(f.size)
+        more.i(f.time)
+        more.h(f.inode)
+        more.u(f.at)
+        more.h(f.mark)
+        more.flag(f.done)
+        more.flag(f.kept)
+        more.s(f.session)
+        more.u(f.mates)
+        more.s(f.wait)
+        more.s(f.kin)
+        more.u(f.kin_size)
+        // Its own folder and repository, because another log can decide those of the session.
+        more.u(f.sessions.len())
+        for k in 0..f.sessions.len() { more.u(places[i][k].to_u64()); more.s(f.sessions[k].folder); more.s(f.sessions[k].repo) }
+        more.u(f.rows.len())
+        more.u(f.blob.len())
+        more.b.push_bytes(f.blob)
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_str(COST_FORMAT)
+    head.push_u64_le(o.b.len())
+    let first = std.hash.xxh64(o.b, 2)
+    o.h(first)
+    more.h(std.hash.xxh64(more.b, first))
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    // It has the names of folders and sessions, so nobody else may read it.
+    let f = std.sys.AtomicFile.create(path, 384)?
+    // One after the other, because a copy of everything would double the memory.
+    match try cost_write(f, head.view_of(), o.b.view_of(), more.b.view_of()) {
+        .Ok(_) => std.sys.AtomicFile.commit(move f)?
+        .Err(e) => { std.sys.AtomicFile.abort(move f); fail e }
+    }
+}
+priv fn cost_write(f: std.sys.AtomicFile, a: [u8], b: [u8], c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.write_all(a)?
+    f.write_all(b)?
+    f.write_all(c)?
+}
+// The first part, from behind its length on.
+priv fn cost_part(mut c: CostIn) -> Option<CostBook> {
+    if c.s() != cost_limits() { return .None }
+    let b = CostBook { source: c.s(), from: c.n(), partial: c.flag(), whole: c.flag(), lost: c.u() }
+    for _ in 0..c.size() { b.models.push(CostName { whose: c.s(), name: c.s(), by: c.s() }) }
+    for _ in 0..c.size() { b.sessions.push(CostSession { id: c.s(), folder: c.s(), repo: c.s(), log: c.s() }) }
+    let before: i64 = 0
+    for _ in 0..c.size() {
+        let x = cost_got_row(mut c, before)
+        if c.bad || x.model.to_u64() >= b.models.len() || x.session.to_u64() >= b.sessions.len() { return .None }
+        before = x.slot
+        b.total.push(x)
+    }
+    if c.bad { .None } else { .Some(b) }
+}
+priv const COST_FRONT: u64 = 24
+priv fn cost_front(b: [u8]) -> Option<u64> {
+    if b.len < COST_FRONT || !std.bytes.eq(b[0..16], COST_FORMAT) { return .None }
+    let n = cost_number(b, 16)
+    if n > COST_ROOM { .None } else { .Some(n) }
+}
+priv fn cost_number(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = n | (b[at + i].to_u64() << (i * 8)) }
+    n
+}
+/// What views and commands need: all rows are in `total`, and there are no logs. `source` is "codex", or "codex@Work" for an added account.
+priv fn cost_open(folder: str, source: str) -> Option<CostBook> needs { std.sys.Fs } {
+    let path = cost_path(folder, source)
+    let .Ok(s) = try std.sys.Fs.lstat(path) else { return .None }
+    if s.kind != .File { return .None }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, COST_FRONT, mut head) ?? 0
+    let n = cost_front(head.view_of()) ?? return .None
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, COST_FRONT, n + 8, mut b) ?? 0
+    if b.len() != n + 8 || cost_number(b.view_of(), n) != std.hash.xxh64(b.view_of()[0..n], 2) { return .None }
+    let c = CostIn { b: b.into_vec() }
+    cost_part(mut c)
+}
+/// Everything, for the scan. Nothing when it is missing, damaged, or was made from other folders.
+priv fn cost_load(path: str, roots: Vec<str>) -> Option<CostBook> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, COST_ROOM) else { return .None }
+    let c = CostIn { b: raw.into_vec() }
+    let len = c.b.len()
+    let n = cost_front(c.b.view_of()) ?? return .None
+    if len < COST_FRONT + n + 16 { return .None }
+    let first = cost_number(c.b.view_of(), COST_FRONT + n)
+    let rest = COST_FRONT + n + 8
+    if first != std.hash.xxh64(c.b.view_of()[COST_FRONT..COST_FRONT + n], 2) || cost_number(c.b.view_of(), len - 8) != std.hash.xxh64(c.b.view_of()[rest..len - 8], first) { return .None }
+    c.at = COST_FRONT
+    let b = cost_part(mut c) ?? return .None
+    c.at = rest
+    if c.s() != std.text.join(roots, "|") { return .None }
+    let rows = std.mem.take(mut b.total)
+    let next = c.u()
+    if next > rows.len() { return .None }
+    b.total = rows.slice(0, next)
+    for _ in 0..c.size() {
+        let f = CostLog { name: c.s(), size: c.u(), time: c.i(), inode: c.h(), at: c.u(), mark: c.h(), done: c.flag(), kept: c.flag(), session: c.s(), mates: c.u(), wait: c.s(), kin: c.s(), kin_size: c.u() }
+        let own: Map<u32, u32> = Map.new()
+        for k in 0..c.size() {
+            let g = c.u()
+            if g >= b.sessions.len() { return .None }
+            own.insert(g.to_u32(), k.to_u32())
+            f.sessions.push(CostSession { id: b.sessions[g].id.clone(), folder: c.s(), repo: c.s() })
+        }
+        let count = c.u()
+        if c.bad || count > rows.len() - next { return .None }
+        for i in next..next + count { let x = rows[i]; x.session = own.lookup(x.session) ?? return .None; f.rows.push(x) }
+        next += count
+        f.blob = c.raw()
+        b.logs.push(f)
+        if c.bad { return .None }
+    }
+    .Some(b)
+}
+
+// ---- Looking at it.
+
+@derive(Copy, Eq)
+pub enum CostBy { Hour, Day, Model, Speed, Project, Session }
+/// The days from the first to the last, both included, as "2026-12-28"; "" = no limit. `by`: what gets a line of its own. `served`: only
+/// what these served; empty = all.
+pub struct CostAsk { from: str = "", to: str = "", zone: CostZone = CostZone {}, by: Vec<CostBy> = [], served: Vec<str> = [] }
+/// One sum. What it is not grouped by stays empty; -1 = the speed is mixed. `hour` is the moment when it began, `last` the end of the
+/// last quarter hour in it, 0 when only days are known. With sessions, `project` and `log` are the session's.
+pub struct CostLine {
+    day: str = "", hour: f64 = 0.0, model: str = "", speed: i64 = -1, project: str = "", session: str = "", log: str = "", last: f64 = 0.0
+    input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0, requests: f64 = 0.0
+    // Nothing = no known price. It does not hold two kinds of requests. `left_out`: those that never finished; neither `requests` nor the
+    // tokens include them. `unpriced`: those without a known price; `requests` and the tokens do include them.
+    cost: Option<f64> = .None, left_out: f64 = 0.0, unpriced: f64 = 0.0
+}
+priv struct CostWords { list: Vec<str> = [], at: Map<str, u32> = Map.new() }
+priv fn CostWords.put(mut w: CostWords, s: str) -> u32 {
+    if w.at.lookup(s) is .Some(i) { return i }
+    let i = w.list.len().to_u32()
+    w.list.push(s.clone())
+    w.at.insert(s.clone(), i)
+    i
+}
+@derive(Copy, Eq, Hash)
+priv struct CostGroup { day: i64 = 0, hour: i64 = 0, model: u32 = 0, speed: u8 = 0, project: u32 = 0, session: u32 = 0 }
+priv fn cost_day_number(day: str, other: i64) -> i64 {
+    let t = parse_date("${day}T00:00:00Z", 0.0) ?? return other
+    std.f64.floor(t / DAY).to_i64()
+}
+/// Adds up what is asked for, from one or more sources. Sorted by time, then the most expensive first.
+pub fn cost_table(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<CostLine> {
+    let zone = ask.zone.clone()
+    let from = cost_day_number(ask.from, -1000000000)
+    let to = cost_day_number(ask.to, 1000000000)
+    let by_hour = ask.by.contains(.Hour)
+    let by_day = ask.by.contains(.Day)
+    let by_model = ask.by.contains(.Model)
+    let by_speed = ask.by.contains(.Speed)
+    let by_project = ask.by.contains(.Project)
+    let by_session = ask.by.contains(.Session)
+    let names = CostWords {}
+    let projects = CostWords {}
+    let chats = CostWords {}
+    let at: Map<CostGroup, u64> = Map.new()
+    let out: Vec<CostLine> = []
+    for b in books {
+        let prices: Vec<CostModel> = []
+        let words: Vec<u32> = []
+        let shown: Vec<bool> = []
+        for m in b.models { prices.push(cost_model(m.whose, m.name, list)); words.push(names.put(m.name)); shown.push(ask.served.is_empty() || ask.served.contains(m.by)) }
+        let places: Vec<u32> = []
+        let talks: Vec<u32> = []
+        for s in b.sessions { places.push(projects.put(s.project())); talks.push(chats.put("${b.source}|${s.id}")) }
+        for x in b.total {
+            let m = x.model.to_u64()
+            if !shown[m] { continue }
+            let when = x.slot.to_f64() * COST_SLOT
+            let daily = (x.marks & COST_DAILY) != 0
+            if daily && by_hour { continue }
+            let day = if daily { x.slot / COST_SLOTS } else { zone.day(when) }
+            if day < from || day > to { continue }
+            let who = x.session.to_u64()
+            let key = CostGroup {}
+            if by_day { key.day = day }
+            if by_hour { let shift = zone.offset(when); key.hour = (std.f64.floor((when + shift) / 3600000.0) * 3600000.0 - shift).to_i64() }
+            if by_model { key.model = words[m] }
+            if by_speed { key.speed = x.speed }
+            if by_project { key.project = places[who] }
+            if by_session { key.session = talks[who] }
+            let i = at.lookup(key) ?? out.len()
+            if i == out.len() {
+                at.insert(key, i)
+                let l = CostLine {}
+                if by_day { l.day = iso_day(day.to_f64() * DAY) }
+                if by_hour { l.hour = key.hour.to_f64() }
+                if by_model { l.model = b.models[m].name.clone() }
+                if by_speed { l.speed = x.speed.to_i64() }
+                if by_project || by_session { l.project = b.sessions[who].project() }
+                if by_session { l.session = b.sessions[who].id.clone(); l.log = b.sessions[who].log.clone() }
+                out.push(l)
+            }
+            if !daily { out[i].last = most(out[i].last, when + COST_SLOT) }
+            if (x.marks & COST_UNFINISHED) != 0 { out[i].left_out += x.requests; continue }
+            out[i].input += x.input
+            out[i].cached += x.cached
+            out[i].written += x.written
+            out[i].output += x.output
+            out[i].reasoning += x.reasoning
+            out[i].requests += x.requests
+            let prompt = if x.band == 0 { 0.0 } else { COST_BANDS[x.band.to_u64() - 1] + 1.0 }
+            let cost: Option<f64> = if (x.marks & COST_STATED) != 0 { .Some(x.cost) } else if (x.marks & COST_UNPRICED) != 0 { .None } else {
+                prices[m].cost(when, x.speed, prompt, CostTokens { input: x.input, cached: x.cached, written: x.written, written_hour: x.hour, output: x.output })
+            }
+            if cost is .Some(c) { out[i].cost = .Some((out[i].cost ?? 0.0) + c) } else { out[i].unpriced += x.requests }
+        }
+    }
+    out.sort_by { a, b =>
+        let x = a.cost ?? -1.0
+        let y = b.cost ?? -1.0
+        if a.day != b.day { a.day.cmp(b.day) } else if a.hour < b.hour { .Less } else if a.hour > b.hour { .Greater } else if x > y { .Less } else if x < y { .Greater }
+        else if a.model != b.model { a.model.cmp(b.model) } else if a.project != b.project { a.project.cmp(b.project) } else { a.session.cmp(b.session) }
+    }
+    out
+}
+
+// ---- Clearing.
+
+// The source of a file that was only half written, or "". `front` is "costs2-" or "costs-".
+priv fn cost_leftover(name: str, front: str) -> str {
+    if !name.starts_with(".$front") { return "" }
+    let at = seek(name, ".bin.blood-tmp-", 0) ?? return ""
+    name[front.len() + 1..at].clone()
+}
+/// Removes what a scan that was stopped while writing left behind; it can have the names of folders and sessions. Only whoever holds the
+/// lock of this source may do that. False when something is still there.
+priv fn cost_sweep(folder: str, source: str) -> bool needs { std.sys.Fs } {
+    let clean = true
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if cost_leftover(e.name, "costs2-") != source && cost_leftover(e.name, "costs-") != source { continue }
+        if (try std.sys.Fs.remove("$folder/${e.name}")).is_err() { clean = false }
+    }
+    clean
+}
+
+/// What to say before `clear_costs`.
+pub const CLEAR_COSTS_NOTE: str = "BloodBar counts all session logs again. The costs of logs that were deleted or compressed since then do not come back."
+/// Forgets every sum, for all sources and accounts. Returns "" or what went wrong. The next check reads all logs again.
+priv fn clear_costs(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } { clear_costs_within(folder, 20) }
+priv fn clear_costs_within(folder: str, seconds: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return if std.sys.Fs.exists(folder) ?? true { "BloodBar could not read its folder." } else { "" } }
+    let sources: Vec<str> = []
+    for e in all { for front in ["costs-", "costs2-"] {
+        let source = if e.name.starts_with(front) && e.name.ends_with(".bin") { e.name[front.len()..e.name.len() - 4].clone() } else { cost_leftover(e.name, front) }
+        if !source.is_empty() && !sources.contains(source) { sources.push(source) }
+    } }
+    let left = false
+    for source in sources {
+        // A scan that is still running would write the old sums back.
+        let .Ok(lock) = try std.sys.Fs.lock_path_within(cost_path(folder, source), std.time.seconds(seconds)) else { left = true; continue }
+        for path in [cost_path(folder, source), "$folder/costs-$source.bin"] {
+            if (try std.sys.Fs.remove(path)) is .Err(e) { if !(e.kind is .NotFound) { left = true } }
+        }
+        if !cost_sweep(folder, source) { left = true }
+        std.sys.Fs.Lock.release(move lock)
+    }
+    if left { "Some costs could not be cleared, because BloodBar is still counting them. Try again in a moment." } else { "" }
+}

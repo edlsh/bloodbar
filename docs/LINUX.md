@@ -2,6 +2,8 @@
 
 The CLI and providers are compiled from the same Blood source as the Mac app. The desktop is a GTK 3 window with a tray menu on systems with an AppIndicator host. If the panel has no tray, the window works on its own. The desktop uses the CLI to ask up to six providers at once. It shows quotas, resets, spending and alerts, and can turn providers on and off, save keys and add accounts.
 
+A quota that will run out before its reset says when, such as "Runs out in 1h, 3h early". **Details** below a provider has its plan, further limits and other figures of the service, and the reason when a check failed. **Copy Summary** puts all quotas on the clipboard as text. Both leave out the email address, organization, account and workspace of the sign-in, by the same rule as the [redacted dashboard](HEADLESS.md). Other names that a service lists with its figures stay, such as those of keys, projects or gateways, Muse's team or Amp's workspaces. So do the names that you gave added accounts. Look at the text before you share it. The window itself also lists the accounts of claude-swap and tcr by the names these programs use, which can be email addresses.
+
 ## Install on Ubuntu 24.04
 
 Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd64. Check it with `sha256sum -c BloodBar-<version>-linux-<arch>.tar.gz.sha256` in the directory containing both downloads. Extract the archive and run `bash BloodBar/install.sh`. This copies the program under your XDG data folder, creates a desktop launcher and links `~/.local/bin/bloodbar`. Add that directory to your PATH.
@@ -13,7 +15,7 @@ sudo apt install python3-gi gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindi
 bloodbar menu
 ```
 
-Use **Settings** to pick a provider. For a terminal-only install:
+**Settings** opens with the general ones: how often to refresh, whether percentages show what is left or used, extra usage, service incidents and notifications. Pick a provider to turn it on or off, to save its keys, or to move it up or down. The first one is also the figure in the tray. For a terminal-only install:
 
 ```sh
 bloodbar providers --json

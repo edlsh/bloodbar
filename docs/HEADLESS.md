@@ -35,7 +35,7 @@ Prints one dashboard-v1 snapshot as JSON and exits. It starts no server and need
 | --- | --- |
 | `--provider ID[,ID]`, `--no-cost` | As above. |
 | `--pretty` | Indent the JSON. |
-| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it end with it. |
+| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it get up to 7 seconds more to end; the command does not wait for them. |
 | `--identity full\|redacted\|none` | `full` by default, `none` with `--all-accounts`. |
 | `--all-accounts` | One row per provider, with its accounts in `accounts`. |
 | `--output FILE` | Replace this file in one step, readable only by you. |

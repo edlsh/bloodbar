@@ -1,15 +1,20 @@
 """The flags of usage, guard, cards and dashboard through the built program.
 
-Invented accounts, and a stand-in for one provider's program. A sandbox keeps installed programs and other computers out of reach."""
+Invented accounts, and a stand-in for one provider's program. On a Mac, a sandbox keeps installed programs and
+other computers out of reach. Linux has none here, so run it there only where no such program is installed, as on GitHub."""
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 HANGS = 40
+TOKEN = "invented-token-0123456789abcdef0123456789"
 
 
 def alive(pid):
@@ -28,13 +33,16 @@ def check(cli, home):
 (deny process-exec (subpath "/Applications") (subpath "/opt") (subpath "/usr/local") (subpath "{Path.home().resolve()}"))
 (allow process-exec (subpath "{home}") (literal "{cli}"))
 (deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
 """)
-    env = {"HOME": str(home / "home"), "BLOODBAR_HOME": str(folder), "SHELL": "/nothing", "PATH": f"{tools}:/usr/bin:/bin", "COLUMNS": "80"}
+    box = ["/usr/bin/sandbox-exec", "-f", str(rules), cli] if sys.platform == "darwin" else [cli]
+    env = {"HOME": str(home / "home"), "BLOODBAR_HOME": str(folder), "SHELL": "/nothing", "PATH": f"{tools}:/usr/bin:/bin", "COLUMNS": "80",
+           "BLOODBAR_DASHBOARD_TOKEN": TOKEN}
     started = home / "started"
     program = tools / "amp"
 
     def run(*args, expected=0, data=None):
-        result = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(rules), cli, *args], env=env, input=data,
+        result = subprocess.run([*box, *args], env=env, input=data,
                                 timeout=30, capture_output=True, text=True)
         assert result.returncode == expected, (args, result.returncode, result.stdout[:300], result.stderr[:300])
         return result.stdout + result.stderr if expected else result.stdout
@@ -46,6 +54,16 @@ def check(cli, home):
 
     def pids():
         return [int(x) for x in started.read_text().split()] if started.exists() else []
+
+    def stay(seconds):
+        """The stand-ins that still run after this time. They are stopped then."""
+        until = time.monotonic() + seconds
+        while any(map(alive, pids())) and time.monotonic() < until:
+            time.sleep(.05)
+        left = [p for p in pids() if alive(p)]
+        for p in left:
+            os.kill(p, 9)
+        return len(left)
 
     # One account, all accounts and another source, for one call. Status lines are files, so nothing is asked.
     run("account", "add", "--provider", "claude", "--name", "My Work")
@@ -98,11 +116,77 @@ def check(cli, home):
         spent = time.monotonic() - since
         assert right(said), said
         assert spent < 8, (args, spent)
-        time.sleep(.3)
-        stayed = [p for p in pids() if alive(p)]
-        for p in stayed:
-            os.kill(p, 9)
-        assert len(pids()) == 2 and not stayed, (args, "programs stayed behind", len(pids()), len(stayed))
+        # The command has ended, so what sees to the programs now is the process that it left behind for this.
+        assert all(map(alive, pids())), (args, "a program was cut off without time to finish")
+        assert len(pids()) == 2 and not stay(15), (args, "programs stayed behind")
+
+    # A program that is saving a file when the time is over may finish it, although the command has long ended.
+    saved = home / "saved"
+    stand_in(f"while kill -0 $PPID 2>/dev/null; do /bin/sleep .05; done\n/bin/sleep 1\necho whole > '{saved}'")
+    run("guard", *asking, "--timeout", "2", expected=69)
+    assert not saved.exists() and not stay(15) and saved.read_text() == "whole\n"
+
+    # One that ignores the request to end is stopped, and a program of the user with the same name is left alone.
+    stand_in(f"trap '' TERM\nwhile :; do /bin/sleep 1; done")
+    other = subprocess.Popen([str(program)], env=env, stdout=subprocess.DEVNULL, start_new_session=True)
+    while not pids():
+        time.sleep(.02)
+    started.unlink()
+    try:
+        run("guard", *asking, "--timeout", "2", expected=69)
+        assert len(pids()) == 1 and not stay(15)
+        assert other.poll() is None, "stopped a program that BloodBar had not started"
+    finally:
+        os.killpg(other.pid, 9)
+        other.wait()
+
+    # Ctrl-C reaches only the command itself, also without a time limit.
+    for args in (["usage", *asking, "--no-cost"], ["guard", *asking]):
+        stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
+        command = subprocess.Popen([*box, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        until = time.monotonic() + 15
+        while len(pids()) < 2 and time.monotonic() < until:
+            time.sleep(.02)
+        os.killpg(command.pid, signal.SIGINT)
+        code = command.wait(timeout=10)
+        assert len(pids()) == 2 and not stay(15), (args, "programs outlived Ctrl-C")
+        assert code == 130, (args, code)
+
+    # A server answers late questions from what goes on in the background. When it ends, so do its programs.
+    run("enable", "--provider", "amp")
+    run("disable", "--provider", "codex")
+    stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen([*box, "serve", "--port", str(port), "--request-timeout", "1", "--no-cost"],
+                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        ask = urllib.request.Request(f"http://127.0.0.1:{port}/usage", headers={"Authorization": f"Bearer {TOKEN}"})
+        for _ in range(200):
+            try:
+                urllib.request.urlopen(ask, timeout=20).read()
+                raise AssertionError("a hanging provider was answered for")
+            except urllib.error.HTTPError as e:
+                assert e.code == 504
+                break
+            except urllib.error.URLError:
+                time.sleep(.05)
+        assert len(pids()) == 2 and all(map(alive, pids())), "the late check should go on"
+        since = time.monotonic()
+        server.send_signal(signal.SIGTERM)
+        assert server.wait(timeout=10) == 0
+        assert time.monotonic() - since < 2, "the server waited for its programs"
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", port))
+        assert not stay(15), "programs outlived the server"
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+        stay(0)
+    run("disable", "--provider", "amp")
 
     # One that answers in time is heard, with and without a limit.
     stand_in("echo 'Amp Free: $4/$10 remaining (replenishes +$0.42/hour)'")

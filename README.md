@@ -269,7 +269,8 @@ icon means that the service reports trouble.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching
-identities, BloodBar flags the duplicate. Close the account’s sign-in windows before removing it. Removal deletes
+identities, BloodBar flags the duplicate. An added account can get another name at the end of its page. That changes only what is
+shown: its ID, keys, folder and history stay. Close the account’s sign-in windows before removing it. Removal deletes
 its BloodBar keys and private profile, not an existing profile or custom folder that you selected.
 
 </details>
@@ -444,6 +445,7 @@ bloodbar cost                                        # Codex and Claude, last 30
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar account add --provider factory --name Work
+bloodbar account rename --provider factory@Work --name Office   # changes only the name that is shown
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
 bloodbar profiles                                    # available Mac browser profiles

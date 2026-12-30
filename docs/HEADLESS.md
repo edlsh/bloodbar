@@ -6,7 +6,9 @@ They change no settings and no sign-ins, and never open a Keychain prompt. An it
 allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
 program, which may renew its own sign-in. BloodBar keeps small facts, such as when a service allows the next question, in
 `state.json`, and scanned costs, in its settings folder. AWS charges for the spending of Bedrock, so these commands reuse an
-answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one.
+answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one. A request that a time limit cut off counts as
+paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer. While AWS
+answers none of them, calls with a limit show no spending and ask again after six hours.
 
 ## `bloodbar cards`
 
@@ -15,7 +17,10 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 
 | Flag | Meaning |
 | --- | --- |
-| `--provider ID[,ID]` | Ask these instead of all that are on. |
+| `--provider ID[,ID]` | Ask these instead of all that are on. `both` means Codex and Claude. Names as in CodexBar work too, such as `z.ai`, and so does `droid`. |
+| `--account NAME`, `--account-index N` | Ask only this account of the provider. Number 1 is the main account. |
+| `--all-accounts` | Ask every account of these providers, also those that are off. |
+| `--source SOURCE` | Use another source for this call only. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
 
@@ -32,7 +37,7 @@ Prints one dashboard-v1 snapshot as JSON and exits. It starts no server and need
 | --- | --- |
 | `--provider ID[,ID]`, `--no-cost` | As above. |
 | `--pretty` | Indent the JSON. |
-| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error. |
+| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it end with it. |
 | `--identity full\|redacted\|none` | `full` by default, `none` with `--all-accounts`. |
 | `--all-accounts` | One row per provider, with its accounts in `accounts`. |
 | `--output FILE` | Replace this file in one step, readable only by you. |
@@ -122,9 +127,12 @@ Each provider is asked by a new process of `program`, so the entry point must al
 and never prompt (`copy_args` in `src/app/collect.blood`):
 
 ```
-usage --lines [--no-cost] --provider ID
+usage --lines [--no-cost] [--source SOURCE] [--timeout SECONDS] --provider ID
+guard --lines [--source SOURCE] [--timeout SECONDS] --provider ID
 cost --lines --provider ID
 ```
+
+With `--timeout`, `usage` prints a report as soon as it has the quota and again with the costs. The last one counts.
 
 The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
 `serve.blood` is the server, `serve_page.blood` its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of

@@ -4,71 +4,154 @@ namespace bloodbar
 
 // The cost is the one Pi wrote down; CodexBar works it out again from a price list.
 // Reads one JSON record per line, as bytes, so that broken text cannot stop it. This takes about a second for each 60 MB. Inside a JSON string every quote is escaped, so `"usage":{` can only be a real field.
-// Prints "time, replies, tokens, cost, model" for each quarter of an hour, which is enough to split days in every time zone.
+// A forked session starts with copies of the old answers. They keep their ID and their time, so that pair counts once.
+// Prints "time, replies, tokens, cost, output tokens, replies without a cost, backend, model" for each quarter of an hour, which is enough to split days in every time zone.
+// Pi writes a cost of 0 for free models and for those that it has no price for, see pi_free.
 priv const PI_AWK: str = r#"
 function after(s, key,   i) { i = index(s, key); return i ? substr(s, i + length(key)) : "" }
 function last(s, key,   out, t) { out = ""; t = after(s, key); while (t != "") { out = t; t = after(t, key) } return out }
 function word(s) { return substr(s, 1, index(s, "\"") - 1) }
 function count(s, key,   v) { v = after(s, "\"" key "\":") + 0; return v > 0 ? v : 0 }
-FNR == 1 { session = "" }
-/^\{"type":"session"/ { session = word(after($0, "\"id\":\"")); next }
 index(substr($0, 1, 600), "\"role\":\"assistant\"") && index($0, "\"usage\":{") {
   usage = last($0, "\"usage\":{"); before = substr($0, 1, length($0) - length(usage))
-  at = after(usage, "\"timestamp\":") + 0
+  at = after(usage, "\"timestamp\":") + 0; start = substr($0, 1, 400)
+  id = word(after(start, "\"id\":\"")); written = word(after(start, "\"timestamp\":\"")); if (written == "") written = at
   if (at > 0) { if (at < 1000000000000) at *= 1000; if (at < since) next; at = sprintf("%.0f", int(at / 900000) * 900000) }
   else { at = word(after($0, "\"timestamp\":\"")); if (at < day) next; at = substr(at, 1, 14) sprintf("%02d", int(substr(at, 15, 2) / 15) * 15) ":00Z" }
-  id = word(after(substr($0, 1, 400), "\"id\":\""))
-  if (session != "" && id != "" && seen[session, id]++) next
+  if (id != "" && seen[id, written]++) next
   paid = after(usage, "\"cost\":{"); counts = paid == "" ? usage : substr(usage, 1, length(usage) - length(paid))
   sum = count(counts, "input") + count(counts, "output") + count(counts, "cacheRead") + count(counts, "cacheWrite")
   total = count(counts, "totalTokens"); if (total < sum) total = sum
   if (total == 0) next
-  key = at "\t" word(last(before, "\"model\":\""))
-  replies[key]++; tokens[key] += total; cost[key] += count(paid, "total")
+  key = at "\t" word(last(before, "\"provider\":\"")) "\t" word(last(before, "\"model\":\""))
+  paid = substr(paid, 1, index(paid "}", "}") - 1)
+  if (count(paid, "total") == 0) unknown[key]++
+  replies[key]++; tokens[key] += total; cost[key] += count(paid, "total"); output[key] += count(counts, "output")
 }
-END { for (key in replies) { split(key, k, "\t"); printf "%s\t%d\t%.0f\t%.9f\t%s\n", k[1], replies[key], tokens[key], cost[key], k[2] } }
+END { for (key in replies) { split(key, k, "\t"); printf "%s\t%d\t%.0f\t%.9f\t%.0f\t%d\t%s\t%s\n", k[1], replies[key], tokens[key], cost[key], output[key], unknown[key], k[2], k[3] } }
 "#
-priv struct PiDay { tokens: f64 = 0.0, cost: f64 = 0.0 }
-priv fn pi_line(d: PiDay) -> str { if d.cost > 0.0 { "${usd(d.cost)} · ${number_in(d.tokens, 0, 0)} tokens" } else { "${number_in(d.tokens, 0, 0)} tokens" } }
-priv fn pi_folders(ctx: Ctx) -> Vec<str> {
-    let home = ctx.setting("HOME")
-    let out: Vec<str> = []
-    for (name, tail) in [("PI_CODING_AGENT_SESSION_DIR", ""), ("PI_CODING_AGENT_DIR", "/sessions")] {
-        let dir = ctx.setting(name)
-        if dir.starts_with("~/") { dir = "$home${dir[1..dir.len()]}" }
-        if out.len() == 0 && dir.starts_with("/") { out.push("$dir$tail") }
+// grep drops most lines first, which is faster, and ends a last line that has no line break. One awk reads the rest: with `-exec awk {} +` find starts several when there are thousands of files, and none knows what the others counted.
+priv const PI_SHELL: str = r#"export LC_ALL=C; since=$1; day=$2; rules=$3; shift 3; /usr/bin/find "$@" -exec /usr/bin/grep -ahF '"usage":{' {} + | /usr/bin/awk -v since="$since" -v day="$day" "$rules""#
+priv struct PiDay { tokens: f64 = 0.0, cost: f64 = 0.0, unpriced: f64 = 0.0 }
+priv fn pi_line(d: PiDay) -> str { if d.cost > 0.0 { "${if d.unpriced > 0.0 { short_cost(d.cost, "USD") } else { usd(d.cost) }} · ${number_in(d.tokens, 0, 0)} tokens" } else { "${number_in(d.tokens, 0, 0)} tokens" } }
+// The name of a model with the backend that served it. Pi's own Codex and Claude sign-ins need none.
+priv fn pi_model(backend: str, model: str) -> str {
+    if backend.is_empty() { return model.clone() }
+    if backend != "openai-codex" && backend != "anthropic" { return "$backend/$model" }
+    let parts = model.split("/")
+    parts[parts.len() - 1].clone()
+}
+// Engines on the user's own computer charge nothing, except that Ollama also passes models of its cloud on.
+priv fn pi_free(backend: str, model: str) -> bool {
+    match backend {
+        "ollama" => !model.lower().ends_with("cloud")
+        "lm-studio" | "lmstudio" | "llama.cpp" | "mlx-lm" | "localai" | "local" => true
+        _ => free_model(model)
     }
-    if out.len() == 0 { out.push("$home/.pi/agent/sessions") }
-    out.push("$home/.omp/agent/sessions")
+}
+/// The provider in BloodBar whose own report has the use of this model already, or "".
+pub fn pi_billed(model: str) -> str {
+    let backend = model[0..model.find("/") ?? 0].clone()
+    match backend {
+        "litellm" | "openrouter" | "openai" | "mistral" | "xai" | "deepseek" => backend
+        "cloudflare-ai-gateway" => "cloudflare"
+        "amazon-bedrock" => "bedrock"
+        _ => ""
+    }
+}
+priv fn pi_path(ctx: Ctx, raw: str) -> str { let s = trim(raw); if s.starts_with("~/") { "${ctx.setting("HOME")}${s[1..s.len()]}" } else { s } }
+// OMP's own rule for the name of a profile.
+priv fn omp_profile(name: str) -> bool { has(r"^[a-z0-9][a-z0-9._-]{0,63}$", name) && !name.ends_with(".") }
+/// Where OMP keeps sessions: its usual folder, the XDG data folder, and the same two for each of its profiles. OMP_PROFILE picks one.
+priv fn omp_folders(ctx: Ctx) -> Vec<str> needs { Tool } {
+    let home = ctx.setting("HOME")
+    let config = ctx.setting("PI_CONFIG_DIR")
+    if config.is_empty() { config = ".omp" }
+    // As in OMP, this is a place inside of the home folder.
+    if config.starts_with("/") || config.split("/").contains("..") { return [] }
+    let data = pi_path(ctx, ctx.setting("XDG_DATA_HOME"))
+    if !data.starts_with("/") { data = "$home/.local/share" }
+    let bases: Vec<str> = ["$home/$config", "$data/omp"]
+    let chosen = ctx.setting("OMP_PROFILE")
+    let out: Vec<str> = []
+    if chosen.is_empty() || chosen == "default" { out.push("${bases[0]}/agent/sessions"); out.push("${bases[1]}/sessions") }
+    else if omp_profile(chosen) { for b in bases { for tail in ["sessions", "agent/sessions"] { out.push("$b/profiles/$chosen/$tail") } } }
+    if !chosen.is_empty() { return out }
+    // Follows links, as a profile or its sessions can be in a synced folder. The depth keeps that short.
+    let args: Vec<str> = ["-L"]
+    for b in bases { args.push("$b/profiles") }
+    for a in ["-mindepth", "2", "-maxdepth", "3", "-type", "d", "-name", "sessions"] { args.push(a.clone()) }
+    for line in Tool.run("/usr/bin/find", args, 10, 1048576).out.split("\n") {
+        for b in bases {
+            if !line.starts_with("$b/profiles/") { continue }
+            let inside = line[b.len() + 10..line.len()].clone()
+            let parts = inside.split("/")
+            let n = parts.len()
+            // A line break in a name leaves a piece of a path.
+            if parts[n - 1] != "sessions" || parts[0].starts_with(".") { continue }
+            if n == 2 || (n == 3 && parts[1] == "agent") { out.push(line.clone()) }
+        }
+    }
     out
+}
+priv fn pi_folders(ctx: Ctx) -> Vec<str> needs { Tool } {
+    let home = ctx.setting("HOME")
+    let named: Vec<str> = []
+    for (name, tail) in [("PI_CODING_AGENT_SESSION_DIR", ""), ("PI_CODING_AGENT_DIR", "/sessions")] {
+        let dir = pi_path(ctx, ctx.setting(name))
+        if named.len() == 0 && dir.starts_with("/") { named.push("$dir$tail") }
+    }
+    if named.len() == 0 {
+        named.push("$home/.pi/agent/sessions")
+        // Sessions from before this was set are still in the usual folder.
+        if (try std.json.Doc.parse(Tool.read("$home/.pi/agent/settings.json", 1048576))) is .Ok(d) { let dir = pi_path(ctx, J.of(d).get("sessionDir").str() ?? ""); if dir.starts_with("/") { named.push(dir) } }
+    }
+    for f in omp_folders(ctx) { named.push(f.clone()) }
+    // One folder can be a link to another or be inside of it. By their real names each file is read once.
+    let real: Vec<str> = []
+    let args: Vec<str> = ["-f"]
+    for f in named { args.push(f.clone()) }
+    for line in Tool.run("/usr/bin/readlink", args, 10, 1048576).out.split("\n") { if line.starts_with("/") && !real.contains(line) { real.push(line.clone()) } }
+    if real.is_empty() { return named }
+    let all = real.clone()
+    real.retain { x => !all.any({ y => x.starts_with("$y/") }) }
+    real
 }
 pub fn pi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let shift = offset(ctx.now)
-    let since = (std.f64.floor((ctx.now + shift) / DAY) - 29.0) * DAY - shift
+    let today = iso_day(ctx.now + shift)
+    let first = iso_day(ctx.now + shift - 29.0 * DAY)
+    // A day more than needed, because the clock may have changed since then. The days below decide.
+    let since = (std.f64.floor((ctx.now + shift) / DAY) - 30.0) * DAY - shift
     let files: Vec<str> = ["-H"]
     for f in pi_folders(ctx) { files.push(f.clone()) }
     for a in ["-type", "f", "-name", "[!.]*.jsonl", "-mtime", "-31"] { files.push(a.clone()) }
-    let args = files.clone()
-    for a in ["-exec", "/usr/bin/env", "LC_ALL=C", "/usr/bin/awk", "-v", "since=${show_num(since)}", "-v", "day=${iso(since)}", PI_AWK, "{}", "+"] { args.push(a.clone()) }
-    let run = Tool.run("/usr/bin/find", args, 30, 4194304)
+    let args: Vec<str> = ["-c", PI_SHELL, "sh", show_num(since), iso(since), PI_AWK]
+    for f in files { args.push(f.clone()) }
+    let run = Tool.run("/bin/sh", args, 30, 4194304)
     let days: Map<str, PiDay> = Map.new()
+    let spent = LocalDays {}
     let models: Map<str, f64> = Map.new()
     let all = PiDay {}
     let replies = 0.0
     for line in run.out.split("\n") {
         let p = line.split("\t")
-        if p.len() != 5 { continue }
+        if p.len() != 8 { continue }
         let t = (if all_digits(p[0]) { opencode_decimal(p[0]) } else { timestamp(p[0]) }) ?? continue
-        if t < since || t > ctx.now + DAY { continue }
+        let day = iso_day(t + offset(t))
+        if day < first || day > today { continue }
         let n = to_number(p[2])
         let cost = to_number(p[3])
-        let day = iso_day(t + offset(t))
+        let unpriced = if pi_free(p[6], p[7]) { 0.0 } else { to_number(p[5]) }
         let d = days.lookup(day) ?? PiDay {}
-        days.insert(day, PiDay { tokens: d.tokens + n, cost: d.cost + cost })
+        days.insert(day.clone(), PiDay { tokens: d.tokens + n, cost: d.cost + cost, unpriced: d.unpriced + unpriced })
         all.tokens += n
         all.cost += cost
         replies += to_number(p[1])
-        if !p[4].is_empty() { models.insert(p[4].clone(), (models.lookup(p[4]) ?? 0.0) + n) }
+        all.unpriced += unpriced
+        if !p[7].is_empty() { models.insert(p[7].clone(), (models.lookup(p[7]) ?? 0.0) + n) }
+        let output = least(to_number(p[4]), n)
+        spent.add(day, pi_model(p[6], p[7]), LocalUse { input: n - output, output, requests: to_number(p[1]), cost, unpriced })
     }
     if replies == 0.0 {
         for a in ["-print", "-quit"] { files.push(a.clone()) }
@@ -83,8 +166,9 @@ pub fn pi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let list = days.keys()
     list.sort()
     for k in list { points.push(Point { label: k.clone(), value: (days.lookup(k) ?? PiDay {}).tokens }) }
-    let rows: Vec<Row> = [row("Today", pi_line(days.lookup(iso_day(ctx.now + shift)) ?? PiDay {})), row("Last 30 days", pi_line(all)), row("Requests", number_in(replies, 0, 0))]
+    let rows: Vec<Row> = [row("Today", pi_line(days.lookup(today) ?? PiDay {})), row("Last 30 days", pi_line(all)), row("Requests", number_in(replies, 0, 0))]
+    if all.unpriced > 0.0 { rows.push(row("Without a known price", "${number_in(all.unpriced, 0, 0)} request${if all.unpriced == 1.0 { "" } else { "s" }}")) }
     if !top.is_empty() { rows.push(row("Top model", first_chars(top, 120))) }
     let chart = Chart { title: .Some("Daily tokens"), unit: .Some("tokens"), points }
-    Snapshot { details: [Section { title: .Some("Usage"), rows, chart: .Some(chart) }], dataConfidence: .Some("estimated") }
+    Snapshot { details: [Section { title: .Some("Usage"), rows, chart: .Some(chart) }], costUsage: spent.history(today), dataConfidence: .Some("estimated") }
 }

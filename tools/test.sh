@@ -9,6 +9,8 @@ cd "$(dirname "$0")/.."
 real() { [ -n "$1" ] && (cd "$1" && pwd -P); }
 repo=$(pwd -P)
 home=$(real "$HOME")
+# HOME can name another folder. macOS still saves preferences in the home folder of the account, and the real files are there.
+account=$(real "$(/usr/bin/python3 -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')")
 # The version that package.blood names, because Blood would look for it in the home folder.
 version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)
 compiler="$HOME/.blood/toolchains/v$version"
@@ -38,6 +40,11 @@ places() { for x in "$@"; do printf ' (subpath "%s")' "$x"; done; }
 # Reading a path takes a look at each folder above it.
 above() { for x in "$@"; do while x=$(dirname "$x"); [ "$x" != / ]; do printf ' (literal "%s")' "$x"; done; done; }
 ours=("$repo" "$cache")
+# Services of macOS that save or do something for a program, outside of its sandbox: preferences (also window positions), recent documents,
+# the list of known apps, notices, login items, windows to reopen, downloads in the background, the newer Keychain, and messages to other
+# programs. Each is the beginning of a name. The clipboard is not here, because a test may use one of its own. See tools/clipboard.mjs.
+services=(cfprefsd. coreservices.sharedfilelistd. lsd.modifydb usernotifications. usernoted. backgroundtaskmanagement xpc.smd
+    appkit.restoration_storage window_proxies nsurlsessiond securityd.xpc distributed_notifications)
 # The compiler can be in a folder with other programs, so only its own files count. $1 is that folder.
 rules() { cat <<END
 (version 1)
@@ -53,7 +60,7 @@ rules() { cat <<END
 (allow signal (target same-sandbox))
 
 ; The Keychain is a file in the home folder, which each program reads itself.
-(deny file-read* file-write*$(places "$home" /Applications /opt /usr/local))
+(deny file-read* file-write*$(places "$home" "$account" /Applications /opt /usr/local))
 (allow file-read*$(places "${ours[@]}" "$around" "$temp" "$1/std-store" "$1/share") (literal "$1/blood") (literal "$1/blood-dev") (literal "$(dirname "$cache")"))
 (allow file-read-metadata$(above "${ours[@]}" "$1/blood" "$chosen" "$around" "$temp"))
 (allow file-write*$(places "$cache" "$temp"))
@@ -61,10 +68,16 @@ rules() { cat <<END
 ; Neither another computer nor a program that already runs and listens on a file.
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*") (subpath "$temp"))
+
+(deny user-preference-write)
+(deny mach-lookup$(printf ' (global-name-prefix "com.apple.%s")' "${services[@]}"))
 END
 }
 rules "$compiler" > "$temp/rules"
-clean() { env -i PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen" "$@"; }
+environment=(PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen")
+# A busy computer can need more than Blood's own limit for one test.
+[ -z "${BLOOD_TEST_TIMEOUT_MS:-}" ] || environment+=(BLOOD_TEST_TIMEOUT_MS="$BLOOD_TEST_TIMEOUT_MS")
+clean() { env -i "${environment[@]}" "$@"; }
 inside() { clean /usr/bin/sandbox-exec -f "$temp/rules" "$@"; }
 
 # The tests start only when the most important rules hold. The stand-in for an installed program leaves a trace whenever it runs.
@@ -96,9 +109,9 @@ for way in "/bin/ps -p $$" /usr/bin/open "/usr/bin/osascript -e 1" "/bin/launchc
     inside $way >/dev/null 2>&1 || code=$?
     [ "$code" = 71 ] || leak "a program that works outside of the sandbox starts with: $way"
 done
-folders=("$home" /Applications /opt /usr/local)
+folders=("$home" "$account" /Applications /opt /usr/local)
 # Elsewhere the rules do not hide what is next to the compiler.
-case "$compiler" in "$home"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
+case "$compiler" in "$home"/* | "$account"/* | /Applications/* | /opt/* | /usr/local/*) folders+=("$compiler") ;; esac
 for folder in "${folders[@]}"; do
     if inside /bin/ls "$folder" >/dev/null 2>&1; then leak "$folder can be read"; fi
 done
@@ -118,7 +131,123 @@ for address, wanted in (("192.0.2.1", errno.EPERM), ("127.0.0.1", errno.ECONNREF
     if s.connect_ex((address, 9)) != wanted:
         sys.exit(1)
 END
+# Only looks for the services. 1100 means that the sandbox refused, also when this macOS has no such service.
+inside /usr/bin/python3 -I - "${services[@]}" cfprefsd.daemon cfprefsd.agent <<'END' || leak "a service that saves something outside of the sandbox can be reached"
+import ctypes, sys
+system = ctypes.CDLL(None)
+port = ctypes.c_uint.in_dll(system, "bootstrap_port")
+for name in sys.argv[1:]:
+    if system.bootstrap_look_up(port, f"com.apple.{name}".encode(), ctypes.byref(ctypes.c_uint())) != 1100:
+        sys.exit(f"com.apple.{name}")
+END
+# The names could change with macOS, so this tries to save a preference. It would be in the real home folder, whatever HOME says.
+invented="invented.bloodbar-tests.$(basename "$temp")"
+inside /usr/bin/defaults write "$invented" probe invented >/dev/null 2>&1 || true
+if clean /usr/bin/defaults read "$invented" >/dev/null 2>&1; then
+    clean /usr/bin/defaults delete "$invented" || true
+    rm -f "$account/Library/Preferences/$invented.plist"
+    leak "a preference can be saved"
+fi
+# The user's clipboard is behind the same service as a test's own, so only the source can tell.
+command -v node >/dev/null || { echo "Node is not installed. It checks that no test can reach your clipboard. No test ran." >&2; exit 1; }
+node tools/clipboard.mjs || exit 1
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
-echo "Installed programs, the home folder with its Keychain and other computers are out of the tests' reach."
+echo "Installed programs, the home folder with its Keychain and preferences, and other computers are out of the tests' reach."
 
-inside blood test "$@"
+# Runs the tests and stops what they left running: a detached program would go on after its folder is gone. All of it is in this sandbox,
+# which lets no signal out, so whatever takes one from here was started by these tests.
+cat > "$temp/watch" <<'END'
+import os, signal, subprocess, sys, time
+
+def reached(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def running():
+    # pgrep leaves out itself and this program.
+    listed = lambda *how: subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), *how, "."], capture_output=True).stdout.decode(errors="replace").splitlines()
+    found = {int(pid): "" for pid in listed() if reached(int(pid))}
+    # Any program takes a signal while it ends and until its parent notices, also one of somebody else. Then it is no longer listed.
+    if found:
+        time.sleep(0.1)
+        still = set(listed())
+        found = {pid: "" for pid in found if str(pid) in still and reached(pid)}
+    # Only for the names, because a command can have several lines.
+    for line in listed("-fl") if found else ():
+        pid, _, name = line.partition(" ")
+        if pid.isdigit() and int(pid) in found:
+            found[int(pid)] = found[int(pid)] or name
+    return found
+
+def stop(how, seconds):
+    until = time.monotonic() + seconds
+    while (left := running()) and time.monotonic() < until:
+        for pid in left if how else ():
+            try:
+                os.kill(pid, how)
+            except OSError:
+                pass
+        time.sleep(0.05)
+    return left
+
+# Then the sandbox would not hold, and the clean-up would stop programs of others.
+if others := running():
+    sys.exit(f"Programs that these tests did not start could be stopped: {len(others)}. No test ran.")
+
+class Stopped(Exception):
+    pass
+
+def give_up(number, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Stopped
+
+# The shell hears Ctrl-C and passes it on as this one signal.
+for x in (signal.SIGINT, signal.SIGHUP):
+    signal.signal(x, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, give_up)
+tests = None
+interrupted = False
+try:
+    tests = subprocess.Popen(sys.argv[1:])
+    code = tests.wait()
+    code = code if code >= 0 else 128 - code
+    # Nothing interrupts the clean-up, which takes a few seconds at most.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+except Stopped:
+    interrupted = True
+    code = 1
+    if tests:
+        tests.kill()
+        tests.wait()
+# What is just about to end is not left behind. But whoever interrupts the tests may send a KILL soon, so nothing waits then.
+if left := running() if interrupted else stop(0, 2):
+    for pid in left if interrupted else ():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    print("Still running after the tests, and stopped now:", file=sys.stderr)
+    for pid, name in left.items():
+        print(f"  {pid} {name}", file=sys.stderr)
+    if stop(signal.SIGTERM, 1) and (stubborn := stop(signal.SIGKILL, 5)):
+        print("These could not be stopped:", *stubborn, file=sys.stderr)
+    if not interrupted:
+        print("A test must end what it starts, and a stand-in must end by itself.", file=sys.stderr)
+    code = code or 1
+sys.exit(code)
+END
+# In the background, because this shell would hear a signal only after the tests.
+env -i "${environment[@]}" /usr/bin/sandbox-exec -f "$temp/rules" /usr/bin/python3 -I "$temp/watch" blood test "$@" &
+tests=$!
+ended=
+trap 'ended=130; kill -TERM "$tests" 2>/dev/null || true' INT
+trap 'ended=143; kill -TERM "$tests" 2>/dev/null || true' TERM
+trap 'ended=129; kill -TERM "$tests" 2>/dev/null || true' HUP
+code=0
+wait "$tests" || code=$?
+# A signal ends the waiting, but not the clean-up.
+while kill -0 "$tests" 2>/dev/null; do code=0; wait "$tests" || code=$?; done
+exit "${ended:-$code}"

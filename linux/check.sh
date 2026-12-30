@@ -9,7 +9,10 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf
 GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1], 18, 18, True)
 PY
+if bash "$app/install.sh" --omarchy 2>"$HOME/said"; then echo "Installed the panel without Omarchy" >&2; exit 1; fi
+grep -q "Omarchy is not set up" "$HOME/said"
 bash "$app/install.sh"
+test ! -e "$HOME/.config/omarchy"
 cli="$HOME/.local/bin/bloodbar"
 # Fails when a desktop would refuse the launcher.
 python3 -I -c 'import sys; from gi.repository import Gio; Gio.DesktopAppInfo.new_from_filename(sys.argv[1])' \
@@ -67,6 +70,15 @@ if kill -0 "$pid" 2>/dev/null; then echo "The window did not quit" >&2; exit 1; 
 if "$cli" window figures 2>"$HOME/said"; then echo "Figures without a window" >&2; exit 1; fi
 grep -q "window is not running" "$HOME/said"
 if grep -E 'Traceback|CRITICAL|ERROR' "$HOME/desktop.log"; then exit 1; fi
+# The panel is only there on request, and the user turns it on. Omarchy refuses a plugin with links or missing files.
+plugin="$HOME/.config/omarchy/plugins/edlsh.bloodbar"
+mkdir -p "$HOME/.config/omarchy"
+echo '{"invented": true}' >"$HOME/.config/omarchy/shell.json"
+bash "$app/install.sh" --omarchy | grep -q "omarchy plugin enable edlsh.bloodbar"
+jq -e '.id == "edlsh.bloodbar" and .kinds == ["bar-widget"]' "$plugin/manifest.json"
+test -f "$plugin/$(jq -r .entryPoints.barWidget "$plugin/manifest.json")"
+test -f "$plugin/Figures.js" -a -f "$plugin/icons/codex.svg" -a -z "$(find "$plugin" -type l)"
+test "$(cat "$HOME/.config/omarchy/shell.json")" = '{"invented": true}'
 # The desktop reads this file after a login, so its command has to work from there, whatever the folder's name.
 "$cli" desktop-change --name login --value on
 gio launch "$HOME/.config/autostart/sh.edl.bloodbar.desktop" >"$HOME/login.log" 2>&1 &

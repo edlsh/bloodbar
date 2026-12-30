@@ -41,6 +41,14 @@ Choose the archive with `linux-musl` in its name. Its program is one static file
 
 This build cannot save keys, because the desktop keyring's library cannot be part of a static program. Set a provider's environment variable or use the sign-in of its own tool. `bloodbar key set` names the variable and never writes the key to a file. Added accounts of providers that need a key do not work in this build.
 
+## Omarchy
+
+BloodBar has a panel for the bar of Omarchy 4. Install it with `bash BloodBar/install.sh --omarchy`, then turn it on with `omarchy plugin enable edlsh.bloodbar`. The installer copies the panel to `~/.config/omarchy/plugins/edlsh.bloodbar` and changes none of Omarchy's own settings.
+
+The bar shows what is left for the first two providers in your order, and how many more there are. A figure is red when one of the provider's quotas runs low or ends early. A click opens all quotas with their reset times. A middle click checks again. In the panel, R also checks again and Escape closes it. The panel only shows what BloodBar's window knows and never asks a provider itself, so BloodBar has to run; **Start BloodBar** in the panel starts it, and so does **Start at login** below.
+
+In the widget's entry in `~/.config/omarchy/shell.json`, `providers` sets how many providers the bar shows (0 for all) and `program` is the path of another `bloodbar`. Remove the panel with `omarchy plugin remove edlsh.bloodbar`.
+
 ## Start at login
 
 This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. On a desktop without a tray, open BloodBar like any other app to see the window.
@@ -63,4 +71,4 @@ The first three end with an error when BloodBar does not run. They go through yo
 
 ## Build
 
-Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libglib2.0-bin libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`. `tools/ci/musl.sh` builds the static program for musl systems and needs `musl-tools`; `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine.
+Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libglib2.0-bin libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`. `linux/omarchy/check.sh` tests the Omarchy panel in Qt with stand-ins for Omarchy's shell; on Ubuntu it needs `qt6-declarative-dev-tools qml6-module-qttest qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtqml-workerscript libqt6svg6`. `tools/ci/musl.sh` builds the static program for musl systems and needs `musl-tools`; `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine.

@@ -19,6 +19,8 @@ LIBRARY_PATH="$out/empty" BLOOD_CPU=generic blood build --target "$target" -o "$
 if readelf -lW "$app/bloodbar" | grep -q INTERP; then echo "The musl build is not static" >&2; exit 1; fi
 cp linux/{desktop.py,install.sh} assets/icon.png THIRD_PARTY.md "$app/"
 cp -R assets/icons "$app/"
+mkdir "$app/omarchy"
+cp linux/omarchy/{manifest.json,Panel.qml,Figures.js} "$app/omarchy/"
 bash tools/plugins.sh "$app/plugins"
 version=$(node tools/version.mjs)
 test "$("$app/bloodbar" --version)" = "BloodBar $version"

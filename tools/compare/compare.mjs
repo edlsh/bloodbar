@@ -387,6 +387,12 @@ for (const id of wanted) {
         if (!Object.values(x.snapshot.identity).some((v) => v?.trim())) delete x.snapshot.identity;
       }
       if (native && left.snapshot) { delete left.snapshot.more; if (right.snapshot) { for (const k of ["empty", "dataConfidence"]) delete right.snapshot[k]; } }
+      // Only hooks use these. CodexBar keeps the plan next to its snapshot and has no used amount.
+      if (right.snapshot) {
+        delete right.snapshot.planSeen;
+        delete right.snapshot.quotasUnread;
+        for (const w of [right.snapshot.primary, right.snapshot.secondary, right.snapshot.tertiary, ...(right.snapshot.extraWindows ?? []).map((e) => e.window)]) if (w) delete w.quotaUsed;
+      }
       if (["transport", "invalid-snapshot"].includes(left.kind) || (left.kind === "error" && !left.message)) { delete left.message; delete right.message; }
       why = differs(left, right, "result");
     }

@@ -1,4 +1,6 @@
 """Offline tests through the installed CLI: no personal config, secrets or live requests."""
+import fcntl
+from hashlib import sha256
 import json
 import os
 import pwd
@@ -13,8 +15,8 @@ import time
 
 def check(cli, home):
     marker = "must-not-be-inherited"
-    env = {"HOME": str(home), "BLOODBAR_HOME": str(home), "UNRELATED": marker,
-           "PATH": "/usr/bin:/bin", "BLOODBAR_DASHBOARD_TOKEN": marker}
+    env = {"HOME": str(home), "BLOODBAR_HOME": str(home), "UNRELATED": marker, "ANTHROPIC_API_KEY": marker,
+           "PATH": "/usr/bin:/bin", "LANG": "de_DE.UTF-8", "BLOODBAR_DASHBOARD_TOKEN": marker}
     # The list also has the agents of whoever runs this. Their logs stay closed.
     guard = []
     if sys.platform == "darwin":
@@ -114,7 +116,8 @@ printf '%s\\n' '[{"id":"claude:7:1","provider":"claude","state":"idle","cwd":"/p
     dest = home / "event"
     script.write_text("""#!/bin/sh
 set -eu
-test -z "${UNRELATED-}${BLOODBAR_DASHBOARD_TOKEN-}"
+test -z "${UNRELATED-}${BLOODBAR_DASHBOARD_TOKEN-}${ANTHROPIC_API_KEY-}${BLOODBAR_HOME-}"
+test "$PATH" = /usr/bin:/bin && test "$LANG" = de_DE.UTF-8 && test "$HOME" -ef "$(dirname "$0")"
 test "$2" = "two words"
 test "$3" = ""
 test "$BLOODBAR_PROVIDER" = claude
@@ -132,6 +135,21 @@ cat > "$1"
     run("hooks", "enable")
     assert json.loads(run(*args))[0]["success"]
     assert json.loads(dest.read_text())["usagePercent"] == .95
+    dest.unlink()
+
+    # The last look before a program starts. An event that was meant for rules approved earlier must not start anything.
+    def deliver(digest, expected):
+        event = dict(name="usage_updated", provider="claude", at=1798468215000)
+        run("hooks", "deliver", data=json.dumps(dict(id="check", digest=digest, event=event)), expected=expected)
+    before = sha256(config.read_bytes()).hexdigest()
+    deliver(before, 0)
+    assert dest.exists()
+    dest.unlink()
+    config.write_text(json.dumps(dict(events=[rule]), indent=1))
+    run("hooks", "enable")
+    deliver(before, 1)
+    assert not dest.exists(), "an event for the rules before started a program"
+    deliver(sha256(config.read_bytes()).hexdigest(), 0)
     dest.unlink()
     run("hooks", "watch", "--interval", "1", expected=64)
     run("source", "--provider", "claude", "--set", "statusline")
@@ -157,8 +175,13 @@ cat > "$1"
     config.write_text(json.dumps(dict(events=[rule])))
     run("hooks", "enable")
     start = time.monotonic()
-    assert not json.loads(run(*args, expected=1))[0]["success"]
+    late = json.loads(run(*args, expected=1))[0]
+    assert not late["success"] and "within 0.2 seconds" in late["reason"]
     assert time.monotonic() - start < 4
+    rule.update(executable=str(home / "gone"))
+    config.write_text(json.dumps(dict(events=[rule])))
+    run("hooks", "enable")
+    assert "no file at this path" in run(*[a for a in args if a != "--json"], expected=1)
     # Simulate AppKit pausing the process that submitted a hook. Even with
     # its caller suspended, the supervisor must enforce the rule's timeout.
     waiting = home / "started"
@@ -179,7 +202,13 @@ cat > "$1"
         driver.send_signal(signal.SIGCONT)
         driver.wait(timeout=4)
     assert driver.returncode == 1 and not overran.exists(), "deadline depended on the caller's event loop"
-    run("hooks", "disable")
+    # Switching off wins, even while somebody else holds the settings. Nobody can switch on meanwhile.
+    with open(home / ".config.json.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run("hooks", "enable", expected=1)
+        assert (home / "hooks.enabled").exists()
+        run("hooks", "disable")
+        assert not (home / "hooks.enabled").exists()
     assert not json.loads(run("hooks", "list", "--json"))["enabled"]
 
 

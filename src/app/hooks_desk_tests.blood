@@ -1,0 +1,232 @@
+namespace bloodbar
+
+priv const HOOK_DAY: f64 = 1798468215000.0
+priv fn hook_home(folder: str) -> Place { Place { home: folder.clone(), folder: "$folder/data" } }
+priv fn a_program(path: str, mode: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.write_text(path, "#!/bin/sh\n")
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+priv fn approved(at: Place) -> bool needs { std.sys.Fs } { if hook_file(at.folder, true, true) is .Some(x) { x.0.enabled } else { false } }
+// What the window does with a control, and with the question before the hooks run.
+priv fn act(mut d: Desk, key: str, on: bool, text: str) needs { DeskWork } {
+    let want = wanted(key, on, text) ?? return
+    if perform(mut d, want, text) is .ConfirmHooks { digest } { let _ = perform(mut d, .AllowHooks { digest }, "") }
+}
+priv fn refusal(d: Desk, key: str) -> str { (d.refused.lookup(key) ?? ("", "")).1 }
+
+test "a hook made or changed in Settings runs only after the user allowed exactly this" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        let at = hook_home(t.path())
+        for name in ["one", "two"] { a_program("${at.home}/$name", "700") }
+        provide { Hands.Noted(t.path(), true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "hooks", HOOK_DAY)
+            // Nothing to allow yet.
+            assert perform(mut d, .Hooks { on: true }, "") is .Done && !approved(at)
+            act(mut d, "hook-add", false, "~/one")
+            assert d.hooks.list.events.len() == 1 && d.hooks.list.events[0].executable == "${at.home}/one" && !approved(at)
+            let mark = hook_mark(d.hooks.list.events[0].id)
+            // Turning them on only asks. The answer is what lets them run.
+            assert perform(mut d, .Hooks { on: true }, "") is .ConfirmHooks { .. } && !approved(at)
+            // The folder of this test has a space in its name.
+            assert hook_question(d.hooks, d.settings, at.home).1.contains("A quota is used up, Every provider:\n\"${at.home}/one\"")
+            act(mut d, "hooks", true, "")
+            assert approved(at) && d.hooks.list.enabled
+            // Every change of what runs, or when, stops them.
+            for (key, text) in [("hook-run/$mark", "~/two"), ("hook-event/$mark", "quota_low"), ("hook-at/$mark", "75"), ("hook-for/$mark", "codex"), ("hook-more/$mark", "two words"), ("hook-arg/$mark/0", "other"), ("hook-add", "~/one")] {
+                act(mut d, "hooks", true, "")
+                assert approved(at)
+                act(mut d, key, false, text)
+                assert !approved(at) && d.hooks.stale && !d.hooks.list.enabled && d.refused.is_empty() && d.note.is_empty()
+                assert hooks_page(d).groups[0].lines[0].problem.contains("changed since you allowed them")
+            }
+            let r = d.hooks.list.events[0].clone()
+            assert r.executable == "${at.home}/two" && r.event == "quota_low" && r.threshold == 0.75 && r.provider == "codex" && r.arguments == ["other"]
+            // Fewer hooks than allowed need no new answer, and one that comes back does.
+            act(mut d, "hooks", true, "")
+            act(mut d, "hook-on/$mark", false, "")
+            assert approved(at) && !d.hooks.list.events[0].enabled
+            act(mut d, "hook-on/$mark", true, "")
+            assert !approved(at)
+            // Without permission, removing one gives none.
+            act(mut d, "hook-drop/$mark", false, "")
+            assert d.hooks.list.events.len() == 1 && !approved(at)
+            act(mut d, "hooks", true, "")
+            act(mut d, "hooks", false, "")
+            assert !approved(at) && !d.hooks.stale
+        }
+    }
+}
+test "Settings never allows or changes a hooks file that it did not show" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        let at = hook_home(t.path())
+        a_program("${at.home}/one", "700")
+        provide { Hands.Noted(t.path(), true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "hooks", HOOK_DAY)
+            act(mut d, "hook-add", false, "~/one")
+            let mark = hook_mark(d.hooks.list.events[0].id)
+            let digest = d.hooks.digest.clone()
+            let other = "{\"events\":[{\"id\":\"hook-1\",\"enabled\":true,\"event\":\"usage_updated\",\"executable\":\"/usr/bin/false\"}]}"
+            // Another program changed the file while the question was open.
+            let _ = try std.sys.write_text("${at.folder}/hooks.json", other)
+            let _ = perform(mut d, .AllowHooks { digest }, "")
+            assert !approved(at) && d.note.contains("stay off")
+            // And before a change: the rule with this ID is another one now.
+            let changed = other.replace("usage_updated", "quota_reset")
+            let _ = try std.sys.write_text("${at.folder}/hooks.json", changed)
+            act(mut d, "hook-at/$mark", false, "50")
+            assert (std.sys.Fs.read_text("${at.folder}/hooks.json") ?? "") == changed && d.note == HOOKS_MOVED && d.hooks.list.events[0].event == "quota_reset"
+            // A file that nobody can use stays as it is.
+            for text in ["{", "{\"events\":[{\"id\":\"a\",\"event\":\"nothing\",\"executable\":\"/usr/bin/true\"}]}"] {
+                let _ = try std.sys.write_text("${at.folder}/hooks.json", text)
+                assert reread(mut d, HOOK_DAY) || d.hooks.bad
+                act(mut d, "hook-add", false, "~/one")
+                act(mut d, "hooks", true, "")
+                assert d.hooks.bad && !approved(at) && (std.sys.Fs.read_text("${at.folder}/hooks.json") ?? "") == text
+                assert line_with(hooks_page(d), "hooks-file") && !line_with(hooks_page(d), "hook-add")
+            }
+        }
+    }
+}
+priv fn line_with(p: DeskPage, key: str) -> bool { p.groups.any({ g => g.lines.any({ l => l.key == key }) }) }
+test "a hook needs a program that can run, and a refused text stays with its reason" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        let at = hook_home(t.path())
+        a_program("${at.home}/one", "700")
+        a_program("${at.home}/plain", "600")
+        provide { Hands.Noted(t.path(), true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "hooks", HOOK_DAY)
+            for path in ["", "one", "~/nothing", "~/plain", "~"] { act(mut d, "hook-add", false, path); assert !refusal(d, "hook-add").is_empty() && d.hooks.list.events.is_empty() }
+            act(mut d, "hook-add", false, "~/one")
+            let mark = hook_mark("hook-1")
+            act(mut d, "hook-event/$mark", false, "quota_low")
+            for text in ["0", "101", "abc", "-5", ""] {
+                act(mut d, "hook-at/$mark", false, text)
+                assert !refusal(d, "hook-at/$mark").is_empty() && d.hooks.list.events[0].threshold == 0.9
+            }
+            assert hooks_page(d).groups[1].lines.filter { l => l.key == "hook-at/$mark" }[0].control is .Entry { text, .. } && !refusal(d, "hook-at/$mark").is_empty()
+            act(mut d, "hook-at/$mark", false, "80 %")
+            assert refusal(d, "hook-at/$mark").is_empty() && d.hooks.list.events[0].threshold == 0.8
+            // Clearing an argument removes only this one.
+            for word in ["a", "b b", "c"] { act(mut d, "hook-more/$mark", false, word) }
+            act(mut d, "hook-arg/$mark/1", false, "")
+            assert d.hooks.list.events[0].arguments == ["a", "c"]
+            assert wanted("hook-arg/$mark/x", false, "z").is_none()
+        }
+    }
+}
+test "the question names every program in full, and shows hidden characters" {
+    let odd = HookRule { id: "a", enabled: true, event: "quota_low", provider: "claude", executable: "/bin/x y", arguments: ["it's", "a\nb", "\u{202e}gpj", "plain-1"] }
+    let off = HookRule { id: "b", event: "quota_low", executable: "/bin/unused" }
+    let (about, text) = hook_question(HookPage { list: HookList { events: [odd, off] } }, Settings {}, "/Users/ada")
+    assert text.contains("A quota runs low, Claude:\n\"/bin/x y\" \"it's\" \"a\\nb\"") && text.contains(" plain-1") && !text.contains("unused") && !text.contains("\u{202e}") && text.contains("\"\\u202egpj\"") && about.contains("the only one")
+    // As many as a file can hold, with long arguments. Nothing is left out, and the part above the list stays short.
+    let many = HookList {}
+    for i in 0..32 { many.events.push(HookRule { id: "$i", enabled: true, event: "quota_low", executable: "/bin/p$i", arguments: ["${"y".repeat(4000)}-end$i"] }) }
+    let (short, all) = hook_question(HookPage { list: many }, Settings {}, "/Users/ada")
+    assert short.len() < 200 && short.contains("all 32")
+    for i in 0..32 { assert all.contains("/bin/p$i ") && all.contains("y-end$i") }
+}
+test "a program that is gone or cannot run any more shows at its field" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        let at = hook_home(t.path())
+        for name in ["one", "two"] { a_program("${at.home}/$name", "700") }
+        provide { Hands.Noted(t.path(), true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "hooks", HOOK_DAY)
+            for name in ["one", "two"] { act(mut d, "hook-add", false, "~/$name") }
+            let marks = d.hooks.list.events.map { r => hook_mark(r.id) }
+            act(mut d, "hook-on/${marks[1]}", false, "")
+            act(mut d, "hooks", true, "")
+            assert program_note(d, marks[0]).is_empty() && program_note(d, marks[1]).is_empty() && !reread(mut d, HOOK_DAY)
+            // The page notices it by itself, also for a hook that is off, and the approval stays as it is.
+            let _ = try std.sys.Fs.remove("${at.home}/one")
+            a_program("${at.home}/two", "600")
+            assert reread(mut d, HOOK_DAY) && approved(at)
+            assert program_note(d, marks[0]).contains("no file") && program_note(d, marks[1]).contains("not a program that can be run")
+            // What the user typed wrong comes first.
+            act(mut d, "hook-run/${marks[0]}", false, "relative")
+            assert program_note(d, marks[0]).contains("whole path")
+        }
+    }
+}
+priv fn program_note(d: Desk, mark: str) -> str { for g in hooks_page(d).groups { for l in g.lines { if l.key == "hook-run/$mark" { return l.problem.clone() } } }; "missing" }
+test "switching hooks off always wins, also while somebody else holds the settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        let at = hook_home(t.path())
+        a_program("${at.home}/one", "700")
+        provide { Hands.Noted(t.path(), true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "hooks", HOOK_DAY)
+            act(mut d, "hook-add", false, "~/one")
+            // Nobody can allow anything while somebody else holds the settings.
+            let .Some(other) = hold_settings(at.folder) else { assert false; return }
+            act(mut d, "hooks", true, "")
+            assert d.note.contains("stay off") && !approved(at)
+            std.sys.Fs.Lock.release(move other)
+            act(mut d, "hooks", true, "")
+            assert approved(at)
+            // And a change that would keep the approval ends it.
+            let .Some(held) = hold_settings(at.folder) else { assert false; return }
+            act(mut d, "hook-on/${hook_mark(d.hooks.list.events[0].id)}", false, "")
+            assert !approved(at)
+            let _ = try std.sys.write_text("${at.folder}/hooks.enabled", d.hooks.digest)
+            assert hooks_off(at.folder) && !approved(at)
+            std.sys.Fs.Lock.release(move held)
+            // An approval that somebody is just writing goes too, because switching off waits for them.
+            let _ = try std.sys.write_text("${at.folder}/hooks.enabled", d.hooks.digest)
+            let .Some(writer) = hold_settings(at.folder) else { assert false; return }
+            let stopper = std.sys.command("/bin/sh")
+            stopper.args = ["-c", "sleep .3; printf %s \"$$1\" > \"$$2\"; : > \"$$3\"", "sh", d.hooks.digest.clone(), "${at.folder}/hooks.enabled", "${at.folder}/written"]
+            scope {
+                let off = fork { hooks_off(at.folder) }
+                let _ = try std.sys.Process.run_status(stopper)
+                assert std.sys.Fs.exists("${at.folder}/written") ?? false
+                std.sys.Fs.Lock.release(move writer)
+                assert std.tasks.Task.join_ok(move off)
+            }
+            assert !approved(at) && !(std.sys.Fs.exists("${at.folder}/hooks.enabled") ?? true)
+        }
+    }
+}
+test "the page hides the user's name while personal information is hidden" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        let at = hook_home(t.path())
+        a_program("${at.home}/one", "700")
+        assert save_settings(at.folder, Settings { providers: ["claude", "claude@Lovelace"], accounts: ["claude@Lovelace"], hidePersonal: true })
+        provide { Hands.Noted(t.path(), true), Keys.Fixed(Map.new()) } {
+            let _ = try std.sys.write_text("${at.folder}/hooks.json", "{\"events\":[{\"id\":\"moonbase\",\"enabled\":true,\"event\":\"quota_low\",\"provider\":\"claude@Lovelace\",\"executable\":\"${at.home}/one\"}]}")
+            let d = first_desk(at, "/x/BloodBar", "hooks", HOOK_DAY)
+            let mark = hook_mark("moonbase")
+            let (_, list) = hook_question(d.hooks, d.settings, at.home)
+            let page = "$list ${std.text.join(hooks_page(d).groups.map { g => "${g.title} ${std.text.join(g.lines.map { l => "${l.title} ${l.note} ${l.problem} ${l.spoken} ${control_text(l)}" }, "|")}" }, "|")}"
+            for name in [at.home.clone(), "moonbase", "Lovelace"] { assert !page.contains(name) }
+            assert page.contains("~/one") && page.contains("Hook 1") && page.contains("Account 2")
+            // The same number in the question, also after a hook that is off.
+            let two = d.hooks.clone()
+            two.list.events = [HookRule { id: "x", event: "quota_low", executable: "/bin/unused" }, d.hooks.list.events[0].clone()]
+            let (_, asked) = hook_question(two, d.settings, at.home)
+            let shown = d.clone()
+            shown.hooks = two
+            assert asked.starts_with("2. ") && hooks_page(shown).groups[2].title == "Hook 2" && !asked.contains("unused")
+            // Leaving the field changes nothing, and the approval stays.
+            act(mut d, "hooks", true, "")
+            act(mut d, "hook-run/$mark", false, "~/one")
+            assert approved(at) && d.hooks.list.events[0].executable == "${at.home}/one"
+            d.settings.hidePersonal = false
+            assert hooks_page(d).groups[1].title == "moonbase"
+        }
+    }
+}
+priv fn control_text(l: DeskLine) -> str { match l.control { .Entry { text, .. } => text.clone(), .Choice { options, .. } => std.text.join(options.map { o => o.1.clone() }, ","), _ => "" } }

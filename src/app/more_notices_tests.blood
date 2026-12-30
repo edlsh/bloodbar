@@ -105,26 +105,204 @@ test "a saved limit reset is told again one day and one hour before" {
         assert titles(news_now) == (if told { ["Claude: a saved limit reset expires"] } else { [] })
     }
 }
+test "a saved limit reset whose end moves a little is the same one" {
+    let s = telling(TELL_SAVED)
+    let log = NoticeLog {}
+    // The end is at a full minute, so that rounding would tell the two apart.
+    let end = AT + 2.0 * DAY_MS
+    assert notices_told(mut log, [], with_saved("codex", [end]), s) == ["Codex: a saved limit reset expires"]
+    for off in [1.0f64, -1.0, 40000.0, -40000.0, 0.0] { assert notices_told(mut log, [], with_saved("codex", [end + off]), s).is_empty() }
+    // Another one that ends later is news.
+    assert notices_told(mut log, [], with_saved("codex", [end, end + WARN_HOUR]), s) == ["Codex: a saved limit reset expires"]
+}
+// One check of the week, or of the session: who is named, the percent left, and whether its end is the later one. Less than nothing left
+// is a failure.
+priv fn turn_check(id: str, n: u64, who: str, left: f64, later: bool, week: bool) -> Report {
+    let at = AT + n.to_f64() * 300000.0
+    if left < 0.0 { return Report { provider: id.clone(), at, kind: "parse-failure", error: "Odd." } }
+    let end = AT + WARN_HOUR + (if later { if week { 7.0 * DAY_MS } else { 5.0 * WARN_HOUR } } else { 0.0 })
+    also_named(if week { notice_figures(id, at, window_of(90.0, 300.0, AT + 2.0 * WARN_HOUR), window_of(left, 10080.0, end)) } else { notice_figures(id, at, window_of(left, 300.0, end), window_of(90.0, 10080.0, AT + 3.0 * DAY_MS)) }, who)
+}
+// The titles of all notices from these checks in turn, as the menu keeps the reports.
+priv fn told_in_turn(id: str, checks: Vec<(str, f64, bool)>, week: bool, s: Settings) -> Vec<str> {
+    let log = NoticeLog {}
+    let kept: Vec<Report> = []
+    let out: Vec<str> = []
+    for i in 0..checks.len() {
+        let (who, left, later) = checks[i]
+        let r = turn_check(id, i, who, left, later, week)
+        let before = kept.clone()
+        merge(mut kept, [r.clone()], r.at)
+        for n in more_news(mut log, before, kept, [], s, r.at) { out.push(n.title.clone()) }
+    }
+    out
+}
+test "a session or a week that has started again is told also after a failed check or one that names nobody" {
+    let s = telling(TELL_RESET)
+    let checks: Vec<(Vec<(str, f64, bool)>, bool)> = [
+        ([("a", 40.0, false), ("a", 99.0, true)], true)
+        ([("a", 40.0, false), ("", -1.0, false), ("", -1.0, false), ("a", 99.0, true)], true)
+        // Claude's status line names nobody.
+        ([("a", 40.0, false), ("", 40.0, false), ("a", 99.0, true)], true)
+        ([("a", 40.0, false), ("", 99.0, true), ("a", 99.0, true)], true)
+        // For good.
+        ([("a", 40.0, false), ("", 40.0, false), ("a", 40.0, false), ("", 99.0, true), ("a", 99.0, true), ("", 99.0, true), ("a", 98.0, true)], true)
+        ([("a", 40.0, false), ("", 40.0, false), ("", 99.0, true), ("a", 99.0, true)], true)
+        ([("", 40.0, false), ("a", 40.0, false), ("", 99.0, true), ("a", 99.0, true), ("", 99.0, true)], true)
+        ([("a", 40.0, false), ("", 40.0, false), ("", 99.0, true), ("a", 99.0, true), ("", 40.0, false), ("a", 99.0, true)], true)
+        // Two people, also with a check in between, say nothing about each other.
+        ([("a", 40.0, false), ("b", 99.0, true)], false)
+        ([("a", 40.0, false), ("", -1.0, false), ("b", 99.0, true), ("", 99.0, true)], false)
+        ([("", 40.0, false), ("a", 40.0, false), ("b", 99.0, true), ("", 99.0, true)], false)
+    ]
+    for (list, news_there) in checks { for week in [true, false] {
+        assert told_in_turn("claude", list, week, s) == (if news_there { ["Claude: ${if week { "Weekly" } else { "Session" }} has started again"] } else { [] })
+    } }
+    // Only the figures of Codex and Claude can change hands from one check to the next.
+    assert told_in_turn("grok", [("a", 40.0, false), ("", -1.0, false), ("a", 99.0, true)], true, s).len() == 1
+}
+priv fn with_model(r: Report, left: f64, end: f64) -> Report {
+    let u = r.usage.clone() ?? Snapshot {}
+    u.extraWindows = [Extra { id: "claude-weekly-scoped-opus", title: "Opus", window: window_of(left, 10080.0, end) }]
+    Report { usage: .Some(u), ..r.clone() }
+}
+test "the limits of models are not told besides the week that starts again with them" {
+    let s = telling(TELL_RESET)
+    let old = with_model(turn_check("claude", 0, "a", 40.0, false, true), 30.0, AT + WARN_HOUR)
+    let new = with_model(turn_check("claude", 1, "a", 99.0, true, true), 100.0, AT + WARN_HOUR + 7.0 * DAY_MS)
+    assert notices_told(mut NoticeLog {}, [old.clone()], new, s) == ["Claude: Weekly has started again"]
+    // Nor when the week brought back a session that it had stopped.
+    let empty = with_model(turn_check("claude", 0, "a", 0.0, false, true), 30.0, AT + WARN_HOUR)
+    assert more_news(mut NoticeLog {}, [empty], [new.clone()], [Notice { title: back_title("Claude"), words: "" }], s, new.at).is_empty()
+    // Alone it is told.
+    let alone = with_model(turn_check("claude", 1, "a", 40.0, false, true), 100.0, AT + WARN_HOUR + 7.0 * DAY_MS)
+    assert notices_told(mut NoticeLog {}, [old], alone, s) == ["Claude: Opus has started again"]
+}
+priv fn held(at: f64, left: f64, end: f64, week_left: f64, week_end: f64) -> Report { also_named(notice_figures("claude", at, window_of(left, 300.0, end), window_of(week_left, 10080.0, week_end)), "a") }
+test "a session that can be used again is told once, whatever held it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar notices")?
+        defer t.close_quiet()
+        let five = AT + 2.0 * WARN_HOUR
+        let week = AT + WARN_HOUR
+        let next = AT + 7.0 * DAY_MS
+        // The session and the week before and after, what is told with "session is back" on, and what with it off.
+        let later = AT + 3.0 * WARN_HOUR
+        let cases: Vec<(Report, Report, Vec<str>, Vec<str>)> = [
+            // The session itself was used up.
+            (held(AT, 0.0, five, 60.0, next), held(later, 100.0, five + 5.0 * WARN_HOUR, 60.0, next), ["Claude session is back"], ["Claude: Session has started again"])
+            // The week held it.
+            (held(AT, 80.0, five, 0.0, week), held(later, 100.0, five + 5.0 * WARN_HOUR, 100.0, next), ["Claude session is back"], ["Claude: Weekly has started again"])
+            (held(AT, 0.0, five, 0.0, week), held(later, 100.0, five + 5.0 * WARN_HOUR, 100.0, next), ["Claude session is back"], ["Claude: Weekly has started again"])
+            // The session starts again while the week still holds it.
+            (held(AT, 0.0, five, 0.0, next), held(later, 100.0, five + 5.0 * WARN_HOUR, 0.0, next), [], [])
+            (held(AT, 50.0, five, 0.0, next), held(later, 100.0, five + 5.0 * WARN_HOUR, 0.0, next), [], [])
+            // The week that held nothing is an event of its own.
+            (held(AT, 0.0, five, 40.0, week), held(later, 100.0, five + 5.0 * WARN_HOUR, 100.0, next), ["Claude session is back", "Claude: Weekly has started again"], ["Claude: Session has started again", "Claude: Weekly has started again"])
+        ]
+        for (old, new, with_back, without) in cases { for on in [true, false] { for failed in [false, true] {
+            let s = telling(TELL_RESET)
+            s.notify = on
+            let kept: Vec<Report> = [old.clone()]
+            let _ = news(t.path(), [], kept, s, old.at)
+            let odd = Report { provider: "claude", at: AT + 300000.0, kind: "parse-failure", error: "Odd." }
+            if failed { let was = kept.clone(); merge(mut kept, [odd.clone()], odd.at); assert news(t.path(), was, kept, s, odd.at).is_empty() }
+            let was = kept.clone()
+            merge(mut kept, [new.clone()], new.at)
+            assert titles(news(t.path(), was, kept, s, new.at)) == (if on { with_back } else { without })
+            assert news(t.path(), kept, kept, s, new.at).is_empty()
+            std.sys.Fs.remove("${t.path()}/notices.json")?
+        } } }
+    }
+}
+test "a session that started again while the week held it is not told besides the week" {
+    let s = telling(TELL_RESET)
+    let five = AT + WARN_HOUR
+    let log = NoticeLog {}
+    // Some of it was left. Then the week ran out, the session's end passed, and the week started again.
+    let first = held(AT, 40.0, five, 5.0, AT + 2.0 * WARN_HOUR)
+    let stopped_now = held(AT + 300000.0, 40.0, five, 0.0, AT + 2.0 * WARN_HOUR)
+    let free = held(AT + 3.0 * WARN_HOUR, 100.0, five + 5.0 * WARN_HOUR, 100.0, AT + 7.0 * DAY_MS)
+    assert notices_told(mut log, [], first, s).is_empty() && notices_told(mut log, [first], stopped_now, s).is_empty()
+    assert notices_told(mut log, [stopped_now], free, s) == ["Claude: Weekly has started again"]
+}
+test "every kind is told only when it is on" {
+    let s = Settings { providers: ["codex", "grok"], notify: false, moreNotices: [] }
+    // The week is new, runs out early and ends within a day, a saved reset expires, and another sign-in has ended.
+    let old = notice_figures("codex", AT - 300000.0, window_of(90.0, 300.0, AT + 4.0 * WARN_HOUR), window_of(40.0, 10080.0, AT - 60000.0))
+    let new = with_saved("codex", [AT + 2.0 * DAY_MS])
+    let ending = with_saved("codex", [AT + 2.0 * DAY_MS])
+    let u = ending.usage ?? Snapshot {}
+    u.secondary = .Some(window_of(5.0, 10080.0, AT + 20.0 * WARN_HOUR))
+    ending.usage = .Some(u)
+    let gone = Report { provider: "grok", at: AT, kind: "authentication-expired", error: "Sign in again." }
+    for (what, count) in [("", 0u64), (TELL_PACE, 1), (TELL_RESET, 1), (TELL_UNUSED, 1), (TELL_SAVED, 2), (TELL_SIGN_IN, 2)] {
+        s.moreNotices = if what.is_empty() { [] } else { [what.clone()] }
+        assert (more_news(mut NoticeLog {}, [old.clone()], [new.clone(), gone.clone()], [], s, AT).len() + more_news(mut NoticeLog {}, [], [ending.clone(), gone.clone()], [], s, AT).len()) == count
+    }
+}
 test "a sign-in that has ended is told once until it works again" {
     let s = telling(TELL_SIGN_IN)
     let good = notice_figures("codex", AT, window_of(90.0, 300.0, AT + WARN_HOUR), window_of(90.0, 10080.0, AT + DAY_MS))
-    let ended = Report { provider: "codex", at: AT, kind: "authentication-expired", error: "Sign in again." }
+    let ended = Report { provider: "codex", at: AT + 300000.0, kind: "authentication-expired", error: "Sign in again." }
     let log = NoticeLog {}
+    let again = Report { at: AT + 600000.0, ..ended.clone() }
     assert notices_told(mut log, [good.clone()], ended, s) == ["Codex needs you to sign in"]
-    assert notices_told(mut log, [ended.clone()], ended, s).is_empty()
+    assert notices_told(mut log, [ended.clone()], again, s).is_empty()
     // A network problem in between does not end it, good figures do.
-    assert notices_told(mut log, [ended.clone()], Report { provider: "codex", at: AT, kind: "transport", error: "offline" }, s).is_empty()
-    assert notices_told(mut log, [ended.clone()], ended, s).is_empty()
+    let offline_once = Report { provider: "codex", at: AT + 600000.0, kind: "transport", error: "offline" }
+    assert notices_told(mut log, [ended.clone()], offline_once, s).is_empty()
+    assert notices_told(mut log, [offline_once.clone()], Report { at: AT + 900000.0, ..ended.clone() }, s).is_empty()
     assert notices_told(mut log, [ended.clone()], good, s).is_empty() && notices_told(mut log, [good.clone()], ended, s).len() == 1
     // One that is missing was there only if it brought figures. A locked one is still there.
-    let missing_one = Report { provider: "codex", at: AT, kind: "missing-credential", error: "Sign in." }
+    let missing_one = Report { provider: "codex", at: AT + 300000.0, kind: "missing-credential", error: "Sign in." }
     assert notices_told(mut NoticeLog {}, [], missing_one, s).is_empty() && notices_told(mut NoticeLog {}, [good.clone()], missing_one, s).len() == 1
     missing_one.approvals = ["saved"]
     assert notices_told(mut NoticeLog {}, [good], missing_one, s).is_empty()
-    // Claude Code and Grok renew theirs at the next use.
-    for (id, words) in [("claude", CLAUDE_LAPSED), ("grok", GROK_LAPSED)] {
-        assert notices_told(mut NoticeLog {}, [], Report { provider: id.clone(), at: AT, kind: "authentication-expired", error: words.clone() }, s).is_empty()
-        assert notices_told(mut NoticeLog {}, [], Report { provider: id.clone(), at: AT, kind: "authentication-expired", error: "Refused." }, s).len() == 1
+    // It was over before this check, or an older BloodBar said so about one that its tool renews.
+    assert notices_told(mut NoticeLog {}, [ended.clone()], again, s).is_empty() && notices_told(mut NoticeLog {}, [ended.clone()], ended, s).is_empty()
+    assert notices_told(mut NoticeLog {}, [Report { remedy: "use", ..ended.clone() }], again, s).len() == 1
+    // That holds also after a check without an answer.
+    let quiet = NoticeLog {}
+    assert notices_told(mut quiet, [ended.clone()], again, s).is_empty() && notices_told(mut quiet, [offline_once], Report { at: AT + 900000.0, ..ended.clone() }, s).is_empty()
+}
+priv fn codex_ending(ends: f64) -> str { "{\"tokens\":{\"access_token\":\"${src_token("{\"exp\":${fixed(ends / 1000.0, 0)}}")}\",\"refresh_token\":\"r\"}}" }
+priv fn claude_ending(ends: f64) -> str { "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"expiresAt\":${fixed(ends, 0)},\"scopes\":[\"user:profile\"]}}" }
+// One check of `id` as the app makes it, with this file in its home and this answer to every program and request.
+priv fn checked_sign_in(folder: str, id: str, file: CaseHeader, tools: Vec<CaseHeader>, replies: Vec<CaseReply>) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
+    let s = Settings { providers: [id.clone()], accounts: if id.contains("@") { [id.clone()] } else { [] } }
+    let at = account_place(Place { home: folder.clone(), folder: "$folder/data", env: ["SHELL=/nothing"] }, id, s)
+    provide { Http.Sourced(folder, replies), Keys.Fixed(Map.new()), Tool.Fixed([CaseHeader { name: "${at.home}/${file.name}", value: file.value.clone() }], tools), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, s, at, "", false, mut k) }
+}
+test "a sign-in that its tool renews by itself, or that would change nothing, is never told as ended" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sign-ins")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let old = now - DAY_MS
+        let zen = "{\"id\":\"opencode-go\",\"text\":1,\"value\":\"{\\\"type\\\":\\\"oauth\\\",\\\"access\\\":\\\"a\\\",\\\"expires\\\":${fixed(old, 0)}}\"}"
+        // The provider, its file, a program's answer, the status of every request, and whether that is told.
+        let cases: Vec<(str, str, str, str, u64, bool)> = [
+            ("codex", ".codex/auth.json", codex_ending(old), "", 0, false)
+            ("codex", ".codex/auth.json", codex_ending(now + DAY_MS), "", 401, true)
+            ("claude", ".claude/.credentials.json", claude_ending(old), "", 0, false)
+            ("claude", ".claude/.credentials.json", claude_ending(now + DAY_MS), "", 401, true)
+            ("gemini", ".gemini/oauth_creds.json", "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expiry_date\":${fixed(old, 0)}}", "", 0, false)
+            ("gemini", ".gemini/oauth_creds.json", "{\"access_token\":\"a\",\"expiry_date\":${fixed(old, 0)}}", "", 0, true)
+            ("grok", ".grok/auth.json", "{\"https://auth.x.ai::a\":{\"key\":\"a\",\"auth_mode\":\"oidc\",\"expires_at\":\"2024-01-01T00:00:00Z\"}}", "", 0, false)
+            ("kimi", ".kimi-code/credentials/kimi-code.json", "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_at\":${fixed(old / 1000.0, 0)}}", "", 0, false)
+            ("opencodego", "none", "", zen, 0, false)
+            ("vertexai", ".config/gcloud/application_default_credentials.json", "{\"client_id\":\"a\",\"client_secret\":\"b\",\"refresh_token\":\"c\"}", "", 0, false)
+        ]
+        for (kind, name, text, out, status, told) in cases { for id in [kind.clone(), "$kind@Work"] {
+            let tools: Vec<CaseHeader> = if out.is_empty() { [] } else { [CaseHeader { name: "sqlite3", value: out.clone() }] }
+            let r = checked_sign_in(f, id, CaseHeader { name: name.clone(), value: text.clone() }, tools, if status == 0 { [] } else { [src_answer("", status, "{}")] })
+            let good = Report { provider: id.clone(), at: r.at - 300000.0, usage: .Some(Snapshot {}) }
+            let s = Settings { providers: [id.clone()], moreNotices: [TELL_SIGN_IN.clone()] }
+            assert r.usage.is_none() && r.kind == (if kind == "vertexai" { "missing-credential" } else { "authentication-expired" })
+            assert (notices_told(mut NoticeLog {}, [good], r, s).len() == 1) == told
+        } }
     }
 }
 test "a sign-in from Settings that worked is told" {
@@ -172,7 +350,7 @@ test "the other notices reach the menu, and a restart does not repeat them" {
         s.noticeSound = false
         let first = news(t.path(), [], ended, s, AT)
         assert titles(first) == ["Codex needs you to sign in"] && !first[0].sound
-        assert news(t.path(), ended, ended, s, AT).is_empty()
+        assert news(t.path(), [], ended, s, AT).is_empty()
         s.moreNotices = []
         assert news(t.path(), [], ended, s, AT).is_empty()
     }
@@ -209,6 +387,8 @@ test "an account and figures without a name that take turns tell once each" {
     let turns: Vec<(str, bool, f64)> = []
     for _i in 0..4 { turns.push(("a", false, 0.0)); turns.push(("", true, -10.0)) }
     assert pace_told(turns) == 1
+    // The figures without a name were either b's or a's, so one of the two is still to be told.
+    assert pace_told([("", true, -10.0), ("b", true, 0.0), ("b", false, 0.0), ("a", true, 0.0)]) == 2
     // Later the account itself runs out early, too.
     for x in [("a", true, 0.0f64), ("", true, -10.0), ("a", true, 0.0)] { turns.push((x.0.clone(), x.1, x.2)) }
     assert pace_told(turns) == 2

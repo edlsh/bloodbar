@@ -1,10 +1,36 @@
 """GTK desktop for BloodBar. The Blood CLI owns refreshes, accounts and key storage."""
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+APP = "sh.edl.bloodbar"
+
+
+def ask_window(args):
+    """Hands a command to the window that is open, through the user's own D-Bus session. Scripts call this often, so it loads no GTK."""
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        sys.exit("Install python3-gi.")
+    client = Gio.Application(application_id=APP, flags=Gio.ApplicationFlags.IS_LAUNCHER | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    try:
+        client.register(None)
+        there = client.get_is_remote()
+    except GLib.Error:
+        there = False
+    # Without a D-Bus session, as in a cron job, registering works although no window is there.
+    if not there:
+        sys.exit("BloodBar's window is not running. Start it with bloodbar menu.")
+    sys.exit(client.run(["bloodbar", *args]))
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["window"] and sys.argv[2:3] != ["background"]:
+    ask_window(sys.argv[1:])
 
 try:
     import gi
@@ -21,8 +47,18 @@ try:
 except (ImportError, ValueError):
     Indicator = None
 
+try:
+    gi.require_foreign("cairo")
+    CAN_DRAW = True
+except ImportError:
+    CAN_DRAW = False
+
 ROOT = Path(__file__).resolve().parent
 CLI = str(ROOT / "bloodbar")
+# How each takes a command. The first two are the user's own choice of a terminal.
+TERMINALS = [["xdg-terminal-exec"], ["x-terminal-emulator", "-e"], ["gnome-terminal", "--"], ["konsole", "-e"], ["xterm", "-e"]]
+# The window stays open so that the result can be read, and BloodBar checks again.
+IN_TERMINAL = '"$0" "$@"; "$0" window refresh >/dev/null 2>&1; printf "\\nPress Enter to close this window. "; read -r _'
 
 
 def box(vertical=False, gap=8):
@@ -57,9 +93,94 @@ def spend(amount):
     return f"Today  ${amount['today']:,.2f}     7 days  ${amount['week']:,.2f}     30 days  ${amount['month']:,.2f}"
 
 
+def spot(points, kind, share):
+    """The point under the pointer, which is at this share of the width."""
+    if kind == "window":
+        return min(range(len(points)), key=lambda i: abs(points[i]["x"] - share))
+    return max(0, min(len(points) - 1, int(share * len(points))))
+
+
+class Chart(Gtk.Box):
+    """One chart. The words come from the CLI; pointing at a place shows its figures."""
+    def __init__(self, chart):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.set_margin_top(6)
+        self.chart = chart
+        self.points = chart["points"]
+        self.at = None
+        head = box()
+        head.pack_start(label(chart["title"]), True, True, 0)
+        self.note = label("", 1)
+        self.note.get_style_context().add_class("bloodbar-secondary")
+        head.add(self.note)
+        self.add(head)
+        self.area = Gtk.DrawingArea()
+        self.area.set_size_request(-1, 56)
+        self.area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.area.connect("draw", self.draw)
+        self.area.connect("motion-notify-event", lambda area, event: self.point_at(event.x / max(1, area.get_allocated_width())))
+        self.area.connect("leave-notify-event", lambda *_: self.point_at(None))
+        self.area.get_accessible().set_name(f"{chart['title']}. {self.points[-1]['note']}")
+        self.add(self.area)
+        ends = box()
+        for text, side in ((chart["first"], 0), (chart["last"], 1)):
+            end = label(text, side)
+            end.get_style_context().add_class("bloodbar-secondary")
+            ends.pack_start(end, True, True, 0)
+        self.add(ends)
+
+    def point_at(self, share):
+        self.at = None if share is None else spot(self.points, self.chart["kind"], share)
+        self.note.set_text("" if self.at is None else self.points[self.at]["note"])
+        self.area.queue_draw()
+
+    def draw(self, area, pen):
+        wide, high = area.get_allocated_width(), area.get_allocated_height()
+        style = area.get_style_context()
+        ink = style.get_color(style.get_state())
+        found, accent = style.lookup_color("theme_selected_bg_color")
+        accent = accent if found else ink
+        kind, points = self.chart["kind"], self.points
+        values = [p["value"] for p in points]
+        low, top = min(0, *values), self.chart["top"] or max(0, *values)
+        unit = (high - 2) / ((top - low) or 1)
+        base = 1 + top * unit
+        step = wide / len(points)
+
+        def paint(color, alpha):
+            pen.set_source_rgba(color.red, color.green, color.blue, alpha)
+        paint(ink, .25)
+        pen.rectangle(0, base, wide, 1)
+        pen.fill()
+        if kind == "bars":
+            for i, value in enumerate(values):
+                paint(accent, 1 if self.at in (None, i) else .5)
+                tall = max(1, abs(value) * unit) if value else 0
+                gap = min(3, step / 4)
+                pen.rectangle(step * i + gap / 2, base - (tall if value > 0 else 0), step - gap, tall)
+                pen.fill()
+            return False
+        if kind == "window":
+            # Even use from the start to the reset.
+            pen.set_line_width(1)
+            pen.move_to(0, 1)
+            pen.line_to(wide, base)
+            pen.stroke()
+        spots = [(wide * p["x"] if kind == "window" else step * (i + .5), base - p["value"] * unit) for i, p in enumerate(points)]
+        paint(accent, 1)
+        pen.set_line_width(2)
+        for x, y in spots:
+            pen.line_to(x, y)
+        pen.stroke()
+        x, y = spots[-1 if self.at is None else self.at]
+        pen.arc(max(3, min(wide - 3, x)), max(3, min(high - 3, y)), 3, 0, 6.2832)
+        pen.fill()
+        return False
+
+
 class Desktop(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="sh.edl.bloodbar", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        super().__init__(application_id=APP, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window = self.tray = self.feed = self.timer = None
         self.choices_revision = 0
         self.loading = False
@@ -69,22 +190,39 @@ class Desktop(Gtk.Application):
         self.by_hand = False
         self.focus_id = ""
         self.problem = ""
+        self.failed = self.had_tray = False
         self.opened = set()
         self.frame = None
         self.processes = set()
 
     def do_command_line(self, request):
-        args = request.get_arguments()[1:]
+        command, what = (request.get_arguments()[1:] + ["", ""])[:2]
         if self.window is None:
             self.build()
             self.load(False)
             self.refresh()
-        if args and args[0] == "settings":
-            self.settings(args[1] if len(args) > 1 else "")
+        elif command == "window" and what == "refresh":
+            # Not as by hand: a script may ask often, and some answers cost money.
+            self.refresh()
+        if command == "window":
+            if what == "figures":
+                request.print_literal(json.dumps(self.figures()) + "\n")
+            elif what == "quit":
+                # The one who asked gets the answer first.
+                GLib.idle_add(self.quit)
+            return 0
+        if command == "settings":
+            self.settings(what)
         else:
             self.stack.set_visible_child_name("usage")
         self.window.present()
         return 0
+
+    def figures(self):
+        """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
+        frame = self.frame or {"rows": [], "text": ""}
+        return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
+                "providers": [{key: row[key] for key in ("id", "name", "summary", "note", "at", "seen", "quotas")} for row in frame["rows"]]}
 
     def build(self):
         self.window = Gtk.ApplicationWindow(application=self, title="BloodBar")
@@ -129,7 +267,9 @@ class Desktop(Gtk.Application):
         top.pack_end(self.switch)
         self.stack.connect("notify::visible-child-name", lambda *_: self.switch.set_label(
             "Usage" if self.stack.get_visible_child_name() == "settings" else "Settings"))
-        self.window.show_all()
+        # The window itself opens later, or never when BloodBar starts at login.
+        top.show_all()
+        self.stack.show_all()
         if Indicator:
             self.tray = Indicator.Indicator.new("bloodbar", str(ROOT / "icon.png"),
                                               Indicator.IndicatorCategory.APPLICATION_STATUS)
@@ -138,8 +278,10 @@ class Desktop(Gtk.Application):
             self.window.connect("delete-event", self.hide_if_tray)
 
     def connection_changed(self, _tray, connected):
-        if not connected and not self.window.get_visible():
+        # A tray that goes away must not leave BloodBar out of reach. One that was never there is no reason to open a window.
+        if self.had_tray and not connected and not self.window.get_visible():
             self.window.present()
+        self.had_tray = connected
 
     def hide_if_tray(self, window, _event):
         if self.tray.get_property("connected"):
@@ -159,7 +301,7 @@ class Desktop(Gtk.Application):
             try:
                 _, out, _ = process.communicate_utf8_finish(result)
                 ok = process.get_successful()
-                value = json.loads(out) if ok and out.strip() else None
+                value = json.loads(out) if out.strip() else None
             except (GLib.Error, ValueError):
                 ok, value = False, None
             finish(ok, value)
@@ -190,6 +332,7 @@ class Desktop(Gtk.Application):
         def done(ok, frame):
             self.loading = False
             self.reload.set_sensitive(True)
+            self.failed = not (ok and frame)
             if live:
                 self.asked = time.monotonic()
             if ok and frame:
@@ -240,6 +383,8 @@ class Desktop(Gtk.Application):
         self.copy.set_sensitive(bool(self.frame["text"]))
         totals = self.frame.get("spending")
         self.status.set_text(spend(totals) if totals else ("Usage" if rows else "Enable a provider in Settings."))
+        if self.frame["charts"]:
+            self.usage.add(self.fold("Spending charts", "charts", self.chart_page(self.frame["charts"])))
         for row in rows:
             content = box(True, 5)
             content.set_border_width(10)
@@ -301,7 +446,9 @@ class Desktop(Gtk.Application):
             if row["note"]:
                 content.add(label(row["note"]))
             if row["details"]:
-                content.add(self.details(row))
+                content.add(self.fold("Details", row["id"], lambda page, r=row: self.details(page, r)))
+            if row["charts"]:
+                content.add(self.fold("Charts", row["id"] + "/charts", self.chart_page(row["charts"])))
             panel = Gtk.Frame()
             panel.add(content)
             self.usage.add(panel)
@@ -318,13 +465,31 @@ class Desktop(Gtk.Application):
             self.tray.set_menu(menu)
             self.tray.set_label(rows[0]["summary"] if rows else "", "")
 
-    def details(self, row):
-        fold = Gtk.Expander(label="Details", expanded=row["id"] in self.opened)
-        fold.connect("notify::expanded", lambda *_: (
-            self.opened.add if fold.get_expanded() else self.opened.discard)(row["id"]))
+    def fold(self, title, key, fill):
+        """A closed part that stays open after a refresh. `fill` makes its content once it is open."""
+        fold = Gtk.Expander(label=title, expanded=key in self.opened)
         page = box(True, 4)
         page.set_margin_start(14)
         fold.add(page)
+
+        def turned(*_):
+            (self.opened.add if fold.get_expanded() else self.opened.discard)(key)
+            if fold.get_expanded() and not page.get_children():
+                fill(page)
+                page.show_all()
+        fold.connect("notify::expanded", turned)
+        turned()
+        return fold
+
+    def chart_page(self, charts):
+        def fill(page):
+            for chart in charts if CAN_DRAW else []:
+                page.add(Chart(chart))
+            if not CAN_DRAW:
+                page.add(label("Install python3-gi-cairo to see charts."))
+        return fill
+
+    def details(self, page, row):
         for part in row["details"]:
             if part["title"]:
                 title = label(part["title"])
@@ -351,7 +516,6 @@ class Desktop(Gtk.Application):
                     more = label(fact["more"])
                     more.get_style_context().add_class("bloodbar-secondary")
                     page.add(more)
-        return fold
 
     def present_usage(self):
         self.stack.set_visible_child_name("usage")
@@ -423,12 +587,13 @@ class Desktop(Gtk.Application):
         """Saves one setting, then shows what is in the file. `ask` also gets new figures from the providers."""
         detail.set_sensitive(False)
 
-        def done(ok, _):
-            self.problem = "" if ok else "Not saved. Check the configuration with bloodbar providers."
+        def done(ok, answer):
+            why = answer.get("error") if isinstance(answer, dict) else None
+            self.problem = "" if ok else "Not saved. " + (why or "Check the configuration with bloodbar providers.")
             self.settings(page)
             if ok:
                 self.load(ask)
-        self.run_cli(["desktop-change", "--name", key, "--value", text], done)
+        self.run_cli(["desktop-change", "--json", "--name", key, "--value", text], done)
 
     def general(self, detail, lines):
         for line in lines:
@@ -480,6 +645,18 @@ class Desktop(Gtk.Application):
                 move.set_sensitive(able)
                 line.add(move)
             detail.add(line)
+        if p.get("sign"):
+            line = box()
+            for name, able, action in [("Sign In…", p["sign"]["ready"], lambda: self.sign("login", ident, message)),
+                                       ("Sign Out…", p["sign"]["leaves"], lambda: self.sign_out(p, message))]:
+                if able or name == "Sign In…":
+                    act = button(name, action)
+                    act.set_sensitive(able)
+                    line.add(act)
+            detail.add(line)
+            note = label(p["sign"]["note"])
+            note.get_style_context().add_class("bloodbar-secondary")
+            detail.add(note)
         if p["modes"]:
             detail.add(label("Source"))
             source = Gtk.ComboBoxText()
@@ -503,6 +680,36 @@ class Desktop(Gtk.Application):
             name = Gtk.Entry(placeholder_text="New account name")
             detail.add(name)
             detail.add(button("Add account", lambda: save(["account", "add", "--name", name.get_text()])))
+
+    def sign(self, command, ident, message):
+        """Runs the provider's own tool in a terminal, where it can ask its questions."""
+        own = os.environ.get("BLOODBAR_HOME")
+        run = [*(["env", "BLOODBAR_HOME=" + own] if own else []), "/bin/sh", "-c", IN_TERMINAL, CLI, command, "--provider", ident]
+        for terminal in TERMINALS:
+            path = shutil.which(terminal[0])
+            if not path:
+                continue
+            try:
+                Gio.Subprocess.new([path, *terminal[1:], *run], Gio.SubprocessFlags.NONE)
+            except GLib.Error:
+                continue
+            message.set_text("Go on in the terminal. BloodBar checks again when it is done.")
+            return
+        message.set_text(f"No terminal program was found. Run this in one: bloodbar {command} --provider '{ident}'")
+
+    def sign_out(self, p, message):
+        ask = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.CANCEL, text=f"Sign out of {p['name']}?")
+        ask.format_secondary_text("This account's own folder is signed out, not your main account." if "@" in p["id"]
+                                  else "This signs out the provider's own tool on this computer, also for your other programs.")
+        ask.add_button("Sign Out", Gtk.ResponseType.OK)
+
+        def answered(_, answer):
+            ask.destroy()
+            if answer == Gtk.ResponseType.OK:
+                self.sign("logout", p["id"], message)
+        ask.connect("response", answered)
+        ask.show()
 
     def do_shutdown(self):
         if self.feed:

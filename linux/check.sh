@@ -11,6 +11,9 @@ GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1], 18, 18, True)
 PY
 bash "$app/install.sh"
 cli="$HOME/.local/bin/bloodbar"
+# Fails when a desktop would refuse the launcher.
+python3 -I -c 'import sys; from gi.repository import Gio; Gio.DesktopAppInfo.new_from_filename(sys.argv[1])' \
+    "$HOME/.local/share/applications/sh.edl.bloodbar.desktop"
 "$cli" providers --json | jq -e 'any(.[]; .provider == "codex" and .enabled)'
 "$cli" disable --provider codex
 "$cli" desktop-data --set refresh | jq -e '.rows == []'
@@ -36,6 +39,9 @@ secret-tool lookup application BloodBar | jq -e 'all(..; .!="replaced")'
 "$cli" source --provider claude --set statusline
 echo '{"rate_limits":{"five_hour":{"used_percentage":20}}}' | "$cli" claude-statusline
 "$cli" desktop-data --set refresh | jq -e 'any(.rows[]; .id=="claude" and .quotas[0].percent==80)'
+# With a reset time, each check adds to the history that the charts show.
+printf '{"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":%s}}}' "$(($(date +%s) + 7200))" | "$cli" claude-statusline
+"$cli" desktop-data --set refresh | jq -e 'any(.rows[]; .id=="claude" and any(.charts[]; .kind=="window" and .points[0].value==80))'
 mkdir "$HOME/window"
 BLOODBAR_HOME="$HOME/window/settings" timeout 180 python3 -I "$(dirname "$0")/check_window.py" "$HOME/.local/share/bloodbar" "$HOME/window" 2>"$HOME/window/log" || {
     cat "$HOME/window/log" >&2; exit 1
@@ -54,5 +60,33 @@ kill -0 "$pid" || { tail "$HOME/desktop.log"; exit 1; }
 timeout 8 "$cli" settings factory
 sleep .5
 kill -0 "$pid"
+"$cli" window figures | jq -e '.version == 1 and any(.providers[]; .id == "claude" and .quotas[0].percent == 80)'
+"$cli" window quit
+for _ in {1..50}; do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+if kill -0 "$pid" 2>/dev/null; then echo "The window did not quit" >&2; exit 1; fi
+if "$cli" window figures 2>"$HOME/said"; then echo "Figures without a window" >&2; exit 1; fi
+grep -q "window is not running" "$HOME/said"
+# The same without a D-Bus session, as in a cron job, and with nothing else on standard error.
+if env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY "$cli" window figures 2>"$HOME/said"; then echo "Figures without a session" >&2; exit 1; fi
+grep -qx "BloodBar's window is not running. Start it with bloodbar menu." "$HOME/said"
+test "$(wc -l <"$HOME/said")" = 1
 if grep -E 'Traceback|CRITICAL|ERROR' "$HOME/desktop.log"; then exit 1; fi
+# The desktop reads this file after a login, so its command has to work from there, whatever the folder's name.
+"$cli" desktop-change --name login --value on
+gio launch "$HOME/.config/autostart/sh.edl.bloodbar.desktop" >"$HOME/login.log" 2>&1 &
+for _ in {1..50}; do "$cli" window figures >"$HOME/figures" 2>/dev/null && break; sleep .1; done
+jq -e '.version == 1' "$HOME/figures"
+"$cli" window quit
+"$cli" desktop-change --name login --value off
+test ! -e "$HOME/.config/autostart/sh.edl.bloodbar.desktop"
+# Signs in and out with a stand-in for the provider's tool, which notes what it was asked.
+mkdir "$HOME/tools"
+printf '#!/bin/sh\necho "$@" >>"$HOME/tools/asked"\n[ "$2" = logout ]\n' >"$HOME/tools/claude"
+chmod 755 "$HOME/tools/claude"
+if PATH="$HOME/tools:$PATH" "$cli" login --provider claude >"$HOME/said" 2>&1; then echo "A cancelled sign-in reported success" >&2; exit 1; fi
+grep -q "claude ended with code 1" "$HOME/said"
+PATH="$HOME/tools:$PATH" "$cli" logout --provider claude | grep -qx "Signed out of Claude."
+printf 'auth login\nauth logout\n' | cmp - "$HOME/tools/asked"
+if "$cli" login --provider openrouter 2>"$HOME/said"; then exit 1; fi
+grep -q "OpenRouter has none" "$HOME/said"
 echo "Linux desktop and keyring checks passed"

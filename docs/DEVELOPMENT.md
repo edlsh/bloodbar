@@ -23,9 +23,11 @@ whether this Mac is light or dark.
 
 Tests can still write files in `/private/tmp` and other shared folders outside of your home folder. The sandbox also cannot protect your
 clipboard, because macOS has one service for all clipboards. A test or hidden preview must make its own with `pasteboardWithUniqueName`,
-and hand it to a function that would take yours. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
-line breaks this rule, so it needs Node. That follows calls by name. It misses a click or key that AppKit itself delivers, a function that
-is passed on without being called, and C code.
+and hand it to a function that would take yours. The hidden previews run outside of the sandbox, so they must not save a preference
+either, for example with `setFrameAutosaveName:`. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
+line breaks one of these rules, so it needs Node. A preview is every file or folder with "preview" in its name, and every program next to
+the app. The check follows calls by name. It misses a click or key that AppKit itself delivers, a function that is passed on without being
+called, and C code.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
 run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the
@@ -65,11 +67,12 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
+    `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `warnings` and `more_notices` decide what is worth a notice and remember what was told in `notices.json`. `notify` and `banner`
     show it, each in a short-lived copy of the app.
@@ -78,8 +81,11 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times.
+- `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
+  to a sign-in, the credits page and the changelogs.
 
 ## Tools
 
@@ -93,7 +99,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
-| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard, and checks the rule itself with invented source. |
+| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard or save a preference, and checks the rules themselves with invented source. |
 | `node --test tools/leftovers.test.mjs` | Leaves programs running on purpose, in a small project of its own, and fails when `tools/test.sh` does not stop and name them. |
 | `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
@@ -105,6 +111,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
@@ -145,14 +152,30 @@ loads these files; the short-lived copies do. `cost_book.blood` has the format, 
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 
+When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days (`CostLog.kept`). The same requests in another
+log count once: Claude's are recognized by the hash of each answer, Codex' by session, where whichever has more tokens counts. When a
+continued Codex session goes on after the log that it continues is gone, what is new is added to its old sum. When `CODEX_HOME` or
+`CLAUDE_CONFIG_DIR` names a folder other than the usual one, that folder has a file of its own, so `cost_open` only takes what
+`cost_source` returns.
+
+Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.
 
+Use with tokens but a cost of 0 or none counts in `unpricedRequestCount`, unless the model is known to be free: see `free_model`,
+`pi_free` and `unpriced_requests`. This also holds for LiteLLM and Cloudflare. OpenRouter reports what it charged, so its 0 stays a 0.
+OpenCode writes cost and tokens together, so an answer without a cost is left out as unfinished.
+
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which
-BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it.
+BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it, or its number while **Hide personal information**
+is on. The ID then has a part of a SHA-256 in place of the name. It is worked out from the name, so somebody who has the ID can find
+a simple name, such as "Work", by trying.
 
 ## Memory
 

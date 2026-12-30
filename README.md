@@ -144,6 +144,8 @@ It is off at first.
 
 **Your keyboard.** While the menu is open, the left and right arrow keys go from provider to provider, and ⌘1 to ⌘9 open the tile at that place. **Settings → Keyboard** changes these keys. There you can also choose keys that work in any app: one shortcut opens and closes the menu, the other shows the next provider in the icon. Both have no keys until you choose some, and macOS asks for no permission.
 
+**VoiceOver and contrast.** On macOS, VoiceOver goes through the menu part by part: each provider, quota, sum and button, with the bars of a chart in a group of their own. It never says a name that **Hide personal information** hides. With **Increase contrast** in macOS's accessibility settings, the bars, charts and provider colors in the menu and its icon get stronger, too.
+
 **Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
 <p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>

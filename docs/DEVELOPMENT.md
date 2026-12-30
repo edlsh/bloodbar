@@ -71,6 +71,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
+  - `voice` turns a drawing into the stops of VoiceOver, without macOS, and `voice_view` hands them over as elements when somebody asks.
+    A new part of the menu needs nothing if it has words. An icon or a color that says something alone needs `means` on its item.
+    `contrast` makes the same drawing stronger while macOS's "Increase contrast" is on.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
     `bar_view` puts the result on the button, as a plain title unless a look was chosen.
@@ -86,7 +89,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     real shortcut takes its keys away from whoever uses this Mac. The menu gives its shortcuts back while it is open.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
-  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
+  `CONTRAST=1` draws the pages, but not the icons, as with more contrast. `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times.
 - `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back

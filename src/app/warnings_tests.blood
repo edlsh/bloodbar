@@ -109,6 +109,40 @@ test "a quota that comes back in small steps warns once" {
     steps.push(steps[0].clone())
     assert warned(steps, warn_for("synthetic")) == 2
 }
+test "Amp's paid plan starts again as a whole, unlike its free quota" {
+    provide { std.sys.Host } {
+        let count_for = [("Subscription Pro: 15% other usage and 90% orb usage remaining - resets upon renewal in 3 days", "Subscription Pro: 15% other usage and 90% orb usage remaining - resets upon renewal in 28 days", 2u64), ("Amp Free: $$1.5 / $$10 remaining (replenishes +$$0.42 / hour)", "Amp Free: $$1.5 / $$10 remaining (replenishes +$$0.42 / hour)", 1)]
+        for (before, after, count) in count_for {
+            let all: Vec<Report> = []
+            // Four days later nobody saw the plan full.
+            for (text, days) in [(before.clone(), 0.0f64), (after.clone(), 4.0)] { all.push(Report { provider: "amp", at: AT + days * WARN_DAY, usage: .Some(amp_text(text, AT + days * WARN_DAY)?) }) }
+            assert warned(all, warn_for("amp")) == count
+        }
+    }
+}
+// Two of Aixy's budgets with this much left, the emptier one first, as aixy() sorts them.
+priv fn two_budgets(team: f64, project: f64) -> Report {
+    let of = [("Team · Monthly · Shared · Hard", team), ("Project · Monthly · Shared · Hard", project)]
+    let first: u64 = if team <= project { 0 } else { 1 }
+    let window = Vec.new<Limit>()
+    for i in [first, 1 - first] { let w = window_of(of[i].1, 43200.0, AT + 20.0 * WARN_DAY); w.resetDescription = .Some("${of[i].0} · $$${fixed(of[i].1, 2)} remaining"); window.push(w) }
+    Report { provider: "aixy", at: AT, usage: .Some(Snapshot { primary: .Some(window[0].clone()), secondary: .Some(window[1].clone()) }) }
+}
+test "two budgets that trade places warn once each" {
+    let s = warn_for("aixy")
+    // The team's budget is told at 50%. Then the project's falls below it and is told at 20%, but the team's not again.
+    assert warned([two_budgets(45.0, 80.0), two_budgets(45.0, 15.0), two_budgets(44.0, 14.0)], s) == 2
+    // Two with the same name are told apart by their place.
+    let twins = two_budgets(15.0, 80.0)
+    let u = twins.usage ?? Snapshot {}
+    for left in [80.0f64, 14.0] {
+        let w = window_of(left, 43200.0, AT + 20.0 * WARN_DAY)
+        w.resetDescription = .Some("Team · Monthly · Shared · Hard · $$1 remaining")
+        u.secondary = .Some(w)
+        twins.usage = .Some(u.clone())
+        assert warned([twins.clone()], s) == (if left < 20.0 { 2 } else { 1 })
+    }
+}
 priv fn moves(lefts: Vec<f64>) -> u64 {
     let all: Vec<Report> = []
     for left in lefts { all.push(one_window("codex", AT, "a", window_of(left, 10080.0, AT + 90.0 * WARN_HOUR))) }
@@ -172,6 +206,14 @@ test "an account and figures without a name that take turns warn once each" {
     // The account itself falls later. That is not what was told about the other one.
     assert warned_in_turn(4, [("a", 80.0), ("", 12.0)], [("a", 15.0), ("", 12.0), ("a", 14.0)]) == 2
     assert warned_in_turn(4, [("a", 45.0), ("", 12.0)], [("a", 15.0), ("", 12.0), ("a", 14.0)]) == 3
+    // Then the other one falls further, too. Its own warning is due.
+    assert warned_in_turn(1, [("a", 80.0), ("", 45.0), ("a", 80.0)], [("a", 15.0), ("", 12.0), ("a", 14.0), ("", 11.0)]) == 3
+    // Figures without a name are one account's, not two.
+    assert warned_in_turn(1, [("", 12.0), ("a", 15.0), ("b", 15.0)], [("b", 10.0), ("a", 1.0), ("b", 1.0)]) == 2
+    // They seemed to be a's until a had much more left, such as after bought credits. So they can be b's.
+    assert warned_in_turn(1, [("", 12.0), ("a", 15.0), ("a", 80.0), ("b", 15.0)], []) == 1
+    // They were a's, so what is told about b does not count for them.
+    assert warned_in_turn(1, [("", 45.0), ("a", 45.0), ("b", 80.0), ("b", 15.0)], [("", 15.0)]) == 3
     // The other one is known, too.
     assert warned_in_turn(5, [("a", 80.0), ("", 12.0), ("b", 15.0), ("", 12.0)], []) == 1
     // Only the account that was named last can be the one without a name.
@@ -222,6 +264,46 @@ test "once Kimi's month is used up, only the month is told" {
         s.warnWeek = false
         assert low_titles(mut NoticeLog {}, r, s) == expected.filter({ x => x.starts_with("5-hour") }).map { x => "$name: $x" }
     }
+}
+// What is left of two accounts and of figures without a name, the lowest of each, and what was told.
+priv struct Tally { log: NoticeLog = NoticeLog {}, low: Vec<f64> = [100.0, 100.0, 100.0], nobody: f64 = 100.0, rises: u64 = 0, at50: u64 = 0, at20: u64 = 0, path: str = "" }
+priv fn Tally.wrong(c: Tally, s: Settings) -> bool {
+    for (level, told, told_low) in [(20.0f64, c.at20, c.at20), (50.0, c.at50, c.at50 + c.at20)] {
+        // That a quota will not last has no percentages. At this time of the week it is so from 45% left.
+        if !s.warn && level == 20.0 { continue }
+        let named = c.low.slice(1, 3).filter({ x => x <= level }).len()
+        let other: u64 = if c.low[0] <= level { 1 } else { 0 }
+        // Figures without a name can be those of an account that is low, or of one more. After a rise it can be told again.
+        if told_low < (if named == 0 { other } else { named }) || told > named + other + c.rises { return true }
+    }
+    false
+}
+priv fn wrong_orders(before: Tally, s: Settings, deep: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..3 { for left in [80.0f64, 45.0, 15.0] {
+        // What is left of an account only falls within a week. The status line can show older figures.
+        if i > 0 && left > before.low[i] { continue }
+        let c = before.clone()
+        if i == 0 { if left > c.nobody { c.rises += 1 }; c.nobody = left }
+        c.low[i] = least(c.low[i], left)
+        let who = ["", "a", "b"][i].clone()
+        c.path = "${c.path} ${if i == 0 { "-" } else { who }}${fixed(left, 0)}"
+        let r: Vec<Report> = [one_window("claude", AT, who, window_of(left, 10080.0, AT + 90.0 * WARN_HOUR))]
+        for n in if s.warn { low_news(mut c.log, r, [], s, AT) } else { more_news(mut c.log, [], r, [], s, AT) } { if n.words.contains("at 20%") { c.at20 += 1 } else { c.at50 += 1 } }
+        if c.wrong(s) { out.push(c.path.clone()) }
+        if deep > 1 { for x in wrong_orders(c, s, deep - 1) { out.push(x.clone()) } }
+    } }
+    out
+}
+test "in every order of five checks each account is warned, and nobody too often" {
+    let none: Vec<str> = []
+    assert wrong_orders(Tally {}, warn_for("claude"), 5) == none
+    assert wrong_orders(Tally {}, Settings { providers: ["claude"], moreNotices: [TELL_PACE.clone()] }, 5) == none
+}
+test "a file from before still counts" {
+    let old = std.json.decode<NoticeLog>("{\"low\":[{\"provider\":\"claude\",\"account\":\"\",\"window\":\"1\",\"length\":\"week\",\"level\":20,\"reset\":${fixed(AT + 90.0 * WARN_HOUR, 0)}}],\"last\":{}}")?
+    assert old.low.len() == 1 && low_titles(mut old, one_window("claude", AT, "a", window_of(12.0, 10080.0, AT + 90.0 * WARN_HOUR)), warn_for("claude")).is_empty()
+    assert low_titles(mut old, one_window("claude", AT, "b", window_of(12.0, 10080.0, AT + 90.0 * WARN_HOUR)), warn_for("claude")).len() == 1
 }
 test "a step size alone means small steps" {
     for (step, count) in [(Option.Some(5.0f64), 1u64), (.None, 3)] {
@@ -351,6 +433,16 @@ test "failed checks, old figures, a wrong clock and a window that is over do not
     }
     assert low_news(mut NoticeLog {}, [good], [], s, AT).len() == 1
 }
+test "figures that were already old when they were read do not warn" {
+    // Antigravity can note them for BloodBar hours before.
+    let r = with_left("antigravity", AT, 15.0, 15.0)
+    let u = r.usage ?? Snapshot {}
+    for (age, count) in [(600000.0f64, 2u64), (1200000.0, 0)] {
+        u.seenAt = .Some(AT - age)
+        r.usage = .Some(u.clone())
+        assert low_titles(mut NoticeLog {}, r, warn_for("antigravity")).len() == count
+    }
+}
 test "a restart does not repeat a warning, and one empty session is one notice" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar warnings")?
@@ -373,6 +465,24 @@ test "a restart does not repeat a warning, and one empty session is one notice" 
         // A file that cannot be read does not end the warnings.
         std.sys.write_text("$folder/notices.json", "{ broken")?
         assert news(folder, before, after, s, AT).len() == 1
+    }
+}
+test "a notice hides the name of an account when personal information is hidden" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = []
+        for hide in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("bloodbar warnings")?
+            defer t.close_quiet()
+            let ids: Vec<str> = ["claude@Work", "codex@Side"]
+            let s = Settings { providers: ids.clone(), accounts: ids.clone(), warn: true, hidePersonal: hide }
+            // One warning, and a session that is used up.
+            let all = news(t.path(), [with_left("codex@Side", AT - 300000.0, 60.0, 90.0)], [with_left("claude@Work", AT, 15.0, 90.0), with_left("codex@Side", AT, 0.0, 90.0)], s, AT)
+            assert titles(all) == (if hide { ["Codex (Account 2) session used up", "Claude (Account 2): Session is running low"] } else { ["Codex (Side) session used up", "Claude (Work): Session is running low"] })
+            for n in all { assert !hide || (!n.words.contains("Work") && !n.words.contains("Side")) }
+            files.push(file_text("${t.path()}/notices.json"))
+        }
+        // What was told stays known when the user turns this on or off.
+        assert files[0] == files[1] && files[0].contains("claude@Work")
     }
 }
 test "the sound of every notice can be turned off" {

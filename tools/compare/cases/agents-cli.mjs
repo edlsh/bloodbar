@@ -38,6 +38,8 @@ const grokTidy = (s) => {
   s.seen = (s.seen ?? []).filter((r) => !(r.url.endsWith(`ConsumerUiSvc/${RESETS}`) && r.method === "POST" && ["base64:AAAAAAA=", "\0\0\0\0\0"].includes(r.body)));
   for (const r of s.seen) { sameBody(r); r.headers = r.headers.map((h) => h.replace(/tok-\d+/, "tok-0")); }
   const u = s.out?.snapshot;
+  // The port also reads how long the period is from grok.com's answer.
+  if (u?.primary && s.seen.some((r) => r.url.endsWith(BILLING))) delete u.primary.windowMinutes;
   // CodexBar gives the reason for missing usage beside the snapshot, not in it.
   if (u?.details) u.details = u.details.filter((d) => d.title !== "Usage");
   // Apple puts a narrow space before AM and PM.

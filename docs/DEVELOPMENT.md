@@ -61,6 +61,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
   - `safari_storage`: Droid's access token in Safari. It never looks there unless Safari's cookies can be opened.
   - `key_pages`: the buttons to the page where a key is made and to a tool's sign-in file.
+  - `claude_web` in `src/providers`: claude.ai as Claude's source. An error there has only BloodBar's own words, never an answer's.
   - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.

@@ -102,6 +102,7 @@ price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
 activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+A sum says **so far** while a provider's figures for some of its days are missing.
 A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
@@ -143,7 +144,9 @@ It is off at first.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. The icon can follow the page you opened last, the provider closest to its limit or the app in front, use the provider's own icon and mark service incidents. It can also show two providers above each other or up to four at once. With one icon per provider, each account can have its own. Until you change something, the menu bar stays as it is.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. The icon can follow the page you opened last, the provider closest to its limit or the app in front, use the provider's own icon, mark service incidents and turn red for a minute when a quota runs low. It can also show two providers above each other or up to four at once. With one icon per provider, each account can have its own. Until you change something, the menu bar stays as it is.
+
+**No icon to click?** If you hid BloodBar's icon, open BloodBar again from Applications, and Settings opens. If BloodBar was not running, the first time only starts it, and the second time opens Settings.
 
 **Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
@@ -482,7 +485,7 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   how they store their own sessions. Treat the whole folder as sensitive.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
   counts only with a key from the environment.
-- There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for
+- There is no telemetry. BloodBar talks to your providers, their status pages, other computers of yours if you turn that on, and [models.dev](https://models.dev) for
   prices once a day.
 
 </details>
@@ -559,7 +562,7 @@ while the check runs.
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names and keeping the Mac awake are optional | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names, keeping the Mac awake and agents on other computers over SSH are optional | Opening an agent on another computer |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

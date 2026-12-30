@@ -64,8 +64,10 @@ and other options belong in `~/.ssh/config`. It never asks for a password, and r
 has changed. A program that keeps your SSH keys may still ask you to allow their use. BloodBar or CodexBar has to be installed there, in a
 version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
 names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
+SSH gets only the environment variables that it needs, so no keys that are in others.
 
-Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag.
+Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
+another computer.
 
 ## `bloodbar dashboard`
 

@@ -99,7 +99,8 @@ priv fn cost_reader(file: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys
     if (try std.sys.Fs.open(file, .Read)) is .Ok(fd) { return move fd }
     std.sys.Fs.open("/dev/null", .Read)?
 }
-priv fn cost_tokens(rows: Vec<CostRow>) -> f64 { let n = 0.0; for x in rows { n += x.input + x.cached + x.written + x.output }; n }
+pub fn CostRow.tokens(x: CostRow) -> f64 { x.input + x.cached + x.written + x.output }
+priv fn cost_tokens(rows: Vec<CostRow>) -> f64 { let n = 0.0; for x in rows { n += x.tokens() }; n }
 pub fn CostLog.same(f: CostLog, s: CostStat) -> bool { f.done && f.size == s.size && f.time == s.time && f.inode == s.inode }
 /// The place of a session in this log. The first folder that is known for it counts.
 pub fn CostLog.session_of(mut f: CostLog, mut run: CostRun, id: str, folder: str) -> u32 needs { std.sys.Fs } {
@@ -161,7 +162,7 @@ pub fn CostBook.flatten(mut b: CostBook) {
 
 // ---- The file: COST_FORMAT, the lengths of the first two parts, each of them with a checksum behind it, and the bytes of all logs.
 
-// Where a folder really is, so that a slash at the end or a link makes no difference.
+// Where a folder really is, so that a slash at the end or a link makes no difference, also when it is gone.
 priv fn cost_real(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? (if path.starts_with("/") { std.path.normalize(path) } else { path.clone() }) }
 /// Whose sums. A type of its own, because a plain "codex" would often be the wrong file: get it from cost_source.
 pub struct CostSource { name: str }
@@ -334,6 +335,7 @@ priv fn cost_piece(fd: std.os.Fd, at: u64, len: u64, seed: u64) -> Option<Vec<u8
 /// What views and commands need: all rows are in `total`, and there are no logs.
 priv fn cost_open(folder: str, source: CostSource) -> Option<CostBook> needs { std.sys.Fs } {
     let path = cost_path(folder, source)
+    if cost_forgotten(path) { return .None }
     let .Ok(s) = try std.sys.Fs.lstat(path) else { return .None }
     if s.kind != .File { return .None }
     let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
@@ -344,6 +346,7 @@ priv fn cost_open(folder: str, source: CostSource) -> Option<CostBook> needs { s
 }
 /// Everything but the bytes of the logs, for the scan. Nothing when it is missing or damaged.
 priv fn cost_load(path: str) -> Option<CostBook> needs { std.sys.Fs } {
+    if cost_forgotten(path) { return .None }
     let .Ok(s) = try std.sys.Fs.lstat(path) else { return .None }
     if s.kind != .File { return .None }
     let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
@@ -511,16 +514,52 @@ priv fn cost_sweep(folder: str, source: str, all: bool) -> bool needs { std.sys.
     clean
 }
 
+// When an account is removed while a scan counts its logs, that scan would write the sums back. This file beside them says that they are
+// not wanted any more. The scan looks for it after it saved, and the first scan of a new account with the same name before it reads.
+priv fn cost_forget_mark(path: str) -> str { "$path.forget" }
+priv fn cost_forgotten(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(cost_forget_mark(path)) ?? false }
+// Removes the sums of a source, also those of an older BloodBar, and that mark last. False when something is still there.
+priv fn cost_drop(folder: str, source: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = cost_path(folder, CostSource { name: source.clone() })
+    let clean = cost_sweep(folder, source, true)
+    for x in [path.clone(), "$folder/costs-$source.bin"] { if (try std.sys.Fs.remove(x)) is .Err(e) { if !(e.kind is .NotFound) { clean = false } } }
+    if clean { let _ = try std.sys.Fs.remove(cost_forget_mark(path)) }
+    clean
+}
+
+// The end of a scan. `locked`: whether it holds the lock of its source; without it, only one that nobody has forgotten is saved.
+priv fn cost_keep(folder: str, source: str, locked: bool, mut book: CostBook) needs { std.sys.Fs, std.sys.Clock } {
+    let path = cost_path(folder, CostSource { name: source.clone() })
+    if !locked && cost_forgotten(path) { return }
+    if locked { let _ = cost_sweep(folder, source, false); cost_tidy(folder, source) }
+    let _ = try cost_save(path, mut book)
+    if locked && cost_forgotten(path) { let _ = cost_drop(folder, source) }
+}
+// A scan that crashed leaves the mark of a removed account behind. The next scan of any other source removes it, unless one is at work there.
+priv fn cost_tidy(folder: str, own: str) needs { std.sys.Fs, std.sys.Clock } {
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with("costs2-") || !e.name.ends_with(".bin.forget") { continue }
+        let source = e.name[7..e.name.len() - 11].clone()
+        if source.is_empty() || source == own { continue }
+        let .Ok(lock) = try std.sys.Fs.lock_path_within("$folder/costs2-$source.bin", std.time.seconds(0)) else { continue }
+        // Another scan can have removed it a moment ago.
+        if cost_forgotten("$folder/costs2-$source.bin") { let _ = cost_drop(folder, source) }
+        std.sys.Fs.Lock.release(move lock)
+    }
+}
+
 /// What to say before `clear_costs`.
 pub const CLEAR_COSTS_NOTE: str = "BloodBar counts all session logs again. The costs of logs that were deleted or compressed since then do not come back."
 /// Forgets every sum, for all sources and accounts. Returns "" or what went wrong. The next check reads all logs again.
 priv fn clear_costs(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } { forget_costs(folder, "", 20) }
-/// Forgets the sums of one added account, or a new one with the same name would show them. "" = all sources and accounts.
+/// Forgets the sums of one added account, or a new one with the same name would show them. That also holds when a scan is still counting
+/// them. "" = all sources and accounts.
 pub fn forget_costs(folder: str, id: str, seconds: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(all) = try std.sys.Fs.list(folder) else { return if std.sys.Fs.exists(folder) ?? true { "BloodBar could not read its folder." } else { "" } }
     let sources: Vec<str> = []
     for e in all { for front in ["costs-", "costs2-"] {
-        let source = if e.name.starts_with(front) && e.name.ends_with(".bin") { e.name[front.len()..e.name.len() - 4].clone() } else { cost_leftover(e.name, front) }
+        let name = e.name[0..e.name.len() - (if e.name.ends_with(".bin.forget") { 7 } else { 0 })].clone()
+        let source = if name.starts_with(front) && name.ends_with(".bin") { name[front.len()..name.len() - 4].clone() } else { cost_leftover(name, front) }
         let mine = id.is_empty() || source.lower() == id.lower() || source.lower().starts_with("${id.lower()}#")
         if !source.is_empty() && mine && !sources.contains(source) { sources.push(source) }
     } }
@@ -528,11 +567,13 @@ pub fn forget_costs(folder: str, id: str, seconds: i64) -> str needs { std.sys.F
     for source in sources {
         // A scan that is still running would write the old sums back.
         let path = cost_path(folder, CostSource { name: source.clone() })
-        let .Ok(lock) = try std.sys.Fs.lock_path_within(path, std.time.seconds(seconds)) else { left = true; continue }
-        for x in [path, "$folder/costs-$source.bin"] {
-            if (try std.sys.Fs.remove(x)) is .Err(e) { if !(e.kind is .NotFound) { left = true } }
+        let .Ok(lock) = try std.sys.Fs.lock_path_within(path, std.time.seconds(seconds)) else {
+            if id.is_empty() || (try std.sys.write_text(cost_forget_mark(path), "")).is_err() { left = true; continue }
+            // First the mark and then the sums, while the scan saves first and then looks for the mark. So they are gone either way.
+            for x in [path, "$folder/costs-$source.bin"] { if (try std.sys.Fs.remove(x)) is .Err(e) { if !(e.kind is .NotFound) { left = true } } }
+            continue
         }
-        if !cost_sweep(folder, source, true) { left = true }
+        if !cost_drop(folder, source) { left = true }
         std.sys.Fs.Lock.release(move lock)
     }
     if left { "Some costs could not be cleared, because BloodBar is still counting them. Try again in a moment." } else { "" }

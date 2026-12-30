@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-node --test tools/version.test.mjs tools/programs.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
+node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
 node tools/generate.mjs --all
 git diff --exit-code -- src/app/wiring_data.blood src/app/looks_data.blood src/providers/registry.blood
 blood check
@@ -13,6 +13,7 @@ build/Preview.app/Contents/MacOS/preview tools/samples.json tabs
 build/Preview.app/Contents/MacOS/preview tools/samples.json fail 3
 tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-agents.py build/BloodBar.app/Contents/MacOS/BloodBar
+python3 -I tools/check-cli.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-plugins.py build/BloodBar.app/Contents/MacOS/BloodBar
 tools/check-update.sh
 tools/package.sh build/intel/BloodBar.app x86_64

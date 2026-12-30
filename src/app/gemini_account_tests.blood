@@ -1,0 +1,125 @@
+namespace bloodbar
+
+// Another account for Gemini CLI, and what follows it, with invented sign-ins in temporary folders. gemini itself is never started.
+
+priv fn gem_login(who: str) -> str { "{\"access_token\":\"a-$who\",\"refresh_token\":\"r-$who\",\"expiry_date\":1798471815000}" }
+priv fn gem_put(home: str, creds: str, names: str) needs { std.sys.Fs } {
+    jar_folder("$home/.gemini")
+    if !creds.is_empty() { assert (try std.sys.write_text("$home/.gemini/oauth_creds.json", creds)).is_ok() }
+    if !names.is_empty() { assert (try std.sys.write_text("$home/.gemini/google_accounts.json", names)).is_ok() }
+}
+priv fn has_switch(all: Vec<SignIn>) -> bool { all.any({ x => x.way == SWITCH }) }
+priv fn gem_now(home: str) -> (str, str) needs { std.sys.Fs } { (file_text("$home/.gemini/oauth_creds.json"), file_text("$home/.gemini/google_accounts.json")) }
+
+test "Gemini CLI changes its account only after a complete new sign-in" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
+        defer t.close_quiet()
+        let home = "${t.path()}/home"
+        let at = Place { home: home.clone(), folder: "${t.path()}/data", env: ["HOME=$home", "PATH=/usr/bin", "GEMINI_API_KEY=main-key", "GOOGLE_API_KEY=main-key", "GOOGLE_CLOUD_PROJECT=project", "LANG=C"] }
+        gem_put(home, gem_login("old"), "{\"active\":\"old@example.com\"}")
+        std.sys.write_text("$home/.gemini/settings.json", "{\"theme\":\"dark\"}")?
+        let before = gem_now(home)
+        // Cancelled, half done and damaged: nothing changes, and nothing stays behind.
+        for left in ["", "{}", "{\"access_token\":\"a\"}", "{\"refresh_token\":\"r\"}", "{not json"] {
+            let there = desk_need(begin_switch(at))?
+            assert (std.sys.Fs.stat(there.home)?).mode % 512 == 448 && there.var("HOME") == there.home && there.person() == home
+            assert there.var("GEMINI_API_KEY").is_empty() && there.var("GOOGLE_API_KEY").is_empty() && there.var("GOOGLE_CLOUD_PROJECT") == "project" && there.var("LANG") == "C"
+            gem_put(there.home, left, "")
+            assert end_switch(at, there, "gemini ended with code 1.").contains("stays as it was")
+            assert gem_now(home) == before && !std.sys.Fs.exists(there.home)?
+        }
+        // A tool that is not there gives its own reason.
+        assert end_switch(at, desk_need(begin_switch(at))?, "Install the gemini command line tool first.") == "Install the gemini command line tool first."
+        // A complete sign-in counts, however the tool was left.
+        let there = desk_need(begin_switch(at))?
+        gem_put(there.home, gem_login("new"), "{\"active\":\"new@example.com\"}")
+        assert end_switch(at, there, "gemini ended with code 130.") == ""
+        assert gem_now(home) == (gem_login("new"), "{\"active\":\"new@example.com\"}") && !std.sys.Fs.exists(there.home)?
+        assert (std.sys.Fs.stat("$home/.gemini/oauth_creds.json")?).mode % 512 == 384 && file_text("$home/.gemini/settings.json") == "{\"theme\":\"dark\"}"
+        // The old account's name must not stay next to another account's sign-in.
+        let last = desk_need(begin_switch(at))?
+        gem_put(last.home, gem_login("third"), "")
+        assert end_switch(at, last, "") == "" && gem_now(home) == (gem_login("third"), "")
+    }
+}
+test "a sign-in that a closed Terminal window left behind is used once and never stays" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
+        defer t.close_quiet()
+        let home = "${t.path()}/home"
+        let at = Place { home: home.clone(), folder: "${t.path()}/data" }
+        gem_put(home, gem_login("old"), "")
+        let now = std.sys.Clock.wall().ns
+        let running = "${at.folder}/gemini-switch-${std.sys.Process.pid()}"
+        gem_put(running, gem_login("running"), "")
+        sweep_switches(at, now)
+        // That one still belongs to a program that runs.
+        assert std.sys.Fs.exists(running)? && gem_now(home).0 == gem_login("old")
+        let left = "${at.folder}/gemini-switch-999999999"
+        gem_put(left, gem_login("new"), "")
+        jar_run("/usr/bin/touch", ["-t", "209901010000", "$left/.gemini/oauth_creds.json"])
+        sweep_switches(at, now)
+        assert !std.sys.Fs.exists(left)? && gem_now(home).0 == gem_login("new") && std.sys.Fs.exists(running)?
+        // Gemini CLI has signed in again since, so the older one only goes.
+        gem_put(left, gem_login("stale"), "")
+        jar_run("/usr/bin/touch", ["-t", "202001010000", "$left/.gemini/oauth_creds.json"])
+        sweep_switches(at, now)
+        assert !std.sys.Fs.exists(left)? && gem_now(home).0 == gem_login("new")
+        // Another program can have the number by now.
+        jar_run("/usr/bin/touch", ["-t", "202001010000", running.clone()])
+        jar_run("/usr/bin/touch", ["-t", "202001010000", "$running/.gemini/oauth_creds.json"])
+        sweep_switches(at, now + 90000000000000)
+        assert !std.sys.Fs.exists(running)? && gem_now(home).0 == gem_login("new")
+    }
+}
+test "another Google account is offered only where there is one to replace" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let at = Place { home: "$folder/home", folder: "$folder/data" }
+        let w = desk_need(wiring("gemini"))?
+        let ways: Vec<SignIn> = [SignIn { way: "tool", title: "", note: "" }]
+        assert !has_switch(with_switch(w, at, ways.clone()))
+        gem_put(at.home, gem_login("old"), "")
+        assert has_switch(with_switch(w, at, ways.clone())) && !has_switch(with_switch(w, at, []))
+        assert !has_switch(with_switch(w, at, [SignIn { way: "tool", title: "", note: "", ready: false }]))
+        // An added account already has a sign-in of its own, and other tools have no such step.
+        assert !has_switch(with_switch(desk_need(wiring("gemini@Work"))?, at, ways.clone())) && !has_switch(with_switch(desk_need(wiring("kimi"))?, at, ways))
+        assert save_settings(at.folder, Settings { providers: ["gemini"] })
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: Settings { providers: ["gemini"] }, at: at.clone(), program: "/x/BloodBar", pane: "gemini" }
+            let _ = perform(mut d, desk_need(wanted("sign/gemini/switch", false, ""))?, "")
+            // The present account still answers, so waiting for a sign-in would end at once.
+            assert d.note.is_empty() && d.waiting.is_empty()
+        }
+        let opened = file_text("$folder/hands.txt").trim()
+        assert opened.starts_with("open ") && file_text(opened[5..opened.len()].clone()).contains("login --provider 'gemini' --with 'switch'")
+        assert gem_now(at.home).0 == gem_login("old")
+    }
+}
+test "Gemini's page turns on Antigravity once Google has ended the sign-in" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings { providers: ["gemini"] })
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: Settings { providers: ["gemini"] }, at: Place { home: folder.clone(), folder: folder.clone() }, pane: "gemini" }
+            assert line_of(desk_page(d, DESK_NOW), "successor").is_none()
+            d.reports.push(Report { provider: "gemini", at: DESK_NOW, kind: "authentication-expired", error: "Google refused Gemini CLI's sign-in." })
+            assert line_of(desk_page(d, DESK_NOW), "successor").is_none()
+            d.reports[0] = Report { provider: "gemini", at: DESK_NOW, kind: "permission-denied", error: GEMINI_ENDED.clone() }
+            let line = desk_need(line_of(desk_page(d, DESK_NOW), "successor"))?
+            let .Buttons { list, .. } = line.control else { assert false; return }
+            // The browser as the source does not need Gemini CLI.
+            assert set_mode(mut d.settings, desk_need(wiring("gemini"))?, "web") && line_of(desk_page(d, DESK_NOW), "successor").is_none()
+            let _ = perform(mut d, desk_need(wanted(list[0].key, false, ""))?, "")
+            assert d.settings.providers == ["gemini", "antigravity"] && line_of(desk_page(d, DESK_NOW), "successor").is_none()
+            // A second press must not turn it off again.
+            let _ = perform(mut d, desk_need(wanted(list[0].key, false, ""))?, "")
+            assert d.settings.providers == ["gemini", "antigravity"]
+        }
+    }
+}

@@ -1,0 +1,83 @@
+namespace bloodbar
+
+// Gemini CLI has one Google account at a time and does not ask for another while it is signed in. Here it signs in in an empty home
+// folder, and its sign-in is replaced only when the new one is complete. Cancelling therefore changes nothing.
+
+/// The way to sign in that replaces the account of a tool.
+pub const SWITCH: str = "switch"
+priv const GEMINI_FILES: [str; 2] = ["oauth_creds.json", "google_accounts.json"]
+
+/// Adds that way when there is an account to replace. An added account has a folder of its own instead.
+priv fn with_switch(w: Wiring, at: Place, move ways: Vec<SignIn>) -> Vec<SignIn> needs { std.sys.Fs } {
+    if w.kind() != "gemini" || w.added() || !(std.sys.Fs.exists("${at.home}/.gemini/${GEMINI_FILES[0]}") ?? false) { return ways }
+    if !ways.any({ x => x.way == "tool" && x.ready }) { return ways }
+    ways.push(SignIn { way: SWITCH.clone(), title: "Use another Google account", note: "Runs “gemini” in Terminal. Sign in there, then type /quit. Gemini CLI’s account changes only after that." })
+    ways
+}
+priv fn gemini_complete(text: str) -> bool {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return false }
+    let j = J.of(d)
+    j.get("access_token").text().is_some() && j.get("refresh_token").text().is_some()
+}
+/// Puts the sign-in from one home folder in the place of the other's. Returns why not, or "".
+pub fn take_gemini(fresh: str, home: str) -> str needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    for name in GEMINI_FILES {
+        texts.push(match try std.sys.Fs.read_regular_bounded_nofollow("$fresh/.gemini/$name", 1048576) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+    }
+    if !gemini_complete(texts[0]) { return "Gemini CLI has no new sign-in, so its account stays as it was." }
+    // The names go first. If the second step fails, the old sign-in still works and only its list of names is missing.
+    let names = "$home/.gemini/${GEMINI_FILES[1]}"
+    let old = std.sys.Fs.read_text(names) ?? ""
+    let listed = if texts[1].is_empty() { (try std.sys.Fs.remove(names)).is_ok() || !(std.sys.Fs.exists(names) ?? true) } else { (try write_private(names, std.bytes.of_str(texts[1]).view_of())).is_ok() }
+    if listed && (try write_private("$home/.gemini/${GEMINI_FILES[0]}", std.bytes.of_str(texts[0]).view_of())).is_ok() { return "" }
+    if !old.is_empty() { let _ = try write_private(names, std.bytes.of_str(old).view_of()) }
+    "The new sign-in could not be saved for Gemini CLI, so its account stays as it was."
+}
+// Variables that lead Gemini CLI to another folder, or to a key instead of an account.
+priv fn gemini_steers(name: str) -> bool { name.starts_with("GEMINI_") || name.starts_with("GOOGLE_GENAI_") || name == "GOOGLE_API_KEY" || name == "GOOGLE_APPLICATION_CREDENTIALS" }
+/// An empty home folder in which the tool signs in, or nothing when it cannot be made.
+pub fn begin_switch(at: Place) -> Option<Place> needs { std.sys.Fs, std.sys.Process } {
+    let fresh = "${at.folder}/gemini-switch-${std.sys.Process.pid()}"
+    if (try std.sys.Fs.make_dir_all(at.folder)).is_err() || (try std.sys.Fs.create_dir_mode(fresh, 448)).is_err() { return .None }
+    // Programs are still looked for in the user's own folders.
+    let there = Place { home: fresh.clone(), user: at.person(), ..at.clone() }
+    there.env.retain { e => let name = e[0..e.find("=") ?? 0]; name != "HOME" && !gemini_steers(name) }
+    there.env.push("HOME=$fresh")
+    .Some(there)
+}
+/// Takes over the new sign-in, if there is one, and removes that folder. Returns why the account did not change, or "".
+pub fn end_switch(at: Place, there: Place, problem: str) -> str needs { std.sys.Fs } {
+    // How the tool was left, such as with Ctrl-C, says nothing about the sign-in.
+    let taken = take_gemini(there.home, at.home)
+    let gone = (try std.sys.Fs.remove_tree(there.home)).is_ok()
+    if taken.is_empty() { return if gone { "" } else { "The account was changed, but ${there.home} could not be removed. It holds a copy of the sign-in." } }
+    if problem.is_empty() || problem.contains("ended with code") { taken } else { problem }
+}
+
+/// Ends what was left when the Terminal window was closed, which stops BloodBar too. A finished sign-in still counts, unless Gemini
+/// CLI got a newer one since. Such a folder never stays, because it holds a sign-in.
+pub fn sweep_switches(at: Place, now: i64) needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(all) = try std.sys.Fs.list(at.folder) else { return }
+    for e in all {
+        let id = pick("^gemini-switch-([0-9]{1,9})$", e.name) ?? continue
+        let fresh = "${at.folder}/${e.name}"
+        let .Ok(s) = try std.sys.Fs.lstat(fresh) else { continue }
+        // The number can belong to another program by now, so after a day it says nothing.
+        if (try std.sys.Process.kill(to_number(id).to_u64(), 0)).is_ok() && now - s.modified.ns < 86400000000000 { continue }
+        if s.kind is .Dir && signed_at(fresh) > signed_at(at.home) { let _ = take_gemini(fresh, at.home) }
+        let _ = try std.sys.Fs.remove_tree(fresh)
+    }
+}
+priv fn signed_at(home: str) -> i64 needs { std.sys.Fs } { match try std.sys.Fs.stat("$home/.gemini/${GEMINI_FILES[0]}") { .Ok(s) => s.modified.ns, .Err(_) => 0 } }
+
+/// What to do after Google ended Gemini CLI for personal accounts.
+priv fn successor_lines(d: Desk, w: Wiring) -> Vec<DeskLine> {
+    if w.kind() != "gemini" || mode_of(w, d.settings) == "web" || d.settings.providers.contains("antigravity") { return [] }
+    let ended = if d.report(w.id) is .Some(r) { r.usage.is_none() && r.error == GEMINI_ENDED } else { false }
+    if !ended { return [] }
+    [DeskLine {
+        key: "successor", title: "Antigravity has these limits now", note: "Workspace, education and Code Assist Standard or Enterprise accounts still work with Gemini CLI."
+        control: .Buttons { list: [Press { key: "turn-on/antigravity", title: "Turn On Antigravity" }], busy: false }
+    }]
+}

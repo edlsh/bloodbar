@@ -105,6 +105,8 @@ test "a long scan says how far it is, can be finished or stopped, and says when 
         x.load(NOV10)
         let half = x.steps[0].clone()
         assert half.logs == 4 && half.left == 3 && half.read > 0.0 && half.read < half.size && !half.over
+        // Half of the logs are not all of them, so the file does not replace the report yet.
+        assert x.files.is_empty()
         let s = sheet_scene(x)
         assert spent_rest(s).contains("Some session logs are not read yet") && spent_rest(s).contains("3 logs are left. Until then the costs are too low.") && spent_rest(s).contains("${size_text(half.read)} of ${size_text(half.size)}")
         assert x.click(sheet_place(s, SHEET_READ) ?? sheet_nowhere()) == SHEET_READ && x.queue == ["claude"]
@@ -195,4 +197,141 @@ test "the window follows the setting for the light under the pointer" {
     assert sheet_lit(sheet_scene(x))
     x.settings.hoverLight = false
     assert !sheet_lit(sheet_scene(x)) && spent_rest(sheet_scene(x)).contains("$$100.00")
+}
+// Everything that the table says about a day.
+priv fn sheet_row(x: SpendDesk, day: str) -> str {
+    let words = spent_rest(sheet_scene(x))
+    let from = words.len()
+    for i in 0..words.len() { if words[i] == "Cost" { from = i } }
+    for i in from..words.len() { if words[i] == day_label(day) { return std.text.join(words.slice(i + 1, i + 5), "|") } }
+    "no such day"
+}
+test "days after the last scan are not read yet, and never without use" {
+    let x = SpendDesk { settings: Settings { providers: ["claude"] }, at: Place { home: "", folder: "" }, today: "2026-12-30", began: 1.0 }
+    x.files = [FileCosts { id: "claude", today: spent_day("2026-12-30"), read_to: spent_day("2026-12-27"), lines: [CostLine { day: "2026-12-26", model: "m", input: 10.0, requests: 1.0, cost: .Some(4.0) }, CostLine { day: "2026-12-27", model: "m", input: 10.0, requests: 1.0, cost: .Some(6.0) }] }]
+    x.steps = [ScanStep { id: "claude", read: 5.0, size: 5.0, logs: 1, read_to: spent_day("2026-12-27") }]
+    let s = sheet_scene(x)
+    let words = spent_rest(s)
+    assert words.contains("–") && words.contains("Today so far") && words.contains("30 days so far") && !words.contains("$$0.00")
+    assert words.contains("The logs were last read on Dec 27. Later costs are missing.") && sheet_place(s, SHEET_READ).is_some()
+    for day in ["2026-12-28", "2026-12-29", "2026-12-30"] { assert sheet_row(x, day).starts_with("Not read yet|") }
+    // That day may have gone on after the scan, the one before had not.
+    assert sheet_row(x, "2026-12-27").starts_with("Claude  ·  not all read yet|") && sheet_row(x, "2026-12-26").starts_with("Claude|")
+    assert !words.any({ w => w == "No use" })
+    // Another provider was checked today, so today is at least that much.
+    x.settings.providers = ["claude", "exa"]
+    x.reports = [Report { provider: "exa", at: 5.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "", windowEnd: "2026-12-30", entries: [spent_use("2026-12-30", "exa-search", 2.0, 0.0)] }) }) }]
+    assert shown_words(sheet_scene(x), 0).contains("Today so far|$$2.00|") && sheet_row(x, "2026-12-30").starts_with("Exa  ·  not all read yet|") && sheet_row(x, "2026-12-29").starts_with("Not read yet|")
+    // Read to the end today: a day without use is one.
+    x.files[0].read_to = spent_day("2026-12-30")
+    x.steps = [ScanStep { id: "claude", over: true }]
+    assert sheet_row(x, "2026-12-29").starts_with("No use|") && !shown_words(sheet_scene(x), 0).contains("so far")
+}
+test "the window knows from its files when the logs were last read, and offers the rest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let real = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        costs_put("$home/.claude/projects/-tmp-app/s1.jsonl", [sheet_line(iso(real - 3600000.0), "m1", "claude-opus-4-6", 1000000)])?
+        let x = sheet_desk(home)
+        x.settings.providers = ["claude"]
+        assert save_settings(home, x.settings)
+        std.sys.write_text("$home/reports.json", "[]")?
+        let _ = cost_scan("claude", "", home, home, logs_env(x.at), real, zone_name(), ACTIVITY_DAYS, 60000.0)
+        x.load(real)
+        assert x.steps.len() == 1 && x.steps[0].over
+        // Three days later nobody has looked again.
+        let later = real + 3.0 * DAY
+        x.load(later)
+        assert !x.steps[0].over && x.steps[0].read_to > 0 && x.steps[0].read_to < (day_number(x.today) ?? 0) && sheet_ledger(x).unseen
+        assert sheet_place(sheet_scene(x), SHEET_READ).is_some()
+        // The report of a check on that day knows better than the file, which only changes with something new in it.
+        let kept: Vec<Report> = [Report { provider: "claude", at: later, kind: "missing-credential", error: "Not signed in.", costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: x.today.clone(), entries: [spent_use(x.today, "m", 1.0, 1.0)] }) }]
+        std.sys.write_text("$home/reports.json", std.json.encode(kept))?
+        x.load(later)
+        assert x.steps[0].over && !sheet_ledger(x).unseen
+        // So does this window, once it read them itself.
+        std.sys.write_text("$home/reports.json", "[]")?
+        x.done = [("claude", day_number(x.today) ?? 0)]
+        x.load(later)
+        assert x.steps[0].over
+        // And midnight is a reason to load again.
+        assert x.stamp(later) != x.stamp(later + DAY) && x.stamp(later) == x.stamp(later)
+    }
+}
+test "a file whose last scan did not end says so, and only what is left is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        costs_put("$home/.claude/projects/-tmp-app/s0.jsonl", [sheet_line("2026-11-08T10:00:00.000Z", "m0", "claude-opus-4-6", 1000000)])?
+        let x = sheet_desk(home)
+        x.settings.providers = ["claude"]
+        assert save_settings(home, x.settings)
+        std.sys.write_text("$home/reports.json", "[]")?
+        let _ = cost_scan("claude", "", home, home, [], NOV10, "UTC", ACTIVITY_DAYS, 60000.0)
+        for i in 1..5 { costs_put("$home/.claude/projects/-tmp-app/s$i.jsonl", [sheet_line("2026-11-09T1$i:00:00.000Z", "m$i", "claude-opus-4-6", 1000000)])? }
+        let _ = cost_scan("claude", "", home, home, [], NOV10, "UTC", ACTIVITY_DAYS, 0.001)
+        x.load(NOV10)
+        // All logs were read once, so the file counts, but not all of the new ones.
+        assert x.files.len() == 1 && x.files[0].partial && !x.steps[0].over && x.steps[0].left > 0
+        assert spent_rest(sheet_scene(x)).contains("Today so far")
+        // The period begins in the middle of a day here, so that the first complete one is the next.
+        let first = x.files[0].since
+        let zone = cost_zone(zone_name())
+        assert zone.start(first.to_i64()) >= (cost_open(home, cost_source("claude", "", home, home, [])) ?? CostBook {}).from
+        x.steps.push(ScanStep { id: "codex", over: true })
+        let _ = x.click(Zone { at: Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, turn: .Do { act: SHEET_READ } })
+        assert x.queue == ["claude"]
+    }
+}
+test "the bar is never full while logs are left" {
+    let x = SpendDesk { settings: spent_both(), at: Place { home: "", folder: "" }, today: SPENT_LAST.clone(), reports: spent_two(), steps: [ScanStep { id: "codex", read: 999999.0, size: 1000000.0, logs: 900, left: 1 }] }
+    let widest = 0.0
+    let track = 0.0
+    for i in sheet_scene(x).items { if i.shape is .Fill { at, .. } { if at.h == 5.0 { if at.w > track { widest = track; track = at.w } else { widest = most(widest, at.w) } } } }
+    assert track > 700.0 && widest > 600.0 && widest < track
+}
+test "a source that is left out does not come back from its cost file, and the window says so" {
+    let x = SpendDesk { settings: spent_both(), at: Place { home: "", folder: "" }, today: SPENT_LAST.clone(), reports: spent_two() }
+    x.files = [FileCosts { id: "codex", today: spent_day(SPENT_LAST), read_to: spent_day(SPENT_LAST), lines: [CostLine { day: SPENT_LAST.clone(), model: "gpt-a", input: 10.0, requests: 1.0, cost: .Some(500.0) }] }]
+    assert sheet_ledger(x).sum(sheet_ledger(x).last_days(30), 0).cost == 564.0
+    x.settings.spendingHidden = ["codex"]
+    assert sheet_ledger(x).sum(sheet_ledger(x).last_days(30), 0).cost == 64.0
+    assert shown_words(sheet_scene(x), 0).contains("1 source is left out. Choose them in Settings, Menu Bar & Menu.")
+    // Also when nothing else is there.
+    x.settings.spendingHidden = ["codex", "claude"]
+    assert spent_rest(sheet_scene(x)) == ["2 sources are left out. Choose them in Settings, Menu Bar & Menu."]
+}
+test "the activity map counts an account from its file or its report, never both" {
+    let x = SpendDesk { settings: Settings { providers: ["codex"] }, at: Place { home: "", folder: "" }, today: SPENT_LAST.clone(), reports: spent_map() }
+    x.files = [FileCosts { id: "codex", today: spent_day(SPENT_LAST), read_to: spent_day(SPENT_LAST), lines: [CostLine { day: SPENT_LAST.clone(), model: "gpt-b", input: 500.0, requests: 1.0, cost: .Some(4.0) }, CostLine { day: "2026-10-05", model: "gpt-b", input: 1000.0, requests: 1.0, cost: .Some(6.0) }] }]
+    let l = sheet_ledger(x)
+    assert l.uses[spent_day(SPENT_LAST) - l.use_first].cost == 4.0 && l.uses[spent_day("2026-10-05") - l.use_first].cost == 6.0 && l.sum(Stretch { from: spent_day("2026-10-05") }, 0).cost == 6.0
+}
+test "a report of another workspace does not show in the window" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let x = sheet_desk(home)
+        x.settings.providers = ["codex"]
+        x.settings.values.insert(secret_name("codex", WORKSPACE), "ws-new")
+        assert save_settings(home, x.settings)
+        let old = Report { provider: "codex", at: NOV10 - 1000.0, usage: .Some(Snapshot { identity: .Some(Identity { accountID: .Some("ws-old") }) }), costs: .Some(History { historyDays: 30.0, historyLabel: "", windowEnd: "2026-11-10", entries: [spent_use("2026-11-10", "gpt-a", 5.0, 1.0)] }) }
+        std.sys.write_text("$home/reports.json", std.json.encode([old.clone()].to_vec()))?
+        x.load(NOV10)
+        assert x.reports.is_empty() && x.ledger().is_none()
+        old.usage = .Some(Snapshot { identity: .Some(Identity { accountID: .Some("ws-new") }) })
+        std.sys.write_text("$home/reports.json", std.json.encode([old].to_vec()))?
+        x.load(NOV10)
+        assert x.reports.len() == 1
+    }
+}
+test "while names are hidden, none is in the table of days or anywhere else in the window" {
+    let x = SpendDesk { settings: spent_hidden(true), at: Place { home: "", folder: "" }, today: SPENT_LAST.clone(), reports: spent_named() }
+    assert sheet_row(x, SPENT_LAST).contains("Codex (Account 2)") && !spent_said(sheet_scene(x)).contains("moonbase")
+    x.settings.hidePersonal = false
+    assert sheet_row(x, SPENT_LAST).contains("Codex (Moonbase)")
 }

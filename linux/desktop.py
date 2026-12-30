@@ -90,7 +90,8 @@ def scroll(child):
 
 
 def spend(amount):
-    return f"Today  ${amount['today']:,.2f}     7 days  ${amount['week']:,.2f}     30 days  ${amount['month']:,.2f}"
+    today = "–" if amount.get("unseen") else f"${amount['today']:,.2f}"
+    return f"Today  {today}     7 days  ${amount['week']:,.2f}     30 days  ${amount['month']:,.2f}"
 
 
 def spot(points, kind, share):

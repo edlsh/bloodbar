@@ -172,6 +172,13 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
 pub struct HookState {
     last: Map<str, f64> = Map.new()
     confirmed: Map<str, Option<Trouble>> = Map.new()
+    // The windows at the last check that had some, of the account that was named last.
+    windows: Map<str, Report> = Map.new()
+}
+priv fn HookState.keep_windows(mut state: HookState, r: Report) {
+    let u = r.usage ?? return
+    if state.windows.lookup(r.provider) is .Some(x) { if whose(r).is_empty() && !whose(x).is_empty() { return } }
+    let _ = state.windows.insert(r.provider.clone(), Report { provider: r.provider.clone(), at: r.at, usage: .Some(Snapshot { primary: u.primary.clone(), secondary: u.secondary.clone(), tertiary: u.tertiary.clone(), extraWindows: u.extraWindows.clone(), identity: u.identity.clone() }) })
 }
 priv struct Attempt { rule: HookRule, event: Event }
 priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Report>, fresh: Vec<Report>, now: f64) -> Vec<Attempt> {
@@ -191,6 +198,11 @@ priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Re
             state.confirmed.insert(r.provider.clone(), baseline.trouble.clone())
         }
         if r.statusKnown { state.confirmed.insert(r.provider.clone(), r.trouble.clone()) }
+        // A check without windows, or one that names nobody, must not swallow the change between those around it.
+        if old is .Some(b) {
+            state.keep_windows(b)
+            if b.usage.is_none() || changed_hands(b, r) { if state.windows.lookup(r.provider) is .Some(x) { baseline.usage = x.usage.clone() } }
+        } else { let _ = state.windows.remove(r.provider) }
         for rule in rules.events {
             for e in candidates(rule, .Some(baseline.clone()), r) {
                 if e.name == "usage_updated" || e.name == "refresh_failed" || e.name == "provider_unavailable" {
@@ -397,6 +409,46 @@ test "a confirmed outage survives a failed quota reading in hooks watch" {
     assert state.attempts(rules, [good.clone()], [back.clone()], 2000000.0).len() == 1
     back.at = 4000.0
     assert state.attempts(rules, [good], [back], 2000000.0).is_empty()
+}
+
+// What approved programs hear when these checks come one after the other.
+priv fn hooks_in_turn(all: Vec<Report>) -> Vec<str> {
+    let rules = HookList { enabled: true }
+    for name in ["quota_low", "quota_reached", "quota_reset"] { rules.events.push(HookRule { id: name.clone(), event: name.clone(), executable: "/bin/true", enabled: true }) }
+    let state = HookState {}
+    let now: Vec<Report> = [all[0].clone()]
+    let out: Vec<str> = []
+    for i in 1..all.len() {
+        out.push(std.text.join(state.attempts(rules, now, [all[i].clone()], all[i].at).map { x => "${x.event.name} ${x.event.lane}" }, " + "))
+        merge(mut now, [all[i].clone()], all[i].at)
+    }
+    out
+}
+test "programs hear of a quota only when two checks of one account show it" {
+    let (gone, back) = ("quota_low session + quota_reached session", "quota_reset session")
+    let ada = "ada@x.test"
+    // Claude's source changes from the browser to the status line, which names nobody, and back.
+    assert hooks_in_turn([claude_check(1.0, ada, 100.0, 50.0), claude_check(2.0, "", 10.0, 50.0), claude_check(3.0, ada, 100.0, 50.0)]) == ["", ""]
+    assert hooks_in_turn([claude_check(1.0, "", 10.0, 50.0), claude_check(2.0, ada, 100.0, 95.0)]) == [""]
+    // What happened meanwhile is told once the account is known again, and only once.
+    assert hooks_in_turn([claude_check(1.0, ada, 100.0, 50.0), claude_check(2.0, "", 40.0, 50.0), claude_check(3.0, "", 41.0, 50.0), claude_check(4.0, ada, 5.0, 50.0), claude_check(5.0, ada, 6.0, 50.0)]) == ["", "", back.clone(), ""]
+    assert hooks_in_turn([claude_check(1.0, ada, 60.0, 50.0), claude_check(2.0, "", 60.0, 50.0), claude_check(3.0, ada, 100.0, 50.0)]) == ["", gone.clone()]
+    // Another person's quota is no news about this one, and two checks without a name belong together.
+    assert hooks_in_turn([claude_check(1.0, ada, 100.0, 50.0), claude_check(2.0, "bob@x.test", 5.0, 50.0), claude_check(3.0, ada, 5.0, 50.0)]) == ["", ""]
+    assert hooks_in_turn([claude_check(1.0, "", 60.0, 50.0), claude_check(2.0, "", 100.0, 50.0), claude_check(3.0, "", 1.0, 50.0)]) == [gone.clone(), back.clone()]
+    // A check that broke down in between changes nothing, for any provider.
+    for id in ["claude", "zai"] {
+        let failed = Report { provider: id.clone(), at: 2.0, kind: "parse-failure", error: "odd" }
+        assert hooks_in_turn([session(id, 1.0, 100.0), failed.clone(), session(id, 3.0, 5.0), session(id, 4.0, 6.0)]) == ["", back.clone(), ""]
+        assert hooks_in_turn([session(id, 1.0, 60.0), failed, session(id, 3.0, 100.0)]) == ["", gone.clone()]
+    }
+    // An account that was removed starts anew.
+    let rules = HookList { enabled: true, events: [HookRule { id: "x", event: "quota_reset", executable: "/bin/true", enabled: true }] }
+    let state = HookState {}
+    let _ = state.attempts(rules, [session("zai", 1.0, 100.0)], [session("zai", 2.0, 100.0)], 2.0)
+    let failed = Report { provider: "zai", at: 3.0, kind: "parse-failure", error: "odd" }
+    let _ = state.attempts(rules, [], [failed.clone()], 3.0)
+    assert state.attempts(rules, [failed], [session("zai", 4.0, 5.0)], 4.0).is_empty()
 }
 
 test "hooks go on after the clock was ahead, and a late report still sends nothing" {

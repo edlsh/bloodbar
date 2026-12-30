@@ -294,6 +294,13 @@ def checks():
     [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText)][0].set_active_id("900")
     until("the interval", lambda: settled() and saved()["refreshSeconds"] == 900)
     until("the page again", lambda: shown("Percentages show"))
+    # Only by hand plans no check, and the interval comes back with one. The timer still sees when figures become old.
+    [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText)][0].set_active_id("hand")
+    until("only by hand", lambda: settled() and saved()["manual"] and app.timer and app.due == float("inf"))
+    until("the page again", lambda: shown("only when you choose Refresh"))
+    [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText)][0].set_active_id("900")
+    until("the timer again", lambda: settled() and not saved()["manual"] and app.timer and app.due < desktop.clock() + 901)
+    until("the page again", lambda: shown("Percentages show"))
     press(app.prefs, "Notify when a session is used up or back", Gtk.CheckButton)
     until("no notices", lambda: settled() and not saved()["notify"])
     # Warnings are off until the user turns them on. Then their percentages show, here and for each provider.

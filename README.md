@@ -128,6 +128,10 @@ Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trou
 
 **Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
 
+**Fresh when it matters.** BloodBar asks more often while you use the menu, once more right after a quota starts again, and soon
+again when the network was missing at the start. **Refresh** on an open provider asks only that one. If you want no automatic
+checks, choose **Settings → General → Refresh → Only by hand**. A single failed check stays quiet; the second one in a row shows.
+
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
@@ -565,7 +569,7 @@ log off, until you click **Delete** there. No figure waits for the log, so an en
 On the command line, `--verbose` (or `-v`) with `usage`, `guard` or `diagnose` says on standard error what BloodBar asks and what came of it,
 while the check runs.
 
-**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
+**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL. While the page is open it asks the providers again about once a minute: that is the server's own rule, and **Only by hand** in BloodBar's settings does not stop it. Close the page or stop `serve` to end it.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
 

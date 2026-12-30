@@ -1,0 +1,70 @@
+namespace bloodbar
+
+// `bloodbar guard` while a longer window is used up. All figures are invented.
+
+priv const GUARD_NOW: f64 = 1798468215000.0
+priv const GUARD_HOUR: f64 = 3600000.0
+priv fn guard_window(used: f64, minutes: f64, hours: f64) -> Option<Limit> { .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: .Some(GUARD_NOW + hours * GUARD_HOUR) }) }
+priv fn guard_said(id: str, u: Snapshot, window: str, open: bool) -> Decision { guard_quota(Report { provider: id.clone(), at: GUARD_NOW, usage: .Some(u.clone()) }, window, 10.0, open, GUARD_NOW) }
+
+test "guard stops work while a longer window blocks the session" {
+    let u = Snapshot { primary: guard_window(20.0, 300.0, 2.0), secondary: guard_window(100.0, 10080.0, 84.0) }
+    for id in ["codex", "claude@Work"] {
+        let d = guard_said(id, u, "session", false)
+        // The figure stays what the service said.
+        assert d.decision == "blocked" && d.exitCode == 1 && d.remainingPercent == .Some(80.0) && d.unavailableReason.is_none()
+        assert d.blockedBy == .Some("Weekly") && d.blockedUntil == .Some(iso(GUARD_NOW + 84.0 * GUARD_HOUR))
+        assert guard_line(d, GUARD_NOW) == "$id session: blocked (Weekly is used up, available again in 3d 12h)"
+    }
+    // The week itself is not blocked by another window.
+    let week = guard_said("codex", u, "weekly", false)
+    assert week.decision == "blocked" && week.exitCode == 1 && week.blockedBy.is_none() && guard_line(week, GUARD_NOW) == "codex weekly: blocked"
+    // Nobody knows how much a new session has, but the week stops it all the same, also with --fail-open.
+    let over = guard_said("codex", Snapshot { primary: guard_window(20.0, 300.0, -1.0), ..u.clone() }, "session", true)
+    assert over.decision == "blocked" && over.exitCode == 1 && over.remainingPercent.is_none()
+    // An end that is not known is not made up.
+    let open = u.clone()
+    if open.secondary is .Some(x) { open.secondary = .Some(Limit { resetsAt: .None, ..x.clone() }) }
+    let vague = guard_said("codex", open, "session", false)
+    assert vague.decision == "blocked" && vague.blockedUntil.is_none() && guard_line(vague, GUARD_NOW) == "codex session: blocked (Weekly is used up)"
+    // Of two used-up windows the last one counts.
+    let both = guard_said("clinepass", Snapshot { tertiary: guard_window(100.0, 43200.0, 200.0), ..u.clone() }, "session", false)
+    assert both.blockedBy == .Some("Monthly") && both.blockedUntil == .Some(iso(GUARD_NOW + 200.0 * GUARD_HOUR))
+}
+test "guard knows Kimi's shared month, for the session and the week" {
+    let month = guard_window(100.0, 43200.0, 240.0)
+    let u = Snapshot { primary: guard_window(20.0, 10080.0, 72.0), secondary: guard_window(10.0, 300.0, 2.0) }
+    if month is .Some(x) { u.extraWindows.push(Extra { id: MONTH_POOL.clone(), title: "Total usage", window: x.clone() }) }
+    for (window, left) in [("session", 90.0f64), ("weekly", 80.0)] {
+        let d = guard_said("kimi", u, window, false)
+        assert d.decision == "blocked" && d.exitCode == 1 && d.remainingPercent == .Some(left) && d.blockedBy == .Some("Total usage")
+        assert guard_line(d, GUARD_NOW) == "kimi $window: blocked (Total usage is used up, available again in 10d)"
+    }
+}
+test "guard compares a blocked window with the minimum like any other" {
+    let u = Snapshot { primary: guard_window(20.0, 300.0, 2.0), secondary: guard_window(100.0, 10080.0, 84.0) }
+    let r = Report { provider: "codex", at: GUARD_NOW, usage: .Some(u) }
+    for (least_left, decision, code) in [(0.0f64, "ok", 0u8), (0.5, "blocked", 1)] { for window in ["session", "weekly"] {
+        let d = guard_quota(r, window, least_left, false, GUARD_NOW)
+        assert d.decision == decision && d.exitCode == code && d.unavailableReason.is_none()
+    } }
+}
+test "guard says that a used-up month stops the week, where the menu knows that it stops the session" {
+    for (id, stops) in [("clinepass", true), ("nous", true), ("alibaba", true), ("doubao", true), ("codex", false), ("exa", false)] {
+        let u = Snapshot { primary: guard_window(20.0, 300.0, 2.0), secondary: guard_window(30.0, 10080.0, 84.0), tertiary: guard_window(100.0, 43200.0, 200.0) }
+        let d = guard_said(id, u, "weekly", false)
+        assert d.remainingPercent == .Some(70.0) && d.decision == (if stops { "blocked" } else { "ok" }) && d.blockedBy == (if stops { .Some("Monthly") } else { .None })
+        if stops { assert d.blockedUntil == .Some(iso(GUARD_NOW + 200.0 * GUARD_HOUR)) }
+        // A month that has something left, or has started again, stops nothing.
+        for month in [guard_window(99.0, 43200.0, 200.0), guard_window(100.0, 43200.0, -1.0)] { assert guard_said(id, Snapshot { tertiary: month.clone(), ..u.clone() }, "weekly", false).decision == "ok" }
+    }
+}
+test "without a window that blocks, guard answers as before" {
+    let u = Snapshot { primary: guard_window(20.0, 300.0, 2.0), secondary: guard_window(99.0, 10080.0, 84.0) }
+    let as_before = "{\"provider\":\"codex\",\"window\":\"session\",\"minimumRemainingPercent\":10.0,\"remainingPercent\":80.0,\"decision\":\"ok\",\"exitCode\":0,\"unavailableReason\":null}"
+    let d = guard_said("codex", u, "session", false)
+    assert std.json.encode(d) == as_before && guard_line(d, GUARD_NOW) == "codex session: ok"
+    // A week that has started again since, and a provider whose session goes on without the week.
+    assert std.json.encode(guard_said("codex", Snapshot { secondary: guard_window(100.0, 10080.0, -1.0), ..u.clone() }, "session", false)) == as_before
+    assert std.json.encode(guard_said("exa", Snapshot { secondary: guard_window(100.0, 10080.0, 84.0), ..u.clone() }, "session", false)) == as_before.replace("codex", "exa")
+}

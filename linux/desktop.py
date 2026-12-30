@@ -524,7 +524,7 @@ class Desktop(Gtk.Application):
         self.window.present()
         self.choices_revision += 1
         revision = self.choices_revision
-        self.run_cli(["desktop-choices"], lambda ok, data:
+        self.run_cli(["desktop-setup"], lambda ok, data:
                      self.choices(ok, data) if revision == self.choices_revision else None)
 
     def choices(self, ok, setup):
@@ -627,7 +627,7 @@ class Desktop(Gtk.Application):
         active = Gtk.CheckButton(label="Show in BloodBar", active=p["on"])
         active.connect("toggled", lambda toggle: save(["enable" if toggle.get_active() else "disable"]))
         detail.add(active)
-        if p["place"]:
+        if p.get("place"):
             line = box()
             line.pack_start(label(f"Place {p['place']} of {p['places']}"), True, True, 0)
             for name, way, able in [("Move Up", "up", p["place"] > 1), ("Move Down", "down", p["place"] < p["places"])]:
@@ -635,16 +635,16 @@ class Desktop(Gtk.Application):
                 move.set_sensitive(able)
                 line.add(move)
             detail.add(line)
-        if p["sign"]:
+        if p.get("sign"):
             line = box()
-            for name, able, action in [("Sign In…", p["signs"], lambda: self.sign("login", ident, message)),
-                                       ("Sign Out…", p["leaves"], lambda: self.sign_out(p, message))]:
+            for name, able, action in [("Sign In…", p["sign"]["ready"], lambda: self.sign("login", ident, message)),
+                                       ("Sign Out…", p["sign"]["leaves"], lambda: self.sign_out(p, message))]:
                 if able or name == "Sign In…":
                     act = button(name, action)
                     act.set_sensitive(able)
                     line.add(act)
             detail.add(line)
-            note = label(p["sign"])
+            note = label(p["sign"]["note"])
             note.get_style_context().add_class("bloodbar-secondary")
             detail.add(note)
         if p["modes"]:

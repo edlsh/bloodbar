@@ -15,6 +15,8 @@ priv const CODEX_UNSURE: u8 = 8
 priv const CODEX_TIER: u8 = 9
 priv const CODEX_START: u8 = 10
 priv const CODEX_BREAK: u8 = 11
+// A record of a request with impossible numbers. Only cost_identified.blood makes these.
+priv const CODEX_REFUSED: u8 = 12
 
 priv const COST_REVIEW_CUT: f64 = 1791270000000.0   // 2026-10-06, midnight Pacific: Auto-review is free with a ChatGPT sign-in.
 priv const CODEX_NEAR: f64 = 5000.0
@@ -155,6 +157,8 @@ priv struct CodexEvent {
     model: str = "", named: bool = false, tier: u8 = 0, trigger: bool = false
     last: Option<CodexUse> = .None, total: Option<CodexUse> = .None, round: Option<CodexUse> = .None
     reply: u64 = 0, thread: str = "", group: str = "", meta: CodexMeta = CodexMeta {}
+    // The speed as the settings state it: 1 standard, 2 Fast, 3 Ultrafast, 4 something else.
+    stated: u8 = 0
 }
 
 priv fn codex_word(b: [u8], s: CostSpan, names: Vec<str>) -> str {
@@ -247,6 +251,8 @@ priv fn codex_event(b: [u8], line: u64, cut: bool) -> Option<CodexEvent> {
         e.kind = CODEX_TIER
         let tier = trim(p.get(b, "thread_settings").get(b, "service_tier").text(b))
         e.tier = if tier == "priority" { 2 } else if tier == "ultrafast" { 3 } else { 1 }
+        let settings = p.get(b, "thread_settings")
+        e.stated = if e.tier > 1 { e.tier } else if tier == "default" || (settings.is_object(b) && settings.get(b, "service_tier").to == 0) { 1 } else { 4 }
         return .Some(e)
     }
     if name != "token_count" || !info.is_object(b) { return .None }
@@ -277,6 +283,25 @@ priv fn CodexPending.beside(p: CodexPending, q: CodexPending, late: bool) -> boo
     std.f64.abs(q.at - p.at) <= CODEX_NEAR || (late && p.at >= q.at && p.step == 2 && q.step == 2)
 }
 
+/// A request that names itself, as its own session's log has it. `tier` as in CodexEvent.stated, 0 when the log says nothing.
+priv struct CodexOwned { line: u64, at: f64, used: CodexUse = CodexUse {}, model: str = "", tier: u8 = 0, account: bool = false, refused: bool = false }
+/// Collects these requests, also repeated ones, for cost_identified.blood. `turns`: the speed of each turn; `open`: the turn that has
+/// started and has no request yet.
+priv struct CodexWatch { on: bool = false, list: Vec<CodexOwned> = [], tier: u8 = 0, turns: Map<u64, u8> = Map.new(), open: u64 = 0 }
+priv fn CodexWatch.start(mut w: CodexWatch, turn: u64) { if !w.on { return }; w.open = turn; if turn != 0 { w.turns.insert(turn, w.tier) } }
+priv fn CodexWatch.settings(mut w: CodexWatch, tier: u8) {
+    if !w.on { return }
+    w.tier = tier
+    if w.open == 0 { return }
+    let before = w.turns.lookup(w.open) ?? 0
+    w.turns.insert(w.open, if before == 0 || before == tier { tier } else { 4 })
+}
+priv fn CodexWatch.saw(mut w: CodexWatch, e: CodexEvent, used: CodexUse, model: str, turn: u64, account: bool) {
+    if !w.on { return }
+    if w.open == turn { w.open = 0 }
+    w.list.push(CodexOwned { line: e.line, at: e.at, used, model: model.clone(), tier: if turn == 0 { w.tier } else { w.turns.lookup(turn) ?? 4 }, account })
+}
+
 /// Everything known while one log is read.
 priv struct CodexLog {
     session: str = "", group: str = "", parent: str = "", fork_at: str = "", page: str = "", folder: str = "", sub: bool = false, account: bool = false, ordinal: i64 = CODEX_NO_ORDINAL
@@ -290,6 +315,7 @@ priv struct CodexLog {
     events: Vec<CodexEvent> = [], wait: str = "", kin: str = "", kin_size: u64 = 0
     // Only what is new counts, see codex_go_on. `edge`: the first new line. `known`: how many of the rows come before it.
     adding: bool = false, edge: u64 = 0, known: u64 = 0
+    watch: CodexWatch = CodexWatch {}
 }
 
 priv fn codex_mark(turn: u64, used: Option<CodexUse>, total: Option<CodexUse>, stamp: u64) -> u64 {
@@ -325,6 +351,7 @@ priv fn CodexLog.set_tier(mut p: CodexLog, turn: u64) { if p.tier >= 2 { p.tiers
 // A record in the newer form: it names the response, so it is counted once whatever the totals say.
 priv fn CodexLog.record(mut p: CodexLog, mut run: CostRun, e: CodexEvent) {
     if p.mute || e.thread != p.session || !(e.group.is_empty() || e.group == p.group) { return }
+    if e.kind == CODEX_REFUSED { p.watch.list.push(CodexOwned { line: e.line, at: e.at, refused: true }); return }
     let used = e.last ?? return
     let turn = if e.turn != 0 { e.turn } else if p.turn != 0 { p.turn } else { p.active }
     let keys: Vec<u64> = [codex_mark(turn, e.last, e.total, e.stamp), codex_mark(turn, e.last, .None, e.stamp)]
@@ -333,6 +360,7 @@ priv fn CodexLog.record(mut p: CodexLog, mut run: CostRun, e: CodexEvent) {
     if model.is_empty() && turn != 0 { if p.models.lookup(turn) is .Some(m) { model = run.models[m.to_u64()].name.clone() } }
     if model.is_empty() && (turn == p.turn || turn == p.active) { model = p.model.clone() }
     if model.is_empty() { model = "unknown" }
+    p.watch.saw(e, used, model, turn, p.account)
     let again = p.replies.contains(e.reply)
     let row: Option<u64> = .None
     for k in keys { if row.is_none() { row = p.legacy.lookup(k) } }
@@ -468,10 +496,10 @@ priv fn CodexLog.take(mut p: CodexLog, mut run: CostRun, mut kin: CodexKin, e: C
             if e.named { p.model = e.model.clone() }
             if e.turn != 0 && !p.model.is_empty() { p.models.insert(e.turn, run.model(codex_model(p.model))) }
         }
-        CODEX_TIER => p.tier = e.tier
-        CODEX_START => { p.clear(); p.turn = e.turn; p.set_tier(e.turn) }
+        CODEX_TIER => { p.tier = e.tier; p.watch.settings(e.stated) }
+        CODEX_START => { p.clear(); p.turn = e.turn; p.set_tier(e.turn); p.watch.start(e.turn) }
         CODEX_COUNT => p.counted(mut run, e)
-        CODEX_RECORD => p.record(mut run, e)
+        CODEX_RECORD | CODEX_REFUSED => p.record(mut run, e)
         CODEX_BREAK => p.clear()
         _ => {}
     }

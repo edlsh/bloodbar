@@ -1,9 +1,23 @@
 // Secret Service adapter for BloodBar's single saved-keys book.
 // Don't use secret_password_lookup_sync: it may unlock the collection while polling.
-#include <libsecret/secret.h>
 #include <stdbool.h>
 #include <stdint.h>
+#ifndef __GLIBC__
+// The static build for Alpine and other musl systems. libsecret cannot be part of a static program.
+bool bb_has_keyring(void) { return false; }
+int64_t bb_keys_read(bool prompt, uint8_t *out, uint64_t capacity) {
+    (void)prompt; (void)out; (void)capacity;
+    return -1;
+}
+bool bb_keys_store(const uint8_t *bytes, uint64_t size, bool create) {
+    (void)bytes; (void)size; (void)create;
+    return false;
+}
+#else
+#include <libsecret/secret.h>
 #include <string.h>
+
+bool bb_has_keyring(void) { return true; }
 
 static const SecretSchema schema = {
     "sh.edl.bloodbar.SavedKeys", SECRET_SCHEMA_NONE,
@@ -66,3 +80,4 @@ bool bb_keys_store(const uint8_t *bytes, uint64_t size, bool create) {
     g_list_free_full(matches, g_object_unref);
     return ok;
 }
+#endif

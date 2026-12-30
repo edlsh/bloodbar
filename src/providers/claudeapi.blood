@@ -1,0 +1,278 @@
+namespace bloodbar
+
+// What an organization spends on the Claude API. Anthropic's Usage and Cost Analytics API is a beta that can change, so its address,
+// its headers and the reading of its rows are all here. The key could also manage the organization; BloodBar only reads with it.
+
+pub const ADMIN_KEY: str = "ANTHROPIC_ADMIN_KEY"
+/// "on" when the spending of each workspace shows too.
+pub const SPEND_SPACES: str = "CLAUDE_API_WORKSPACES"
+pub const SPACES_TITLE: str = "Spend by workspace, 30 days"
+priv const ANTHROPIC: str = "https://api.anthropic.com/v1/organizations"
+priv const HOUR_MS: f64 = 3600000.0
+// Rows on one page, and pages for one question before BloodBar gives up, new tries included. A part of the rows would be a total that is
+// too low. An organization has 60 requests a minute for all its programs.
+priv const SPEND_ROWS: str = "500"
+priv const SPEND_PAGES: u64 = 20
+priv const MOST_WORKSPACES: u64 = 20
+
+priv struct SpendRow { from: f64, to: f64, model: str = "", kind: str = "", space: str = "", cost: f64 = 0.0, use: ApiUse }
+// `until` is how far Anthropic's figures reach. Nothing means that none of the days is reported yet.
+priv struct SpendRows { rows: Vec<SpendRow> = [], until: Option<f64> = .None }
+
+priv fn spend_changed() -> Failure { garbled("Anthropic's spending report has a form that this version of BloodBar does not know, so no amount is shown.") }
+priv fn spend_long() -> Failure { api("Anthropic's spending report is longer than BloodBar reads, so no amount is shown.") }
+priv fn spend_ask(url: str) -> Ask { ask(url).within(20).with("anthropic-version", "2026-10-21").with("anthropic-beta", "analytics-usage-cost-2026-08-24") }
+priv fn spend_refused(ctx: Ctx, r: Reply) -> Failure {
+    match r.status {
+        401 => expired("Anthropic does not accept this Admin API key. Create a new one at platform.claude.com and add it in BloodBar.")
+        403 => denied("This key may not read what the organization spends. It takes an Admin API key, not a key for a workspace.")
+        400 => api("Anthropic refused the spending report (error 400). The report is a beta that can change, and some organizations cannot use it.")
+        429 => limited("Anthropic limits how often an organization may ask for its spending.").after(least(r.wait(ctx.now) ?? 0.0, DAY / 1000.0))
+        s if s >= 500 => down("Anthropic's spending report is not available (error $s).")
+        s => api("Anthropic's spending report failed (error $s).")
+    }
+}
+// Cents as text, such as "41280.000000".
+priv fn spend_cents(j: J) -> f64 fails { Failure } {
+    let s = j.str() ?? ""
+    if !has("^-?[0-9]{1,14}([.][0-9]{1,12})?$", s) { fail spend_changed() }
+    to_number(s)
+}
+priv fn spend_count(j: J) -> f64 fails { Failure } { j.count() ?? fail spend_changed() }
+priv fn spend_line(j: J, cost: bool) -> SpendRow fails { Failure } {
+    let g = j.get("group")
+    let from = timestamp(j.get("starting_at").str() ?? "") ?? fail spend_changed()
+    let to = timestamp(j.get("ending_at").str() ?? "") ?? fail spend_changed()
+    if !g.is_obj() { fail spend_changed() }
+    for name in ["model", "cost_type", "workspace_id"] { if !g.get(name).absent() && !g.get(name).is_str() { fail spend_changed() } }
+    let out = SpendRow { from, to, model: g.get("model").text() ?? "", kind: g.get("cost_type").text() ?? "", space: g.get("workspace_id").text() ?? "", use: ApiUse { name: "" } }
+    // Some rows without a model were once called this.
+    if out.model == "no-model" { out.model = "" }
+    if cost {
+        let c = j.get("cost")
+        if c.get("currency").str() != .Some("USD") { fail spend_changed() }
+        out.cost = spend_cents(c.get("amount"))? / 100.0
+        return out
+    }
+    let u = j.get("usage")
+    let written = u.get("cache_creation")
+    if !written.is_obj() { fail spend_changed() }
+    out.use.name = if out.model.is_empty() { "Without a model" } else { out.model.clone() }
+    out.use.input = spend_count(u.get("uncached_input_tokens"))?
+    for x in written.values() { out.use.input += spend_count(x)? }
+    out.use.cached = spend_count(u.get("cache_read_input_tokens"))?
+    out.use.output = spend_count(u.get("output_tokens"))?
+    // A kind of token that BloodBar does not know would be missing in the sum.
+    if spend_count(u.get("total_tokens"))? != out.use.input + out.use.cached + out.use.output { fail spend_changed() }
+    out
+}
+// Every page of a report, or nothing when Anthropic renewed the figures meanwhile and the pages no longer belong together.
+priv fn spend_read(ctx: Ctx, what: str, query: str, mut left: u64) -> Option<SpendRows> needs { Net } fails { Failure } {
+    let out = SpendRows {}
+    let page = ""
+    let seen: Vec<str> = []
+    let first = true
+    while left > 0 {
+        left -= 1
+        let url = "$ANTHROPIC/analytics/$what?$query&limit=$SPEND_ROWS${if page.is_empty() { "" } else { "&page=${encode(page)}" }}"
+        let r = ctx.send(spend_ask(url)) catch { f => fail if f.message.contains(TOO_LARGE) { spend_long() } else { offline("Anthropic could not be reached: ${f.message}.") } }
+        if r.status == 410 { return .None }
+        if r.status != 200 { fail spend_refused(ctx, r) }
+        let d = r.json(spend_changed())?
+        let j = J.of(d)
+        let until = j.get("data_refreshed_at")
+        if !j.get("data").is_list() || !j.get("has_more").is_bool() || !(j.get("next_page").absent() || j.get("next_page").is_str()) || !(until.absent() || until.is_str()) { fail spend_changed() }
+        let reach: Option<f64> = if until.absent() { .None } else { .Some(timestamp(until.str() ?? "") ?? fail spend_changed()) }
+        if !first && reach != out.until { return .None }
+        first = false
+        out.until = reach
+        for x in j.get("data").list() { out.rows.push(spend_line(x, what == "cost")?) }
+        if j.get("has_more").is_false() { return .Some(out) }
+        page = j.get("next_page").text() ?? fail spend_changed()
+        if seen.contains(page) { fail spend_changed() }
+        seen.push(page.clone())
+    }
+    fail spend_long()
+}
+priv fn spend_rows(ctx: Ctx, what: str, query: str) -> SpendRows needs { Net } fails { Failure } {
+    let left = SPEND_PAGES
+    for i in 0..3 {
+        match try spend_read(ctx, what, query, mut left) {
+            .Ok(.Some(x)) => return x
+            .Ok(.None) => { if left == 0 { break } }
+            // A new try had fewer pages left, so this says nothing about the length.
+            .Err(f) => { if i == 0 || left > 0 || f.kind != "api-failure" { fail f }; break }
+        }
+    }
+    fail down("Anthropic renewed the spending report while BloodBar read it.")
+}
+
+priv fn spend_kind(x: SpendRow) -> str {
+    match x.kind {
+        "" | "tokens" => if x.model.is_empty() { "Other" } else { x.model.clone() }
+        "web_search" => "Web search"
+        "code_execution" => "Code execution"
+        "session_usage" => "Managed agent sessions"
+        other => title_words(other.replace("_", " "))
+    }
+}
+priv fn spend_time(t: f64) -> str { "${month_day(t)}, ${iso(t)[11..16]} UTC" }
+priv fn largest_first(mut list: Vec<ApiUse>) { list.sort_by { a, b => if a.cost > b.cost { .Less } else if a.cost < b.cost { .Greater } else { a.name.cmp(b.name) } } }
+// The days are Anthropic's, in UTC. Whole days come in one report. Today is only in a report without days, up to the last full hour.
+priv fn claude_spend(ctx: Ctx, mark: str, by_space: bool) -> Snapshot needs { Net } fails { Failure } {
+    let today = std.f64.floor(ctx.now / DAY) * DAY
+    let first = today - 29.0 * DAY
+    let since = "starting_at=${iso_day(first)}T00:00:00Z"
+    let split = "group_by[]=model&group_by[]=cost_type"
+    let past = spend_rows(ctx, "cost", "$since&ending_at=${iso_day(today)}T00:00:00Z&time_bucket_width=1d&$split&order_by=time&order=asc")?
+    let now = if ctx.now - today < HOUR_MS { SpendRows {} } else { spend_rows(ctx, "cost", "starting_at=${iso_day(today)}T00:00:00Z&$split")? }
+    let days: Vec<Option<f64>> = []
+    // A day without a row cost nothing if the figures reach to its end. Otherwise nobody knows yet.
+    for i in 0..29 { days.push(if (past.until ?? 0.0) >= first + (i.to_f64() + 1.0) * DAY { .Some(0.0) } else { .None }) }
+    days.push(if (now.until ?? 0.0) > today { .Some(0.0) } else { .None })
+    let costs: Vec<ApiUse> = []
+    for x in past.rows {
+        let i = (x.from - first) / DAY
+        if i < 0.0 || i >= 29.0 || std.f64.floor(i) != i || x.to != x.from + DAY { fail spend_changed() }
+        days[i.to_u64()] = .Some((days[i.to_u64()] ?? 0.0) + x.cost)
+        include_named(mut costs, ApiUse { name: spend_kind(x), cost: x.cost })
+    }
+    for x in now.rows {
+        if x.from != today || x.to <= today || x.to > today + DAY { fail spend_changed() }
+        days[29] = .Some((days[29] ?? 0.0) + x.cost)
+        include_named(mut costs, ApiUse { name: spend_kind(x), cost: x.cost })
+    }
+    let used = spend_rows(ctx, "usage", "$since&group_by[]=model")?
+    let models: Vec<ApiUse> = []
+    let tokens = ApiUse { name: "" }
+    for x in used.rows {
+        if x.from != first || x.to <= first { fail spend_changed() }
+        include_named(mut models, x.use)
+        tokens.include(x.use)
+    }
+
+    let total = 0.0
+    let week = 0.0
+    let any = false
+    let points: Vec<Point> = []
+    for i in 0..30 {
+        let v = days[i] ?? continue
+        any = true
+        total += v
+        if i >= 23 { week += v }
+        let end = if i == 29 { std.f64.INFINITY } else { first + (i.to_f64() + 1.0) * DAY }
+        points.push(Point { label: "${iso_day(first + i.to_f64() * DAY)}${if (past.until ?? 0.0) < end { " so far" } else { "" }}", value: v })
+    }
+    // With their dates, because the last figures stay when a later check fails, also past midnight.
+    let rows: Vec<Row> = [row("Today so far (${month_day(today)})", if days[29] is .Some(v) { usd(v) } else { "Not reported yet" })]
+    let ended = (past.until ?? 0.0) >= today
+    rows.push(row("${if ended || days[28].is_none() { "Yesterday" } else { "Yesterday so far" }} (${month_day(today - DAY)})", if days[28] is .Some(v) { usd(v) } else { "Not reported yet" }))
+    if any { rows.push(row("7 days to ${month_day(today)}", usd(week))) }
+    if or(now.until, past.until) is .Some(t) { rows.push(row("Reported until", spend_time(t))) }
+    if used.until.is_some() { rows.push(row2("Tokens, 30 days", number(tokens.input + tokens.cached + tokens.output), "${compact(tokens.input)} in · ${compact(tokens.cached)} cached · ${compact(tokens.output)} out")) }
+    let out = Snapshot { identity: .Some(Identity { loginMethod: .Some("Admin API"), accountID: .Some(mark.clone()) }) }
+    if any { out.cost = .Some(Cost { used: total, period: .Some("30 days to ${month_day(today)}") }) }
+    out.details.push(Section { title: .Some("API spend, days in UTC"), rows, chart: if points.len() > 0 { .Some(Chart { title: .Some("Daily spend"), unit: .Some("USD"), points }) } else { .None } })
+
+    largest_first(mut costs)
+    let top: Vec<Row> = []
+    for c in costs { if top.len() < 8 && c.cost > 0.0 { top.push(row(first_chars(c.name, 100), usd(c.cost))) } }
+    if top.len() > 0 { out.details.push(section("Top costs, 30 days", top)) }
+    models.sort_by { a, b => let x = a.input + a.cached + a.output; let y = b.input + b.cached + b.output; if x > y { .Less } else if x < y { .Greater } else { a.name.cmp(b.name) } }
+    let busy: Vec<Row> = []
+    for m in models { let n = m.input + m.cached + m.output; if busy.len() < 8 && n > 0.0 { busy.push(row(first_chars(m.name, 100), "${number(n)} tokens")) } }
+    if busy.len() > 0 { out.details.push(section("Top models, 30 days", busy)) }
+    if by_space {
+        let shares: Vec<ApiUse> = []
+        for x in spend_rows(ctx, "cost", "$since&group_by[]=workspace_id")?.rows {
+            if x.from != first || x.to <= first { fail spend_changed() }
+            include_named(mut shares, ApiUse { name: x.space.clone(), cost: x.cost })
+        }
+        if spend_shares(ctx, mark, shares) is .Some(x) { out.details.push(x) }
+    }
+    out
+}
+
+// --- Workspaces ---
+
+// `unknown` are the IDs that the last list did not have, so that they are not asked for again and again.
+@derive(std.Json)
+priv struct SpendNames { mark: str = "", at: f64 = 0.0, names: Map<str, str> = Map.new(), unknown: Vec<str> = [] }
+priv const SPEND_NAMES: str = "claudeapi.names"
+// Names seldom change, so one request a day is enough, and one more when a workspace is new. Without an answer the IDs show until the
+// next check.
+priv fn spend_names(ctx: Ctx, mark: str, ids: Vec<str>) -> Map<str, str> needs { Net } {
+    let kept = std.json.decode<SpendNames>(Memory.recall(SPEND_NAMES)) ?? SpendNames {}
+    if kept.mark != mark { kept = SpendNames { mark: mark.clone() } }
+    let new = false
+    for id in ids { if !kept.names.contains(id) && !kept.unknown.contains(id) { new = true } }
+    let age = ctx.now - kept.at
+    if !new && age >= 0.0 && age < DAY { return kept.names }
+    let found: Map<str, str> = Map.new()
+    let asked = false
+    if ctx.extra(spend_ask("$ANTHROPIC/workspaces?include_default=true&include_archived=true&limit=1000")) is .Some(r) { if r.doc() is .Some(d) {
+        asked = J.of(d).get("data").is_list()
+        for w in J.of(d).get("data").list() {
+            let id = w.get("id").text() ?? continue
+            let name = first_chars(trim((w.get("name").str() ?? "").replace("\n", " ")), 80)
+            if ids.contains(id) && !name.is_empty() { found.insert(id, name) }
+        }
+    } }
+    if !asked { return kept.names }
+    let missing_ones: Vec<str> = []
+    for id in ids { if !found.contains(id) { missing_ones.push(id.clone()) } }
+    Memory.keep(SPEND_NAMES, std.json.encode(SpendNames { mark: mark.clone(), at: ctx.now, names: found.clone(), unknown: missing_ones }))
+    found
+}
+// Nothing for a single workspace: that would be the total again.
+priv fn spend_shares(ctx: Ctx, mark: str, move shares: Vec<ApiUse>) -> Option<Section> needs { Net } {
+    if shares.len() < 2 { return .None }
+    largest_first(mut shares)
+    let ids: Vec<str> = []
+    for s in shares { if ids.len() < MOST_WORKSPACES && !s.name.is_empty() { ids.push(s.name.clone()) } }
+    let names = spend_names(ctx, mark, ids)
+    let rows: Vec<Row> = []
+    let rest = 0.0
+    for s in shares {
+        if rows.len() == MOST_WORKSPACES { rest += s.cost; continue }
+        rows.push(row(if s.name.is_empty() { "No workspace" } else { names.lookup(s.name) ?? first_chars(s.name, 80) }, usd(s.cost)))
+    }
+    if shares.len() > MOST_WORKSPACES { rows.push(row("Other workspaces", usd(rest))) }
+    .Some(section(SPACES_TITLE, rows))
+}
+
+// --- Asking seldom ---
+
+// The last answer, good or bad, for one key. `mark` is a hash of the key, which is itself never written down.
+@derive(std.Json)
+priv struct SpendKept { mark: str = "", spaces: bool = false, at: f64 = 0.0, until: f64 = 0.0, usage: Option<Snapshot> = .None, kind: str = "", message: str = "" }
+priv const SPEND_KEPT: str = "claudeapi.spend"
+priv fn SpendKept.told(k: SpendKept, now: f64) -> Snapshot fails { Failure } {
+    if k.usage is .Some(s) { return s.clone() }
+    let often = if k.kind == "network-failure" { "every 15 minutes" } else { "once an hour" }
+    let wait: Option<f64> = if k.kind == "rate-limited" { .Some(most(0.0, (k.until - now) / 1000.0)) } else { .None }
+    fail Failure { kind: k.kind.clone(), message: "${k.message} BloodBar asks $often, or when you refresh by hand.", retry: wait, owner: k.mark.clone() }
+}
+/// Tells two keys apart without writing one down.
+pub fn key_mark(key: str) -> str { codex_print(key) }
+/// An answer counts for an hour, also a refusal, unless the user asks for a new one. Without any answer it is a quarter of an hour.
+/// After midnight in UTC the last answer says "today" about yesterday, so then BloodBar asks again.
+pub fn claudeapi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let mark = key_mark(ctx.setting(ADMIN_KEY))
+    let spaces = ctx.setting(SPEND_SPACES) == "on"
+    let old = std.json.decode<SpendKept>(Memory.recall(SPEND_KEPT)) ?? SpendKept {}
+    let same_day = old.usage.is_none() || iso_day(old.at) == iso_day(ctx.now)
+    if old.mark == mark && old.spaces == spaces && same_day && ctx.now >= old.at && ctx.now < old.until && ctx.setting("BY_HAND").is_empty() { return old.told(ctx.now)? }
+    let new = SpendKept { mark: mark.clone(), spaces, at: ctx.now, until: ctx.now + HOUR_MS }
+    match try claude_spend(ctx, mark, spaces) {
+        .Ok(s) => { new.usage = .Some(s) }
+        .Err(f) => {
+            new.kind = f.kind.clone()
+            new.message = f.message.clone()
+            if f.kind == "network-failure" { new.until = ctx.now + HOUR_MS / 4.0 }
+            if f.retry is .Some(seconds) { new.until = most(new.until, ctx.now + seconds * 1000.0) }
+        }
+    }
+    Memory.keep(SPEND_KEPT, std.json.encode(new))
+    new.told(ctx.now)?
+}

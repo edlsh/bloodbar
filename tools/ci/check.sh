@@ -6,7 +6,7 @@ node tools/generate.mjs --all
 git diff --exit-code -- src/app/wiring_data.blood src/app/looks_data.blood src/providers/registry.blood
 blood check
 blood lint
-blood test
+tools/test.sh
 tools/widget.sh test
 tools/package.sh
 build/Preview.app/Contents/MacOS/preview tools/samples.json tabs

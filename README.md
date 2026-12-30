@@ -1,11 +1,11 @@
 <div align="center">
   <img src="docs/images/icon.png" alt="BloodBar icon: two quota bars, the lower one dripping" width="168" height="168">
   <h1>BloodBar</h1>
-  <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 121 AI services. On your desktop or in your terminal.</p>
+  <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 122 AI services. On your desktop or in your terminal.</p>
   <p>
     <a href="https://github.com/edlsh/bloodbar/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/download-macOS%2014.4%2B-e5343d?style=for-the-badge&logo=apple&logoColor=white"></a>
     <a href="docs/LINUX.md"><img alt="Linux build guide" src="https://img.shields.io/badge/Linux-desktop%20%26%20CLI-111?style=for-the-badge&logo=linux&logoColor=white"></a>
-    <a href="#121-providers"><img alt="121 providers" src="https://img.shields.io/badge/providers-121-111?style=for-the-badge"></a>
+    <a href="#122-providers"><img alt="122 providers" src="https://img.shields.io/badge/providers-122-111?style=for-the-badge"></a>
     <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-7a0f1a?style=for-the-badge"></a>
   </p>
   <p>
@@ -22,7 +22,7 @@
 
 <img src="docs/images/menu.png" alt="Three BloodBar menus: a tile for every provider, the same with Codex open, and Claude open in the Color theme">
 
-BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 115 other AI quotas is left, when they
+BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 116 other AI quotas is left, when they
 reset, and what you spend. Red figures and bars mean one thing only: a quota is nearly used up, or will run out before it
 resets. The small drop next to an update is the only other red.
 
@@ -96,6 +96,7 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 The chart icon shows it over time.
 
 **What it costs.** Spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
+**Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
 looking at still shows up when it runs out early.
@@ -130,14 +131,14 @@ The [GTK desktop](docs/LINUX.md) uses the same providers as the CLI. You can swi
 
 </details>
 
-## 121 providers
+## 122 providers
 
 <img src="docs/images/providers.png" alt="The icons of the providers that BloodBar supports">
 
 <details>
 <summary><strong>All of them by name</strong></summary>
 
-Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba Token Plan · Amp · Antigravity · Atlas Cloud · Augment · AWS Bedrock · Azure OpenAI · Bifrost · Charm Hyper · Chatbox AI · Chutes · Claude · Claude Platform · ClawRouter · ClinePass · Cloudflare AI Gateway · Codebuff · CodeRabbit · Codex · Command Code · Copilot · Cosmic AI · Deepgram · DeepInfra · DeepSeek · Devin · DevPass · Doubao · Droid · ElevenLabs · Exa · fal · Fireworks · FLORA · Future AGI · Gemini · GitKraken AI · Google AI Ultra · Google Developer Program · Grok · Grok Build · Groq · Helmcode · Higgsfield · Hugging Face · IBM Bob · JetBrains AI · Kilo · Kimi Code · Kiro · Langdock · Linkup · LiteLLM · LithosAI · LLM Proxy · llmman · LongCat · Manus · Meshy · MiniMax · Mistral · Moonshot / Kimi Open Platform · Morse · Munito · Muse (muse.ai) · Muse Code · Neuralwatt · Notion AI · Nous Portal · Ollama · OpenAI · OpenCode · OpenCode Go · OpenDesign · OpenRouter · Parallel · Perplexity · Pi · Poe · Proton Lumo · Qoder · Qwen Cloud · Raycast · Replicate · Sail Research · Sakana AI · SiliconFlow · Sofya · Soniox · StepFun · sub2api · Synthetic · T3 Chat · Tavily · TinyApi · Trae CN · Tripo · TrustedRouter · TypeSafe · v0 · Venice · Vercel AI Gateway · Vertex AI · Warp · Wayfinder · Windsurf · WorkBuddy · X API · xAI · Xiaomi MiMo · xKiro · z.ai / GLM · Zed · ZenMux · ZoomMate
+Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba Token Plan · Amp · Antigravity · Atlas Cloud · Augment · AWS Bedrock · Azure OpenAI · Bifrost · Charm Hyper · Chatbox AI · Chutes · Claude · Claude API · Claude Platform · ClawRouter · ClinePass · Cloudflare AI Gateway · Codebuff · CodeRabbit · Codex · Command Code · Copilot · Cosmic AI · Deepgram · DeepInfra · DeepSeek · Devin · DevPass · Doubao · Droid · ElevenLabs · Exa · fal · Fireworks · FLORA · Future AGI · Gemini · GitKraken AI · Google AI Ultra · Google Developer Program · Grok · Grok Build · Groq · Helmcode · Higgsfield · Hugging Face · IBM Bob · JetBrains AI · Kilo · Kimi Code · Kiro · Langdock · Linkup · LiteLLM · LithosAI · LLM Proxy · llmman · LongCat · Manus · Meshy · MiniMax · Mistral · Moonshot / Kimi Open Platform · Morse · Munito · Muse (muse.ai) · Muse Code · Neuralwatt · Notion AI · Nous Portal · Ollama · OpenAI · OpenCode · OpenCode Go · OpenDesign · OpenRouter · Parallel · Perplexity · Pi · Poe · Proton Lumo · Qoder · Qwen Cloud · Raycast · Replicate · Sail Research · Sakana AI · SiliconFlow · Sofya · Soniox · StepFun · sub2api · Synthetic · T3 Chat · Tavily · TinyApi · Trae CN · Tripo · TrustedRouter · TypeSafe · v0 · Venice · Vercel AI Gateway · Vertex AI · Warp · Wayfinder · Windsurf · WorkBuddy · X API · xAI · Xiaomi MiMo · xKiro · z.ai / GLM · Zed · ZenMux · ZoomMate
 
 </details>
 
@@ -260,6 +261,32 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 
 </details>
 
+## Claude API spending
+
+**Claude** shows the limits of your subscription. **Claude API** is a provider of its own for an organization in the Claude
+Console: today so far, yesterday, the last 7 and 30 days, and the largest costs by model. It is off until you turn it on.
+Before that, no check uses its key or sends it anywhere. Settings only looks whether one is saved.
+
+1. An admin of the organization creates an [Admin API key](https://platform.claude.com/keys/admin-keys). Such a key can also
+   manage the organization, so give BloodBar one of its own that expires. BloodBar only reads with it.
+2. In **Settings → Add Provider…**, turn on **Claude API** and save the key. In a terminal, `bloodbar key set --provider claudeapi`
+   reads the key from standard input, saves it and turns Claude API on.
+
+<details>
+<summary><strong>What the amounts mean</strong></summary>
+
+- The amounts are Anthropic's own, after discounts and before credits. Days are in UTC.
+- Anthropic reports usage after about 4 hours, sometimes 24. **Reported until** says how far the amounts reach. A day without a
+  report yet says **Not reported yet**, never $0.
+- BloodBar asks once an hour. **Refresh Now** and **Check Now** ask at once.
+- **Spending by workspace** is a switch in the provider's options, off by default. It needs one more request.
+- The report is a beta of Anthropic's. When it changes its form, or is longer than BloodBar reads, you get an error and no amount.
+  Organizations with HIPAA readiness cannot use it.
+- After a change of a saved key, the old amounts are gone at once. BloodBar notices another key in the environment only when the menu
+  or the Linux window starts.
+
+</details>
+
 ## Your keys
 
 **No telemetry.** BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for prices once a
@@ -276,6 +303,9 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   If you decline, BloodBar stops. It does not ask for the next item.
 - A provider's sign-in comes from what you saved, then your environment, then the files of tools such as Codex or Claude
   Code, then a browser that is signed in. BloodBar reads other tools' sign-ins and never renews or changes them.
+- For Claude, BloodBar asks Anthropic whose sign-in it is, to show the email. It asks once for each token, and Claude Code gets a new
+  one every few hours. BloodBar also names the version of the installed Claude Code. It reads that from file names and `package.json`,
+  and never starts Claude Code for it.
 - Background reads are noninteractive. **Allow Keychain Access…** in the menu has macOS ask at once, for that one item. Only the named
   **Allow…** or **Import…** action can request an interactive read. For the CLI, use
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
@@ -336,7 +366,7 @@ bloodbar help
 ## Development
 
 ```sh
-blood test && blood lint
+tools/test.sh && blood lint
 ```
 
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): the layout, how ports are compared with CodexBar, how to add a provider, and

@@ -600,25 +600,11 @@ priv fn claude_extras(j: J) -> Vec<Extra> {
     }
     out
 }
-// "11:24 AM", "tomorrow, 11:24 AM", "Fri 11:24 AM" or "Jan 4 at 11:24 AM", on this Mac's clock.
-priv fn claude_when(t: f64, now: f64) -> str needs { std.sys.Clock } {
-    let here = t + offset(t)
-    let c = civil(here)
-    let clock = "${if c.hour % 12 == 0 { 12 } else { c.hour % 12 }}:${if c.minute < 10 { "0" } else { "" }}${c.minute} ${if c.hour < 12 { "AM" } else { "PM" }}"
-    let day = std.f64.floor(here / DAY)
-    let days = day - std.f64.floor((now + offset(now)) / DAY)
-    if days == 0.0 { return clock }
-    if days == 1.0 { return "tomorrow, $clock" }
-    // 1 January 1970 was a Thursday.
-    if days > 1.0 && days < 7.0 { return "${["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(day.to_i64() % 7).to_u64()]} $clock" }
-    "${month_day(here)} at $clock"
-}
-// Saved limit resets that can be used now, the soonest to end first.
+// Saved limit resets that can be used now.
 priv fn claude_resets(j: J, now: f64) -> Option<Section> needs { std.sys.Clock } {
     let grants = j.get("grants").list()
     if !j.get("eligible").is_true() || grants.len() > 200 { return .None }
-    let count = 0.0
-    let next = std.f64.INFINITY
+    let ends: Vec<Option<f64>> = []
     for g in grants {
         let left = g.get("resets_left").int64() ?? continue
         let total = g.get("resets_total")
@@ -626,14 +612,12 @@ priv fn claude_resets(j: J, now: f64) -> Option<Section> needs { std.sys.Clock }
         let end = g.get("ends_at")
         if !g.get("paused").is_false() || left <= 0.0 || (!total.absent() && (total.int64() ?? -1.0) < left) { continue }
         let from: f64 = if start.absent() { 0.0 } else { timestamp(start.str() ?? "") ?? continue }
-        let to: f64 = if end.absent() { std.f64.INFINITY } else { timestamp(end.str() ?? "") ?? continue }
-        if from > now || to <= now { continue }
-        count += left
-        if count > 50.0 { return .None }
-        next = least(next, to)
+        let to: Option<f64> = if end.absent() { .None } else { .Some(timestamp(end.str() ?? "") ?? continue) }
+        if from > now || (to ?? std.f64.INFINITY) <= now { continue }
+        if ends.len().to_f64() + left > 50.0 { return .None }
+        for _ in 0..left.to_u64() { ends.push(to) }
     }
-    if count == 0.0 { return .None }
-    .Some(Section { rows: [Row { label: "Limit Reset Credits", value: "${fixed(count, 0)} available", secondaryValue: if std.f64.is_finite(next) { .Some("Expires ${claude_when(next, now)}") } else { .None } }] })
+    resets_section(ends, 0.0)
 }
 // How the week splits across Claude's products. Shares that do not add up are not shown.
 priv fn claude_products(j: J) -> Option<Section> {
@@ -676,6 +660,49 @@ priv fn claude_cloud(j: J, now: f64) -> Option<Section> {
         secondaryValue: note, usageValue: if state.is_empty() { .Some(left) } else { .None }
     }]))
 }
+// Claude does not say when the monthly limit starts again. The first of the next month, UTC, is CodexBar's guess too.
+priv fn next_month(now: f64) -> f64 { let c = civil(now); utc(c.year, c.month + 1, 1) }
+
+/// Whose sign-in a token is, as Anthropic last said. `mark` is a hash of the token, `at` when BloodBar asked. Without an answer
+/// `who` stays empty.
+@derive(std.Json)
+priv struct ClaudeOwner { mark: str = "", at: f64 = 0.0, who: str = "", email: str = "" }
+priv const CLAUDE_OWNER: str = "claude.account"
+priv const CLAUDE_OWNER_PAUSE: f64 = 21600000.0
+// What is known about this very token, and nothing about an earlier one: that can have been another person's.
+priv fn claude_known(token: str) -> ClaudeOwner needs { Net } {
+    let mark = codex_print(token)
+    let old = std.json.decode<ClaudeOwner>(Memory.recall(CLAUDE_OWNER)) ?? ClaudeOwner {}
+    if old.mark == mark { old } else { ClaudeOwner { mark } }
+}
+// One answer counts for as long as the token does. After a failure BloodBar asks again every six hours, or when the user checks by
+// hand. The figures never wait long for it and never depend on it.
+priv fn claude_owner(ctx: Ctx, token: str) -> ClaudeOwner needs { Net } {
+    let old = claude_known(token)
+    let age = ctx.now - old.at
+    if !old.who.is_empty() || (old.at > 0.0 && age >= 0.0 && age < CLAUDE_OWNER_PAUSE && ctx.setting("BY_HAND").is_empty()) { return old }
+    let new = ClaudeOwner { mark: old.mark.clone(), at: ctx.now }
+    if ctx.extra(ask("https://api.anthropic.com/api/oauth/profile").within(3).with("Authorization", "Bearer $token").with("Content-Type", "application/json")) is .Some(r) { if r.doc() is .Some(d) {
+        let j = J.of(d)
+        let account = j.get("account").get("uuid").text() ?? ""
+        let group = j.get("organization").get("uuid").text() ?? ""
+        // One person can have limits in several organizations.
+        if is_uuid(account) { new.who = if is_uuid(group) { "${account.lower()}/${group.lower()}" } else { account.lower() } }
+        let email = j.get("account").either("email", "email_address").text() ?? ""
+        if !new.who.is_empty() && email.contains("@") && !has(r"[\s|]", email) { new.email = first_chars(email, 254) }
+    } }
+    Memory.keep(CLAUDE_OWNER, std.json.encode(new))
+    new
+}
+priv fn ClaudeOwner.name(o: ClaudeOwner, mut s: Snapshot) {
+    if o.who.is_empty() { return }
+    let i = s.identity.clone() ?? Identity {}
+    i.accountID = .Some(o.who.clone())
+    i.email = some(o.email)
+    s.identity = .Some(i)
+}
+/// Sent when the installed version is not known. Anthropic may leave out saved resets for an old one.
+pub const CLAUDE_CODE: str = "2.1.0"
 priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Failure } {
     let d = read(text, missing("Claude Code's saved sign-in could not be read. Run `claude` to sign in."))?
     let login_part = J.of(d).get("claudeAiOauth")
@@ -689,9 +716,11 @@ priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Fail
     let blocked = to_number(Memory.recall("claude.blocked"))
     if blocked > ctx.now { fail limited(limited_text).after((blocked - ctx.now) / 1000.0) }
     let url = "https://api.anthropic.com/api/oauth/usage"
+    let version = ctx.setting("CLAUDE_CODE_VERSION")
+    if version.is_empty() { version = CLAUDE_CODE.clone() }
     let a = ask("$url?cedar_ember=1").within(30).with("Authorization", "Bearer $token").with("Content-Type", "application/json").with("anthropic-beta", "oauth-2025-04-20")
-    let b = ask(url).within(30).with("Authorization", "Bearer $token").with("Content-Type", "application/json").with("anthropic-beta", "oauth-2025-04-20").with("User-Agent", "claude-code/2.1.0")
-    let r = ctx.send(a.with("User-Agent", "claude-cli/2.1.0 (external, cli)")) catch { f => fail offline("Claude OAuth network error: ${f.message}") }
+    let b = ask(url).within(30).with("Authorization", "Bearer $token").with("Content-Type", "application/json").with("anthropic-beta", "oauth-2025-04-20").with("User-Agent", "claude-code/$version")
+    let r = ctx.send(a.with("User-Agent", "claude-cli/$version (external, cli)")) catch { f => fail offline("Claude OAuth network error: ${f.message}") }
     if r.status == 400 || (r.status == 403 && !r.body.contains("user:profile")) { r = ctx.send(b) catch { f => fail offline("Claude OAuth network error: ${f.message}") } }
     if r.status == 401 { fail expired("Claude OAuth request unauthorized. Run `claude` to re-authenticate.") }
     if r.status == 429 {
@@ -728,12 +757,15 @@ priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Fail
             out.cost = .Some(Cost {
                 used: used / 100.0, limit: (cap ?? 0.0) / 100.0, currency: code
                 period: .Some(if alone && cap.is_none() { "This month" } else if alone || plan == "Claude Enterprise" { "Spend limit" } else { "Monthly cap" })
+                note: if (cap ?? 0.0) > 0.0 { .Some("Starts again around ${month_day(next_month(ctx.now))} (assumed)") } else { .None }
             })
         }
     }
     if !windows && (out.cost.is_none() || (cap ?? 1.0) <= 0.0) { fail garbled("Claude returned no session data.") }
+    claude_owner(ctx, token).name(mut out)
     out
 }
+priv fn claude_token(text: str) -> str { let .Ok(d) = try std.json.Doc.parse(text) else { return "" }; trim(J.of(d).get("claudeAiOauth").get("accessToken").str() ?? "") }
 /// What Claude Code last told BloodBar through its status line.
 pub fn claude_line(text: str) -> Snapshot fails { Failure } {
     let d = read(text, missing("Waiting for Claude Code's status line. Set it to `bloodbar claude-statusline`."))?
@@ -763,9 +795,19 @@ pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     }
     let first = missing(if ctx.setting("KEYCHAIN_LOCKED").is_empty() { "Claude Code is not signed in. Run `claude` in a terminal." } else { "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code." })
     if !text.is_empty() {
-        match try claude_oauth(ctx, text) { .Ok(s) => return s, .Err(f) => { first = f } }
+        match try claude_oauth(ctx, text) {
+            .Ok(s) => return s
+            .Err(f) => {
+                // Claude Code gets a new token every few hours. If only the figures are missing, it is still worth asking whose it is.
+                let token = claude_token(text)
+                let whose = if f.kind == "rate-limited" || f.kind == "provider-unavailable" { claude_owner(ctx, token) } else { claude_known(token) }
+                // The last figures may stay if they are this person's or name nobody; see same_owner.
+                first = Failure { owner: if whose.who.is_empty() { " " } else { "${whose.who}| " }, ..f }
+            }
+        }
     }
     if mode == "oauth" || line.is_empty() { fail first }
+    // It does not say whose figures these are: a session that began before another sign-in still writes it.
     match try claude_line(line) { .Ok(s) => s, .Err(_) => fail first }
 }
 

@@ -40,8 +40,9 @@ rules() { cat <<END
 ; These would ask macOS to start something outside of this sandbox.
 (deny process-exec* (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl"))
 (deny lsopen appleevent-send job-creation)
-; ps cannot start in any sandbox. It only lists processes.
-(allow process-exec* (literal "/bin/ps") (with no-sandbox))
+; A test can stop only what it started.
+(deny signal)
+(allow signal (target same-sandbox))
 
 ; The Keychain is a file in the home folder, which each program reads itself.
 (deny file-read* file-write*$(places "$home" /Applications /opt /usr/local))
@@ -79,6 +80,7 @@ shared() { clean /usr/bin/sandbox-exec -f "$temp/shared" "$@"; }
 if ! shared "$strange/bin/blood" || [ ! -s "$temp/started" ]; then leak "the compiler itself does not start"; fi
 rm "$temp/started"
 if shared "$strange/bin/codex" 2>/dev/null || [ -e "$temp/started" ]; then leak "a program next to the compiler starts"; fi
+if inside /bin/kill -0 $$ 2>/dev/null; then leak "a program outside can be stopped"; fi
 for folder in "$home" /Applications; do
     if inside /bin/ls "$folder" >/dev/null 2>&1; then leak "$folder can be read"; fi
 done

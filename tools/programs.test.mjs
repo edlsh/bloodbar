@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Functions that search the usual folders and the installed apps, or start what they find there. Others can do so too.
-const REAL = /\bTool\.Mac\b|\b(?:find_tool|program_folders|app_folders|run_login_tool|claude_code)\s*\(|\b(?:look_for|run_tool)\s*\(.*"\/Applications/;
+const REAL = /\bTool\.Mac\b|\b(?:find_tool|program_folders|app_folders|run_login_tool|run_sign_tool|claude_code)\s*\(|\b(?:look_for|run_tool)\s*\(.*"\/Applications/;
 
 /** The lines of a source file in which a test takes one of these ways. */
 export function reaches(name, text) {
@@ -48,10 +48,10 @@ test("the rule finds the direct ways it knows, and allows a test's own folders",
 
 // BloodBar replaces email addresses before a snapshot leaves the program, but it does not recognize half of one. So a provider cuts what
 // a service says with `first_safe`. These few places cut something that is no such text, or replace the addresses first.
-const PLAIN = /\bfirst_chars\((?!stamp, 10\)|day, 9\)|email, 254\)|tail\[0\.\.end\], 4000\)|r\.body, 400\)\) \{ continue \}|redact_emails\()/;
+const PLAIN = /\bfirst_chars\((?!stamp, 10\)|day, 9\)|email, 254\)|tail\[0\.\.end\], 4000\)|r\.body, 400\)\) \{ continue \}|redact_emails\(|s, 200\)\.len\(\))|groups\(r"\^\.\{/;
 
 test("providers cut a service's words with first_safe", () => {
-  assert.ok(PLAIN.test("fail api(first_chars(r.body, 500))"));
+  for (const line of ["fail api(first_chars(r.body, 500))", 'let g = groups(r"^.{200}", s)']) assert.ok(PLAIN.test(line));
   const folder = join(source, "providers");
   const found = readdirSync(folder).flatMap((f) => readFileSync(join(folder, f), "utf8").split("\n").flatMap((line, i) => (PLAIN.test(line) ? [f + ":" + (i + 1)] : [])));
   assert.deepEqual(found, []);

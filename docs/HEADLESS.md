@@ -6,7 +6,9 @@ They change no settings and no sign-ins, and never open a Keychain prompt. An it
 allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
 program, which may renew its own sign-in. BloodBar keeps small facts, such as when a service allows the next question, in
 `state.json`, and scanned costs, in its settings folder. AWS charges for the spending of Bedrock, so these commands reuse an
-answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one.
+answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one. A request that a time limit cut off counts as
+paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer. While AWS
+answers none of them, calls with a limit show no spending and ask again after six hours.
 
 ## `bloodbar cards`
 
@@ -15,7 +17,10 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 
 | Flag | Meaning |
 | --- | --- |
-| `--provider ID[,ID]` | Ask these instead of all that are on. |
+| `--provider ID[,ID]` | Ask these instead of all that are on. `both` means Codex and Claude. Names as in CodexBar work too, such as `z.ai`, and so does `droid`. |
+| `--account NAME`, `--account-index N` | Ask only this account of the provider. Number 1 is the main account. |
+| `--all-accounts` | Ask every account of these providers, also those that are off. |
+| `--source SOURCE` | Use another source for this call only. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
 
@@ -32,7 +37,7 @@ Prints one dashboard-v1 snapshot as JSON and exits. It starts no server and need
 | --- | --- |
 | `--provider ID[,ID]`, `--no-cost` | As above. |
 | `--pretty` | Indent the JSON. |
-| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error. |
+| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it end with it. |
 | `--identity full\|redacted\|none` | `full` by default, `none` with `--all-accounts`. |
 | `--all-accounts` | One row per provider, with its accounts in `accounts`. |
 | `--output FILE` | Replace this file in one step, readable only by you. |
@@ -58,6 +63,16 @@ line. The server compares SHA-256 digests, never logs the token, and does not pa
 | `--refresh-interval SECONDS` | How long an answer is kept, 60 by default. 0 asks for every request. |
 | `--request-timeout SECONDS` | How long a request waits, 30 by default. 0 means no limit. |
 | `--identity`, `--all-accounts`, `--no-cost` | As for `dashboard`, but `redacted` by default. |
+
+### From the Mac app
+
+Settings › Advanced › Web Dashboard runs the same server while BloodBar is in the menu bar. It is off until you turn it on.
+
+- BloodBar makes the access key and keeps it in your login Keychain. `config.json` has only its SHA-256 digest. **Copy Key** puts the
+  key on the clipboard, marked so that clipboard managers can leave it out. After **New Key**, the old one stops working at once.
+- It listens on `127.0.0.1:8080`. Another address needs **Allow unencrypted access** too, and a new address asks again.
+- Emails and account names are hidden by default. The choice counts for the page and for every script with the key.
+- A change of the key, the names or the switch counts from the next request on. A new address or port needs a few seconds.
 
 | Route | Token | Answer |
 | --- | --- | --- |
@@ -97,9 +112,23 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
-`redacted` replaces the part before the @ of email addresses. The names of keys, models and the like in `pluginDetails` stay visible, so
-give a key a name that others may see, or use `none`. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
+`redacted` replaces the part before the @ of email addresses. Other names in `pluginDetails` stay visible, as in CodexBar: those of keys
+and models, but also of teams and computers. Use `none` when others must not see them. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
 replace the name of an added account, also in its ID; that ID works in `?provider=`.
+
+**With `redacted`, the ID of an added account is worked out from its name.** It always stays the same, but whoever can read the answers can
+try simple names, such as "Work", and see which one fits. With `none`, the ID has the account's number instead, as in `claude@2`: the main
+account is 1, and the added ones follow in the order of the settings, also those that are off. When you remove an account, the later ones
+move up. `?provider=` then takes these IDs and no names.
+
+People name some quotas themselves, such as a spend cap of Cloudflare, a budget of Copilot or Bifrost, or a service behind LLM Proxy. With
+`none` they are called "Budget 1" or the like, and their ID (`kind` in the snapshot, `id` in `/usage`) is `quota-1`. **So these IDs differ from
+those with `redacted` or `full`.** A quota keeps its number: `quota-numbers.json` in the settings folder has the list. Without that file the
+numbers start again. IDs without a chosen name, such as `session` and `weekly`, are the same in every view.
+
+The page adds `page=1` to its requests. While **Hide personal information** is on in the app's settings, those answers never have names of
+people, teams, projects or quotas, whatever `--identity` says, and accounts and quotas have numbers in their IDs as with `none`. Other
+requests with the token get what the server was told to show.
 
 ### Not the same as CodexBar
 
@@ -123,10 +152,13 @@ Each provider is asked by a new process of `program`, so the entry point must al
 and never prompt (`copy_args` in `src/app/collect.blood`):
 
 ```
-usage --lines [--no-cost] --provider ID
+usage --lines [--no-cost] [--source SOURCE] [--timeout SECONDS] --provider ID
+guard --lines [--source SOURCE] [--timeout SECONDS] --provider ID
 cost --lines --provider ID
 ```
 
+With `--timeout`, `usage` prints a report as soon as it has the quota and again with the costs. The last one counts.
+
 The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
-`serve.blood` is the server, `serve_page.blood` its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
+`serve.blood` is the server, `web.blood` runs it for the Mac app, `serve_page.blood` is its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
 the snapshot.

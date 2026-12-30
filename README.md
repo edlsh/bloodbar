@@ -95,8 +95,14 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 **Will it last?** A mark on each bar shows where even use would be. A line in red says when you will run out at this speed.
 The chart icon shows it over time.
 
-**What it costs.** Spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
+**What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
+Cloudflare AI Gateway. Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes
+that for free only with a local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the
+price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
+On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
+activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
 looking at still shows up when it runs out early.
@@ -104,14 +110,22 @@ looking at still shows up when it runs out early.
 **Droid plans.** Which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit your
 company set for you.
 
-**Notices.** When a session runs out or is back. An outage that a service reports shows in the menu, under its name.
+**Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
+percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**.
+
+**Outages.** An outage that a service reports shows in the menu, under its name, with the time of the service's last update. For
+Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trouble.
+
+**Only the figures you want.** Each provider's page in Settings has a switch for every quota, amount and list in the menu.
+
+**Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
-Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
-you typed in Settings.
+organizations, in the menu, in the desktop widget, in notices, on the web page and under Usage in Settings. Accounts get numbers,
+and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, and
+what you typed in Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
@@ -126,9 +140,9 @@ It is off at first.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add your balance, or what you spent of a budget. Until you change something, the menu bar stays as it is.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. The icon can follow the page you opened last, the provider closest to its limit or the app in front, use the provider's own icon and mark service incidents. It can also show two providers above each other or up to four at once. With one icon per provider, each account can have its own. Until you change something, the menu bar stays as it is.
 
-**Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
+**Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
 <p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>
 
@@ -246,8 +260,18 @@ that token last, when no other browser sign-in works.
 For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
 the other region, so that your key isn't sent there.
 
-Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
-dashboard.
+Muse Code: when macOS does not let BloodBar read Muse's sign-in, **Automatic** asks the installed `muse` for its usage instead.
+**Command line tool** always does that, and **OAuth sign-in** never does. While your login Keychain is locked, BloodBar never starts `muse`.
+
+Gemini CLI: **Use another Google account** signs in in an empty folder first. The present account is replaced only when the new
+sign-in is complete, so cancelling changes nothing. Quit Gemini CLI first: one that is still open could save its old sign-in again.
+
+Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key, open its
+dashboard, or turn it on or off. For AWS Bedrock, where a check costs money, it opens the page with the costs instead.
+
+The button next to the search field sorts the sidebar by name, which leaves the menu as it is, or brings back the usual order for
+both. **⌘Z** takes back a new order, and **⌘[** and **⌘]** go back and forward through the pages you opened. A colored dot on an
+icon means that the service reports trouble.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching
@@ -421,7 +445,8 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 ```sh
 bloodbar usage                                       # everything that is on; add --json for scripts
 bloodbar cost                                        # Codex and Claude, last 30 days
-bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
+bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
+bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
@@ -431,12 +456,15 @@ bloodbar dashboard --identity none --pretty          # JSON snapshot without ide
 bloodbar sessions                                    # running Codex, Claude, Pi and OMP agents, working or waiting
 bloodbar hooks list                                  # local event rules, disabled by default
 bloodbar plugins list                                # local JavaScript and TypeScript providers
-bloodbar help
+bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or Kimi’s monthly total. `--json` then names it in `blockedBy`, with `blockedUntil` if that is known. `remainingPercent` stays what the service said.
+`bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or the month for a week.
+A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and
+`remainingPercent` stays what the service said. `--fail-open` only covers what isn’t known, so a used-up week still ends in exit code 1.
+Paid credits don’t count. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
-**Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
+**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
 
@@ -450,7 +478,7 @@ bloodbar help
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names and keeping the Mac awake are optional | Remote SSH hosts and richer session metadata |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

@@ -131,6 +131,7 @@ test "Command Code keeps the last plan while it cannot be read" {
         let good = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), plan.clone()])?
         let kept = plan_check("commandcode", f, OTHER_NOW + 3600000.0, key, [], [command_credits(), down.clone()])?
         for u in [good, kept] { let w = desk_need(u.tertiary.clone())?; assert std.f64.abs(w.usedPercent - 200.0 / 3.0) < 0.001 && w.resetsAt == parse_date("2027-01-20T00:00:00Z", 0.0) }
+        assert file_text("$f/state.json").contains("individual-pro") && !file_text("$f/state.json").contains("k-one")
         // Not for another key, not for longer than a day, and not after the period.
         assert (plan_check("commandcode", f, OTHER_NOW, [("COMMANDCODE_API_KEY", "k-two")], [], [command_credits(), down.clone()])?).tertiary.is_none()
         assert (plan_check("commandcode", f, OTHER_NOW + 1.1 * DAY, key, [], [command_credits(), down.clone()])?).tertiary.is_none()
@@ -140,6 +141,148 @@ test "Command Code keeps the last plan while it cannot be read" {
         let _ = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), plan])?
         let _ = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), reply_to("/billing/subscriptions", "{\"success\":true,\"data\":null}")])?
         assert (plan_check("commandcode", f, OTHER_NOW + 60000.0, key, [], [command_credits(), down])?).tertiary.is_none()
-        assert !file_text("$f/state.json").contains("k-one")
     }
+}
+test "Command Code's last plan belongs to the sign-in, not to the other cookies" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let down = CaseReply { matches: "/billing/subscriptions", status: 503, body: "" }
+        for name in ["__Secure-commandcode_prod_.session_token", "commandcode_prod_.session_token", "__Host-commandcode_prod_.session_token", "__Secure-better-auth.session_token", "better-auth.session_token"] {
+            let _ = plan_check("commandcode", f, OTHER_NOW, [], ["seen=1; $name=s-one"], [command_credits(), command_plan("individual-pro", "2027-01-20T00:00:00Z")])?
+            for (jar, stays) in [("$name=s-one; seen=2; other=x", true), ("seen=1; $name=s-two", false)] {
+                assert (plan_check("commandcode", f, OTHER_NOW + 60000.0, [], [jar.clone()], [command_credits(), down.clone()])?).tertiary.is_some() == stays
+            }
+            assert !file_text("$f/state.json").contains("s-one")
+        }
+    }
+}
+
+// A quota for a month in the first place, as Copilot has.
+priv fn month_report(id: str, at: f64, used: f64, days: f64, end: f64) -> Report {
+    Report { provider: id.clone(), at, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: used, windowMinutes: .Some(days * 1440.0), resetsAt: .Some(end) }) }) }
+}
+test "a month of any length goes on in one chart" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let end = OTHER_NOW + 5.0 * DAY
+        let r = month_report("codex", OTHER_NOW, 70.0, 31.0, end)
+        let next = month_report("codex", OTHER_NOW + 10.0 * DAY, 5.0, 28.0, end + 28.0 * DAY)
+        let all: Vec<Track> = []
+        note_reports(mut all, [r.clone()])
+        note_reports(mut all, [next.clone()])
+        // The widgets can be asked before the first figures of the new month are noted.
+        let early = figures(Settings { providers: ["codex"] }, [next.clone()], [Track { samples: [Sample { at: OTHER_NOW, used: 70.0 }], provider: "codex", account: "", label: "Monthly", minutes: 44640.0, reset: end }], next.at).accounts[0].windows[0].clone()
+        assert early.label == "Monthly" && early.past.len() == 1 && early.points.is_empty()
+        for days in [28.0f64, 29.0, 30.0, 31.0] { assert window_title(Limit { usedPercent: 1.0, windowMinutes: .Some(days * 1440.0) }, "") == "Monthly" }
+        assert window_title(Limit { usedPercent: 1.0, windowMinutes: .Some(27.0 * 1440.0) }, "") == "Usage"
+        for id in ["codex", "ollama", "qwencloud"] { for days in [28.0f64, 31.0] { assert window_labels(desk_need(wiring(id))?, month_report(id, OTHER_NOW, 1.0, days, end).usage ?? Snapshot {}, OTHER_NOW)[0] == "Monthly" } }
+        assert all.len() == 1 && all[0].minutes == 40320.0 && all[0].past.len() == 1 && all[0].past[0].used == 70.0 && all[0].samples.len() == 1
+        // The widgets show the past month with the present one.
+        let w = figures(Settings { providers: ["codex"] }, [next.clone()], all, next.at).accounts[0].windows[0].clone()
+        assert w.past.len() == 1 && w.points.len() == 1
+        // A 30-day limit is no 5-week one.
+        note_reports(mut all, [month_report("codex", OTHER_NOW + 10.5 * DAY, 5.0, 35.0, end + 30.0 * DAY)])
+        assert all.len() == 2
+        // Two that an earlier version made become one, in the right order.
+        let old = Track { provider: "codex", account: "", label: "Monthly", minutes: 44640.0, reset: end, samples: [Sample { at: OTHER_NOW, used: 70.0 }], past: [Sample { at: end - 31.0 * DAY, used: 90.0 }] }
+        let new = Track { provider: "codex", account: "", label: "Monthly", minutes: 40320.0, reset: end + 28.0 * DAY, samples: [Sample { at: next.at, used: 5.0 }], past: [Sample { at: end - 62.0 * DAY, used: 50.0 }] }
+        let same = Track { provider: "codex", account: "", label: "Monthly", minutes: 43200.0, reset: end + 27.0 * DAY, samples: [Sample { at: next.at - DAY, used: 3.0 }, Sample { at: next.at + DAY, used: 99.0 }] }
+        let forth: Vec<Track> = [old.clone(), new.clone(), same.clone()]
+        let back: Vec<Track> = [same, new, old]
+        for list in [forth, back] {
+            save_history(t.path(), list)
+            let one = load_history(t.path())
+            assert one.len() == 1 && one[0].minutes == 40320.0 && one[0].reset == end + 28.0 * DAY
+            assert one[0].past.map { x => x.used } == [50.0, 90.0, 70.0] && one[0].samples.map { x => x.used } == [3.0, 5.0]
+        }
+    }
+}
+test "Doubao's charts from before its plans had names go once" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // As 0.11.1 saved them, and one of another provider.
+        std.sys.write_text("$f/history.json", "[{\"provider\":\"doubao\",\"account\":\"\",\"label\":\"Weekly\",\"minutes\":10080,\"reset\":1,\"samples\":[{\"at\":1,\"used\":30}],\"past\":[]},{\"provider\":\"doubao@Work\",\"account\":\"\",\"label\":\"5-hour\",\"minutes\":300,\"reset\":1,\"samples\":[],\"past\":[]},{\"provider\":\"zai\",\"account\":\"\",\"label\":\"Weekly\",\"minutes\":10080,\"reset\":1,\"samples\":[],\"past\":[]}]")?
+        let all = load_history(f)
+        assert all.map { x => x.provider.clone() } == ["zai"]
+        for id in ["doubao", "doubao@Work"] { note_reports(mut all, [month_report(id, OTHER_NOW, 40.0, 30.0, OTHER_NOW + 5.0 * DAY)]) }
+        // The new ones stay.
+        for _i in 0..2 { save_history(f, all); all = load_history(f) }
+        assert all.map { x => x.provider.clone() } == ["zai", "doubao", "doubao@Work"] && all[1].samples.len() == 1
+        assert file_text("$f/history.json").split("single").len() == 3
+    }
+}
+priv fn copilot_report(at: f64, used: f64, token: str, who: str) -> Report {
+    let r = month_report("copilot", at, used, 31.0, OTHER_NOW + 5.0 * DAY)
+    r.turn = if token.is_empty() { "" } else { "|$token" }
+    if r.usage is .Some(u) { let x = u.clone(); x.identity = .Some(if who.is_empty() { Identity {} } else { Identity { accountID: .Some(who.clone()), organization: .Some("ada") } }); r.usage = .Some(x) }
+    r
+}
+priv fn copilot_noted(mut all: Vec<Track>, r: Report) -> u64 { claim_charts(mut all, [r.clone()], Settings {}); note_reports(mut all, [r.clone()]); let mine = tracks_of(all, r); if mine.len() == 1 { mine[0].samples.len() } else { 0 } }
+test "Copilot's chart goes on when GitHub names the user later" {
+    let all: Vec<Track> = []
+    let hour = 3600000.0
+    assert copilot_noted(mut all, copilot_report(OTHER_NOW, 10.0, "one", "")) == 1 && copilot_noted(mut all, copilot_report(OTHER_NOW + 7.0 * hour, 11.0, "one", "")) == 2
+    // Another token without a name has a chart of its own.
+    assert copilot_noted(mut all, copilot_report(OTHER_NOW + 14.0 * hour, 60.0, "two", "")) == 1 && all.len() == 2
+    assert copilot_noted(mut all, copilot_report(OTHER_NOW + 21.0 * hour, 12.0, "one", "7")) == 3 && all.len() == 2
+    // A new token of the same user goes on, too, and what it had before its name is in front.
+    assert copilot_noted(mut all, copilot_report(OTHER_NOW + 28.0 * hour, 61.0, "two", "8")) == 2
+    assert copilot_noted(mut all, copilot_report(OTHER_NOW + 35.0 * hour, 13.0, "three", "")) == 1
+    assert copilot_noted(mut all, copilot_report(OTHER_NOW + 42.0 * hour, 14.0, "three", "7")) == 5 && all.len() == 2
+    // Neither token nor name is in the file.
+    let text = std.json.encode(all)
+    assert !text.contains("ada") && !text.contains("three") && !std.json.encode(hide_report(copilot_report(OTHER_NOW, 1.0, "three", "7"), .Redacted)).contains("three")
+}
+test "Copilot's chart shows with hidden names, too, before and after GitHub names the user" {
+    let v = veil_of(Settings { providers: ["copilot"], hidePersonal: true })
+    for who in ["", "7"] {
+        let r = copilot_report(OTHER_NOW, 10.0, "one", who)
+        let all: Vec<Track> = []
+        note_reports(mut all, [r.clone()])
+        assert tracks_of(all, r).len() == 1 && tracks_of(v.tracks(all, [r.clone()]), v.report(r)).len() == 1
+        // The chart of another token stays out.
+        assert v.tracks(all, [copilot_report(OTHER_NOW, 10.0, "two", "")]).is_empty()
+    }
+}
+test "the page of a month draws what was noted under another length" {
+    let r = month_report("codex", OTHER_NOW, 40.0, 31.0, OTHER_NOW + 15.0 * DAY)
+    let points: Vec<u64> = []
+    for minutes in [44640.0f64, 43200.0, 10080.0] {
+        let t = Track { provider: "codex", account: "", label: "Monthly", minutes, reset: OTHER_NOW + 15.0 * DAY, samples: [Sample { at: OTHER_NOW - 3.0 * DAY, used: 20.0 }, Sample { at: OTHER_NOW - 2.0 * DAY, used: 30.0 }] }
+        let scene = provide { Ruler.Even } { menu_deck(["codex"], [r.clone()], [t], OTHER_NOW, Settings { providers: ["codex"] }, false).scene(View { panel: true }) }
+        // The course is the thick line: its start, what was noted, and now.
+        let course: u64 = 0
+        for x in scene.items { match x.shape { .Path { points: line, width, .. } => { if width == 2.0 { course = line.len() } }, _ => {} } }
+        points.push(course)
+    }
+    assert points == [8, 8, 4]
+}
+test "a check of Copilot marks its token without telling it" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let marks: Vec<str> = []
+        for token in ["t-one", "t-two", "t-one"] {
+            let r = provide { Http.Kept(t.path(), [seat_answer()]), Tool.Fixed([], []), Memory.File(t.path(), ""), Keys.Fixed(Map.new()), Crypt } { fetch_report("copilot", Settings { providers: ["copilot"] }, Place { home: t.path().clone(), folder: t.path().clone(), env: ["COPILOT_API_TOKEN=$token"] }, "", false, mut BrowserKeys {}) }
+            assert r.usage.is_some() && r.turn.starts_with("|") && !r.turn.contains(token)
+            marks.push(r.turn.clone())
+        }
+        assert marks[0] == marks[2] && marks[0] != marks[1]
+    }
+}
+priv fn chat_month(used: f64) -> Option<Limit> { .Some(Limit { usedPercent: used, windowMinutes: .Some(44640.0), resetsAt: .Some(OTHER_NOW + DAY) }) }
+test "a Copilot plan with only chat brings a notice, too" {
+    let before = Report { provider: "copilot", at: OTHER_NOW - 300000.0, usage: .Some(Snapshot { secondary: chat_month(60.0) }) }
+    let after = Report { provider: "copilot", at: OTHER_NOW, usage: .Some(Snapshot { secondary: chat_month(100.0) }) }
+    assert session_news([before.clone()], [after.clone()], ["copilot"], OTHER_NOW).map { x => x.0.clone() } == ["${(wiring("copilot") ?? return).name} session used up"]
+    assert session_news([after], [Report { at: OTHER_NOW + 300000.0, ..before.clone() }], ["copilot"], OTHER_NOW + 300000.0).len() == 1
+}
+test "the widgets name Vercel's Token Pass" {
+    let u = Snapshot { extraWindows: [Extra { id: "token-pass-monthly", title: "Token Pass monthly", window: Limit { usedPercent: 60.0, resetsAt: .Some(OTHER_NOW + DAY) } }] }
+    assert figures(Settings { providers: ["vercel"] }, [Report { provider: "vercel", at: OTHER_NOW, usage: .Some(u) }], [], OTHER_NOW).accounts[0].windows.map { x => x.label.clone() } == ["Token Pass monthly"]
 }

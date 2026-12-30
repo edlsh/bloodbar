@@ -1,0 +1,380 @@
+namespace bloodbar
+
+// Invented sessions and databases in a temporary folder, read by the same system programs as in the app.
+
+priv const LOGS_NOW: f64 = 1798468215000.0   // Monday, 28 December 2026, 14:30:15 UTC
+priv const LOGS_TOOLS: [str; 5] = ["/bin/sh", "/usr/bin/find", "/usr/bin/readlink", "/usr/bin/sqlite3", "/bin/ls"]
+
+/// Real files, and only these programs of the system. Everything else counts as not installed.
+layer Tool.Only(at: Place): Tool needs { Machine } {
+    fn read(path: str, limit: u64) -> str { provide { Tool.Still(at) } { Tool.read(path, limit) } }
+    fn find(path: str, limit: u64) -> Option<str> fails { Failure } { provide { Tool.Still(at) } { Tool.find(path, limit)? } }
+    fn there(path: str) -> bool { provide { Tool.Still(at) } { Tool.there(path) } }
+    fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
+        if !LOGS_TOOLS.any({ x => x == program }) { return Ran {} }
+        run_found(at, Program { path: program.clone(), folders: ["/usr/bin", "/bin"] }, args, seconds, limit)
+    }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { [] }
+}
+/// The clock of New York, whatever this computer's is: summer time ended on 1 November 2026 and begins on 14 March 2027.
+layer std.sys.Clock.NewYork: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let at = t.ns / 1000000000
+        if at < 1793512800 || at >= 1805007600 { -14400 } else { -18000 }
+    }
+    ..
+}
+/// Kathmandu is 5 hours and 45 minutes ahead of UTC all year.
+layer std.sys.Clock.Kathmandu: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 20700 }
+    ..
+}
+priv fn logs_ask(id: str, home: str, more: Vec<(str, str)>) -> Snapshot needs { Machine } fails { Failure } { logs_ask_at(id, home, more, LOGS_NOW)? }
+priv fn logs_ask_at(id: str, home: str, more: Vec<(str, str)>, now: f64) -> Snapshot needs { Machine } fails { Failure } {
+    let set = set_of(more)
+    set.push(Setting { name: "HOME", value: home.clone() })
+    provide { Http.Script([], ""), Memory.Fixed([]), Tool.Only(Place { home: home.clone(), folder: home.clone(), env: ["HOME=$home"] }) } { run_provider(id, now, "UTC", set, [])? }
+}
+priv fn logs_day(at: f64) -> str needs { std.sys.Clock } { iso_day(at + offset(at)) }
+priv fn logs_rows(h: Option<History>) -> str {
+    let out: Vec<str> = []
+    if h is .Some(x) { for e in x.entries { out.push("${e.date} ${e.model ?? "-"} ${show_num(e.inputTokens)} ${show_num(e.outputTokens)} ${show_num(e.requests)} ${fixed(e.cost, 4)}") } }
+    std.text.join(out, "; ")
+}
+priv fn logs_input(h: Option<History>) -> f64 { let sum = 0.0; if h is .Some(x) { for e in x.entries { sum += e.inputTokens } }; sum }
+
+// ---- Pi and OMP. `n` holds input, output, cache read and cache write tokens.
+priv fn pi_reply(id: str, at: f64, backend: str, model: str, n: [i64; 4], cost: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"timestamp\":\"${iso(at)}\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a \\\"usage\\\":{ word\"}],\"provider\":\"$backend\",\"model\":\"$model\",\"usage\":{\"input\":${n[0]},\"output\":${n[1]},\"cacheRead\":${n[2]},\"cacheWrite\":${n[3]},\"totalTokens\":${n[0] + n[1] + n[2] + n[3]},\"cost\":{\"input\":9,\"total\":$cost}},\"timestamp\":${show_num(at)}}}"
+}
+priv fn pi_put(path: str, session: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = ["{\"type\":\"session\",\"id\":\"$session\"}"]
+    for l in lines { all.push(l.clone()) }
+    costs_put(path, all)?
+}
+priv fn pi_plain(id: str, at: f64, tokens: i64) -> str { pi_reply(id, at, "anthropic", "claude-x", [tokens, 0, 0, 0], "1") }
+/// One session with so many input tokens, so that a sum tells which folders were read.
+priv fn pi_one(folder: str, tokens: i64) needs { std.sys.Fs } fails { std.sys.IoError } { pi_put("$folder/p/$tokens.jsonl", "s$tokens", [pi_reply("m$tokens", LOGS_NOW - 1000.0, "anthropic", "claude-x", [tokens, 0, 0, 0], "0")])? }
+
+test "Pi: cost and tokens for each day and model, with the backend that served it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let old = LOGS_NOW - 2.0 * DAY
+        pi_put("$d/.pi/agent/sessions/p/a.jsonl", "a", [
+            pi_reply("m1", old, "anthropic", "claude-x", [100, 20, 30, 40], "0.5"), pi_reply("m2", old + 1000.0, "anthropic", "claude-x", [1, 2, 0, 0], "0.25")
+            pi_reply("m3", LOGS_NOW - 1000.0, "openai-codex", "gpt-x", [10, 5, 0, 0], "0.125"), pi_reply("m4", LOGS_NOW - 1000.0, "litellm", "gpt-x", [7, 3, 0, 0], "2")
+            // Longer ago than 30 days.
+            pi_reply("m5", LOGS_NOW - 40.0 * DAY, "anthropic", "claude-x", [5000, 0, 0, 0], "9")
+        ])?
+        let s = logs_ask("pi", d, [])?
+        let today = logs_day(LOGS_NOW - 1000.0)
+        // Input counts the cached and the written tokens too.
+        assert logs_rows(s.costUsage) == "${logs_day(old)} claude-x 171 22 2 0.7500; $today litellm/gpt-x 7 3 1 2.0000; $today gpt-x 10 5 1 0.1250"
+        assert (s.costUsage ?? fail garbled("no costs")).windowEnd == logs_day(LOGS_NOW)
+        // The rows of the card stay as they were.
+        assert row_of(s, "Last 30 days") == "$$2.88 · 218 tokens" && row_of(s, "Requests") == "4"
+    }
+}
+
+test "OMP: the data folder, every profile in both layouts, and the one that OMP_PROFILE names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        pi_one("$d/.pi/agent/sessions", 1)?
+        pi_one("$d/.omp/agent/sessions", 10)?
+        pi_one("$d/.local/share/omp/sessions", 100)?
+        pi_one("$d/.omp/profiles/work/agent/sessions", 1000)?
+        pi_one("$d/.omp/profiles/work/sessions", 10000)?
+        pi_one("$d/.local/share/omp/profiles/home/sessions", 100000)?
+        // No places of OMP's: another folder in a profile, and a hidden profile.
+        pi_one("$d/.omp/profiles/work/cache/sessions", 1000000)?
+        pi_one("$d/.omp/profiles/.old/sessions", 1000000)?
+        pi_one("$d/.other/profiles/x/sessions", 2000000)?
+        pi_one("$d/xdg/omp/sessions", 4000000)?
+        assert logs_input(logs_ask("pi", d, [])?.costUsage) == 111111.0
+        assert logs_input(logs_ask("pi", d, [("OMP_PROFILE", "work")])?.costUsage) == 11001.0
+        assert logs_input(logs_ask("pi", d, [("OMP_PROFILE", "default")])?.costUsage) == 111.0
+        // A name that is a way to another folder is not used.
+        assert logs_input(logs_ask("pi", d, [("OMP_PROFILE", "../../.other/profiles/x")])?.costUsage) == 1.0
+        assert logs_input(logs_ask("pi", d, [("PI_CONFIG_DIR", ".other")])?.costUsage) == 2100101.0
+        assert logs_input(logs_ask("pi", d, [("PI_CONFIG_DIR", "/etc")])?.costUsage) == 1.0
+        assert logs_input(logs_ask("pi", d, [("XDG_DATA_HOME", "$d/xdg")])?.costUsage) == 4011011.0
+    }
+}
+
+test "OMP: a profile or its sessions can be a link, and a line break in a name does no harm" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        pi_one("$d/.omp/profiles/fine/sessions", 1)?
+        pi_one("$d/synced/one", 10)?
+        std.sys.Fs.make_dir_all("$d/.omp/profiles/work/agent")?
+        std.sys.Fs.symlink("$d/synced/one", "$d/.omp/profiles/work/agent/sessions")?
+        pi_one("$d/synced/two/sessions", 100)?
+        std.sys.Fs.symlink("$d/synced/two", "$d/.omp/profiles/home")?
+        pi_one("$d/.omp/profiles/a\nb/sessions", 1000)?
+        pi_one("$d/.omp/profiles/sessions\nb/sessions", 1000)?
+        // The first line of this one is a folder of a real profile that holds more than sessions.
+        pi_one("$d/.omp/profiles/fine/agent\nb/sessions", 1000)?
+        pi_one("$d/.omp/profiles/fine/agent/other", 1000)?
+        assert logs_input(logs_ask("pi", d, [])?.costUsage) == 111.0
+    }
+}
+
+test "Pi: a forked session brings its old answers along, and they count once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let sessions = "$d/.pi/agent/sessions/p"
+        let at = LOGS_NOW - 60000.0
+        let old: Vec<str> = [pi_plain("a1", at, 1), pi_plain("a2", at + 1.0, 10)]
+        pi_put("$sessions/a.jsonl", "one", old)?
+        old.push(pi_plain("b3", at + 2.0, 100))
+        pi_put("$sessions/b.jsonl", "two", old)?
+        // An ID is short: the same one at another time is another answer.
+        pi_put("$sessions/c.jsonl", "three", [pi_plain("a1", at + 3.0, 1000)])?
+        let s = logs_ask("pi", d, [])?
+        assert logs_input(s.costUsage) == 1111.0 && row_of(s, "Last 30 days") == "$$4.00 · 1,111 tokens" && row_of(s, "Requests") == "4"
+    }
+}
+
+test "Pi: copied answers count once however many files there are" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        // Long names and a large environment leave little room in a command, so find hands these files over in several parts.
+        let deep = "$d/.pi/agent/sessions"
+        for part in ["a", "b", "c", "d"] { deep = "$deep/${part.repeat(200)}" }
+        let same: Vec<str> = [pi_plain("a1", LOGS_NOW - 60000.0, 7)]
+        for i in 0..80 { pi_put("$deep/$i.jsonl", "s$i", same)? }
+        let env: Vec<str> = ["HOME=$d"]
+        for i in 0..10 { env.push("ROOM$i=${"x".repeat(100000)}") }
+        let s = provide { Http.Script([], ""), Memory.Fixed([]), Tool.Only(Place { home: d.clone(), folder: d.clone(), env }) } { run_provider("pi", LOGS_NOW, "UTC", [Setting { name: "HOME", value: d.clone() }], [])? }
+        assert logs_input(s.costUsage) == 7.0
+    }
+}
+
+priv fn logs_tokens(h: Option<History>) -> str {
+    let out: Vec<str> = []
+    if h is .Some(x) { for e in x.entries { out.push("${e.date}=${show_num(e.inputTokens)}") } }
+    std.text.join(out, " ")
+}
+/// What both readers make of answers at these moments, the first with 1 token, the next with 2, then 4. In New York.
+priv fn logs_clock(now: str, moments: Vec<str>) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError, Failure } {
+    let t = std.r#test.TempDir.with_prefix("logs")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let d = t.path().clone()
+    let lines: Vec<str> = []
+    let rows = ""
+    let n: i64 = 1
+    for m in moments {
+        let at = parse_date(m, 0.0) ?? fail garbled("no date")
+        lines.push(pi_plain("m$n", at, n))
+        rows.push(go_message("m$n", at, "opencode-go", "glm", ",\"cost\":1,${go_tokens([n, 0, 0, 0, 0])}"))
+        n *= 2
+    }
+    pi_put("$d/.pi/agent/sessions/p/a.jsonl", "a", lines)?
+    go_db(d, rows)
+    let when = parse_date(now, 0.0) ?? fail garbled("no date")
+    provide { std.sys.Clock.NewYork } { (logs_tokens(logs_ask_at("pi", d, [], when)?.costUsage), logs_tokens(logs_ask_at("opencodego", d, [], when)?.costUsage)) }
+}
+test "Pi and OpenCode Go: a day can begin at a quarter past the hour in UTC" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        // Midnight is at 18:15 UTC.
+        let before = parse_date("2026-12-27T18:14:00Z", 0.0) ?? fail garbled("no date")
+        let after = before + 120000.0
+        pi_put("$d/.pi/agent/sessions/p/a.jsonl", "a", [pi_plain("m1", before, 1), pi_plain("m2", after, 2)])?
+        go_db(d, "${go_message("m1", before, "opencode-go", "glm", ",\"cost\":1,${go_tokens([1, 0, 0, 0, 0])}")}${go_message("m2", after, "opencode-go", "glm", ",\"cost\":1,${go_tokens([2, 0, 0, 0, 0])}")}")
+        provide { std.sys.Clock.Kathmandu } { for id in ["pi", "opencodego"] { assert logs_tokens(logs_ask(id, d, [])?.costUsage) == "2026-12-27=1 2026-12-28=2" } }
+    }
+}
+test "Pi and OpenCode Go: days are those of this Mac, also when the clock changes in between" {
+    provide { std.sys.Host } {
+        // Midnight is at 05:00 UTC. The last answer is dated tomorrow, by a clock that was wrong.
+        let (pi, go) = logs_clock("2026-12-28T14:30:00Z", ["2026-12-27T04:59:00Z", "2026-12-27T05:00:00Z", "2026-12-28T04:59:00Z", "2026-12-28T05:01:00Z", "2026-12-29T05:00:00Z"])?
+        let want = "2026-12-26=1 2026-12-27=6 2026-12-28=8"
+        assert pi == want && go == want
+        // The first of these 30 days begins in summer time, at 04:00 UTC.
+        let (pi, go) = logs_clock("2026-11-10T16:00:00Z", ["2026-10-12T03:59:00Z", "2026-10-12T04:00:00Z", "2026-10-12T04:30:00Z", "2026-11-10T15:00:00Z"])?
+        let want = "2026-10-12=6 2026-11-10=8"
+        assert pi == want && go == want
+        // And this one in winter time, at 05:00 UTC.
+        let (pi, go) = logs_clock("2027-03-20T16:00:00Z", ["2027-02-19T04:30:00Z", "2027-02-19T05:00:00Z", "2027-03-20T15:00:00Z"])?
+        let want = "2027-02-19=2 2027-03-20=4"
+        assert pi == want && go == want
+    }
+}
+
+test "Pi: a session that is reached in several ways counts once; the settings file can name the folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let sessions = "$d/.pi/agent/sessions"
+        // Without a name for the session or the answer nothing but the file can tell that it was read before.
+        let bare = pi_reply("m", LOGS_NOW - 1000.0, "anthropic", "claude-x", [5, 0, 0, 0], "1").replace("\"id\":\"m\",", "")
+        costs_put("$sessions/p/a.jsonl", [bare.clone()])?
+        std.sys.Fs.make_dir_all("$d/.omp/agent")?
+        std.sys.Fs.symlink(sessions, "$d/.omp/agent/sessions")?
+        assert logs_input(logs_ask("pi", d, [])?.costUsage) == 5.0
+        // The folder inside of the first one.
+        std.sys.write_text("$d/.pi/agent/settings.json", "{\"sessionDir\":\"~/.pi/agent/sessions/p\"}")?
+        assert logs_input(logs_ask("pi", d, [])?.costUsage) == 5.0
+        costs_put("$d/elsewhere/b.jsonl", [bare])?
+        std.sys.write_text("$d/.pi/agent/settings.json", "{\"sessionDir\":\"~/elsewhere\"}")?
+        assert logs_input(logs_ask("pi", d, [])?.costUsage) == 10.0
+        // The variable wins over the file.
+        assert logs_input(logs_ask("pi", d, [("PI_CODING_AGENT_SESSION_DIR", sessions)])?.costUsage) == 5.0
+    }
+}
+
+priv fn logs_entry(model: str, cost: f64) -> Entry { Entry { date: "2026-12-28", model: .Some(model.clone()), cost } }
+test "what Pi used through a service that reports its own costs is added up once" {
+    let today = "2026-12-28"
+    let pi = Report { provider: "pi", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "", windowEnd: today.clone(), entries: [logs_entry("litellm/gpt-x", 10.0), logs_entry("claude-x", 1.0)] }) }) }
+    let lite = Report { provider: "litellm", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "", windowEnd: today.clone(), entries: [logs_entry("gpt-x", 12.0)] }) }) }
+    let both = spent_lately(["pi", "litellm"], [pi.clone(), lite.clone()]) ?? Lately {}
+    assert both.today == 13.0
+    // A subscription can write the vendor in front of the model too. That is no use of the vendor's API.
+    assert pi_model("openai-codex", "openai/gpt-x") == "gpt-x" && pi_billed(pi_model("openai-codex", "openai/gpt-x")).is_empty()
+    assert pi_billed(pi_model("openai", "gpt-x")) == "openai" && pi_billed(pi_model("litellm", "anthropic/claude-x")) == "litellm"
+    // LiteLLM is off or has no report: then only Pi knows.
+    assert (spent_lately(["pi"], [pi.clone(), lite]) ?? Lately {}).today == 11.0
+    assert (spent_lately(["pi", "litellm"], [pi, Report { provider: "litellm", at: 0.0 }]) ?? Lately {}).today == 11.0
+}
+
+test "a report that ends yesterday leaves today's use to Pi" {
+    let mine: Vec<Entry> = [Entry { date: "2026-12-27", model: .Some("openrouter/x"), cost: 5.0 }, Entry { date: "2026-12-28", model: .Some("openrouter/x"), cost: 7.0 }]
+    let pi = Report { provider: "pi", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "", windowEnd: "2026-12-28", entries: mine }) }) }
+    let router = Report { provider: "openrouter", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "", windowEnd: "2026-12-27", entries: [Entry { date: "2026-12-27", model: .Some("x"), cost: 5.0 }] }) }) }
+    let all = spent_lately(["pi", "openrouter"], [pi, router]) ?? Lately {}
+    assert all.today == 7.0 && all.month == 12.0
+}
+
+// ---- OpenCode Go.
+priv fn go_db(home: str, rows: str) needs { std.sys.Fs, std.sys.Process } {
+    jar_folder("$home/.local/share/opencode")
+    jar_sql("$home/.local/share/opencode/opencode.db", "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT); $rows")
+}
+priv fn go_tokens(n: [i64; 5]) -> str { "\"tokens\":{\"input\":${n[0]},\"output\":${n[1]},\"reasoning\":${n[2]},\"cache\":{\"read\":${n[3]},\"write\":${n[4]}}}" }
+priv fn go_step(id: str, at: f64, cost: str, n: [i64; 5]) -> str { "INSERT INTO part VALUES('$id','m1','s',${show_num(at)},'{\"type\":\"step-finish\",\"cost\":$cost,${go_tokens(n)}}');" }
+priv fn go_message(id: str, at: f64, owner: str, model: str, more: str) -> str { "INSERT INTO message VALUES('$id','s',${show_num(at)},'{\"role\":\"assistant\",\"providerID\":\"$owner\",\"modelID\":\"$model\",\"time\":{\"created\":${show_num(at)}}$more}');" }
+
+test "OpenCode Go: cost and tokens for each day and model, from the steps, the message or the newer table" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = LOGS_NOW - 60000.0
+        let old = LOGS_NOW - 3.0 * DAY
+        go_db(d, "${go_message("m1", at, "opencode-go", "glm|x", ",\"cost\":99,${go_tokens([9, 9, 9, 9, 9])}")}${go_step("p1", at, "0.5", [100, 10, 5, 20, 1])}${go_step("p2", at, "0.25", [200, 20, 0, 0, 0])}${go_message("m2", old, "opencode-go", "kimi-x", ",\"cost\":1.5,${go_tokens([40, 4, 0, -7, 0])}")}${go_message("m3", at, "anthropic", "claude-x", ",\"cost\":50")}${go_message("m4", LOGS_NOW - 31.0 * DAY, "opencode-go", "kimi-x", ",\"cost\":7")}INSERT INTO session_message VALUES('m2','s','assistant',${show_num(old)},'{\"cost\":1.5,\"model\":{\"id\":\"kimi-x\",\"providerID\":\"opencode-go\"}}'),('m5','s','assistant',${show_num(old)},'{\"cost\":2,\"model\":{\"id\":\"kimi-x\",\"providerID\":\"opencode-go\"}}');")
+        let s = logs_ask("opencodego", d, [])?
+        // Its steps count instead of a message, reasoning is output, and m2 is in both tables. m5 has no tokens.
+        assert logs_rows(s.costUsage) == "${logs_day(old)} kimi-x 40 4 2 3.5000; ${logs_day(at)} glm|x 321 35 2 0.7500"
+        // The quota that is worked out from the same rows: $0.75 of $12.
+        let window = s.primary ?? fail garbled("no quota")
+        assert window.usedPercent == 6.3
+    }
+}
+
+/// An answer with its end, nine seconds later.
+priv fn go_ended(id: str, at: f64, cost: str, input: i64) -> str { go_message(id, at, "opencode-go", "glm", ",\"cost\":$cost,${go_tokens([input, 0, 0, 0, 0])}").replace("\"time\":{", "\"time\":{\"completed\":${show_num(at + 9000.0)},") }
+priv fn go_newer(id: str, kind: str, at: f64, end: str, model: str, cost: str, input: i64) -> str { "INSERT INTO session_message VALUES('$id','s','$kind',${show_num(at)},'{\"time\":{\"created\":${show_num(at)}$end},\"cost\":$cost,${go_tokens([input, 0, 0, 0, 0])},\"model\":{\"id\":\"$model\",\"providerID\":\"opencode-go\"}}');" }
+test "OpenCode Go: a forked session brings its old answers along under new names, and they count once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = LOGS_NOW - 60000.0
+        let old = LOGS_NOW - 3.0 * DAY
+        let end = ",\"completed\":${show_num(old + 11000.0)}"
+        let rows: Vec<str> = [
+            // m2 is the copy of m1. Its step has the time of the fork.
+            go_ended("m1", old, "2", 10), go_step("p1", old, "2", [10, 0, 0, 0, 0])
+            go_ended("m2", old, "2", 10), go_step("p2", at, "2", [10, 0, 0, 0, 0]).replace("'m1'", "'m2'")
+            // Only the copy is left of this one, because its first session was deleted.
+            go_ended("m3", old + 1000.0, "3", 100), go_step("p3", at, "3", [100, 0, 0, 0, 0]).replace("'m1'", "'m3'")
+            // This copy is in the newer table.
+            go_ended("m4", at, "1", 1000), go_newer("n4", "assistant", at, ",\"completed\":${show_num(at + 9000.0)}", "glm", "1", 1000)
+            // Two that began at the same moment and have not ended are no copies.
+            go_message("m5", at, "opencode-go", "glm", ",\"cost\":0.25,${go_tokens([1, 0, 0, 0, 0])}"), go_message("m6", at, "opencode-go", "glm", ",\"cost\":0.25,${go_tokens([1, 0, 0, 0, 0])}")
+            go_newer("n1", "assistant", old + 2000.0, end, "kimi-x", "4", 10000), go_newer("n2", "assistant", old + 2000.0, end, "kimi-x", "4", 10000)
+            go_newer("c1", "compaction", old + 3000.0, "", "kimi-x", "0.5", 100000), go_newer("c2", "compaction", old + 3000.0, "", "kimi-x", "0.5", 100000)
+        ]
+        go_db(d, std.text.join(rows, ""))
+        let s = logs_ask("opencodego", d, [])?
+        assert logs_rows(s.costUsage) == "${logs_day(old)} glm 110 0 2 5.0000; ${logs_day(old)} kimi-x 110000 0 2 4.5000; ${logs_day(at)} glm 1002 0 3 1.5000"
+        // $1.50 of $12: the quota that is worked out from the same rows.
+        assert (s.primary ?? fail garbled("no quota")).usedPercent == 12.5
+    }
+}
+
+/// An answer as OpenCode stores it. `later`: how much later it began. `end` 0: it has not ended.
+@derive(Copy)
+priv struct GoAnswer { newer: bool = false, later: f64 = 0.0, end: f64 = 9000.0, kimi: bool = false, dear: bool = false, n: [i64; 5] = [10, 20, 30, 40, 50] }
+priv fn go_answer(id: str, a: GoAnswer) -> str {
+    let at = LOGS_NOW - 3600000.0
+    let model = if a.kimi { "kimi-x" } else { "glm" }
+    let time = "\"time\":{\"created\":${show_num(at + a.later)}${if a.end > 0.0 { ",\"completed\":${show_num(at + a.end)}" } else { "" }}}"
+    let paid = "\"cost\":${if a.dear { "2" } else { "0.5" }},${go_tokens(a.n)}"
+    if a.newer { return "INSERT INTO session_message VALUES('$id','s','assistant',${show_num(at)},'{$time,$paid,\"model\":{\"id\":\"$model\",\"providerID\":\"opencode-go\"}}');" }
+    "INSERT INTO message VALUES('$id','s',${show_num(at)},'{\"role\":\"assistant\",\"providerID\":\"opencode-go\",\"modelID\":\"$model\",$time,$paid}');"
+}
+/// Requests, cost and tokens of a database with these rows, and the share of $12 in the last five hours.
+priv fn go_counted(rows: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError, Failure } {
+    let t = std.r#test.TempDir.with_prefix("logs")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let d = t.path().clone()
+    go_db(d, std.text.join(rows, ""))
+    let s = logs_ask("opencodego", d, [])?
+    let sum = LocalUse {}
+    if s.costUsage is .Some(h) { for e in h.entries { sum.requests += e.requests; sum.cost += e.cost; sum.input += e.inputTokens + e.outputTokens } }
+    "${show_num(sum.requests)} ${fixed(sum.cost, 2)} ${show_num(sum.input)} ${show_num((s.primary ?? fail garbled("no quota")).usedPercent)}%"
+}
+test "OpenCode Go: forks still count once after OpenCode 2 has moved the database" {
+    provide { std.sys.Host } {
+        // The move keeps the IDs and the old rows. The end becomes the row's last change, for a copy the time of the fork.
+        let moved = GoAnswer { newer: true, end: 9007.0 }
+        let copy = GoAnswer { newer: true, end: 3000000.0 }
+        let plain: Vec<str> = [go_answer("a", GoAnswer {}), go_answer("b", GoAnswer {}), go_answer("a", moved), go_answer("b", copy)]
+        assert go_counted(plain)? == "1 0.50 150 4.2%"
+        // With two steps, whose cost and tokens are not those of the message.
+        let steps = plain.clone()
+        for (id, m) in [("p1", "a"), ("p2", "a"), ("p3", "b"), ("p4", "b")] { steps.push(go_step(id, LOGS_NOW - 3592000.0, "0.25", [1, 2, 3, 4, 5]).replace("'m1'", "'$m'")) }
+        assert go_counted(steps)? == "2 0.50 30 4.2%"
+        // Forked in the newer version, and a database that has only the newer rows.
+        assert go_counted([go_answer("a", GoAnswer {}), go_answer("a", moved), go_answer("c", moved)])? == "1 0.50 150 4.2%"
+        assert go_counted([go_answer("a", moved), go_answer("b", copy)])? == "1 0.50 150 4.2%"
+        // Tokens that are no object take nothing else away.
+        assert go_counted([go_answer("a", GoAnswer {}), go_answer("b", GoAnswer { kimi: true }).replace(go_tokens([10, 20, 30, 40, 50]), "\"tokens\":\"text\"")])? == "2 1.00 150 8.3%"
+    }
+}
+test "OpenCode Go: answers that differ in anything are all counted" {
+    provide { std.sys.Host } {
+        for (first, second) in [(false, false), (true, true), (false, true)] {
+            let a = go_answer("a", GoAnswer { newer: first })
+            assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, kimi: true })])? == "2 1.00 300 8.3%"
+            assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, later: 1.0 })])? == "2 1.00 300 8.3%"
+            assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, dear: true })])? == "2 2.50 300 20.8%"
+            for i in 0..5 {
+                let n: [i64; 5] = [10, 20, 30, 40, 50]
+                n[i] += 100
+                assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, n })])? == "2 1.00 400 8.3%"
+            }
+            // One of them, or neither, has ended.
+            let ends: Vec<(f64, f64)> = [(0.0, 0.0), (9000.0, 0.0), (0.0, 9000.0)]
+            for (x, y) in ends { assert go_counted([go_answer("a", GoAnswer { newer: first, end: x }), go_answer("b", GoAnswer { newer: second, end: y })])? == "2 1.00 300 8.3%" }
+        }
+        // In the old table a fork keeps the end, so another end is another answer.
+        assert go_counted([go_answer("a", GoAnswer {}), go_answer("b", GoAnswer { end: 9001.0 })])? == "2 1.00 300 8.3%"
+    }
+}

@@ -18,6 +18,11 @@ import {Refusal, checkedText, isNobody, isPrivate, parsed, requireThat, reserved
 const guest = readFileSync(new URL("./guest.js", import.meta.url), "utf8");
 const size = 1024 * 1024;
 const TOTAL = 20000;
+// A busy computer needs many times longer than usual: up to 1.2 seconds were seen for loading a script, and 2.2 for one calculation.
+const LOAD = 5000, STRETCH = 10000;
+/** The script used up its time. BloodBar knows it by the exit code. */
+class Slow extends Error {}
+const SLOW = 3;
 // Every request that leaves in one run, with repeated and optional ones.
 const REQUESTS = 64;
 // What a script reads for the key that only the host attaches.
@@ -180,6 +185,14 @@ function network({manifest, entered}, secrets, proxies, until) {
   const secret = manifest.auth && secrets[manifest.auth.secret];
   let sent = 0;
 
+  // AbortSignal.any does the same, but is missing before Node.js 18.17 and 20.3.
+  function within(ms) {
+    const either = new AbortController(), end = () => either.abort();
+    stop.signal.addEventListener("abort", end);
+    if (stop.signal.aborted) end();
+    setTimeout(end, ms).unref();
+    return either.signal;
+  }
   function prepare(call) {
     const url = parsed(call.url);
     requireThat(manifest.endpoints.includes(url.origin), `The plugin asked for ${url.origin}, which it does not declare`);
@@ -189,7 +202,7 @@ function network({manifest, entered}, secrets, proxies, until) {
   }
   async function send({url, method, headers, body, limit}) {
     requireThat(++sent <= REQUESTS, `The plugin sent more than ${REQUESTS} requests`);
-    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(Math.max(1, Math.min(limit, until - Date.now())))]);
+    const signal = within(Math.max(1, Math.min(limit, until - Date.now())));
     let way;
     if (Object.hasOwn(proxies, url.origin)) {
       requireThat(url.protocol === "https:", "Without HTTPS no request goes through a proxy");
@@ -255,16 +268,16 @@ function network({manifest, entered}, secrets, proxies, until) {
 
 /** The plugin's functions, called one at a time with a deadline each. */
 async function sandbox(js) {
-  // QuickJS does not count everything in its own limit, such as the contents of typed arrays. 512 pages are 32 MiB.
-  const wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 512});
+  // QuickJS does not count everything in its own limit, such as the contents of typed arrays. 1024 pages are 64 MiB, as in CodexBar.
+  const wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 1024});
   const engine = await newQuickJSWASMModuleFromVariant(newVariant(variant, {wasmMemory}));
   const c = engine.newContext();
-  c.runtime.setMemoryLimit(16 * size);
+  c.runtime.setMemoryLimit(64 * size);
   c.runtime.setMaxStackSize(256 * 1024);
   let deadline;
   c.runtime.setInterruptHandler(() => Date.now() >= deadline);
   const value = result => {
-    if (result.error) { result.error.dispose(); throw new Error("Plugin failed"); }
+    if (result.error) { result.error.dispose(); throw Date.now() >= deadline ? new Slow() : new Error("Plugin failed"); }
     return result.value;
   };
   const calc = c.newFunction("calc", (...args) => {
@@ -273,7 +286,7 @@ async function sandbox(js) {
     const result = calculations[name](...given);
     return typeof result === "string" ? c.newString(result) : c.newNumber(result);
   });
-  deadline = Date.now() + 500;
+  deadline = Date.now() + LOAD;
   const install = value(c.evalCode(guest, "bloodbar.js", {type:"global"}));
   const entry = value(c.callFunction(install, c.undefined, calc));
   value(c.evalCode(js, "provider.js", {type:"global"})).dispose();
@@ -315,10 +328,10 @@ function storable(values, known) {
 }
 
 async function attempt(plugin, web, input, until) {
-  plugin.call("start", 2000, JSON.stringify(input));
+  plugin.call("start", STRETCH, JSON.stringify(input));
   const running = new Map();
   for (;;) {
-    const left = () => Math.max(1, Math.min(2000, until - Date.now()));
+    const left = () => Math.max(1, Math.min(STRETCH, until - Date.now()));
     plugin.settle(left());
     const turn = plugin.call("next", left());
     if (!turn.calls) return turn;
@@ -376,7 +389,7 @@ async function fetchUsage(plugin, checked, {settings, secrets, values, proxies =
     out.error = error instanceof Refusal ? clean(error.message) + "." : "The plugin stopped with an error or took too long.";
   } finally { web.stop(); }
   try {
-    const kept = plugin.call("kept", 500);
+    const kept = plugin.call("kept", LOAD);
     out.log = kept.log.slice(0, 100).map(line => clean(line).slice(0, 500));
     if (stores) out.values = storable(kept.values, known);
   } catch { /* A script stopped in the middle can leave nothing behind. */ }
@@ -393,19 +406,19 @@ async function run() {
   const js = path.endsWith(".ts") ? module.stripTypeScriptTypes(raw) : raw;
   const given = JSON.parse(readFileSync(0, "utf8"));
   const plugin = await sandbox(js);
-  const checked = validate(plugin.call("manifest", 500), given.settings);
+  const checked = validate(plugin.call("manifest", LOAD), given.settings);
   const digest = createHash("sha256").update(JSON.stringify([raw, checked.manifest])).digest("hex");
   if (mode === "inspect") return {...checked.manifest, digest};
   requireThat(mode === "fetch" && digest === approval && !checked.manifest.missingSettings);
   return fetchUsage(plugin, checked, given);
 }
 
-const timeout = setTimeout(() => process.exit(1), 25000);
+const timeout = setTimeout(() => process.exit(SLOW), 40000);
 try {
   const output = JSON.stringify(await run());
   requireThat(Buffer.byteLength(output) <= 2 * size);
   process.stdout.write(output, () => process.exit(0));
-} catch {
+} catch (error) {
   // Never emit plugin exceptions, source, URLs, or provider responses. An unfinished request must not hold the process.
-  process.exit(1);
+  process.exit(error instanceof Slow ? SLOW : 1);
 } finally { clearTimeout(timeout); }

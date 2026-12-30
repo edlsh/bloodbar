@@ -2,7 +2,7 @@
 
 Use this CLI for a provider BloodBar doesn't know. It is separate from background refresh. Plugins run only when you request them, not when the menu opens or a client asks the dashboard for data.
 
-Install a supported Node.js LTS release (22.13+ for TypeScript) in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`. No npm install is needed with a packaged app. Put one file per plugin in `~/.config/bloodbar/providers/`, or under `$BLOODBAR_HOME/providers/`. The filename must be its lowercase manifest ID plus `.js` or `.ts`. Use only files you own, without symlinks or write permission for other users.
+Install Node.js 18 or newer (22.13 or newer for TypeScript) in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`. No npm install is needed with a packaged app. Put one file per plugin in `~/.config/bloodbar/providers/`, or under `$BLOODBAR_HOME/providers/`. The filename must be its lowercase manifest ID plus `.js` or `.ts`. Use only files you own, without symlinks or write permission for other users.
 
 Example `acme-usage.js`, using CodexBar's `defineProvider` format. Replace the example origin and field names with the service's real API:
 
@@ -80,5 +80,5 @@ The answer can have `primary` through `tertiary`, `extraWindows`, `cost`, `costU
 - Addresses in the source are HTTPS origins, plus HTTP on `127.0.0.1` for plugins without `auth`. No redirects. DNS is resolved once per request and pinned; only an address that you entered may be in a private network. Behind [a proxy](../README.md#behind-a-proxy) the proxy looks up the name instead, so BloodBar can’t see whether it is private. The certificate still has to be right for that name. HTTP never goes through a proxy. A plugin with `auth` sends that key to every address it declares, so check all of them.
 - The host attaches `bearer`, `x-api-key`, `authorization-scheme` or a custom header. If a service repeats that key in the headers or the body of its answer, the answer is refused. A key that the service encodes, for example as Base64, is not noticed. Keys that the plugin reads itself are not looked for in answers. BloodBar keeps them out of the plugin's figures, log and stored values only as they are and from 8 characters on. A plugin that rewrites a key can get it past that.
 - TypeScript must use erasable syntax. Browser sign-ins are not supported yet.
-- Maximum 1 MiB source, 32 MiB of memory for the script, 1 MiB per response, and 64 requests per run, including repeated and optional ones.
-- A run ends after 20 seconds. A script that is stuck inside one built-in function cannot be interrupted there; BloodBar then stops the whole process, after 27 seconds at most, or after 4 when it only inspects the plugin.
+- Maximum 1 MiB source, 64 MiB of memory for the script, 1 MiB per response, and 64 requests per run, including repeated and optional ones.
+- A run ends after 20 seconds. The script may calculate for 10 of them at a stretch, and has 5 to load. A script that is stuck inside one built-in function cannot be interrupted there; BloodBar then stops the whole process, after 45 seconds at most, or after 20 when it only reads the plugin.

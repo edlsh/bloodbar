@@ -77,13 +77,19 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `check_steps`, `check_notes`, `check_text`, `check_page`, `check_log`: what a check tried, and the log made from it. A step is `Copy`, so Blood refuses text in it. `check_names`
     has the only names that it can show, and `tools/generate.mjs` writes it. A new program goes into the list there. A server whose
     name the source puts together from parts shows as "another".
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane, `keys_desk` its Keyboard pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `warnings` and `more_notices` decide what is worth a notice and remember what was told in `notices.json`. `notify` and `banner`
     show it, each in a short-lived copy of the app.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
+  - `shortcuts` has the rules for keys, without macOS. `menu_keys` follows them: it gets the shortcuts for every app from macOS through
+    `native/keys.c`, and looks for keys while a menu is open. Tests must use a stand-in for `HotKeys`, never `HotKeys.Mac`, because a
+    real shortcut takes its keys away from whoever uses this Mac. The menu gives its shortcuts back while it is open, and while Settings
+    records one (`keys.recording`, refreshed with a timestamp each loop; a dead or recycled PID no longer holds them). `turns_icon` says
+    when the icon shortcut works with the icon choices in `bar_icon.blood`; `turn_back` clears a turned icon when the shortcut, the
+    provider or the icon choice goes. In "the one chosen in the menu", `icon.chosen` remembers the page opened last.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
   `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.

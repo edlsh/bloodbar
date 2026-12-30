@@ -3,7 +3,7 @@ namespace bloodbar
 // The settings window's process: `BloodBar settings [pane]`. It ends when the window closes.
 
 /// The real macOS behind the window's actions.
-pub layer Hands.Mac(home: str): Hands needs { Cocoa, Canvas, Kit, Security, LocalAgents, AgentSystem, AgentAsk, std.sys.Process, std.sys.Fs } {
+pub layer Hands.Mac(home: str): Hands needs { Cocoa, Canvas, Kit, Security, LocalAgents, AgentSystem, AgentAsk, KeySystem, std.sys.Process, std.sys.Fs } {
     fn open(what: str) -> bool {
         let cmd = std.sys.command("/usr/bin/open")
         cmd.args = [what.clone()]
@@ -33,6 +33,7 @@ pub layer Hands.Mac(home: str): Hands needs { Cocoa, Canvas, Kit, Security, Loca
     fn login_items() { Kit.login_settings(Kit.login_class()) }
     fn mine(path: str) -> bool { owner_file(path) }
     fn may_raise(ask: bool) -> Reach { reach_of(if ask { AgentAsk.ask() } else { AgentSystem.may_raise() }) }
+    fn key_use(c: Chord, apps: bool) -> KeyUse { key_use_of(KeySystem.used(c.code.to_u32(), c.mods.to_u32(), apps)) }
 }
 /// Puts a secret on a pasteboard, with the mark that asks clipboard managers to leave it out.
 pub fn put_secret(board: Obj, secret: str) -> bool needs { Cocoa, Kit } {
@@ -49,6 +50,7 @@ pub fn first_desk(at: Place, program: str, pane: str, now: f64) -> Desk needs { 
     d.wall = wall_at(d.settings.resetStyle, now)
     d.adding = pane.starts_with("add/") && wiring(d.pane).is_some()
     d.reports = desk_reports(at.folder, now).filter { r => is_known(r.provider, d.settings) && in_space(r, d.settings) }
+    d.turned = turned_shown(at.folder, d.settings)
     look_up(mut d)
     d
 }
@@ -87,6 +89,13 @@ priv const WAKE_WATCH: f64 = 2000.0
 priv const WAKE_AFTER: u64 = 300000000
 // For each time the app is in front.
 priv const WAKE_MOST: u64 = 3
+// Its own text field, or the field of a search, has the keyboard.
+priv fn editing_text(w: Obj) -> bool needs { DeskKit } {
+    let r = Kit.responder(w) ?? return false
+    Kit.responds(r, Cocoa.selector(c"isEditable")) && Kit.is_editable(r)
+}
+// Tells the menu that a recording started or ended, so it gives its shortcuts back or takes them again.
+priv fn tell_keys(folder: str) needs { DeskKit } { Kit.post(Kit.center_of(Kit.center_class()), ns(keys_note(folder)), ns(""), .None, true) }
 pub fn reset_alert() -> Obj needs { DeskKit } { question("Reset all settings?", "Only Codex stays on. Sources, options and display go back to the start. Added accounts, your choice for automatic updates and the keys in your Keychain stay. The log is turned off, but its files stay until you delete them.", "Reset") }
 // Room for the list of programs, which is lower when they need less. However many there are, the question stays lower than any screen.
 priv const LIST_WIDE: f64 = 440.0
@@ -132,7 +141,7 @@ priv fn question(title: str, info: str, word: str) -> Obj needs { DeskKit } {
 pub fn summon(at: Place, pane: str) needs { DeskKit } { Kit.post(Kit.center_of(Kit.center_class()), door(at.folder), ns(pane), .None, true) }
 pub fn listen(v: DeskView, at: Place) needs { DeskKit } { Kit.observe(Kit.center_of(Kit.center_class()), v.target, Cocoa.selector(c"bloodbarSummoned:"), door(at.folder), .None) }
 /// Shows the settings window until it closes. A second start brings the first window to the front and ends.
-pub fn settings_app(at: Place, program: str, pane: str) -> u8 needs { DeskKit, Security, LocalAgents, AgentSystem, AgentAsk, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn settings_app(at: Place, program: str, pane: str) -> u8 needs { DeskKit, Security, LocalAgents, AgentSystem, AgentAsk, KeySystem, KeyEvents, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let _ = try std.sys.Fs.make_dir_all(at.folder)
     match try std.sys.Fs.try_lock_path("${at.folder}/settings.lock") {
         .Ok(.None) => {
@@ -149,7 +158,7 @@ pub fn settings_app(at: Place, program: str, pane: str) -> u8 needs { DeskKit, S
         .Err(_) => provide { Keys.Login(at.home), Hands.Mac(at.home) } { run_desk(at, program, pane) }
     }
 }
-priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, DeskWork } {
+priv fn run_desk(at: Place, program: str, pane: str) -> u8 needs { DeskKit, DeskWork, KeyEvents } {
     let outer = Cocoa.pool()
     defer Cocoa.drain(outer)
     let app = Cocoa.shared(Cocoa.application())
@@ -189,7 +198,7 @@ priv fn no_sign_in() -> bool needs { std.sys.Process } {
 }
 priv fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } { match move std.sys.IoChild.detach(move c) { .Ok(_) => (), .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child) } }
 /// Works until the window closes. Checks run it with `visible` off, and until a time in milliseconds.
-pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork } {
+pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork, KeyEvents } {
     // At most one check runs at a time.
     let running = Vec.new_linear<std.sys.IoChild>()
     let updater = Vec.new_linear<std.sys.IoChild>()
@@ -201,6 +210,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
     // Held from just before the app is replaced until it is known, and written down, whether the new one started.
     let replacing = Vec.new_linear<std.sys.Fs.Lock>()
     let last_frame: f64 = 0.0
+    let told_listening = d.keys.listens.clone()
     let next_try: f64 = 0.0
     let motion = Canvas.workspace(Canvas.workspace_class())
     let since: f64 = 0.0
@@ -216,8 +226,11 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
         let pool = Cocoa.pool()
         defer Cocoa.drain(pool)
         let now = wall()
+        if !d.keys.listens.is_empty() { if mark_recording(d.at.folder) { tell_keys(d.at.folder) } }
+        let rekeyed = false
         for (key, on, words) in taken(v.target) {
             redraw = 0.0
+            if key.starts_with("keys-listen/") { rekeyed = true }
             if d.update.swapped && d.update.phase is .Restarting { continue }
             if key == "fresh" { look_up(mut d); continue }
             if key == "summon" {
@@ -289,6 +302,8 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
                 .OfferFound(ids) => { if visible && Cocoa.run_modal(found_alert(ids)) == 1000 { for id in ids { let _ = perform(mut d, .Edit { change: .Enable { id: id.clone(), on: true } }, "") } } }
             }
         }
+        if after_clicks(mut d, rekeyed) { redraw = 0.0 }
+        if d.keys.listens != told_listening { told_listening = d.keys.listens.clone(); tell_keys(d.at.folder) }
         share_now(mut sharing, mut d)
         if (try running.pop_linear()) is .Ok(c) {
             let heard = hear(mut c, mut text, since, now)
@@ -380,7 +395,11 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             let pause = if rising && d.pane == "general" { 0.032 } else if running.len() > 0 || updater.len() > 0 || telling.len() > 0 || watch { 0.1 } else { 2.0 }
             let drowsy = visible && asleep(v)
             let began = std.sys.Clock.now()
-            let _ = pump(v.app, pause)
+            // Somebody in another app or another field does not mean that one's keys.
+            if visible && stop_if_away(mut d, in_front(), Kit.is_key(v.window), editing_text(v.window)) { redraw = 0.0 }
+            if d.keys.listens != told_listening { told_listening = d.keys.listens.clone(); tell_keys(d.at.folder) }
+            if d.keys.listens.is_empty() { let _ = pump(v.app, pause) } else if pump_keys(mut d, v.app, pause) { redraw = 0.0 }
+            if d.keys.listens != told_listening { told_listening = d.keys.listens.clone(); tell_keys(d.at.folder) }
             if visible {
                 if !in_front() { wakes = 0 }
                 // Not the pause in which it fell asleep, nor the time of other work: the event from macOS may still come.
@@ -393,6 +412,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             }
         }
     }
+    if !d.keys.listens.is_empty() { stop_listening(mut d); tell_keys(d.at.folder) }
     updater.drain_with { move job => std.sys.IoChild.abort(move job) }
     // These finish by themselves when the window is closed right after the click, the change or the sign-in.
     telling.drain_with { move c => let_go(move c) }

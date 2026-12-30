@@ -72,7 +72,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `warnings` and `more_notices` decide what is worth a notice and remember what was told in `notices.json`. `notify` and `banner`
     show it, each in a short-lived copy of the app.
@@ -111,6 +111,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |

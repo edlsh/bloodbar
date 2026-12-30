@@ -126,9 +126,9 @@ Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trou
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget, in notices and under Usage in Settings. Accounts get numbers, and errors are
-shortened. Not covered: the command line, the web page (it has its own setting), the Linux window, and what you typed in
-Settings.
+organizations, in the menu, in the desktop widget, in notices, on the web page and under Usage in Settings. Accounts get numbers,
+and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, and
+what you typed in Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
@@ -467,7 +467,7 @@ A blocked window counts as 0% left. `--json` then names the longer window in `bl
 `remainingPercent` stays what the service said. `--fail-open` only covers what isn’t known, so a used-up week still ends in exit code 1.
 Paid credits don’t count. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
-**Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
+**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
 

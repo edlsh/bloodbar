@@ -87,6 +87,7 @@ test("the chart has every day, and says which costs leave requests out and why",
   const text = cards()[0].textContent;
   assert.ok(text.includes("Today$2.00") && text.includes("Last 30 daysover $6.00") && text.includes("Not counted: 1,201 requests without a known price and 1 request that never finished."));
   assert.ok(asked.every((p) => p.startsWith("/dashboard/v1/snapshot")), "the costs must not need another scan");
+  assert.ok(asked.every((p) => new URLSearchParams(p.split("?")[1]).get("page") === "1"), "the server must know that the page asks, because it hides names while the menu does");
 });
 
 test("costs that are not known are not shown as zero", async () => {

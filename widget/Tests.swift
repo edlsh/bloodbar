@@ -83,6 +83,15 @@ struct Tests {
         check("asks for a redraw when any quota changes", try copy.write(figures: changed("\"used\":10,", "\"used\":11,")) == .visible)
         _ = try copy.write(figures: text)
         check("keeps the last good figures", (try? copy.write(figures: Data("{}".utf8))) == nil && copy.figures() == all)
+        func why(_ text: Data?) throws -> String {
+            let other = SharedCopy(folder: folder.appendingPathComponent("other"))
+            try? FileManager.default.removeItem(at: other.folder)
+            if let text { try other.replace(other.figuresFile, with: text) }
+            return QuotaEntry(date: Date(), state: other.missing(other.figuresFile, most: Figures.mostBytes)).words.0
+        }
+        check("says when another version wrote the figures", try why(changed("\"version\":1", "\"version\":2")) == "Another version" && why(Data("{\"version\":7}".utf8)) == "Another version")
+        check("waits when there are no figures yet, or none that can be read", try why(nil) == "Waiting for BloodBar" && why(Data("{\"vers".utf8)) == "Waiting for BloodBar" && why(changed("\"more\":0", "\"more\":-1")) == "Waiting for BloodBar")
+        check("replaces the figures of another version", try { let other = SharedCopy(folder: folder.appendingPathComponent("other")); try other.replace(other.figuresFile, with: changed("\"version\":1", "\"version\":2")); return try other.write(figures: text) == .visible && other.figures() == all }())
         check("leaves the file of older widgets alone", FileManager.default.contents(atPath: folder.appendingPathComponent("widget.json").path) == sample)
         let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("figures.json").path)[.posixPermissions] as? Int
         check("lets only this user read the figures", mode == 0o600)

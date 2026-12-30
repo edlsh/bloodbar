@@ -18,6 +18,7 @@ struct Preview {
             ("old", QuotaEntry(date: now + 3 * 3600, state: .figures(data))),
             ("empty", QuotaEntry(date: now, state: .figures(WidgetData(text: Data(#"{"version":1,"showUsed":false,"more":0,"items":[]}"#.utf8))!))),
             ("waiting", QuotaEntry(date: now, state: .waiting)),
+            ("version", QuotaEntry(date: now, state: .otherVersion)),
             ("unsupported", QuotaEntry(date: now, state: .unsupported)),
         ]
         let all = Figures(text: try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3])))!

@@ -85,7 +85,7 @@ struct SharedCopy {
     enum Change { case none, unseen, visible }
 
     let folder: URL
-    private var file: URL { folder.appendingPathComponent("widget.json") }
+    var file: URL { folder.appendingPathComponent("widget.json") }
 
     init(folder: URL) { self.folder = folder }
 

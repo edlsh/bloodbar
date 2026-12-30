@@ -227,7 +227,7 @@ private extension FigureAccount {
 }
 
 extension SharedCopy {
-    private var figuresFile: URL { folder.appendingPathComponent("figures.json") }
+    var figuresFile: URL { folder.appendingPathComponent("figures.json") }
 
     /// Nothing also when an older BloodBar wrote the folder, which has only widget.json.
     func figures() -> Figures? { contents(of: figuresFile, most: Figures.mostBytes).flatMap(Figures.init(text:)) }

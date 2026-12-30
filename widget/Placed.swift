@@ -62,7 +62,7 @@ private extension QuotaEntry.State {
     func looksLike(_ other: Self) -> Bool {
         switch (self, other) {
         case (.figures(let a), .figures(let b)): a.looksLike(b)
-        case (.off, .off), (.unlisted, .unlisted), (.noChart, .noChart), (.noDays, .noDays), (.noAmount, .noAmount), (.waiting, .waiting), (.unsupported, .unsupported): true
+        case (.off, .off), (.unlisted, .unlisted), (.noChart, .noChart), (.noDays, .noDays), (.noAmount, .noAmount), (.waiting, .waiting), (.otherVersion, .otherVersion), (.unsupported, .unsupported): true
         default: false
         }
     }

@@ -27,6 +27,19 @@ struct FigureWindow: Codable, Equatable {
     }
 }
 
+/// Finished texts, such as "$12.50".
+struct FigureMoney: Codable, Equatable {
+    var left: String?
+    var today: String?
+    /// Over the last `days`.
+    var sum: String?
+    var days: Int?
+    /// Added up from the session logs at list prices.
+    var listed: Bool?
+
+    fileprivate var isSound: Bool { [left, today, sum].allSatisfy { ($0 ?? "").count <= 40 } && (1...366).contains(days ?? 1) }
+}
+
 struct FigureAccount: Codable, Equatable {
     /// BloodBar's own, without the name of an added account. A widget's settings remember it.
     var id: String
@@ -41,12 +54,13 @@ struct FigureAccount: Codable, Equatable {
     /// The window that matters most.
     var first: Int?
     var windows: [FigureWindow]
+    var money: FigureMoney?
 
     var title: String { account.map { "\(name) · \($0)" } ?? name }
 
     fileprivate var isSound: Bool {
         !id.isEmpty && id.count <= 80 && provider.count <= 40 && name.count <= 40 && (account ?? "").count <= 40 && (rank ?? 0) >= 0
-            && windows.count <= 8 && first.map(windows.indices.contains) != false && windows.allSatisfy(\.isSound)
+            && windows.count <= 8 && first.map(windows.indices.contains) != false && windows.allSatisfy(\.isSound) && money?.isSound != false
     }
 }
 
@@ -57,6 +71,8 @@ struct Figures: Codable, Equatable {
     var showUsed: Bool
     /// Accounts that had no room.
     var more: Int
+    /// Whether the user lets widgets show amounts of money.
+    var amounts: Bool?
     var accounts: [FigureAccount]
 
     init?(text: Data) {
@@ -67,11 +83,18 @@ struct Figures: Codable, Equatable {
         self = data
     }
 
-    /// Whether every widget would look the same with `other`. See WidgetData.looksLike.
+    /// Whether the Amount widget would look the same with `other`.
+    func costsLike(_ other: Figures) -> Bool {
+        func money(_ d: Figures) -> [String: FigureMoney] { Dictionary(uniqueKeysWithValues: d.accounts.compactMap { a in a.money.map { (a.id, $0) } }) }
+        return amounts == other.amounts && money(self) == money(other)
+    }
+    /// Whether every other widget would look the same with `other`. See WidgetData.looksLike.
     func looksLike(_ other: Figures) -> Bool {
         func timeless(_ d: Figures) -> Figures {
             var d = d
+            d.amounts = nil
             for i in d.accounts.indices {
+                d.accounts[i].money = nil
                 d.accounts[i].at = d.accounts[i].at.map { _ in 0 }
                 for k in d.accounts[i].windows.indices { d.accounts[i].windows[k].points = nil }
             }

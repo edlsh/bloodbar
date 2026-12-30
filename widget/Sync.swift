@@ -10,11 +10,12 @@ final class WidgetSync: NSObject {
     @objc(publish:figures:) static func publish(_ text: NSString, figures: NSString) -> Int {
         guard let copy = SharedCopy() else { return 2 }
         // Before the redraw. When this one fails, the quotas still go out.
+        let before = copy.figures()
         let whole = try? copy.write(figures: Data((figures as String).utf8))
         guard let change = try? copy.write(Data((text as String).utf8)) else { return 1 }
         // Only the large size of the first widget reads the figures.
         let large = whole == .visible && placed().contains { $0.kind == "BloodBarQuotas" && $0.family == .systemLarge }
-        let kinds = WidgetData.redrawn(quotas: change, figures: whole ?? .none, large: large)
+        let kinds = WidgetData.redrawn(quotas: change, figures: whole ?? .none, money: copy.figures().map { now in before.map(now.costsLike) != true } ?? false, large: large)
         if !kinds.isEmpty {
             for kind in kinds { WidgetCenter.shared.reloadTimelines(ofKind: kind) }
             // The request leaves on a connection of its own. An answer to a second one means that the first is out.

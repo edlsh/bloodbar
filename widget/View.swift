@@ -2,7 +2,7 @@ import SwiftUI
 import WidgetKit
 
 struct QuotaEntry: TimelineEntry {
-    enum State { case figures(WidgetData), off, waiting, unsupported }
+    enum State { case figures(WidgetData), off, noChart, waiting, unsupported }
     let date: Date
     let state: State
     /// Whose quotas these are, when the widget shows only one account or provider.
@@ -56,11 +56,12 @@ struct QuotaView: View {
     @ViewBuilder private var content: some View {
         switch entry.state {
         case .figures(let data) where !data.items.isEmpty: figures(data)
-        case .figures where entry.title != nil: message("No quota", "There is nothing to show yet, or the provider has no quota.")
-        case .off: message("Turned off", "Turn it on in BloodBar, or edit this widget and choose another one.")
-        case .figures: message("No quotas", "No provider that is on has a quota to show.")
-        case .waiting: message("Waiting for BloodBar", "Open BloodBar to see your quotas here.")
-        case .unsupported: message("Not in this build", "The widget needs a signed release of BloodBar.")
+        case .figures where entry.title != nil: Self.message("No quota", "There is nothing to show yet, or the provider has no quota.")
+        case .noChart: Self.message("No chart", "This account has no such quota now, or its quota has no fixed length.")
+        case .off: Self.message("Turned off", "Turn it on in BloodBar, or edit this widget and choose another one.")
+        case .figures: Self.message("No quotas", "No provider that is on has a quota to show.")
+        case .waiting: Self.message("Waiting for BloodBar", "Open BloodBar to see your quotas here.")
+        case .unsupported: Self.message("Not in this build", "The widget needs a signed release of BloodBar.")
         }
     }
 
@@ -136,13 +137,14 @@ struct QuotaView: View {
     }
 
     /// "14:00" today, "Thu 14:00" this week, otherwise "17 Jan".
-    private func moment(_ t: Date) -> String {
-        let far = abs(t.timeIntervalSince(entry.date))
-        if Calendar.current.isDate(t, inSameDayAs: entry.date) { return t.formatted(date: .omitted, time: .shortened) }
+    private func moment(_ t: Date) -> String { Self.moment(t, now: entry.date) }
+    static func moment(_ t: Date, now: Date) -> String {
+        let far = abs(t.timeIntervalSince(now))
+        if Calendar.current.isDate(t, inSameDayAs: now) { return t.formatted(date: .omitted, time: .shortened) }
         return far < 6 * 86400 ? t.formatted(.dateTime.weekday(.abbreviated).hour().minute()) : t.formatted(.dateTime.day().month(.abbreviated))
     }
 
-    private func message(_ title: String, _ text: String) -> some View {
+    static func message(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.system(size: 12, weight: .semibold))
             Text(text).font(.system(size: 11)).foregroundStyle(.secondary)

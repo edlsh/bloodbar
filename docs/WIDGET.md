@@ -8,8 +8,12 @@ Add them from the widget gallery of macOS under BloodBar.
 | One Account | All quotas of the provider or account that you choose | Small, medium, large |
 | All Accounts | Every account of one provider, the most urgent first | Medium, large |
 | Switcher | One account at a time, with arrows to the others | Small, medium, large |
+| Burn-Down | How one quota was used since its start, an even pace, and where the present speed leads | Medium |
+| Two Burn-Downs | The same for the short and the long quota of one account | Medium |
+| History | The highest use in each of up to 30 windows that are over, and in the present one | Medium, large |
+| Amount | One balance or cost as a number, only while you allow it | Small |
 
-A quota that is nearly used up, or that ends before its reset, is red and has a sign. To choose an account or a provider, right-click the widget and select the edit command. Until then it shows the first one in the menu. An account that you turn off is not replaced by another one: the widget says that it is off.
+A quota that is nearly used up, or that ends before its reset, is red and has a sign. To choose an account, a provider or a quota, right-click the widget and select the edit command. Until then it shows the first one in the menu. An account that you turn off is not replaced by another one: the widget says that it is off.
 
 ## How the figures get there
 
@@ -29,7 +33,11 @@ There are two files. Both are readable by the user only. The Switcher keeps the 
 
 The two are separate so that a widget and an app of different versions get along: an older widget still finds its four lines in `widget.json`, and a newer one that finds no `figures.json` says that it waits for BloodBar. New keys must be optional, because each version ignores those it does not know and refuses a file that lacks one it needs.
 
-Email addresses, organizations, account IDs, keys, balances, error messages and titles that came from a service are never in either file. A title that a service or a person wrote is not in `figures.json` either. When an account has main windows, a further quota with such a title is left out. When it has none, the quota is there under a neutral name, and several of them have numbers: "Monthly", "Monthly 2". The quota that `widget.json` shows for an account is always in `figures.json` too. Limits of single Claude models keep their name when it is only a well-known family and a version, such as "Opus 5". A copy that runs with `BLOODBAR_HOME` shares nothing.
+Email addresses, organizations, account IDs, keys, error messages and titles that came from a service are never in either file. A title that a service or a person wrote is not in `figures.json` either. When an account has main windows, a further quota with such a title is left out. When it has none, the quota is there under a neutral name, and several of them have numbers: "Monthly", "Monthly 2". The quota that `widget.json` shows for an account is always in `figures.json` too. Limits of single Claude models keep their name when it is only a well-known family and a version, such as "Opus 5". A copy that runs with `BLOODBAR_HOME` shares nothing.
+
+### Amounts of money
+
+Balances and costs are in neither file until the user turns on **Amounts in widgets** under General in the settings (`widgetAmounts` in `config.json`). Then `figures.json` also has, for each account that reports them: the balance, what today and the last days cost, and whether these costs are only session logs added up at list prices. They are finished texts, such as "$42.18", without names of models or projects. Turning the switch off removes them with the next copy. The menu app starts it when it notices the change, which can take half a minute, and after a refresh that is under way. `widget.json` never has any.
 
 ## Choices
 
@@ -68,6 +76,7 @@ These need a Developer ID and a real desktop, so no test covers them:
 2. Refresh after some use. The widget follows.
 3. Quit BloodBar for two hours. The widget turns pale and shows the time of the check.
 4. Update from the previous release. Saved sign-ins still work without a Keychain question.
-5. Edit One Account and All Accounts. Their lists have exactly the accounts and providers that are on. Turn the chosen one off: the widget says so.
-6. Click both arrows of the Switcher.
-7. Do steps 1, 5 and 6 on macOS 14.4 and on an Intel Mac.
+5. Edit One Account, All Accounts and Burn-Down. Their lists have exactly the accounts, providers and quotas that are on. Turn the chosen one off: the widget says so.
+6. Add Amount. It says that amounts are off. Turn them on: the balance shows. Turn them off: it is gone.
+7. Click both arrows of the Switcher.
+8. Do steps 1, 5, 6 and 7 on macOS 14.4 and on an Intel Mac.

@@ -102,6 +102,8 @@ price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
 activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+There you can also choose the days that costs show, from today to a year, this month so far or everything the logs still say, and the
+time zone in which these days begin.
 A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't

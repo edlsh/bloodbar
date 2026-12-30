@@ -68,6 +68,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
     `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
+    `periods` has the days that the user chose for costs, `period_view` how a provider's page shows them and their lines in Settings.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
@@ -78,7 +79,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
-  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, `RESETS` is `clock` or `both`, and `PERIOD` such as `rolling:90` is the chosen period of costs.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times. `mac_day` says which day is today: add up or draw a
   provider's costs only after `by_clock`, because many services count in UTC.

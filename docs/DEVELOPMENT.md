@@ -114,6 +114,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
    small one with an API key.
 2. Add it to `catalog`, `wiring`, `looks` and `plans` in `tools/wiring`, and its icon to `assets/icons`.
    In `wiring`, `dashboards` has the usage pages of other regions or tenants, and `charges` says what being asked costs.
+   `key_pages` has the page where the user creates a key, when the dashboard is another one. Its button is called
+   "Open API Keys"; `key_label` is for a page that is something else.
    Credits and spending next to a quota belong in `src/providers/extra.blood`, for the "Show extra usage" switch.
 3. Run `bun tools/generate.mjs` and `swift tools/masks.swift`.
 4. Test it with invented answers, as in `src/app/accounts_tests.blood`.

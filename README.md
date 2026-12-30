@@ -278,6 +278,7 @@ BloodBar does not read its key before that.
 - Anthropic reports usage after about 4 hours, sometimes 24. **Reported until** says how far the amounts reach. A day without a
   report yet says **Not reported yet**, never $0.
 - BloodBar asks once an hour. **Refresh Now** and **Check Now** ask at once.
+- **Spending by workspace** is a switch in the provider's options, off by default. It needs one more request.
 - The report is a beta of Anthropic's. When it changes its form, or is longer than BloodBar reads, you get an error and no amount.
   Organizations with HIPAA readiness cannot use it.
 - After a change of the key, the old amounts are gone at once.

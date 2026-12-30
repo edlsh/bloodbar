@@ -4,14 +4,18 @@ namespace bloodbar
 // its headers and the reading of its rows are all here. The key could also manage the organization; BloodBar only reads with it.
 
 pub const ADMIN_KEY: str = "ANTHROPIC_ADMIN_KEY"
+/// "on" when the spending of each workspace shows too.
+pub const SPEND_SPACES: str = "CLAUDE_API_WORKSPACES"
+pub const SPACES_TITLE: str = "Spend by workspace, 30 days"
 priv const ANTHROPIC: str = "https://api.anthropic.com/v1/organizations"
 priv const HOUR_MS: f64 = 3600000.0
 // Rows on one page, and pages before BloodBar gives up. A part of the rows would be a total that is too low. An organization has 60
 // requests a minute for all its programs.
 priv const SPEND_ROWS: str = "500"
 priv const SPEND_PAGES: u64 = 20
+priv const MOST_WORKSPACES: u64 = 20
 
-priv struct SpendRow { from: f64, to: f64, model: str = "", kind: str = "", cost: f64 = 0.0, use: ApiUse }
+priv struct SpendRow { from: f64, to: f64, model: str = "", kind: str = "", space: str = "", cost: f64 = 0.0, use: ApiUse }
 // `until` is how far Anthropic's figures reach. Nothing means that none of the days is reported yet.
 priv struct SpendRows { rows: Vec<SpendRow> = [], until: Option<f64> = .None }
 
@@ -40,8 +44,8 @@ priv fn spend_line(j: J, cost: bool) -> SpendRow fails { Failure } {
     let from = timestamp(j.get("starting_at").str() ?? "") ?? fail spend_changed()
     let to = timestamp(j.get("ending_at").str() ?? "") ?? fail spend_changed()
     if !g.is_obj() { fail spend_changed() }
-    for name in ["model", "cost_type"] { if !g.get(name).absent() && !g.get(name).is_str() { fail spend_changed() } }
-    let out = SpendRow { from, to, model: g.get("model").text() ?? "", kind: g.get("cost_type").text() ?? "", use: ApiUse { name: "" } }
+    for name in ["model", "cost_type", "workspace_id"] { if !g.get(name).absent() && !g.get(name).is_str() { fail spend_changed() } }
+    let out = SpendRow { from, to, model: g.get("model").text() ?? "", kind: g.get("cost_type").text() ?? "", space: g.get("workspace_id").text() ?? "", use: ApiUse { name: "" } }
     // Some rows without a model were once called this.
     if out.model == "no-model" { out.model = "" }
     if cost {
@@ -104,7 +108,7 @@ priv fn spend_kind(x: SpendRow) -> str {
 priv fn spend_time(t: f64) -> str { "${month_day(t)}, ${iso(t)[11..16]} UTC" }
 priv fn largest_first(mut list: Vec<ApiUse>) { list.sort_by { a, b => if a.cost > b.cost { .Less } else if a.cost < b.cost { .Greater } else { a.name.cmp(b.name) } } }
 // The days are Anthropic's, in UTC. Whole days come in one report. Today is only in a report without days, up to the last full hour.
-priv fn claude_spend(ctx: Ctx, mark: str) -> Snapshot needs { Net } fails { Failure } {
+priv fn claude_spend(ctx: Ctx, mark: str, by_space: bool) -> Snapshot needs { Net } fails { Failure } {
     let today = std.f64.floor(ctx.now / DAY) * DAY
     let first = today - 29.0 * DAY
     let since = "starting_at=${iso_day(first)}T00:00:00Z"
@@ -166,14 +170,70 @@ priv fn claude_spend(ctx: Ctx, mark: str) -> Snapshot needs { Net } fails { Fail
     let busy: Vec<Row> = []
     for m in models { let n = m.input + m.cached + m.output; if busy.len() < 8 && n > 0.0 { busy.push(row(first_chars(m.name, 100), "${number(n)} tokens")) } }
     if busy.len() > 0 { out.details.push(section("Top models, 30 days", busy)) }
+    if by_space {
+        let shares: Vec<ApiUse> = []
+        for x in spend_rows(ctx, "cost", "$since&group_by[]=workspace_id")?.rows {
+            if x.from != first || x.to <= first { fail spend_changed() }
+            include_named(mut shares, ApiUse { name: x.space.clone(), cost: x.cost })
+        }
+        if spend_shares(ctx, mark, shares) is .Some(x) { out.details.push(x) }
+    }
     out
+}
+
+// --- Workspaces ---
+
+// `unknown` are the IDs that the last list did not have, so that they are not asked for again and again.
+@derive(std.Json)
+priv struct SpendNames { mark: str = "", at: f64 = 0.0, names: Map<str, str> = Map.new(), unknown: Vec<str> = [] }
+priv const SPEND_NAMES: str = "claudeapi.names"
+// Names seldom change, so one request a day is enough, and one more when a workspace is new. Without an answer the IDs show until the
+// next check.
+priv fn spend_names(ctx: Ctx, mark: str, ids: Vec<str>) -> Map<str, str> needs { Net } {
+    let kept = std.json.decode<SpendNames>(Memory.recall(SPEND_NAMES)) ?? SpendNames {}
+    if kept.mark != mark { kept = SpendNames { mark: mark.clone() } }
+    let new = false
+    for id in ids { if !kept.names.contains(id) && !kept.unknown.contains(id) { new = true } }
+    let age = ctx.now - kept.at
+    if !new && age >= 0.0 && age < DAY { return kept.names }
+    let found: Map<str, str> = Map.new()
+    let asked = false
+    if ctx.extra(spend_ask("$ANTHROPIC/workspaces?include_default=true&include_archived=true&limit=1000")) is .Some(r) { if r.doc() is .Some(d) {
+        asked = J.of(d).get("data").is_list()
+        for w in J.of(d).get("data").list() {
+            let id = w.get("id").text() ?? continue
+            let name = first_chars(trim((w.get("name").str() ?? "").replace("\n", " ")), 80)
+            if ids.contains(id) && !name.is_empty() { found.insert(id, name) }
+        }
+    } }
+    if !asked { return kept.names }
+    let missing_ones: Vec<str> = []
+    for id in ids { if !found.contains(id) { missing_ones.push(id.clone()) } }
+    Memory.keep(SPEND_NAMES, std.json.encode(SpendNames { mark: mark.clone(), at: ctx.now, names: found.clone(), unknown: missing_ones }))
+    found
+}
+// Nothing for a single workspace: that would be the total again.
+priv fn spend_shares(ctx: Ctx, mark: str, move shares: Vec<ApiUse>) -> Option<Section> needs { Net } {
+    if shares.len() < 2 { return .None }
+    largest_first(mut shares)
+    let ids: Vec<str> = []
+    for s in shares { if ids.len() < MOST_WORKSPACES && !s.name.is_empty() { ids.push(s.name.clone()) } }
+    let names = spend_names(ctx, mark, ids)
+    let rows: Vec<Row> = []
+    let rest = 0.0
+    for s in shares {
+        if rows.len() == MOST_WORKSPACES { rest += s.cost; continue }
+        rows.push(row(if s.name.is_empty() { "No workspace" } else { names.lookup(s.name) ?? first_chars(s.name, 80) }, usd(s.cost)))
+    }
+    if shares.len() > MOST_WORKSPACES { rows.push(row("Other workspaces", usd(rest))) }
+    .Some(section(SPACES_TITLE, rows))
 }
 
 // --- Asking seldom ---
 
 // The last answer, good or bad, for one key. `mark` is a hash of the key, which is itself never written down.
 @derive(std.Json)
-priv struct SpendKept { mark: str = "", at: f64 = 0.0, until: f64 = 0.0, usage: Option<Snapshot> = .None, kind: str = "", message: str = "" }
+priv struct SpendKept { mark: str = "", spaces: bool = false, at: f64 = 0.0, until: f64 = 0.0, usage: Option<Snapshot> = .None, kind: str = "", message: str = "" }
 priv const SPEND_KEPT: str = "claudeapi.spend"
 priv fn SpendKept.told(k: SpendKept, now: f64) -> Snapshot fails { Failure } {
     if k.usage is .Some(s) { return s.clone() }
@@ -187,11 +247,12 @@ pub fn key_mark(key: str) -> str { codex_print(key) }
 /// After midnight in UTC the last answer says "today" about yesterday, so then BloodBar asks again.
 pub fn claudeapi(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mark = key_mark(ctx.setting(ADMIN_KEY))
+    let spaces = ctx.setting(SPEND_SPACES) == "on"
     let old = std.json.decode<SpendKept>(Memory.recall(SPEND_KEPT)) ?? SpendKept {}
     let same_day = old.usage.is_none() || iso_day(old.at) == iso_day(ctx.now)
-    if old.mark == mark && same_day && ctx.now >= old.at && ctx.now < old.until && ctx.setting("BY_HAND").is_empty() { return old.told(ctx.now)? }
-    let new = SpendKept { mark: mark.clone(), at: ctx.now, until: ctx.now + HOUR_MS }
-    match try claude_spend(ctx, mark) {
+    if old.mark == mark && old.spaces == spaces && same_day && ctx.now >= old.at && ctx.now < old.until && ctx.setting("BY_HAND").is_empty() { return old.told(ctx.now)? }
+    let new = SpendKept { mark: mark.clone(), spaces, at: ctx.now, until: ctx.now + HOUR_MS }
+    match try claude_spend(ctx, mark, spaces) {
         .Ok(s) => { new.usage = .Some(s) }
         .Err(f) => {
             new.kind = f.kind.clone()

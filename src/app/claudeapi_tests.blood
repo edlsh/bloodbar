@@ -8,6 +8,7 @@ priv const SPEND_KEY: str = "invented-admin-key"
 priv const PAST_DAYS: str = "cost?starting_at=2026-11-29T00:00:00Z&ending_at=2026-12-28T00:00:00Z&time_bucket_width=1d&group_by[]=model&group_by[]=cost_type&order_by=time&order=asc"
 priv const THIS_DAY: str = "cost?starting_at=2026-12-28T00:00:00Z&group_by[]=model&group_by[]=cost_type"
 priv const ALL_TOKENS: str = "usage?starting_at=2026-11-29T00:00:00Z&group_by[]=model"
+priv const BY_SPACE: str = "cost?starting_at=2026-11-29T00:00:00Z&group_by[]=workspace_id"
 
 /// Answers only with the right key and the headers of the report, and keeps the address of each request.
 layer Http.Admin(folder: str, key: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
@@ -47,12 +48,12 @@ priv fn spend_pages() -> Vec<CaseReply> {
         page_of(ALL_TOKENS, [token_row("claude-opus-5-5", 1000, 200, 3000, 800), token_row("", 0, 0, 0, 0)], REFRESHED, "")
     ]
 }
-priv struct SpendTry { key: str = "", hand: bool = false, more: Vec<CaseReply> = [] }
+priv struct SpendTry { key: str = "", hand: bool = false, spaces: str = "off", more: Vec<CaseReply> = [] }
 priv fn SpendTry.at(c: SpendTry, folder: str, minutes: f64) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
     let key = if c.key.is_empty() { SPEND_KEY.clone() } else { c.key.clone() }
     let replies = c.more.clone()
     for r in spend_pages() { replies.push(r.clone()) }
-    let settings = set_of([(ADMIN_KEY, key.clone()), ("BY_HAND", if c.hand { "1" } else { "" })])
+    let settings = set_of([(ADMIN_KEY, key.clone()), (SPEND_SPACES, c.spaces.clone()), ("BY_HAND", if c.hand { "1" } else { "" })])
     let _ = try std.sys.write_text("$folder/sent.txt", "")
     provide { Http.Admin(folder, key, replies), Tool.Fixed([], []), Memory.File(folder, "") } { try run_provider("claudeapi", SPEND_NOW + minutes * 60000.0, "Asia/Tokyo", settings, []) }
 }
@@ -74,7 +75,7 @@ test "Claude API shows what the organization spent, with today so far" {
         let cost = s.cost.clone() ?? Cost { used: 0.0 }
         assert std.f64.abs(cost.used - 1016.006) < 0.000001 && cost.period == .Some("Last 30 days") && cost.limit == 0.0 && cost.currency == "USD"
         assert rows_of(s, "Top costs, 30 days") == ["claude-opus-5-5: $$1,010.51", "claude-sonnet-5: $$3.50", "Web search: $$2.00"]
-        assert rows_of(s, "Top models, 30 days") == ["claude-opus-5-5: 5,000 tokens"]
+        assert rows_of(s, "Top models, 30 days") == ["claude-opus-5-5: 5,000 tokens"] && rows_of(s, SPACES_TITLE).is_empty()
         let .Some(chart) = s.details[0].chart else { assert false; return }
         assert chart.points.len() == 30 && chart.points[0].label == "2026-11-29" && chart.points[1].value == 0.0 && chart.points[28].label == "2026-12-27" && chart.points[29].label == "2026-12-28 so far"
         // The same figures in the terminal, the menu and the menu bar.
@@ -231,6 +232,38 @@ test "BloodBar asks for the spending once an hour, unless the user asks" {
         assert !spend_sent(f).is_empty()
     }
 }
+priv fn space_row(space: str, cents: str) -> str { cost_row("2026-11-29", "2026-12-28T14", "", "", space, cents) }
+test "the spending of each workspace has names, or IDs when they cannot be read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let shares = page_of(BY_SPACE, [space_row("wrkspc_a", "100.000000"), space_row("wrkspc_b", "900.000000"), space_row("", "50.000000")], REFRESHED, "")
+        let names = CaseReply { matches: "/workspaces?include_default=true&include_archived=true", body: "{\"data\":[{\"id\":\"wrkspc_a\",\"name\":\"Default\"},{\"id\":\"wrkspc_b\",\"name\":\"Rocket\\nTeam\"},{\"id\":\"wrkspc_z\",\"name\":\"Unused\"}],\"has_more\":false}" }
+        let on = SpendTry { spaces: "on", more: [shares.clone(), names] }
+        assert rows_of(on.at(f, 0.0)?, SPACES_TITLE) == ["Rocket Team: $$9.00", "Default: $$1.00", "No workspace: $$0.50"] && spend_sent(f).len() == 5
+        // Turning it off or on counts at once. The names stay for a day.
+        assert rows_of(SpendTry {}.at(f, 1.0)?, SPACES_TITLE).is_empty() && spend_sent(f).len() == 3
+        assert rows_of(on.at(f, 2.0)?, SPACES_TITLE).len() == 3 && spend_sent(f).len() == 4
+        // Without the names the IDs show, and the next check asks for them again.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let bare = SpendTry { spaces: "on", more: [shares.clone()] }
+        assert rows_of(bare.at(f, 0.0)?, SPACES_TITLE)[0] == "wrkspc_b: $$9.00"
+        assert rows_of(on.at(f, 61.0)?, SPACES_TITLE)[0] == "Rocket Team: $$9.00"
+        // One workspace is the total again. With many, the small ones are one row.
+        let single = SpendTry { spaces: "on", hand: true, more: [page_of(BY_SPACE, [space_row("wrkspc_a", "100.000000")], REFRESHED, "")] }
+        assert rows_of(single.at(f, 62.0)?, SPACES_TITLE).is_empty() && spend_sent(f).len() == 4
+        let many: Vec<str> = []
+        for i in 0..23 { many.push(space_row("wrkspc_$i", "${100 + i}00.000000")) }
+        let rows = rows_of(SpendTry { spaces: "on", hand: true, more: [page_of(BY_SPACE, many, REFRESHED, "")] }.at(f, 63.0)?, SPACES_TITLE)
+        assert rows.len() == 21 && rows[0] == "wrkspc_22: $$122.00" && rows[20] == "Other workspaces: $$303.00"
+        // The names stay out of hidden and redacted output.
+        let r = Report { provider: "claudeapi", at: SPEND_NOW, turn: "5|mark", usage: .Some(on.at(f, 200.0)?) }
+        assert std.json.encode(hide_report(r, .Full)).contains("Rocket")
+        for sight in [Sight.Hidden, .Redacted] { let x = std.json.encode(hide_report(r, sight)); assert !x.contains("Rocket") && !x.contains("wrkspc") && !x.contains("5|mark") && !x.contains(key_mark(SPEND_KEY)) }
+    }
+}
+
 priv fn spend_report(s: Settings, at: Place, keys: Map<str, Secret>, replies: Vec<CaseReply>, key: str) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, Crypt } {
     let _ = try std.sys.write_text("${at.folder}/sent.txt", "")
     provide { Http.Admin(at.folder, key, replies), Keys.Fixed(keys), Tool.Fixed([], []), Memory.File(at.folder, "") } { let k = BrowserKeys {}; fetch_report("claudeapi", s, at, "", true, mut k) }

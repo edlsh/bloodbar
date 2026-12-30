@@ -1,0 +1,142 @@
+namespace bloodbar
+
+// What only Antigravity needs: its quotas come in model families, some of them name no period, and its conversations are files here.
+
+priv const AGY_SUMMARY: str = "antigravity-quota-summary-"
+/// Quotas of families that were never used, while another family is in use. After a reset nothing is hidden.
+pub fn idle_lanes(w: Wiring, u: Snapshot) -> Vec<str> {
+    if w.kind() != "antigravity" { return [] }
+    let lanes = u.extraWindows.filter { e => e.id.starts_with(AGY_SUMMARY) }
+    let busy: Vec<str> = []
+    for e in lanes { if !e.usageKnown || e.window.usedPercent > 0.0 { busy.push(family_of(e)) } }
+    if busy.is_empty() { return [] }
+    for id in u.unread { busy.push(family_of(Extra { id: id.clone(), title: id.clone(), window: Limit { usedPercent: 0.0 } })) }
+    lanes.filter { e => !busy.contains(family_of(e)) }.map { e => e.id.clone() }
+}
+/// The figures as the menu shows them. As in CodexBar, only the status line's lose the families that were never used: agy itself lists
+/// what the plan allows, and a quota that is still full is worth seeing there.
+pub fn menu_usage(r: Report) -> Report {
+    let u = r.usage.clone() ?? return r.clone()
+    let w = wiring(r.provider) ?? return r.clone()
+    let idle = idle_lanes(w, u)
+    if u.seenAt.is_none() || idle.is_empty() { return r.clone() }
+    for e in u.extraWindows {
+        if !idle.contains(e.id) { continue }
+        match family_of(e) { "gemini" => { u.primary = .None }, "other" => { u.secondary = .None }, _ => () }
+    }
+    u.extraWindows.retain { e => !idle.contains(e.id) }
+    Report { usage: .Some(u), ..r.clone() }
+}
+/// The charts that belong to these figures. agy and its status line name the same family differently, so the family counts, not the title.
+pub fn menu_tracks(all: Vec<Track>, r: Report) -> Vec<Track> {
+    let u = r.usage ?? return all.clone()
+    let w = wiring(r.provider) ?? return all.clone()
+    let ids: Vec<str> = if u.seenAt.is_some() { idle_lanes(w, u) } else { [] }
+    if ids.is_empty() { return all.clone() }
+    let idle = u.extraWindows.filter { e => ids.contains(e.id) }.map { e => family_of(e) }
+    all.filter { t => t.provider != r.provider || !idle.contains(family_of(Extra { id: "", title: t.label.clone(), window: Limit { usedPercent: 0.0 } })) }
+}
+
+// ---- The menu bar ----
+
+pub const USED_UP_FIRST: str = "ANTIGRAVITY_USED_UP_FIRST"
+/// The report for the menu bar, which shows the first window. When the user wants it, that is the fullest one of all families, and of two
+/// equal ones the one that starts again earlier.
+pub fn fullest_first(r: Report, s: Settings, now: f64) -> Report {
+    let u = r.usage.clone() ?? return r.clone()
+    if kind_of(r.provider) != "antigravity" || clean(s.values.lookup(secret_name(r.provider, USED_UP_FIRST)) ?? "") != "on" { return r.clone() }
+    let best: Option<Limit> = .None
+    for e in u.extraWindows {
+        let l = e.window.clone()
+        if !e.usageKnown || !e.id.starts_with(AGY_SUMMARY) || !agy_period(l) || (l.resetsAt ?? std.f64.INFINITY) <= now { continue }
+        if best is .Some(b) { if b.usedPercent > l.usedPercent || (b.usedPercent == l.usedPercent && (b.resetsAt ?? std.f64.INFINITY) <= (l.resetsAt ?? std.f64.INFINITY)) { continue } }
+        l.title = .Some(e.title.clone())
+        best = .Some(l)
+    }
+    if best.is_none() { return r.clone() }
+    u.primary = best
+    Report { usage: .Some(u), ..r.clone() }
+}
+priv fn agy_period(l: Limit) -> bool { l.windowMinutes == .Some(300.0) || l.windowMinutes == .Some(10080.0) }
+
+// ---- Quotas without a period ----
+
+/// Whether these figures name no period, so that their chart can only show what was seen and when.
+pub fn only_seen(r: Report) -> bool {
+    let u = r.usage ?? return false
+    if kind_of(r.provider) != "antigravity" { return false }
+    for e in u.extraWindows { if e.usageKnown && agy_period(e.window) { return false } }
+    u.primary.is_some() || u.secondary.is_some()
+}
+priv const SEEN_MOST: u64 = 30
+// As long as the chart of a weekly quota can stay after its last point: until the reset, and as much time again.
+priv const SEEN_DAYS: f64 = 14.0
+/// Whether nothing new came for so long that the chart says nothing about the quota any more.
+pub fn Track.faded(t: Track, now: f64) -> bool { t.minutes == 0.0 && (t.samples.len() == 0 || now - t.samples[t.samples.len() - 1].at > SEEN_DAYS * 86400000.0) }
+/// The names under which a report without periods has its quotas now. One that got another name leaves its old chart behind.
+priv fn seen_names(r: Report) -> Vec<str> {
+    let u = r.usage ?? return []
+    let names = window_labels(wiring(r.provider) ?? return [], u, r.at)
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    let out: Vec<str> = []
+    for i in 0..3 { if slots[i] is .Some(l) { out.push(window_title(l, names[i])) } }
+    out
+}
+/// Adds what was seen now: the last value of each hour, at the time when it was true. No reset is guessed and no gap is filled.
+pub fn note_sighting(mut all: Vec<Track>, r: Report, account: str, label: str, w: Limit) {
+    let at = r.seen()
+    let used = clamp(w.usedPercent, 0.0, 100.0)
+    let i: u64 = 0
+    while i < all.len() && !(all[i].provider == r.provider && all[i].account == account && all[i].label == label && all[i].minutes == 0.0) { i += 1 }
+    if i == all.len() { all.push(Track { provider: r.provider.clone(), account: account.clone(), label: label.clone(), minutes: 0.0, reset: 0.0 }) }
+    let n = all[i].samples.len()
+    if n > 0 {
+        let last = all[i].samples[n - 1].at
+        if at <= last { return }
+        if std.f64.floor(at / 3600000.0) == std.f64.floor(last / 3600000.0) { all[i].samples[n - 1] = Sample { at, used }; return }
+    }
+    all[i].samples.push(Sample { at, used })
+    if n + 1 > SEEN_MOST { all[i].samples = all[i].samples.slice(n + 1 - SEEN_MOST, n + 1) }
+}
+pub fn Scene.seen_track(mut s: Scene, t: Track, wall: Wall, group: u64) needs { Ruler } {
+    let n = t.samples.len()
+    if n == 0 { return }
+    s.pair(t.label, "${percent_text(t.samples[n - 1].used, false)} left", 13.0, MEDIUM, .Label, .Faint)
+    s.height += 6.0
+    let columns: Vec<Column> = []
+    for p in t.samples { columns.push(Column { bands: [Band { ink: s.tone.ink(), alpha: s.tone.strength(), value: p.used }], note: "${moment_label(wall.here(p.at), 0.0)}  ·  ${percent_text(p.used, true)} used" }) }
+    s.plot(Plot { title: "Used, at the last checks", columns, height: 40.0, top: 100.0, first: moment_label(wall.here(t.samples[0].at), 0.0), last: if n > 1 { moment_label(wall.here(t.samples[n - 1].at), 0.0) } else { "" } }, PAD, CARD - 2.0 * PAD, group)
+}
+
+// ---- Conversations ----
+
+/// How many conversations with Antigravity are files on this computer, or nothing when nobody can tell. They are only counted by name and
+/// never opened. agy keeps some of them in two folders.
+pub fn agy_talks(at: Place) -> Option<u64> needs { Tool } {
+    let own = at.path(clean(at.var("GEMINI_CLI_HOME")))
+    let home = if own.starts_with("/") { own } else { "${at.home}/.gemini" }
+    let n = files_in(["$home/antigravity-cli/conversations", "$home/antigravity-acp/conversations", "$home/antigravity", "$home/antigravity/conversations"], "db") ?? return .None
+    if n > 0 { .Some(n) } else { files_in(["${at.home}/.config/tokscale/antigravity-cache/sessions"], "jsonl") }
+}
+priv fn files_in(folders: Vec<str>, ending: str) -> Option<u64> needs { Tool } {
+    let args: Vec<str> = ["-H"]
+    for f in folders { if Tool.there(f) { args.push(f.clone()) } }
+    if args.len() == 1 { return .Some(0) }
+    // agy keeps a list of all conversations next to them.
+    for a in ["-maxdepth", "1", "-type", "f", "-iname", "*.$ending", "!", "-name", ".*", "!", "-name", "conversation_summaries.db", "-print0"] { args.push(a.clone()) }
+    let run = Tool.run("/usr/bin/find", args, 5, 16777216)
+    if !run.found || run.code != 0 { return .None }
+    let names: Vec<str> = []
+    for path in run.out.split("\0") { if !path.is_empty() { let name = std.path.file_name(path) ?? path; names.push(name[0..name.len() - ending.len() - 1].clone()) } }
+    names.sort()
+    let n: u64 = 0
+    for i in 0..names.len() { if i == 0 || names[i] != names[i - 1] { n += 1 } }
+    .Some(n)
+}
+/// What follows an error when there are no figures at all, or "".
+pub fn talks_words(at: Place) -> str needs { Tool } {
+    let n = agy_talks(at) ?? return ""
+    if n == 0 { "" } else { " ${number(n.to_f64())} conversation${if n == 1 { "" } else { "s" }} with Antigravity ${if n == 1 { "is" } else { "are" }} on this ${if std.os.target_os() == 0u8 { "computer" } else { "Mac" }}." }
+}
+/// The same error next to figures that stay.
+pub fn without_talks(error: str) -> str { if pick(r" ([0-9][0-9.,]* conversations? with Antigravity (?:is|are) on this (?:computer|Mac)\.)$", error) is .Some(words) { error.replace(" $words", "") } else { error.clone() } }

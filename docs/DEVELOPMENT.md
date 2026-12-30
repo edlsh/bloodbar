@@ -183,6 +183,17 @@ Two rare cases with copies of a Codex session can come out wrong. When the begin
 form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
 older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
+The Grok CLI, Muse Code and Antigravity are counted the same way once the user turns on `LOCAL_COSTS` in their settings; until then none
+of their logs is opened. `cost_more.blood` has their scans, and each reader has a file of its own. An Antigravity conversation that
+Tokscale copied counts from the copy until all of its own database could be read, and never from both.
+
+A log of these programs that is there but cannot be read keeps its known sums and is tried again at each refresh. `History.short` and
+`History.note` say so; "so far" is only for a scan that ran out of time. A row of a Grok session's `usage.json` holds every helper that
+finished since the row before it, whichever turn started it (codeburn, checked on Grok CLI 1.0.118), so a subagent's turn counts in the
+first turn of its parent that ends after it. Where that turn is too small or names other models, it counts on its own, and the note says
+that it may count twice. Turning the switch off takes the costs away at once (`only_counted`) and deletes the sums, except where they have
+logs that are already deleted (`drop_more_costs`).
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

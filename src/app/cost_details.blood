@@ -27,7 +27,7 @@ priv fn days_before(day: str, n: u64) -> str { iso_day((cost_day_number(day, 0) 
 /// Why these flags don't go together, or "".
 priv fn cost_flags_problem(ids: Vec<str>, f: CostFlags) -> str {
     if cost_period(f, "2026-01-01") is .Err(why) { return why.clone() }
-    if ids.is_empty() && !f.json && !f.summary { return "Codex and Claude are both off. Name one with --provider." }
+    if ids.is_empty() && !f.json && !f.summary { return "Nothing that keeps logs of its costs is on. Name one with --provider." }
     if f.group is .Some(name) { if name != "project" && name != "session" { return "--group-by takes project or session." } }
     if f.remote is .Some(host) {
         if !is_host(host) { return ONE_HOST }
@@ -47,14 +47,13 @@ priv fn cost_flags_problem(ids: Vec<str>, f: CostFlags) -> str {
 
 /// The sums of one account. `oldest`: the first day with a request. `unread`: when compressed Codex logs were last written to, if BloodBar
 /// has not counted them or not to their end. `lost`: the same for sessions that continue one whose log is gone. `note`: why nothing could
-/// be read. `partial`: the time ran out before all logs were read.
+/// be read. `partial`: the time ran out before all logs were read. `missing`: see CostReport.
 priv struct CostView {
     id: str, home: str, books: Vec<CostBook> = [], prices: CostPrices, zone: CostZone, zone_name: str, now: f64, today: str, period: CostPeriod
-    oldest: str = "", unread: Vec<f64> = [], lost: Vec<f64> = [], partial: bool = false, note: str = "", shared: bool = false
+    oldest: str = "", unread: Vec<f64> = [], lost: Vec<f64> = [], partial: bool = false, note: str = "", shared: bool = false, missing: str = "", short: bool = false
 }
 /// `until`: when no further scan begins. A period that BloodBar never read before can need several.
-priv fn cost_view(id: str, at: Place, period: CostPeriod, now: f64, zone: str, until: u64, owners: CostOwn, share: str) -> Result<CostView, str> needs { std.sys.Fs, std.sys.Clock } {
-    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("${at.folder}/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+priv fn cost_view(id: str, s: Settings, at: Place, period: CostPeriod, now: f64, zone: str, until: u64, owners: CostOwn, share: str) -> Result<CostView, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("${at.folder}/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
     let v = CostView { id: id.clone(), home: at.home.clone(), prices: list, zone: cost_zone(zone), zone_name: zone.clone(), now, today: cost_day_name(now, zone), period: period.clone() }
     if !share.is_empty() { v.note = share.clone(); v.shared = true; return .Ok(v) }
     let mark = account_of(id)
@@ -62,14 +61,15 @@ priv fn cost_view(id: str, at: Place, period: CostPeriod, now: f64, zone: str, u
         if !direct_home(at.folder, id) { v.note = "The account's folder is a link, so its logs are not read."; return .Ok(v) }
         if !(std.sys.Fs.exists(at.home) ?? false) { return .Ok(v) }
     }
-    let env: Vec<Header> = []
-    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { env.push(header(name, value)) } }
+    let env = cost_env(id, s, at)
     let days = if period.days == 0 { cost_day_number(v.today, 0).to_u64() + 1 } else if period.days > ACTIVITY_DAYS { period.days } else { ACTIVITY_DAYS }
     // Scans of the usual length, so that the menu bar app doesn't wait long for its turn.
     let c = cost_scan_book(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET, owners)
     while c.partial && std.sys.Clock.now() < until { c = cost_scan_book(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET, owners) }
     // Not always from the file, which stays an older one when it cannot be written.
-    let CostScan { book, partial, note, .. } = move c
+    let CostScan { book, partial, note, short, missing, .. } = move c
+    v.missing = missing
+    v.short = short
     v.partial = partial
     v.note = note
     if kind_of(id) == "codex" { v.unread = unread_logs(codex_roots(at.home, env), book.logs); v.lost = lost_logs(book.logs) }
@@ -154,6 +154,7 @@ priv fn CostView.gaps(v: CostView, first: str) -> Vec<str> {
     if v.partial { out.push("unfinished-scan") }
     if !v.note.is_empty() || v.since(v.lost, first) > 0 { out.push("missing-logs") }
     if v.since(v.unread, first) > 0 { out.push("compressed-logs") }
+    if v.short { out.push("unreadable-logs") }
     // Claude Code deletes a log 30 days after its last use, unless its settings say otherwise. A log that is still there proves nothing about
     // the others, and nobody knows since when BloodBar has been reading.
     if first.is_empty() || (kind_of(v.id) == "claude" && first < days_before(v.today, 29)) { out.push("deleted-logs") }
@@ -218,7 +219,9 @@ priv fn CostView.text(v: CostView, f: CostFlags) -> str {
     let whole = gaps.is_empty()
     let all = v.sum(v.period.first)
     if v.period.days != 1 { out.push("  Today: ${sum_text(v.sum(v.today), v.whole(v.today))}") }
-    out.push("  ${v.period.label}: ${if all.requests + all.left_out == 0.0 { "no sessions found" } else { sum_text(all, whole) }}${if whole { "" } else { "  ·  incomplete" }}")
+    // Nothing found is zero only when everything was read; beside an incomplete scan it could be missing use.
+    let none = all.requests + all.left_out == 0.0 && whole
+    out.push("  ${v.period.label}: ${if none { "no sessions found" } else { sum_text(all, whole) }}${if whole { "" } else { "  ·  incomplete" }}")
     if f.group == .Some("project") {
         for l in v.projects(false) {
             let path = if l.project == NO_FOLDER_KNOWN { "" } else if l.project.starts_with("${v.home}/") { "~${l.project[v.home.len()..l.project.len()]}" } else { l.project.clone() }
@@ -244,6 +247,7 @@ priv fn CostView.text(v: CostView, f: CostFlags) -> str {
     if all.left_out > 0.0 { out.push("  Unfinished requests are missing in tokens and costs.") }
     if v.partial { out.push("  Not all logs were read yet. Run the command again to go on.") }
     if !v.note.is_empty() { out.push("  ${v.note}") }
+    if !v.missing.is_empty() { out.push("  ${v.missing}") }
     let gone = v.since(v.lost, v.period.first)
     if gone > 0 { out.push("  $gone continued Codex ${if gone == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if gone == 1 { "it continues" } else { "they continue" }} is missing.") }
     let n = v.since(v.unread, v.period.first)
@@ -295,7 +299,7 @@ pub struct CostJson {
     provider: str, source: str = "local", updatedAt: str, currencyCode: str = "USD"
     // Today's, as CodexBar calls them.
     sessionTokens: Option<u64>, sessionCostUSD: Option<f64>
-    // `historyGaps` says why it is not established: "unfinished-scan", "missing-logs", "compressed-logs" or "deleted-logs".
+    // `historyGaps` says why it is not established: "unfinished-scan", "missing-logs", "compressed-logs", "unreadable-logs" or "deleted-logs".
     historyDays: u64, reportingPeriod: str, historyLabel: str, historyCoverageIsEstablished: bool
     @std.Json(omit_empty) historyGaps: Vec<str> = []
     @std.Json(omit_empty) unreadLogCount: Option<u64> = .None
@@ -407,8 +411,7 @@ priv const COST_PATIENCE: u64 = 40000000000
 // So another computer gets that minute, and some seconds to connect.
 priv const HOST_PATIENCE: u64 = 75000000000
 /// What to print for these accounts and the exit code, or why the flags cannot be used.
-pub fn cost_details(ids: Vec<str>, s: Settings, at: Place, f: CostFlags) -> Result<(str, u8), str> needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
-    let until = std.sys.Clock.now() + COST_PATIENCE
+pub fn cost_details(ids: Vec<str>, s: Settings, at: Place, f: CostFlags) -> Result<(str, u8), str> needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {    let until = std.sys.Clock.now() + COST_PATIENCE
     let problem = cost_flags_problem(ids, f)
     if !problem.is_empty() { return .Err(problem) }
     let zone = zone_name()
@@ -430,12 +433,12 @@ priv fn cost_with_host(ssh: str, host: str, s: Settings, at: Place, f: CostFlags
             days = period.days
             let owners = log_owners("codex", at, s)
             let share = log_shared_note("codex", "codex", at, s, owners)
-            match cost_view("codex", at, period, now, zone, until, owners, share) { .Ok(v) => { here.summary = .Some(v.summary()) }, .Err(why) => { here.error = .Some(why) } }
+            match cost_view("codex", s, at, period, now, zone, until, owners, share) { .Ok(v) => { here.summary = .Some(v.summary()) }, .Err(why) => { here.error = .Some(why) } }
         }
     }
     cost_hosts_text([here, cost_ask_host(ssh, at, host, days, limit) ?? return ("", 130)], f)
 }
-priv fn cost_answer(ids: Vec<str>, s: Settings, at: Place, f: CostFlags, now: f64, zone: str, until: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn cost_answer(ids: Vec<str>, s: Settings, at: Place, f: CostFlags, now: f64, zone: str, until: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let problem = cost_flags_problem(ids, f)
     if !problem.is_empty() { return .Err(problem) }
     let period = match cost_period(f, cost_day_name(now, zone)) { .Ok(x) => x, .Err(why) => return .Err(why) }
@@ -443,7 +446,7 @@ priv fn cost_answer(ids: Vec<str>, s: Settings, at: Place, f: CostFlags, now: f6
     for id in ids {
         let owners = log_owners(kind_of(id), at, s)
         let share = log_shared_note(kind_of(id), id, at, s, owners)
-        match cost_view(id, account_place(at, id, s), period, now, zone, until, owners, share) { .Ok(v) => views.push(v), .Err(why) => return .Err(why) }
+        match cost_view(id, s, account_place(at, id, s), period, now, zone, until, owners, share) { .Ok(v) => views.push(v), .Err(why) => return .Err(why) }
     }
     if f.summary { let all = views.map { v => v.summary() }; return .Ok(cost_json(all, f.pretty)) }
     if f.json { let all = views.map { v => v.json(f) }; return .Ok(cost_json(all, f.pretty)) }

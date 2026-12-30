@@ -1,0 +1,79 @@
+namespace bloodbar
+
+// Muse Code's own answer to `muse usage --json`. The tool reads its sign-in itself, so BloodBar needs no access to it.
+
+priv const MUSE_OLD: str = "Update Muse Code to 1.4.13 or later to read its usage."
+priv const MUSE_STRANGE: str = "Muse Code returned an unrecognized usage answer. Check the version of the muse command line tool."
+priv fn muse_signed_out() -> Failure { missing("Muse Code login not found. Run `muse login`.") }
+
+/// Whether the tool lists "usage" among its commands. An older one would take the word for a question to the model, which costs money.
+pub fn muse_can_tell(help: str) -> bool {
+    let inside = false
+    for line in help.lines() {
+        if trim(line).is_empty() { continue }
+        if !line.starts_with(" ") && !line.starts_with("\t") { inside = trim(line) == "Commands:"; continue }
+        if inside && has(r"^\s+usage(\s|$)", line) { return true }
+    }
+    false
+}
+priv fn muse_period(j: J, usual_minutes: f64) -> Option<Limit> fails { Failure } {
+    if j.absent() { return .None }
+    let bad = garbled(MUSE_STRANGE)
+    let used = j.get("usedPercent").num() ?? fail bad
+    let minutes = if j.get("windowDurationMins").absent() { usual_minutes } else { j.get("windowDurationMins").whole() ?? fail bad }
+    if minutes <= 0.0 || minutes > 525600.0 { fail bad }
+    let at = if j.get("resetsAtMs").absent() { 0.0 } else { j.get("resetsAtMs").num() ?? fail bad }
+    .Some(Limit { usedPercent: clamp(used, 0.0, 100.0), windowMinutes: .Some(minutes), resetsAt: if at > 0.0 && at <= 64092211200000.0 { .Some(at) } else { .None } })
+}
+/// The figures in the tool's answer, which can be older than the answer.
+pub fn muse_said(text: str, now: f64) -> Snapshot fails { Failure } {
+    let bad = garbled(MUSE_STRANGE)
+    let d = read(text, bad)?
+    let j = J.of(d)
+    if j.get("schemaVersion").num() != .Some(1.0) { fail bad }
+    let why = trim(j.get("reason").str() ?? "")
+    let a = j.get("allowance")
+    if a.absent() {
+        match why {
+            "" => fail bad
+            "not_logged_in" => fail muse_signed_out()
+            "server_sent_no_usage" | "no_usage" => fail api("Muse Code did not report usage for this window. Check your plan with `muse usage`.")
+            _ => fail api("Muse Code did not report a subscription allowance. Check your plan with `muse usage`.")
+        }
+    }
+    if !a.is_obj() || !why.is_empty() { fail bad }
+    let first = muse_period(a.get("window"), 300.0)?
+    let second = muse_period(a.get("weekly"), 10080.0)?
+    if first.is_none() && second.is_none() { fail bad }
+    let then = if a.get("asOfMs").absent() { 0.0 } else { a.get("asOfMs").num() ?? fail bad }
+    let plan = a.get("tier").text() ?? ""
+    let rows: Vec<Row> = []
+    if !plan.is_empty() { rows.push(row("Plan", plan)) }
+    for x in [first.clone(), second.clone()] { if x is .Some(w) { rows.push(row(muse_label(w.windowMinutes ?? 0.0), whole_percent(w.usedPercent))) } }
+    Snapshot { primary: first, secondary: second, details: [section("Muse Code subscription", rows)], identity: login(if plan.is_empty() { "Muse login" } else { plan }), dataConfidence: EXACT, seenAt: if then > 0.0 && then < now { .Some(then) } else { .None } }
+}
+priv fn muse_run(ctx: Ctx, args: Vec<str>, seconds: u64) -> Ran needs { Net } {
+    let line: Vec<str> = ["MUSE_NO_AUTO_UPDATE=1", "MUSE_LOGIN=0", "NO_COLOR=1"]
+    // The same sign-in that BloodBar looked for.
+    if !ctx.setting("MUSE_AUTH_PATH").is_empty() { line.push("MUSE_AUTH_PATH=${ctx.setting("MUSE_AUTH_PATH")}") }
+    let own = ctx.setting("MUSE_CLI_PATH")
+    line.push(if own.is_empty() { "muse" } else { own })
+    for a in args { line.push(a.clone()) }
+    Tool.run("/usr/bin/env", line, seconds, 65536)
+}
+/// Asks the tool. Its own words can name the account, so they are never passed on.
+pub fn muse_tool(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let own = ctx.setting("MUSE_CLI_PATH")
+    if !own.is_empty() && !own.starts_with("/") { fail api("MUSE_CLI_PATH must be a full path.") }
+    let help = muse_run(ctx, ["--help"], 5)
+    if !help.found || help.code == 127 || help.code == 126 {
+        // Then only the user can give BloodBar access to the sign-in.
+        fail if ctx.setting("SOURCE_MODE") == "cli" { api("The muse command line tool was not found. Install it, or choose another source.") } else { muse_signed_out() }
+    }
+    if help.code != 0 || !muse_can_tell(help.out) { fail api(MUSE_OLD) }
+    let r = muse_run(ctx, ["usage", "--json"], 15)
+    if r.code == 0 { return muse_said(r.out, ctx.now)? }
+    if r.err.contains("unrecognized subcommand 'usage'") || r.err.contains("unknown command \"usage\"") { fail api(MUSE_OLD) }
+    if r.err.lower().contains("muse usage: not logged in") { fail muse_signed_out() }
+    fail api("The muse command line tool could not tell the usage. Check your login with `muse usage`.")
+}

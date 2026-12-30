@@ -131,15 +131,17 @@ def running():
     # pgrep leaves out itself and this program.
     listed = lambda *how: subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), *how, "."], capture_output=True).stdout.decode(errors="replace").splitlines()
     found = {int(pid): "" for pid in listed() if reached(int(pid))}
+    # Any program takes a signal while it ends and until its parent notices, also one of somebody else. Then it is no longer listed.
+    if found:
+        time.sleep(0.1)
+        still = set(listed())
+        found = {pid: "" for pid in found if str(pid) in still and reached(pid)}
     # Only for the names, because a command can have several lines.
     for line in listed("-fl") if found else ():
         pid, _, name = line.partition(" ")
         if pid.isdigit() and int(pid) in found:
             found[int(pid)] = found[int(pid)] or name
-    # Any program takes a signal for a moment while it ends, also one of somebody else.
-    if found:
-        time.sleep(0.1)
-    return {pid: name for pid, name in found.items() if reached(pid)}
+    return found
 
 def stop(how, seconds):
     until = time.monotonic() + seconds

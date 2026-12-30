@@ -1,0 +1,103 @@
+namespace bloodbar
+
+// The log file in folders of the test, with invented accounts.
+
+priv const LOGGED_AT: f64 = 1798468215000.0
+/// Writes at most half of what it gets, and nothing once little is left: a disk that fills up in the middle of a line.
+layer std.sys.Fs.Filling: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() < 20 { fail std.sys.io_of(std.os.ENOSPC, "log") }
+        std.sys.Fs.write_at(fd, at, bytes[0..bytes.len() / 2])?
+    }
+    ..
+}
+priv fn logged_report(id: str, end: StepEnd) -> Report {
+    Report { provider: id.clone(), at: LOGGED_AT, error: "Ada Example, sk-ant-ada", details: .Some(CheckRecord { at: LOGGED_AT, end, steps: [
+        .Request { host: listed_name("api.anthropic.com"), status: if end == .Fine { 200 } else { 403 }, end, ms: 412 }, .Browser { name: listed_name("Chrome"), end: .Absent }, .Folder { name: listed_name("/usr/bin") }
+    ] }) }
+}
+priv fn logging(level: str) -> Settings { Settings { providers: ["claude"], accounts: ["claude@Ada Private"], logLevel: level.clone() } }
+
+test "the log is off until the user chooses a level, and each level says more" {
+    let good = logged_report("claude", .Fine)
+    let bad = logged_report("claude@Ada Private", .Refused)
+    assert Settings {}.logLevel == "off"
+    for level in ["off", "", "everything"] { assert log_lines(good, logging(level)).is_empty() && log_lines(bad, logging(level)).is_empty() }
+    let at = "2026-12-28T14:30:15.000Z"
+    let failed = "$at claude 2: no access\n$at claude 2  request api.anthropic.com: HTTP 403, no access, 0.4 s\n"
+    assert log_lines(good, logging("problems")).is_empty() && log_lines(bad, logging("problems")) == failed
+    assert log_lines(good, logging("checks")) == "$at claude: worked\n" && log_lines(bad, logging("checks")) == failed
+    assert log_lines(good, logging("steps")) == "$at claude: worked\n$at claude  request api.anthropic.com: HTTP 200, worked, 0.4 s\n$at claude  browser Chrome: no sign-in for this provider\n$at claude  folder /usr/bin\n"
+    assert log_lines(Report { provider: "claude", at: LOGGED_AT, error: "sk-ant-ada" }, logging("problems")) == "$at claude: the check did not finish\n"
+}
+test "nothing is written while the log is off, and the file is only for the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        log_check(f, logging("off"), logged_report("claude", .Refused))
+        assert std.sys.Fs.list(f)?.is_empty()
+        log_check(f, logging("steps"), logged_report("claude", .Refused))
+        let text = file_text("$f/bloodbar.log")
+        assert text == log_lines(logged_report("claude", .Refused), logging("steps")) && std.sys.Fs.stat("$f/bloodbar.log")?.mode % 512 == 384
+        log_unfinished(f, logging("problems"), [logged_report("claude", .Refused), Report { provider: "claude", at: LOGGED_AT }])
+        assert file_text("$f/bloodbar.log") == "${text}2026-12-28T14:30:15.000Z claude: the check did not finish\n"
+        // A folder that is not there, or a link to another file, changes nothing.
+        append_log("$f/nothing/here", "x\n")
+        std.sys.write_text("$f/other", "mine")?
+        std.sys.Fs.remove("$f/bloodbar.log")?
+        std.sys.Fs.symlink("$f/other", "$f/bloodbar.log")?
+        append_log(f, "x\n")
+        assert file_text("$f/other") == "mine" && !std.sys.Fs.exists("$f/nothing")?
+    }
+}
+test "the log keeps one older file, so it never grows beyond its limit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let line = "x"
+        while line.len() < 100000 { line = "$line$line" }
+        for i in 0..40 {
+            append_log(f, "$i $line\n")
+            assert std.sys.Fs.stat("$f/bloodbar.log")?.len <= LOG_MOST
+        }
+        assert std.sys.Fs.stat("$f/bloodbar.old.log")?.len <= LOG_MOST && file_text("$f/bloodbar.log").contains("39 x")
+        append_log(f, std.text.join([line.clone(), line.clone(), line.clone(), line.clone(), line], ""))
+        assert file_text("$f/bloodbar.log").ends_with("\n")
+    }
+}
+test "a full disk leaves no half line" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        append_log(f, "a whole line\n")
+        provide { std.sys.Fs.Filling } { log_check(f, logging("steps"), logged_report("claude", .Refused)) }
+        assert file_text("$f/bloodbar.log") == "a whole line\n"
+        append_log(f, "another one\n")
+        assert file_text("$f/bloodbar.log") == "a whole line\nanother one\n"
+    }
+}
+test "Settings offers the log, saves the level and opens the file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar log")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        provide { Hands.Details(f, true), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: Settings {}, at: Place { home: "/Users/ada", folder: f.clone() }, pane: "advanced" }
+            assert save_settings(f, d.settings)
+            let line = line_of(desk_page(d, LOGGED_AT), "log") ?? { assert false; return }
+            assert line.control is .Choice { now, .. } && now == "off"
+            let _ = perform(mut d, wanted("log-open", false, "") ?? .Close, "")
+            assert d.note.starts_with("There is no log yet. Choose first") && file_text("$f/hands.txt").is_empty()
+            let _ = perform(mut d, wanted("log", false, "problems") ?? .Close, "")
+            assert (load_settings(f) ?? Settings {}).logLevel == "problems" && d.note.is_empty()
+            let _ = perform(mut d, wanted("log", false, "everything") ?? .Close, "")
+            assert d.settings.logLevel == "problems" && d.note == "There is no such choice."
+            append_log(f, "x\n")
+            let _ = perform(mut d, wanted("log-open", false, "") ?? .Close, "")
+            assert file_text("$f/hands.txt") == "open $f/bloodbar.log\n"
+        }
+    }
+}

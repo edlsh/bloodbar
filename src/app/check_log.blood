@@ -1,0 +1,98 @@
+namespace bloodbar
+
+// The log file, and what `--verbose` says while a check runs. Both are made from the record of a check only, which cannot hold a key, an
+// account's name or a service's words. See check_steps.blood.
+
+pub const LOG_LEVELS: [(str, str); 4] = [("off", "Off"), ("problems", "Problems only"), ("checks", "Every check"), ("steps", "Every step")]
+pub const LOG_NAME: str = "bloodbar.log"
+priv const LOG_OLD: str = "bloodbar.old.log"
+/// The most that one of the two files may have.
+pub const LOG_MOST: u64 = 524288
+
+/// An unknown level counts as off.
+pub fn log_level_of(s: Settings) -> str { if LOG_LEVELS.any({ x => x.0 == s.logLevel }) { s.logLevel.clone() } else { "off" } }
+/// The provider, and the number of an added account instead of its name.
+pub fn log_who(id: str, s: Settings) -> str { let n = account_number(id, s); "${listed_name(kind_of(id)).text()}${if n > 1 { " $n" } else { "" }}" }
+priv fn step_failed(step: CheckStep) -> bool {
+    match step {
+        .Source { end, .. } => end != .Fine, .Request { end, .. } => end != .Fine, .Browser { end, .. } => end == .Locked || end == .Unreadable
+        .Program { answered, .. } => !answered, .Uses { found, .. } => !found, .Folder { .. } => false
+    }
+}
+pub fn step_line(step: CheckStep) -> str {
+    let (kind, name, words) = step.row()
+    let what = match kind { 0 => "source", 1 => "request", 2 => "browser", 3 => "program", _ => "folder" }
+    if words.is_empty() { "$what $name" } else { "$what $name: $words" }
+}
+/// What a check adds to the log, or "". A failed check always says which steps failed.
+pub fn log_lines(r: Report, s: Settings) -> str {
+    let level = log_level_of(s)
+    if level == "off" { return "" }
+    let who = log_who(r.provider, s)
+    let c = r.details.clone() ?? return "${iso(r.at)} $who: the check did not finish\n"
+    if level == "problems" && c.end == .Fine { return "" }
+    let start = "${iso(c.at)} $who"
+    let out = "$start: ${step_words(c.end)}\n"
+    for x in c.steps { if level == "steps" || (c.end != .Fine && step_failed(x)) { out.push("$start  ${step_line(x)}\n") } }
+    out
+}
+priv fn write_end(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Fs.size(fd)?
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, end + done, bytes[done..bytes.len()]) catch { _ => 0 }
+        // A full disk must not leave half a line.
+        if n == 0 { std.sys.Fs.truncate(fd, end)?; return }
+        done += n
+    }
+}
+/// Adds lines at the end. Several copies of BloodBar write to the file, so each has it for itself. Whatever goes wrong here, the check does
+/// not notice.
+pub fn append_log(folder: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    if folder.is_empty() || text.is_empty() || text.len() > LOG_MOST { return }
+    let path = "$folder/$LOG_NAME"
+    let .Ok(lock) = try std.sys.Fs.lock_path_within(path, std.time.millis(500)) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
+    if (try std.sys.Fs.lstat(path)) is .Ok(old) {
+        if !(old.kind is .File) { return }
+        // Also a file that others may read makes room for a new one.
+        if old.len + text.len() > LOG_MOST || old.mode % 64 != 0 { if (try std.sys.Fs.rename(path, "$folder/$LOG_OLD")).is_err() { return } }
+    }
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) else { return }
+    let wrote = try write_end(fd, std.bytes.of_str(text).view_of())
+    let closed = try std.sys.Fs.close(move fd)
+    if wrote.is_err() || closed.is_err() { return }
+}
+pub fn log_check(folder: str, s: Settings, r: Report) needs { std.sys.Fs, std.sys.Clock } { append_log(folder, log_lines(r, s)) }
+/// A copy that broke down could not write anything itself.
+pub fn log_unfinished(folder: str, s: Settings, fresh: Vec<Report>) needs { std.sys.Fs, std.sys.Clock } { for r in fresh { if r.details.is_none() { log_check(folder, s, r) } } }
+
+// ---- On the command line ----
+
+/// Says each step on standard error while the check runs, so that one that hangs can be seen.
+pub layer Notes.Aloud(who: str, on: bool): Notes needs { std.sys.Stdio } {
+    fn begin(name: ListedName) { if on { std.sys.Stdio.eprintln("$who: asking ${if name.is_other() { "another server or program" } else { name.text() }}…") } }
+    fn add(step: CheckStep) { if on { std.sys.Stdio.eprintln("$who: ${step_line(step)}") } }
+}
+/// What the search for programs added after the check.
+pub fn say_programs(who: str, r: Report) needs { std.sys.Stdio } {
+    if r.details is .Some(c) { for x in c.steps { if x is .Uses { .. } { std.sys.Stdio.eprintln("$who: ${step_line(x)}") } } }
+}
+
+// ---- In Settings ----
+
+pub fn log_group(d: Desk) -> DeskGroup {
+    let level = log_level_of(d.settings)
+    DeskGroup { title: "Log", lines: [
+        DeskLine { key: "log", title: "Write a log", note: match level {
+            "problems" => "Only checks that failed, and which steps did.", "checks" => "Each check with its result, and the steps that failed.", "steps" => "Each check with everything that was tried."
+            _ => "BloodBar writes nothing down. Turn this on to find out why a check fails now and then."
+        }, control: .Choice { options: LOG_LEVELS.to_vec(), now: level } }
+        DeskLine { key: "log-open", title: "Log file", note: "$LOG_NAME in the settings folder.", control: .Buttons { list: [Press { key: "log-open", title: "Open" }], busy: false } }
+    ], foot: "It stays on this Mac, at most 1 MB, and has no keys, account names or answers in it." }
+}
+pub fn open_log(mut d: Desk) needs { DeskWork } {
+    let path = "${d.at.folder}/$LOG_NAME"
+    if !(std.sys.Fs.exists(path) ?? false) { d.note = if log_level_of(d.settings) == "off" { "There is no log yet. Choose first what BloodBar writes down." } else { "There is no log yet. It begins with the next check that fits your choice." }; return }
+    if !Hands.open(path) { d.note = "macOS did not open the log." }
+}

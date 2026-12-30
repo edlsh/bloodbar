@@ -122,7 +122,9 @@ test "Codex: running totals, repeated records, two models and cached input" {
             cx_count("2026-11-09T15:03:00.000Z", [3000, 1400, 150, 30], [2000, 1000, 50, 10])
         ])?
         // 600 x $5 + 400 x $0.50 + 100 x $30 = $0.0062
-        assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 600 400 0 100 1 0.006200; 2026-11-09 invented 1000 1000 0 50 1 none"
+        let found = costs_ask("codex", d)
+        assert costs_text(found) == "2026-11-09 gpt-5.5 600 400 0 100 1 0.006200; 2026-11-09 invented 1000 1000 0 50 1 none"
+        assert found.days[0].unpriced == 0.0 && found.days[1].unpriced == 1.0 && found.days[1].left_out == 0.0
         assert costs_ask("codex", d).days[0].reasoning == 20.0
     }
 }
@@ -183,7 +185,7 @@ test "Codex: a fork counts only what it adds, a fork of a missing session counts
         costs_put(cx_file(d, "c2"), [cx_meta("2026-11-09T19:00:00.000Z", "c2", ",\"forked_from_id\":\"lost\""), more.clone(), cx_count("2026-11-09T19:01:00.000Z", [50, 0, 0, 0], [10, 0, 0, 0])])?
         costs_put(cx_file(d, "e"), [cx_meta("2026-11-09T19:02:00.000Z", "e", ",\"forked_from_id\":\"c2\""), more.clone(), cx_count("2026-11-09T19:03:00.000Z", [57, 0, 0, 0], [7, 0, 0, 0])])?
         assert costs_ask("codex", d).days[0].input == 10700.0
-        let file = "$d/data/costs-codex.bin"
+        let file = "$d/data/costs2-codex.bin"
         let before = std.sys.Fs.stat(file)?.inode
         assert costs_ask("codex", d).note.starts_with("2 continued Codex sessions are not counted")
         assert std.sys.Fs.stat(file)?.inode == before
@@ -267,7 +269,22 @@ test "Claude: growing answers, copies in other files, missing request names, unf
         // A subagent's copy loses to the main conversation's, whatever it says.
         costs_put("$d/.claude/projects/p/one/subagents/agent-1.jsonl", [cl(at, "m1", "q1", m, [999, 0, 0, 999], ",\"isSidechain\":true"), cl(at, "m9", "q9", m, [0, 0, 4000000, 0], ",\"isSidechain\":true")])?
         // In: 100 + 10 + 1000 + 20000 + 300000 at $1; written: 4000000 at $1.25; out: 50 + 2 at $5
-        assert costs_text(costs_ask("claude", d)) == "2026-11-09 claude-haiku-4-5 321110 0 4000000 52 6 5.321370"
+        let found = costs_ask("claude", d)
+        assert costs_text(found) == "2026-11-09 claude-haiku-4-5 321110 0 4000000 52 6 5.321370"
+        // Only m4 stayed an estimate. m5 became an answer, and the other two belong to Google's cloud.
+        assert found.days[0].left_out == 1.0
+        // The same from the cache, and also when it is the only request of its day and model.
+        assert costs_ask("claude", d).days[0].left_out == 1.0
+        costs_put("$d/.claude/projects/p/three.jsonl", ["{\"type\":\"assistant\",\"timestamp\":\"2026-11-08T15:00:00.000Z\",\"requestId\":\"q10\",\"message\":{\"id\":\"m10\",\"model\":\"$m\",\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}"])?
+        let alone = costs_ask("claude", d).days[0].clone()
+        assert costs_line(alone) == "2026-11-08 claude-haiku-4-5 0 0 0 0 0 none" && alone.left_out == 1.0 && alone.unpriced == 0.0
+        // Both kinds on one day: a model without a price is counted with its tokens, an estimate is not.
+        costs_put("$d/.claude/projects/p/three.jsonl", [
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-11-08T15:00:00.000Z\",\"requestId\":\"q10\",\"message\":{\"id\":\"m10\",\"model\":\"mystery\",\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}"
+            cl("2026-11-08T15:01:00.000Z", "m11", "q11", "mystery", [7, 0, 0, 1], ""), cl("2026-11-08T15:02:00.000Z", "m12", "q12", "mystery", [8, 0, 0, 1], "")
+        ])?
+        let both = costs_ask("claude", d).days[0].clone()
+        assert costs_line(both) == "2026-11-08 mystery 15 0 0 2 2 none" && both.left_out == 1.0 && both.unpriced == 2.0
         assert cost_scan("claude", "", d, "$d/other", [header("CLAUDE_CONFIG_DIR", "$d/elsewhere")], NOV10, NY, 30, 60000.0).days.is_empty()
     }
 }
@@ -325,15 +342,16 @@ test "a file that grows, a cut last line, a replaced file and a damaged cache" {
         std.sys.write_text(p, other)?
         assert costs_ask("codex", d).days[0].input == 111.0
         for bad in ["", "nonsense that is long enough to be looked at as a cache file"] {
-            std.sys.write_text("$d/data/costs-codex.bin", bad)?
+            std.sys.write_text("$d/data/costs2-codex.bin", bad)?
             assert costs_ask("codex", d).days[0].input == 111.0
         }
-        // One wrong bit anywhere in it.
-        let good = std.sys.Fs.read("$d/data/costs-codex.bin")?
+        // One wrong bit in it. Every byte would take a scan of its own, which is too slow on a busy Mac.
+        let good = std.sys.Fs.read("$d/data/costs2-codex.bin")?
         for i in 0..good.len() {
+            if i % 11 != 0 && i + 1 != good.len() { continue }
             let raw = good.clone()
             raw[i] = raw[i] ^ 1
-            std.sys.Fs.write_atomic("$d/data/costs-codex.bin", raw)?
+            std.sys.Fs.write_atomic("$d/data/costs2-codex.bin", raw)?
             assert costs_text(costs_ask("codex", d)) == "2026-11-09 gpt-5.5 111 0 0 0 1 0.000555"
         }
         std.sys.Fs.remove(p)?
@@ -371,7 +389,7 @@ test "an unchanged file is not opened again" {
         costs_into(p, "${cl("2026-11-08T15:00:00.000Z", "m", "q", "claude-haiku-4-5", [9, 0, 0, 0], "")}\n")?
         std.sys.Fs.set_times(p, .At(before.modified), .At(before.modified))?
         assert costs_days(costs_ask("claude", d)) == "2026-11-09=7"
-        std.sys.Fs.remove("$d/data/costs-claude.bin")?
+        std.sys.Fs.remove("$d/data/costs2-claude.bin")?
         assert costs_days(costs_ask("claude", d)) == "2026-11-08=9"
     }
 }

@@ -4,7 +4,7 @@ The widget shows the quotas that need attention first: three in the small size, 
 
 ## How the figures get there
 
-1. After a refresh or a change of settings, the menu app starts `BloodBar widget-sync`, a short-lived copy of itself. There is never more than one.
+1. After a refresh or a change of settings, the menu app starts `BloodBar widget-sync`, a short-lived copy of itself. The settings window starts one too as soon as **Hide personal information** changes, because the menu can take half a minute to notice. The copies take turns, and each reads the settings when its turn comes, so an older one cannot bring back names that were just hidden.
 2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` to the App Group folder, and asks macOS to redraw the widget if something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
 3. `Contents/PlugIns/BloodBarWidget.appex` reads the file. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
@@ -12,7 +12,7 @@ macOS limits how often a widget is redrawn, so a new time of checking alone does
 
 ## What is shared
 
-`src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account, BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
+`src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account (or "Account 2" while **Hide personal information** is on), BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
 
 Email addresses, organizations, account IDs, keys, balances, error messages and titles that came from a service are never in it. The file is readable by the user only. A copy that runs with `BLOODBAR_HOME` shares nothing.
 

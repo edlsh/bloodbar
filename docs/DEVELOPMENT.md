@@ -44,7 +44,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.

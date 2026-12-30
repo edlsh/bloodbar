@@ -11,7 +11,9 @@ Lists your live Codex, Claude Code, Pi and OMP command-line processes. Legacy JS
 
 ## Hooks
 
-No program runs by default. Create `hooks.json` beside `config.json` (usually in `~/.config/bloodbar`). Choose only trusted executables: they run as you, not in a sandbox. Never put credentials in arguments.
+No program runs by default. On a Mac, add hooks under Settings › Hooks. They stay off until you turn on **Run hooks** and confirm the list of programs. After any change BloodBar asks again; only switching a hook off or removing one needs no new answer.
+
+The same rules are in a file, for the terminal and for Linux. Create `hooks.json` beside `config.json` (usually in `~/.config/bloodbar`). Choose only trusted executables: they run as you, not in a sandbox. Never put credentials in arguments.
 
 ```json
 {
@@ -53,6 +55,13 @@ bloodbar hooks disable
 
 The first reading establishes the baseline for transitions. Updates, failures and outage alerts are limited to one attempt per rule and account in ten minutes. Failed attempts count. Omit `provider` to match every account. A bare provider ID includes its added accounts.
 
-Programs receive JSON on stdin, a system PATH and `BLOODBAR_EVENT`, `BLOODBAR_PROVIDER`, `BLOODBAR_TIMESTAMP`, and when known, `WINDOW`, `STATUS`, `USAGE_PERCENT`, `WINDOW_MINUTES`, `RESET_AT` and secondary window equivalents under the same prefix. `CODEXBAR_` aliases are included. Dates are UTC, percentages are fractions from 0 to 1. No account names or provider credentials are passed. No shell expansion. stdout and stderr are discarded.
+Programs receive JSON on stdin and `BLOODBAR_EVENT`, `BLOODBAR_PROVIDER`, `BLOODBAR_TIMESTAMP`, and when known, `WINDOW`, `STATUS`, `USAGE_PERCENT`, `WINDOW_MINUTES`, `RESET_AT` and secondary window equivalents under the same prefix. `CODEXBAR_` aliases are included. Dates are UTC, percentages are fractions from 0 to 1.
+
+Some values are there only when the service reports them, never as a guess or as 0:
+
+- `USED`, `LIMIT` and `UNIT` (`used`, `limit`, `unit`): the amount behind the percentage, such as 41.3 of 250 credits. For `usage_updated` of a provider without windows, what was spent and its budget, with the currency as the unit.
+- `PLAN`, `PLAN_SOURCE` and `PLAN_OBSERVED_AT` (`plan`, `planSource`, `planObservedAt`): the plan as the service names it, such as `pro`. Only Codex reports it. The source is `usage_response`, `oauth_claims`, `pat_whoami` or `local_rpc`.
+
+Of BloodBar's own environment a program gets `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `TMPDIR`, as far as they are set. Nothing else is passed on, because it could be a key. macOS starts the app with a short `PATH`, so use whole paths in a script. No account names or provider credentials are passed. No shell expansion. stdout and stderr are discarded.
 
 Limits: 32 rules, 32 arguments, 4 KiB per argument and 32 KiB per command. Timeout: 0.1 to 300 seconds (default 10). The Mac app drops excess events above 32 simultaneous deliveries.

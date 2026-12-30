@@ -1,0 +1,254 @@
+namespace bloodbar
+
+// The Hooks pane of the settings window: what it shows, and what a change does to hooks.json. A changed file has another digest, so
+// its hooks stop until the user allows them again. hooks.blood runs them.
+
+/// `digest` is of the file as it shows, or "" without one. `stale`: it is not the one that the user allowed.
+pub struct HookPage { list: HookList = HookList {}, digest: str = "", bad: bool = false, stale: bool = false }
+pub enum HookChange {
+    On { on: bool }
+    Event { name: str }
+    For { id: str }
+    At { text: str }
+    Run { path: str }
+    Argument { index: u64, text: str }
+    Drop
+}
+priv const HOOK_EVENTS: [(str, str); 7] = [("quota_low", "A quota runs low"), ("quota_reached", "A quota is used up"), ("quota_reset", "A quota is back"), ("usage_updated", "New figures arrive"), ("refresh_failed", "A check fails"), ("provider_unavailable", "A service reports a problem"), ("provider_recovered", "A service is back")]
+priv const MOST_HOOKS: u64 = 32
+priv const MOST_ARGUMENTS: u64 = 32
+
+pub fn read_hooks(folder: str) -> HookPage needs { Hands, std.sys.Fs } {
+    if (try std.sys.Fs.lstat("$folder/hooks.json")).is_err() { return HookPage {} }
+    let (list, digest) = hook_file(folder, Hands.mine("$folder/hooks.json"), Hands.mine("$folder/hooks.enabled")) ?? return HookPage { bad: true }
+    HookPage { stale: !list.enabled && (std.sys.Fs.exists("$folder/hooks.enabled") ?? false), list, digest }
+}
+/// Stands for a rule in the keys of its controls. Its ID can hold any character.
+pub fn hook_mark(id: str) -> str { feed_digest("hook $id")[0..16].clone() }
+priv fn event_title(name: str) -> str { for e in HOOK_EVENTS { if e.0 == name { return e.1.clone() } }; name.clone() }
+priv fn hook_for(id: str) -> str { if id.is_empty() { "Every provider" } else if wiring(id) is .Some(w) { w.name.clone() } else { plain_line(id) } }
+// A word as it is, and anything that could be mistaken for something else in quotes. Characters that are invisible or turn the text
+// around show as codes.
+priv fn shown_word(s: str) -> str {
+    if has("^[A-Za-z0-9_@%+=:,./~-]+$", s) { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    out.to_str() ?? "?"
+}
+// A question that is higher than the screen would have no buttons.
+priv const COMMAND_SHOWN: u64 = 400
+/// What the user allows, for the question before the hooks may run.
+pub fn hook_question(p: HookPage) -> str {
+    let on = p.list.events.filter { r => r.enabled }
+    let lines: Vec<str> = []
+    for r in on {
+        if lines.len() == 10 { lines.push("and ${on.len() - 10} more, which the page shows"); break }
+        let words: Vec<str> = [shown_word(r.executable)]
+        for a in r.arguments { words.push(shown_word(a)) }
+        let command = std.text.join(words, " ")
+        if command.len() > COMMAND_SHOWN { command = "${command[0..command.floor_char_boundary(COMMAND_SHOWN)]}… (cut here, the page shows all of it)" }
+        lines.push("${event_title(r.event)}, ${hook_for(r.provider)}:\n$command")
+    }
+    if lines.is_empty() { lines.push("No hook is switched on yet.") }
+    "They run as you, with access to your files. After any change BloodBar asks again.\n\n${std.text.join(lines, "\n\n")}"
+}
+
+priv fn program_problem(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "Enter the path of a program." }
+    if !path.starts_with("/") { return "Enter the whole path, starting with / or ~/." }
+    if has(r"[\x00-\x1f\x7f]", path) { return "It must be one line." }
+    let .Ok(s) = try std.sys.Fs.stat(path) else { return "There is no file at this path." }
+    // 0o111: somebody may run it.
+    if s.kind != .File || (s.mode & 73) == 0 { return "This is not a program that can be run." }
+    ""
+}
+priv fn whole_path(text: str, home: str) -> str { let t = trim(text); if t.starts_with("~/") { "$home${t[1..t.len()]}" } else { t } }
+/// Changes one rule. Returns why not, or "".
+priv fn change_hook(mut all: Vec<HookRule>, i: u64, c: HookChange, s: Settings, home: str) -> str needs { std.sys.Fs } {
+    match c {
+        .On(on) => { all[i].enabled = on }
+        .Event(name) => { if !hook_event(name) { return "There is no such event." }; all[i].event = name.clone() }
+        .For(id) => { if !id.is_empty() && id != all[i].provider && !is_known(id, s) { return "Unknown provider." }; all[i].provider = id.clone() }
+        .At(text) => {
+            let t = trim(text.replace("%", ""))
+            let n = if has("^[0-9]{1,3}([.][0-9]{1,2})?$", t) { std.num.parse_f64(t) ?? 0.0 } else { 0.0 }
+            if n < 1.0 || n > 100.0 { return "Choose between 1 and 100 percent." }
+            // The field shows fewer digits than a file can hold.
+            if percent_field(all[i]) != t { all[i].threshold = n / 100.0 }
+        }
+        .Run(text) => {
+            let path = whole_path(text, home)
+            if path == all[i].executable { return "" }
+            let problem = program_problem(path)
+            if !problem.is_empty() { return problem }
+            all[i].executable = path
+        }
+        .Argument { index, text } => {
+            if index >= all[i].arguments.len() || all[i].arguments[index] == text { return "" }
+            if text.is_empty() { let _ = all[i].arguments.try_remove(index) } else { all[i].arguments[index] = text.clone() }
+        }
+        .Drop => { let id = all[i].id.clone(); all.retain { r => r.id != id } }
+    }
+    ""
+}
+priv fn percent_field(r: HookRule) -> str { show_num(round(r.threshold * 10000.0) / 100.0) }
+
+priv const HOOKS_MOVED: str = "hooks.json changed meanwhile, so nothing was changed here. This is the file as it is now."
+// Runs with the settings' lock. The file must still be the one that shows, because its hooks and arguments are found by their place.
+priv fn save_hooks(mut d: Desk, all: Vec<HookRule>, less: bool) -> str needs { std.sys.Fs } {
+    let rules = HookRules { events: all.clone() }
+    if std.json.encode(rules) == std.json.encode(HookRules { events: d.hooks.list.events.clone() }) { return "" }
+    if !valid_rules(rules) { return "This is too long for a hook." }
+    let text = "${std.json.encode_pretty(rules)}\n"
+    if (try write_private("${d.at.folder}/hooks.json", std.bytes.of_str(text).view_of())).is_err() { return "BloodBar could not save hooks.json." }
+    // Fewer hooks than the user allowed need no new question. In between, and when this fails, none runs.
+    if less && d.hooks.list.enabled { let _ = try write_private("${d.at.folder}/hooks.enabled", std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))) }
+    ""
+}
+pub fn hooks_as_shown(mut d: Desk) -> bool needs { Hands, std.sys.Fs } {
+    let now = read_hooks(d.at.folder)
+    let same = now.digest == d.hooks.digest && now.bad == d.hooks.bad
+    d.hooks = now
+    if !same { d.note = HOOKS_MOVED }
+    same && !d.hooks.bad
+}
+/// Changes a rule in the file, by the mark of its ID. `key` is the control that keeps a refused text.
+pub fn edit_hook(mut d: Desk, mark: str, c: HookChange, key: str) needs { Hands, std.sys.Fs, std.sys.Clock } {
+    d.note = ""
+    let _ = d.refused.remove(key)
+    let held = hold_settings(d.at.folder)
+    defer free_settings(move held)
+    if !hooks_as_shown(mut d) { return }
+    let all = d.hooks.list.events.clone()
+    let at = all.len()
+    for i in 0..all.len() { if hook_mark(all[i].id) == mark { at = i } }
+    if at == all.len() { return }
+    let less = match c { .Drop => true, .On(on) => !on, _ => false }
+    let problem = change_hook(mut all, at, c, d.settings, d.at.home)
+    if problem.is_empty() { problem = save_hooks(mut d, all, less) }
+    if !problem.is_empty() {
+        match c { .At(text) | .Run { path: text } | .Argument { text, .. } => d.refused.insert(key.clone(), (text.clone(), problem.clone())), _ => { d.note = problem } }
+        return
+    }
+    d.hooks = read_hooks(d.at.folder)
+}
+/// A new hook for the program in `text`, or with the mark of a hook a new argument for it.
+pub fn add_hook(mut d: Desk, mark: str, text: str) needs { Hands, std.sys.Fs, std.sys.Clock } {
+    let key = if mark.is_empty() { "hook-add" } else { "hook-more/$mark" }
+    d.note = ""
+    let _ = d.refused.remove(key)
+    let held = hold_settings(d.at.folder)
+    defer free_settings(move held)
+    if !hooks_as_shown(mut d) { d.refused.insert(key, ("", "Nothing was added.")); return }
+    let all = d.hooks.list.events.clone()
+    let problem = ""
+    if mark.is_empty() {
+        let path = whole_path(text, d.at.home)
+        problem = if all.len() >= MOST_HOOKS { "There is room for $MOST_HOOKS hooks." } else { program_problem(path) }
+        let n: u64 = 1
+        while all.any({ r => r.id == "hook-$n" }) { n += 1 }
+        all.push(HookRule { id: "hook-$n", enabled: true, event: "quota_reached", executable: path })
+    } else {
+        for i in 0..all.len() { if hook_mark(all[i].id) == mark {
+            if all[i].arguments.len() >= MOST_ARGUMENTS { problem = "There is room for $MOST_ARGUMENTS arguments." }
+            all[i].arguments.push(text.clone())
+        } }
+        if text.is_empty() { problem = "Type it first." }
+    }
+    if problem.is_empty() { problem = save_hooks(mut d, all, false) }
+    if !problem.is_empty() { d.refused.insert(key, ("", problem)); return }
+    d.hooks = read_hooks(d.at.folder)
+}
+/// Lets exactly the hooks run that the user was asked about.
+pub fn allow_hooks(mut d: Desk, digest: str) needs { Hands, std.sys.Fs, std.sys.Clock } {
+    d.note = ""
+    let held = hold_settings(d.at.folder)
+    defer free_settings(move held)
+    d.hooks = read_hooks(d.at.folder)
+    if d.hooks.bad || digest.is_empty() || d.hooks.digest != digest { d.note = "hooks.json changed while BloodBar asked, so its hooks stay off. Look at them again."; return }
+    if (try write_private("${d.at.folder}/hooks.enabled", std.bytes.of_str(digest).view_of())).is_err() { d.note = "BloodBar could not save your answer, so the hooks stay off." }
+    d.hooks = read_hooks(d.at.folder)
+}
+pub fn stop_hooks(mut d: Desk) needs { Hands, std.sys.Fs } {
+    d.note = ""
+    let path = "${d.at.folder}/hooks.enabled"
+    if (std.sys.Fs.exists(path) ?? true) && (try std.sys.Fs.remove(path)).is_err() { d.note = "BloodBar could not turn the hooks off." }
+    d.hooks = read_hooks(d.at.folder)
+}
+
+/// Which part of a control's state the pane's keys need.
+pub fn hook_carries(kind: str) -> Carries {
+    match kind {
+        "hooks" | "hook-on" => .State
+        "hook-event" | "hook-for" => .Choice
+        "hook-at" | "hook-run" | "hook-arg" => .Text
+        _ => .Nothing
+    }
+}
+pub fn hook_wanted(key: str, on: bool, text: str) -> Option<Want> {
+    let p = key.split("/")
+    let mark = p.get_cloned(1) ?? ""
+    let change: HookChange = match p[0] {
+        "hooks" => return .Some(.Hooks { on })
+        "hook-add" => return .Some(.AddHook { mark: "" })
+        "hook-more" if !mark.is_empty() => return .Some(.AddHook { mark })
+        "hook-on" => .On { on }
+        "hook-event" => .Event { name: text.clone() }
+        "hook-for" => .For { id: text.clone() }
+        "hook-at" => .At { text: text.clone() }
+        "hook-run" => .Run { path: text.clone() }
+        "hook-arg" => .Argument { index: std.num.parse_u64(p.get_cloned(2) ?? "") ?? return .None, text: text.clone() }
+        "hook-drop" => .Drop
+        _ => return .None
+    }
+    .Some(.Hook { mark, change, key: key.clone() })
+}
+
+priv fn hook_field(d: Desk, key: str, title: str, text: str, hint: str, id: str) -> DeskLine {
+    let line = DeskLine { key: key.clone(), title: title.clone(), spoken: "$title, $id", control: .Entry { text: text.clone(), hint: hint.clone() } }
+    if d.refused.lookup(key) is .Some(x) { line.problem = x.1.clone(); line.control = .Entry { text: x.0.clone(), hint: hint.clone() } }
+    line
+}
+priv fn hook_group(d: Desk, r: HookRule) -> DeskGroup {
+    let mark = hook_mark(r.id)
+    let id = plain_line(r.id)
+    let who: Vec<(str, str)> = [("", hook_for(""))]
+    for x in d.settings.providers { who.push((x.clone(), hook_for(x))) }
+    if !who.any({ x => x.0 == r.provider }) { who.push((r.provider.clone(), hook_for(r.provider))) }
+    let lines: Vec<DeskLine> = [
+        DeskLine { key: "hook-on/$mark", title: "Use this hook", spoken: "Use $id", control: .Switch { on: r.enabled } }
+        DeskLine { key: "hook-event/$mark", title: "When", spoken: "When $id runs", control: .Choice { options: HOOK_EVENTS.to_vec(), now: r.event.clone() } }
+        DeskLine { key: "hook-for/$mark", title: "Provider", spoken: "Provider of $id", control: .Choice { options: who, now: r.provider.clone() } }
+    ]
+    if r.event == "quota_low" { lines.push(hook_field(d, "hook-at/$mark", "Percent used", percent_field(r), "90", id)) }
+    lines.push(hook_field(d, "hook-run/$mark", "Program", r.executable, "/path/to/program", id))
+    for i in 0..r.arguments.len() {
+        // A field has one line and would change such a text.
+        if has(r"[\x00-\x1f\x7f]", r.arguments[i]) { lines.push(DeskLine { key: "argument", title: "Argument ${i + 1}", control: .Value { text: shown_word(r.arguments[i]) } }); continue }
+        lines.push(hook_field(d, "hook-arg/$mark/$i", "Argument ${i + 1}", r.arguments[i], "Empty", id))
+    }
+    if r.arguments.len() < MOST_ARGUMENTS {
+        let more = "hook-more/$mark"
+        lines.push(DeskLine { key: more, title: "New argument", note: if r.arguments.is_empty() { "The program gets each one as it is, without a shell. Other programs can see it, so never enter a key." } else { "Clear an argument to remove it." }, problem: if d.refused.lookup(more) is .Some(x) { x.1.clone() } else { "" }, spoken: "New argument, $id", control: .Add { hint: "", button: "Add" } })
+    }
+    lines.push(DeskLine { key: "hook-drop/$mark", title: "Remove this hook", control: .Buttons { list: [Press { key: "hook-drop/$mark", title: "Remove" }], busy: false } })
+    DeskGroup { title: id, lines }
+}
+pub fn hooks_page(d: Desk) -> DeskPage {
+    let p = d.hooks
+    let any = p.list.events.len() > 0
+    let run = DeskLine { key: "hooks", title: "Run hooks", note: "BloodBar can start your own programs, for example when a quota runs low. They run as you, so use only programs you trust.", enabled: any && !p.bad, control: .Switch { on: p.list.enabled } }
+    if any && p.stale { run.problem = "The hooks changed since you allowed them. None of them runs until you turn this on again."; run.problem_ink = .Orange }
+    let first: Vec<DeskLine> = [run]
+    if p.bad { first.push(DeskLine { key: "hooks-file", title: "BloodBar cannot use hooks.json", problem: "So no hook runs. It must be valid, belong to you, be no link, and nobody else may change it. BloodBar leaves the file as it is.", control: .Buttons { list: [Press { key: "folder", title: "Open in Finder" }], busy: false } }) }
+    let groups: Vec<DeskGroup> = [DeskGroup { lines: first }]
+    if !p.bad {
+        for r in p.list.events { groups.push(hook_group(d, r)) }
+        if p.list.events.len() < MOST_HOOKS {
+            groups.push(DeskGroup { title: "New hook", lines: [
+                DeskLine { key: "hook-add", title: "Program", note: "It first runs when any quota is used up. You can change that afterwards.", problem: if d.refused.lookup("hook-add") is .Some(x) { x.1.clone() } else { "" }, spoken: "Program of a new hook", control: .Add { hint: "/path/to/program", button: "Add Hook" } }
+            ], foot: "The program gets the figures as JSON on its standard input, and in variables such as BLOODBAR_USAGE_PERCENT. The hooks are in hooks.json in the settings folder." })
+        }
+    }
+    DeskPage { title: "Hooks", groups }
+}

@@ -11,8 +11,8 @@ import time
 
 def check(cli, home):
     marker = "must-not-be-inherited"
-    env = {"HOME": str(home), "BLOODBAR_HOME": str(home), "UNRELATED": marker,
-           "PATH": "/usr/bin:/bin", "BLOODBAR_DASHBOARD_TOKEN": marker}
+    env = {"HOME": str(home), "BLOODBAR_HOME": str(home), "UNRELATED": marker, "ANTHROPIC_API_KEY": marker,
+           "PATH": "/usr/bin:/bin", "LANG": "de_DE.UTF-8", "BLOODBAR_DASHBOARD_TOKEN": marker}
     def run(*args, expected=0, data=None):
         result = subprocess.run([cli, *args], env=env, input=data, timeout=6, capture_output=True, text=True)
         if result.returncode != expected:
@@ -48,7 +48,8 @@ def check(cli, home):
     dest = home / "event"
     script.write_text("""#!/bin/sh
 set -eu
-test -z "${UNRELATED-}${BLOODBAR_DASHBOARD_TOKEN-}"
+test -z "${UNRELATED-}${BLOODBAR_DASHBOARD_TOKEN-}${ANTHROPIC_API_KEY-}${BLOODBAR_HOME-}"
+test "$PATH" = /usr/bin:/bin && test "$LANG" = de_DE.UTF-8 && test "$HOME" -ef "$(dirname "$0")"
 test "$2" = "two words"
 test "$3" = ""
 test "$BLOODBAR_PROVIDER" = claude

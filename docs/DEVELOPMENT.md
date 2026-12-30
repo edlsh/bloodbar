@@ -194,6 +194,14 @@ first turn of its parent that ends after it. Where that turn is too small or nam
 that it may count twice. Turning the switch off takes the costs away at once (`only_counted`) and deletes the sums, except where they have
 logs that are already deleted (`drop_more_costs`).
 
+OpenCodex is a proxy for Codex that serves other providers' models and writes one line for each request into `~/.opencodex/usage.jsonl`
+(or under `OPENCODEX_HOME`). With `OPENCODEX_COSTS` at Codex, off at first, `cost_opencodex.blood` counts its requests for Codex, OpenCode
+Go, Kimi, DeepSeek or Nous, whichever served them, in one `opencodex` source of its own. `cost_scan` takes the provider that was served, so
+each provider sees only its own requests. Only OpenAI's own route uses OpenAI's prices; the other routes use the price list, and what has
+none stays unknown, never $0.00. A log OpenCodex renamed to `usage-segments/*.pending.jsonl` keeps its name and is read on; compressed
+ones stay as sums of deleted logs. `OPENCODEX_HIDES_CODEX` leaves Codex's own logs out while OpenCodex has requests of Codex; otherwise
+the total says that requests can count twice. Added accounts have neither switch.
+
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.

@@ -95,6 +95,11 @@ priv fn plugin_at(node: str, script: str, base: str, id: str) -> Option<(Plugin,
     }
     .Some((p, path))
 }
+priv fn readable_plugin(base: str, id: str) -> Option<Plugin> needs { LocalAgents, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let .Ok((node, script)) = plugin_host() else { return .None }
+    let (p, _) = plugin_at(node, script, base, id) ?? return .None
+    .Some(p)
+}
 priv fn plugin_keys(home: str, p: Plugin, args: Vec<str>) -> u8 needs { Security, std.sys.Stdio, std.sys.Fs } {
     if args.len() != 5 { return 64 }
     if p.keys().is_empty() { return plugin_error("This plugin did not declare a key.") }
@@ -105,6 +110,17 @@ priv fn plugin_keys(home: str, p: Plugin, args: Vec<str>) -> u8 needs { Security
     let value = trim((std.sys.Stdio.read_all_bytes(4097) ?? return 1).to_str() ?? return 1)
     if value.is_empty() || value.len() > 4096 || has("[^ -~]", value) { return plugin_error("Expected a single header value.") }
     if save_secret(home, key, std.json.encode(BoundKey { digest: p.digest.clone(), value })) { 0 } else { plugin_error("Could not save the plugin key. Check your keyring.") }
+}
+// Forgetting a plugin leaves its keys, so it says how to remove them. `keys` is empty when nothing can read the plugin any more.
+priv fn keys_that_stay(id: str, keys: Vec<str>) -> Vec<str> {
+    if keys.is_empty() { return ["A key that you saved for it is still there. Remove it with: bloodbar plugin secret unset $id KEY", "KEY is the name under which you saved it."] }
+    let out = ["Keys that you saved for it are still there. Remove them with:"]
+    for key in keys { out.push("bloodbar plugin secret unset $id $key") }
+    out
+}
+test "forgetting a plugin names the command for each key that stays" {
+    assert keys_that_stay("acme", ["ID", "SECRET"]) == ["Keys that you saved for it are still there. Remove them with:", "bloodbar plugin secret unset acme ID", "bloodbar plugin secret unset acme SECRET"]
+    assert keys_that_stay("acme", [])[0].ends_with("bloodbar plugin secret unset acme KEY")
 }
 priv fn plugin_variable(id: str, key: str) -> str { "BLOODBAR_PLUGIN_${id.len()}_${id.upper().replace("-", "_")}_$key" }
 test "plugin credential names separate IDs and setting names without case collisions" {
@@ -230,7 +246,7 @@ priv fn plugin_hide(base: str, id: str) -> u8 needs { std.sys.Stdio, std.sys.Fs,
     if left.len() == all.len() || save_shown(base, left) { 0 } else { plugin_error("Could not save plugins.json.") }
 }
 // Also for a plugin whose file is gone. Its keys have names that only the file knows.
-priv fn plugin_forget(base: str, id: str, approval: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn plugin_forget(base: str, id: str, approval: str, keys: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if (std.sys.Fs.exists(approval) ?? true) && (try std.sys.Fs.remove(approval)).is_err() { return plugin_error("Could not remove the approval.") }
     let file = "$base/plugin-storage/$id.json"
     if std.sys.Fs.exists(file) ?? true {
@@ -244,7 +260,8 @@ priv fn plugin_forget(base: str, id: str, approval: str) -> u8 needs { std.sys.S
             .Err(_) => return plugin_error("Could not remove $file.")
         }
     }
-    say("The approval and the stored values of $id are gone. Remove its saved keys with: bloodbar plugin secret unset $id KEY")
+    say("The approval and the stored values of $id are gone.")
+    for line in keys_that_stay(id, keys) { say(line) }
     0
 }
 pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
@@ -258,8 +275,17 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents
     if (verb == "disable" || verb == "hide" || verb == "forget") && args.len() == 3 {
         let hidden = plugin_hide(base, id)
         if verb == "hide" { return hidden }
-        if verb == "forget" { return if hidden == 0 { plugin_forget(base, id, target) } else { hidden } }
+        if verb == "forget" {
+            if hidden != 0 { return hidden }
+            return plugin_forget(base, id, target, if readable_plugin(base, id) is .Some(p) { p.keys() } else { [] })
+        }
         return if (try std.sys.Fs.remove(target)).is_ok() { hidden } else { 1 }
+    }
+    // A saved key must be removable when nothing can read the plugin: its file is gone or damaged, or Node.js is missing.
+    if verb == "secret" && args.len() == 5 && args[2] == "unset" {
+        if !has("^[a-zA-Z][a-zA-Z0-9_]{0,63}$", args[4]) { return plugin_error("${args[4]} cannot be the name of a key.") }
+        if readable_plugin(base, id) is .Some(p) { return plugin_keys(home, p, args) }
+        return if forget_secret(home, "plugin/$id/${args[4]}") { 0 } else { 1 }
     }
     let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => return plugin_error(why) }
     if verb == "list" && args.len() <= 2 {

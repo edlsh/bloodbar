@@ -481,8 +481,19 @@ def verify_menu(p):
     p.cli("hide", "unit")
     assert p.values.exists()
     p.cli("show", "unit")
-    p.source.unlink()
-    p.cli("forget", "unit")
+    # The names of the keys come from the file. Without it, the command for them must still work. A name that
+    # no key can have shows that without a look into the Keychain.
+    p.make("return {primary: {usedPercent: 1}};", settings=[{"key": "SERVICE_KEY", "type": "secure"}])
+    assert "unset unit SERVICE_KEY" in p.cli("forget", "unit")
+    assert "did not declare" in p.refused("secret", "unset", "unit", "OTHER_KEY")
+    for lose in [lambda: p.source.write_text("damaged("), p.source.unlink]:
+        lose()
+        p.values.parent.mkdir(exist_ok=True)
+        p.values.write_text('{"version": 1, "values": {"a": "1"}}')
+        said = p.cli("forget", "unit")
+        assert "still there" in said and "unset unit KEY" in said, said
+        assert "cannot be the name of a key" in p.refused("secret", "unset", "unit", "not-a-name")
+        assert not p.values.exists()
     assert not p.values.exists() and not (home / "plugin-unit.enabled").exists() and json.loads(listed.read_text())["plugins"] == []
     p.cli("forget", "unit")
 
@@ -501,6 +512,9 @@ def verify_limits(p):
     done = "return {primary: {usedPercent: 1}};"
     sends(f'for (let i = 0; i < 64; i++) await ctx.http.get(ORIGIN + "/usage"); {done}', 64, ok=True)
     assert "more than 64 requests" in sends('for (;;) await ctx.http.get(ORIGIN + "/usage");', 64)
+    # A script that swallows the error must not come out with a total that is too low.
+    short = 'let n = 0; for (let i = 0; i < 70; i++) { try { await ctx.http.get(ORIGIN + "/usage"); n++; } catch {} } return {primary: {usedPercent: n}};'
+    assert "more than 64 requests" in sends(short, 64)
     # Also over a second attempt, repeated requests and optional ones.
     again = 'for (let i = 0; i < 40; i++) await ctx.http.get(ORIGIN + "/usage"); throw ctx.fail.rateLimited("x", {retryAfterSeconds: 0});'
     assert "more than 64 requests" in sends(again, 64)

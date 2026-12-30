@@ -367,6 +367,8 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 - Background reads are noninteractive. **Allow Keychain Access…** in the menu has macOS ask at once, for that one item. Only the named
   **Allow…** or **Import…** action can request an interactive read. For the CLI, use
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
+- BloodBar reads a browser's sign-in anew for each check and stores no copy of it. After you sign in again in the browser, the next
+  check uses the new one, and there is nothing to clear. `bloodbar allow` is needed only while macOS keeps the browser's key locked.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide
   how they store their own sessions. Treat the whole folder as sensitive.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable

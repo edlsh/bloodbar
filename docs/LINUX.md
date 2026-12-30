@@ -6,6 +6,10 @@ A quota that will run out before its reset says when, such as "Runs out in 1h, 3
 
 **Charts** below a provider shows how its quotas were used, what each day cost, and the service's own charts. The history builds up while the window or its tray icon runs. Point at a chart to see the figures of one place.
 
+**Small Window** in the tray menu opens a small window with the quotas of all providers. Some panels also open it with a middle click on the icon. Escape closes it.
+
+**Show quotas in the tray icon** under Settings, General draws the first two quotas of the first provider as two bars in the tray icon. A bar is red when the quota runs low or ends early, and grey when the last check failed. This is off until you turn it on, and needs `python3-gi-cairo`.
+
 ## Install on Ubuntu 24.04
 
 Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd64. Check it with `sha256sum -c BloodBar-<version>-linux-<arch>.tar.gz.sha256` in the directory containing both downloads. Extract the archive and run `bash BloodBar/install.sh`. This copies the program under your XDG data folder, creates a desktop launcher and links `~/.local/bin/bloodbar`. Add that directory to your PATH.
@@ -51,10 +55,11 @@ While BloodBar runs, a script or a panel of the same user can ask it:
 | `bloodbar window refresh` | Starts a check of all providers, as the timer does. It never pays again for an answer that costs money. |
 | `bloodbar window quit` | Ends BloodBar. |
 | `bloodbar window background` | Starts BloodBar in the tray, if it does not run yet. |
+| `bloodbar window small` | Opens the small window, and starts BloodBar if it does not run yet. |
 
 The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
 
-`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `summary`, `note`, `at` (when it was checked) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `summary`, `note`, `at` (when it was checked) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
 
 ## Build
 

@@ -60,7 +60,7 @@ def window(used, minutes, rest):
         "identity": {"email": "someone@example.com", "loginMethod": "Max"},
         "details": [{"title": "Keys", "rows": [{"label": "ci", "value": "$4.00", "progress": 0.25}],
                      "chart": {"kind": "line", "title": "Requests", "points": [{"label": "Mon", "value": 3}, {"label": "Tue", "value": 9}]}}]}},
-    {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "balance": 7, "period": "Spend"}}},
+    {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "limit": 10, "balance": 7, "period": "Spend"}}},
 ]))
 
 
@@ -111,6 +111,18 @@ def script(*args):
     child = subprocess.Popen([str(root / "bloodbar"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     until(f"an answer to {args}", lambda: child.poll() is not None)
     return child.returncode, child.stdout.read(), child.stderr.read()
+
+
+def pixel(path, x, y=32):
+    picture = desktop.GdkPixbuf.Pixbuf.new_from_file(path)
+    start = y * picture.get_rowstride() + x * picture.get_n_channels()
+    return tuple(picture.get_pixels()[start:start + 3])
+
+
+def bar_at(path, x, y=32):
+    """Whether the bar is filled there. The empty part is grey."""
+    colors = pixel(path, x, y)
+    return max(colors) - min(colors) > 40
 
 
 def drawn(view):
@@ -264,6 +276,72 @@ def checks():
     until("the page again", lambda: shown("Percentages show"))
     press(app.prefs, "Start at login", Gtk.CheckButton)
     until("no file for the login", lambda: settled() and not autostart.exists())
+
+    # The tray icon is BloodBar's own until the user wants the quotas in it.
+    if app.tray:
+        own = str(root / "icon.png")
+        assert app.tray.get_icon() == own
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Show quotas in the tray icon", Gtk.CheckButton)
+        until("a drawn icon", lambda: settled() and app.tray.get_icon() != own)
+        assert app.tray.get_icon_desc() == "Exa: Spend 30% used", app.tray.get_icon_desc()
+        first = app.tray.get_icon()
+        assert stat.S_IMODE(os.stat(os.path.dirname(first)).st_mode) == 0o700
+        # One bar: 30 percent of its 56 points are filled.
+        assert [bar_at(first, x) for x in (6, 18, 24, 58)] == [True, True, False, False]
+        # Claude first: two bars, and the first one warns.
+        app.settings("claude")
+        until("the page of Claude", lambda: shown("Place 2 of 2"))
+        press(app.prefs, "Move Up")
+        until("another icon", lambda: settled() and app.tray.get_icon() != first)
+        second = app.tray.get_icon()
+        assert app.tray.get_icon_desc() == "Claude: Session 50% used, Weekly 25% used"
+        red, green, blue = pixel(second, 10, 18)
+        assert red > 200 and green < 90 and blue < 90
+        assert bar_at(second, 14, 42) and not bar_at(second, 24, 42)
+        # The one before may still be loading in the panel. Older ones are gone.
+        assert os.path.exists(first)
+        app.failed = True
+        app.draw_icon()
+        assert not os.path.exists(first) and os.path.exists(second) and app.tray.get_icon().endswith("old.png")
+        app.failed = False
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Show quotas in the tray icon", Gtk.CheckButton)
+        until("BloodBar's own icon", lambda: settled() and app.tray.get_icon() == own)
+        app.settings("claude")
+        until("the page of Claude", lambda: shown("Place 1 of 2"))
+        press(app.prefs, "Move Down")
+        until("the old order", lambda: settled() and saved()["providers"] == ["exa", "claude"])
+
+    # The small window, from a script as from the tray. It follows a refresh, and closing it leaves BloodBar running.
+    asked.write_text("")
+    app.window.hide()
+    assert script("window", "small")[0] == 0
+    until("the small window", lambda: app.small and app.small.get_visible())
+    assert not app.window.get_visible()
+    seen = texts(app.small)
+    assert [x for x in seen if x in ("Claude", "Exa")] == ["Exa", "Claude"] and "Weekly" in seen and "someone" not in " ".join(seen), seen
+    assert not asked.read_text() and not any("80% used" in x for x in seen)
+    reports = json.loads((settings / "reports.json").read_text())
+    [claude] = [x for x in reports if x["provider"] == "claude"]
+    claude["usage"]["primary"]["usedPercent"] = 80
+    (settings / "reports.json").write_text(json.dumps(reports))
+    press(app.small, "Refresh")
+    until("a refresh from the small window", lambda: settled() and asked.read_text().split() == ["fresh"])
+    assert any("80% used" in x for x in texts(app.small)), texts(app.small)
+    app.small.close()
+    until("no small window", lambda: not app.small.get_visible())
+    app.open_small()
+    press(app.small, "Open BloodBar")
+    until("the large window", lambda: app.window.get_visible() and not app.small.get_visible())
+    if app.tray:
+        names_in_menu = [x.get_label() for x in app.tray.get_menu().get_children()]
+        assert names_in_menu[:2] == ["Usage & Spend", "Small Window"], names_in_menu
+        app.tray.get_menu().get_children()[1].activate()
+        until("the small window from the tray", app.small.get_visible)
+        app.small.close()
 
     # A change that cannot be saved says so and shows what is still in the file.
     app.settings()

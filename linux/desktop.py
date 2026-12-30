@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -25,7 +26,7 @@ def ask_window(args):
     sys.exit(client.run(["bloodbar", *args]))
 
 
-if __name__ == "__main__" and sys.argv[1:2] == ["window"] and sys.argv[2:3] != ["background"]:
+if __name__ == "__main__" and sys.argv[1:2] == ["window"] and sys.argv[2:3] not in (["background"], ["small"]):
     ask_window(sys.argv[1:])
 
 try:
@@ -87,6 +88,20 @@ def scroll(child):
 
 def spend(amount):
     return f"Today  ${amount['today']:,.2f}     7 days  ${amount['week']:,.2f}     30 days  ${amount['month']:,.2f}"
+
+
+def draw_tray(path, quotas, accent, old):
+    """An icon with a bar for each of these one or two quotas. Panels scale it, so it has only a few large shapes."""
+    import cairo
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
+    pen = cairo.Context(surface)
+    for i, q in enumerate(quotas):
+        top = 24 if len(quotas) == 1 else 12 + 24 * i
+        for wide, color in ((56, (.5, .5, .5, .55)), (56 * q["percent"] / 100, (.65, .65, .65, 1) if old else (.9, .2, .24, 1) if q["warn"] else accent)):
+            pen.set_source_rgba(*color)
+            pen.rectangle(4, top, wide, 16)
+            pen.fill()
+    surface.write_to_png(str(path))
 
 
 def spot(points, kind, share):
@@ -177,7 +192,10 @@ class Chart(Gtk.Box):
 class Desktop(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-        self.window = self.tray = self.feed = self.timer = None
+        self.window = self.small = self.tray = self.feed = self.timer = None
+        # Drawn tray icons, in a folder that only this user can read, and the last ones. A panel may still be loading the one before.
+        self.icons = None
+        self.drawn = []
         self.choices_revision = 0
         self.loading = False
         # What to do after the load that is running: None, "draw" or "ask".
@@ -203,6 +221,8 @@ class Desktop(Gtk.Application):
         if command == "window":
             if what == "figures":
                 request.print_literal(json.dumps(self.figures(), ensure_ascii=False) + "\n")
+            elif what == "small":
+                self.open_small()
             elif what == "quit":
                 # The one who asked gets the answer first.
                 GLib.idle_add(self.quit)
@@ -218,7 +238,7 @@ class Desktop(Gtk.Application):
         """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
         frame = self.frame or {"rows": [], "text": ""}
         return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
-                "providers": [{key: row[key] for key in ("id", "name", "summary", "note", "at", "quotas")} for row in frame["rows"]]}
+                "providers": [{key: row[key] for key in ("id", "name", "icon", "summary", "note", "at", "quotas")} for row in frame["rows"]]}
 
     def build(self):
         self.window = Gtk.ApplicationWindow(application=self, title="BloodBar")
@@ -381,21 +401,7 @@ class Desktop(Gtk.Application):
         for row in rows:
             content = box(True, 5)
             content.set_border_width(10)
-            title = box()
-            icon = ROOT / "icons" / (row["icon"] + ".svg")
-            if icon.is_file():
-                try:
-                    mark = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon), 18, 18, True)
-                except GLib.Error:
-                    pass  # A system without the SVG loader still has the full name.
-                else:
-                    image = Gtk.Image.new_from_pixbuf(mark)
-                    image.set_valign(Gtk.Align.CENTER)
-                    image.get_style_context().add_class("bloodbar-mark")
-                    title.add(image)
-            provider = label(row["name"])
-            provider.get_style_context().add_class("bloodbar-provider")
-            title.pack_start(provider, True, True, 0)
+            title = self.heading(row)
             if row["at"]:
                 when = label(datetime.fromtimestamp(row["at"] / 1000).strftime("Checked %H:%M"))
                 when.get_style_context().add_class("bloodbar-secondary")
@@ -405,22 +411,7 @@ class Desktop(Gtk.Application):
             if not row["quotas"]:
                 content.add(label(row["summary"]))
             for q in row["quotas"]:
-                line = box()
-                name = label(q["label"])
-                name.set_size_request(110, -1)
-                line.add(name)
-                bar = Gtk.ProgressBar(fraction=q["percent"] / 100, valign=Gtk.Align.CENTER)
-                bar.get_style_context().add_class("bloodbar-limit")
-                if q["warn"]:
-                    line.get_style_context().add_class("bloodbar-warning")
-                line.pack_start(bar, True, True, 0)
-                remaining = ("⚠ " if q["warn"] else "") + q["figure"]
-                if q["reset"]:
-                    remaining += " · " + q["reset"]
-                figure = label(remaining, 1)
-                figure.set_size_request(146, -1)
-                line.add(figure)
-                content.add(line)
+                content.add(self.quota_line(q, 110))
                 if q["forecast"]:
                     early = label(q["forecast"])
                     early.set_margin_start(118)
@@ -444,17 +435,121 @@ class Desktop(Gtk.Application):
             panel.add(content)
             self.usage.add(panel)
         self.usage.show_all()
+        if self.small and self.small.get_visible():
+            self.draw_small()
         if self.tray:
+            self.draw_icon()
             menu = Gtk.Menu()
-            for name, action in [("Usage & Spend", self.present_usage), *[
+            for name, action in [("Usage & Spend", self.present_usage), ("Small Window", self.open_small), *[
                 (row["name"] + "   " + row["summary"], lambda ident=row["id"]: self.settings(ident)) for row in rows
             ], ("Refresh", self.refresh_by_hand), ("Copy Summary", self.copy_summary), ("Settings", self.settings), ("Quit", self.quit)]:
                 item = Gtk.MenuItem(label=name)
                 item.connect("activate", lambda _, run=action: run())
                 menu.append(item)
+                if action == self.open_small:
+                    small = item
             menu.show_all()
+            # For panels that pass on a middle click. The tray must let go of the old item before its menu goes away.
+            self.tray.set_secondary_activate_target(None)
             self.tray.set_menu(menu)
+            self.tray.set_secondary_activate_target(small)
             self.tray.set_label(rows[0]["summary"] if rows else "", "")
+
+    def heading(self, row):
+        title = box()
+        icon = ROOT / "icons" / (row["icon"] + ".svg")
+        if icon.is_file():
+            try:
+                mark = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon), 18, 18, True)
+            except GLib.Error:
+                pass  # A system without the SVG loader still has the full name.
+            else:
+                image = Gtk.Image.new_from_pixbuf(mark)
+                image.set_valign(Gtk.Align.CENTER)
+                image.get_style_context().add_class("bloodbar-mark")
+                title.add(image)
+        provider = label(row["name"])
+        provider.get_style_context().add_class("bloodbar-provider")
+        title.pack_start(provider, True, True, 0)
+        return title
+
+    def quota_line(self, q, room):
+        line = box()
+        name = label(q["label"])
+        name.set_size_request(room, -1)
+        line.add(name)
+        bar = Gtk.ProgressBar(fraction=q["percent"] / 100, valign=Gtk.Align.CENTER)
+        bar.get_style_context().add_class("bloodbar-limit")
+        if q["warn"]:
+            line.get_style_context().add_class("bloodbar-warning")
+        line.pack_start(bar, True, True, 0)
+        remaining = ("⚠ " if q["warn"] else "") + q["figure"]
+        if q["reset"]:
+            remaining += " · " + q["reset"]
+        figure = label(remaining, 1)
+        figure.set_size_request(146, -1)
+        line.add(figure)
+        return line
+
+    def draw_icon(self):
+        """The quotas of the first provider as the tray icon, when the user wants that. Otherwise BloodBar's own icon."""
+        rows = self.frame["rows"]
+        quotas = rows[0]["quotas"][:2] if rows and self.frame["tray"] and CAN_DRAW else []
+        path, words = ROOT / "icon.png", "BloodBar"
+        if quotas:
+            words = rows[0]["name"] + ": " + ", ".join(f"{q['label']} {q['figure']}" for q in quotas)
+            if not self.icons:
+                self.icons = tempfile.TemporaryDirectory(prefix="bloodbar-tray-")
+            # Panels remember an icon by its name, so another picture needs another name.
+            state = [f"{round(q['percent'])}{'w' if q['warn'] else ''}" for q in quotas] + (["old"] if self.failed else [])
+            path = Path(self.icons.name) / f"{'-'.join(state)}.png"
+            if not path.exists():
+                found, color = self.window.get_style_context().lookup_color("theme_selected_bg_color")
+                draw_tray(path, quotas, (color.red, color.green, color.blue, 1) if found else (.21, .52, .89, 1), self.failed)
+            if path not in self.drawn[-1:]:
+                self.drawn = [x for x in self.drawn if x != path] + [path]
+            for old in self.drawn[:-2]:
+                old.unlink(missing_ok=True)
+            self.drawn = self.drawn[-2:]
+        if self.tray.get_icon() != str(path) or self.tray.get_icon_desc() != words:
+            self.tray.set_icon_full(str(path), words)
+
+    def open_small(self):
+        if not self.small:
+            # Not one of the application's windows: BloodBar must not go on out of reach because this one still exists.
+            self.small = Gtk.Window(title="BloodBar", type_hint=Gdk.WindowTypeHint.UTILITY, skip_taskbar_hint=True,
+                                    window_position=Gtk.WindowPosition.MOUSE, default_width=360)
+            self.small.set_icon_from_file(str(ROOT / "icon.png"))
+            self.small.connect("delete-event", lambda window, _: window.hide() or True)
+            self.small.connect("key-press-event", lambda window, event: window.hide() if event.keyval == Gdk.KEY_Escape else None)
+            page = box(True)
+            page.set_border_width(10)
+            self.glance = box(True, 5)
+            pane = scroll(self.glance)
+            pane.set_propagate_natural_height(True)
+            pane.set_max_content_height(560)
+            page.pack_start(pane, True, True, 0)
+            line = box()
+            line.pack_start(button("Open BloodBar", lambda: (self.small.hide(), self.present_usage())), True, True, 0)
+            line.pack_start(button("Refresh", self.refresh_by_hand), True, True, 0)
+            page.add(line)
+            self.small.add(page)
+            page.show_all()
+        self.draw_small()
+        self.small.present()
+
+    def draw_small(self):
+        clear(self.glance)
+        rows = self.frame["rows"] if self.frame else []
+        if not rows:
+            self.glance.add(label("Enable a provider in Settings." if self.frame else "Loading…"))
+        for row in rows:
+            self.glance.add(self.heading(row))
+            for q in row["quotas"]:
+                self.glance.add(self.quota_line(q, 80))
+            if not row["quotas"]:
+                self.glance.add(label(row["note"] or row["summary"]))
+        self.glance.show_all()
 
     def fold(self, title, key, fill):
         """A closed part that stays open after a refresh. `fill` makes its content once it is open."""
@@ -704,6 +799,8 @@ class Desktop(Gtk.Application):
         ask.show()
 
     def do_shutdown(self):
+        if self.icons:
+            self.icons.cleanup()
         if self.feed:
             self.feed.stdin.close()
         for child in self.processes:

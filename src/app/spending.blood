@@ -91,20 +91,19 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str) -> Option<Ledg
     let ids = counted_ids(set)
     // Every name that the page draws or speaks comes from here.
     let veil = veil_of(set)
+    let last = day_number(today) ?? return .None
+    let period = page_period(set, ids, reports, last)
     let all = spenders_on(ids, reports, today)
-    if all.len() == 0 { return .None }
+    if all.len() == 0 && period.days <= PAGE_DAYS { return .None }
     for i in 0..all.len() {
         all[i].name = veil.name(all[i].id)
         // A fine-tuned model can have the name of an organization in its own.
         if veil.on { if plain_history(.Some(all[i].history.clone())) is .Some(h) { all[i].history = h.clone() } }
     }
-    let last = day_number(today) ?? return .None
     let first = std.u64.MAX
     // Some providers report months or other labels, which have no place on a chart of days.
     for a in all { for e in a.history.entries { if day_number(e.date) is .Some(n) { if n < first { first = n } } } }
-    if first > last { return .None }
-    if last - first >= PAGE_DAYS { first = last - PAGE_DAYS + 1 }
-    let l = Ledger { sources: all.map { a => Source { id: a.id.clone(), name: a.name.clone() } }, first, last }
+    let l = Ledger { sources: all.map { a => Source { id: a.id.clone(), name: a.name.clone() } }, first, last, period }
     for k in 0..all.len() { for e in all[k].history.entries {
         let day = day_number(e.date) ?? continue
         l.parts.push(SpentPart { day, source: k, model: model_name(e.model ?? all[k].name), spent: Spent { cost: e.cost, input: e.inputTokens, output: e.outputTokens, requests: e.requests
@@ -115,6 +114,12 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str) -> Option<Ledg
         if day + PAGE_DAYS > last && day <= last { l.parts.push(SpentPart { day, source: k, model: model_name(e.model ?? all[k].name), spent: Spent { unfinished: (e.incompleteRequestCount ?? 0).to_f64() } }) }
     } }
     add_activity(mut l, set, ids, reports)
+    if period.days > PAGE_DAYS {
+        add_period(mut l, set, ids, reports)
+        for x in l.parts { if x.day >= period.from && x.day < first { first = x.day } }
+    }
+    if first > last { return .None }
+    l.first = if first < period.from { period.from } else { first }
     // The provider that cost the most has the strongest shade.
     let sums: Vec<f64> = []
     let order: Vec<u64> = []
@@ -124,7 +129,48 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str) -> Option<Ledg
     for n in 0..order.len() { place[order[n]] = n }
     l.sources = order.map { k => l.sources[k].clone() }
     for i in 0..l.parts.len() { l.parts[i].source = place[l.parts[i].source] }
+    for i in 0..l.named.len() { l.named[i].source = place[l.named[i].source] }
     .Some(l)
+}
+/// The days that the page is about: those that the user chose, or the last 30 while the reports are still from another choice.
+priv fn page_period(set: Settings, ids: Vec<str>, reports: Vec<Report>, last: u64) -> Stretch {
+    let p = period_of(set.costPeriod, last)
+    let usual = Stretch { from: if last >= PAGE_DAYS { last - PAGE_DAYS + 1 } else { 0 }, days: PAGE_DAYS }
+    if p.name == period_of("", last).name { return usual }
+    if p.days() <= PAGE_DAYS { return Stretch { from: p.first, days: p.days() } }
+    let first = if p.name == ALL_DAYS { usual.from } else { p.first }
+    for r in reports {
+        if !ids.contains(r.provider) || (r.costs.is_none() && r.activity.is_empty() && r.period.is_none()) { continue }
+        if r.period is .Some(q) && q.name == p.name { if p.name == ALL_DAYS { first = lesser(first, day_number(q.first) ?? first) }; continue }
+        if r.activity.len() < p.days() { return usual }
+    }
+    Stretch { from: first, days: last - first + 1 }
+}
+priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+// The place of an account among the sources, which it joins when it is new.
+priv fn Ledger.place(mut l: Ledger, set: Settings, id: str) -> u64 {
+    for i in 0..l.sources.len() { if l.sources[i].id == id { return i } }
+    l.sources.push(Source { id: id.clone(), name: veil_of(set).name(id) })
+    l.sources.len() - 1
+}
+// A period of more than the last 30 days: the sums of the days before the activity map, and the models of all its days.
+priv fn add_period(mut l: Ledger, set: Settings, ids: Vec<str>, reports: Vec<Report>) {
+    let whole: Vec<str> = []
+    for r in reports {
+        let q = r.period.clone() ?? continue
+        // What a provider reports itself goes before the logs.
+        if !ids.contains(r.provider) || wiring(r.provider).is_none() || (if r.usage is .Some(u) { u.costUsage.is_some() } else { false }) { continue }
+        let start = day_number(q.first) ?? continue
+        let k = l.place(set, r.provider)
+        for i in 0..q.costs.len() {
+            let x = Spent { cost: q.costs[i], input: q.tokens.get_cloned(i) ?? 0.0, unpriced: q.unpriced.get_cloned(i) ?? 0.0 }
+            if start + i + r.activity.len() <= (day_number(q.last) ?? 0) && x.any() { l.parts.push(SpentPart { day: start + i, source: k, model: "", spent: x }) }
+        }
+        whole.push(r.provider.clone())
+        for m in q.models { l.named.push(SpentPart { day: l.period.from, source: k, model: model_name(if set.hidePersonal { plain_model(m.name) } else { m.name }), spent: Spent { cost: m.cost, input: m.input, output: m.output, requests: m.requests, unpriced: m.unpriced, unfinished: m.unfinished } }) }
+    }
+    if whole.is_empty() { return }
+    for x in l.parts { if l.period.has(x.day) && !whole.contains(l.sources[x.source].id) { l.named.push(x.clone()) } }
 }
 // The days of the activity map. Only their sums are known, so for days before the chart they are parts without a model.
 priv fn add_activity(mut l: Ledger, set: Settings, ids: Vec<str>, reports: Vec<Report>) {
@@ -138,9 +184,7 @@ priv fn add_activity(mut l: Ledger, set: Settings, ids: Vec<str>, reports: Vec<R
         if wiring(r.provider).is_none() { continue }
         let end = l.last
         if r.costs is .Some(h) { end = day_number(h.windowEnd) ?? end }
-        let k = l.sources.len()
-        for i in 0..l.sources.len() { if l.sources[i].id == r.provider { k = i } }
-        if k == l.sources.len() { l.sources.push(Source { id: r.provider.clone(), name: veil_of(set).name(r.provider) }) }
+        let k = l.place(set, r.provider)
         for i in 0..r.activity.len() {
             let day = end + i + 1
             if day < l.use_first + r.activity.len() || day > l.last + r.activity.len() + 1 { continue }
@@ -278,7 +322,7 @@ priv fn Scene.map(mut s: Scene, l: Ledger, p: Picked, group: u64) needs { Ruler 
     if !open { return }
     // The other providers do not say what each day cost this far back.
     let logs = true
-    for k in 0..l.sources.len() { if kind_of(l.sources[k].id) != "codex" && kind_of(l.sources[k].id) != "claude" && l.sum(l.whole(), k + 1).any() { logs = false } }
+    for k in 0..l.sources.len() { if !from_logs(l.sources[k].id) && l.sum(l.whole(), k + 1).any() { logs = false } }
     if !logs { s.height += 2.0; s.note("Only what the logs on this Mac say.", .Fainter) }
 }
 
@@ -397,9 +441,10 @@ priv fn Scene.spent_chart(mut s: Scene, l: Ledger, p: Picked, paint: Vec<(Ink, f
 pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked = Picked {}) -> Option<Scene> needs { Ruler } {
     let l = ledger_of(set, reports, today) ?? return .None
     // The chart begins at the first day with a cost. A request that never finished can be older, and the sums say so.
-    let period = Stretch { from: if l.last >= PAGE_DAYS { l.last - PAGE_DAYS + 1 } else { 0 }, days: PAGE_DAYS }
-    let month = l.sum(period, 0)
-    if month.cost <= 0.0 && !month.unknown() { return .None }
+    let period = l.period
+    let month = l.recent(PAGE_DAYS)
+    let whole = l.sum(period, 0)
+    if month.cost <= 0.0 && !month.unknown() && whole.cost <= 0.0 && !whole.unknown() { return .None }
     let week = l.sum(Stretch { from: if l.last >= 7 { l.last - 6 } else { 0 }, days: 7 }, 0)
     let today = l.sum(Stretch { from: l.last }, 0)
     let paint: Vec<(Ink, f64)> = []
@@ -415,6 +460,11 @@ pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked
     let more = if reports.any({ r => counted.contains(r.provider) && (if r.costs is .Some(h) { h.historyLabel == COSTS_SO_FAR } else { false }) }) { " so far" } else { "" }
     for (name, x) in [("Today", today), ("7 days", week), ("30 days", month)] { stats.push(Stat { name: "$name$more", value: if x.unknown() { "–" } else { spent_dollars(x.cost, x.short(), 1000.0) }, note: "" }) }
     s.stats(stats)
+    // The chosen period, and a quarter of a year next to a longer one.
+    let own: Vec<(str, Spent)> = []
+    if period.days > RECENT_DAYS { own.push(("$RECENT_DAYS days", l.recent(RECENT_DAYS))) }
+    if period.days != PAGE_DAYS || set.costPeriod == MONTH_SO_FAR { own.push((page_name(set, period), whole)) }
+    if own.len() > 0 { s.height += 2.0; s.stats(own.map { x => Stat { name: "${x.0}$more", value: if x.1.unknown() { "–" } else { spent_dollars(x.1.cost, x.1.short(), 1000.0) }, note: "" } }) }
     s.height += 5.0
     s.spent_chart(l, p, paint, only, shown, 1)
     s.height += 3.0
@@ -427,6 +477,11 @@ pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked
     s.models(ranks, "", false, Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, 100)
     let missing = l.sum(shown, only).missing()
     if !missing.is_empty() { s.height += 2.0; s.note(missing, .Faint) }
+    if p.days == 0 && period.days > PAGE_DAYS {
+        let logs = true
+        for k in 0..l.sources.len() { if !from_logs(l.sources[k].id) && l.sum(period, k + 1).any() { logs = false } }
+        for t in [if logs { "" } else { "Other providers than Codex and Claude may not report all of these days." }, period_gap(period.days)] { if !t.is_empty() { s.height += 2.0; s.note(t, .Faint) } }
+    }
     s.ranking(l, p, only, shown, 120)
     s.map(l, p, 2)
     s.height += 6.0
@@ -435,10 +490,13 @@ pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked
     let left_out = left_out_note(set, reports)
     if !left_out.is_empty() { s.words(Box { x: PAD, y: s.height - 2.0, w: INNER, h: 15.0 }, left_out, 10.0, REGULAR, .Fainter, .Left); s.height += 13.0 }
     s.spoken = "Spending. Today$more ${today.money()}. Last 7 days$more ${week.money()}. Last 30 days$more ${month.money()}."
+    if own.len() > 0 { for x in own { s.spoken.push(" ${x.0}$more ${x.1.money()}.") } }
     if p.days > 0 { s.spoken.push(" ${shown.words()}: ${l.sum(shown, only).words()}.") }
     if !left_out.is_empty() { s.spoken.push(" $left_out") }
     .Some(s)
 }
+// "365 days", "Month to date" or "All"
+priv fn page_name(set: Settings, days: Stretch) -> str { if set.costPeriod == MONTH_SO_FAR || set.costPeriod == ALL_DAYS { period_of(set.costPeriod, 0).label } else { "${days.days} days" } }
 /// The accounts that report costs in dollars, also those that the user left out of the combined spending.
 pub fn spending_ids(set: Settings, reports: Vec<Report>) -> Vec<str> {
     let all = spenders(set.providers, reports).map { a => a.id.clone() }

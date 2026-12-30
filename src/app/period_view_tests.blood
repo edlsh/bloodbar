@@ -70,6 +70,10 @@ test "personal model names stay hidden in a chosen period" {
     let r = view_report(c, "rolling:365")
     assert std.json.encode(r).contains("acme-corp")
     assert !std.json.encode(veil_of(Settings { providers: ["codex"], hidePersonal: true }).report(r)).contains("acme-corp")
+    // The spending page hides them itself, whoever draws it.
+    let set = Settings { providers: ["codex"], costPeriod: "rolling:365", hidePersonal: true }
+    let page = provide { Ruler.Even } { spending_scene(set, [r.clone()], "2026-12-30") } ?? Scene { width: 0.0 }
+    assert page.items.len() > 0 && !shown_words(page, 0).contains("acme-corp")
 }
 test "Settings keeps a period, a number of days and a time zone" {
     provide { std.sys.Host } {
@@ -118,4 +122,62 @@ test "only another period or time zone asks for the logs again, and only of prov
     d.theme = COLOR.clone()
     assert counts_again(a, b) && counts_again(a, c) && !counts_again(a, d) && !asks_again(a, b) && !asks_again(a, c)
     assert log_ids(a) == ["codex", "claude@Work"]
+}
+
+priv fn view_page(name: str, reports: Vec<Report>, p: Picked = Picked {}) -> Scene { provide { Ruler.Even } { spending_scene(Settings { providers: ["codex", "claude", "cloudflare"], costPeriod: name.clone() }, reports, "2026-12-30", p) } ?? Scene { width: 0.0 } }
+priv fn view_claude(name: str) -> Report { let r = view_report(CostReport { days: [view_day("2026-08-20", "opus", .Some(6.0), 60.0), view_day("2026-12-30", "opus", .Some(2.0), 20.0)] }, name); r.provider = "claude"; r }
+test "the spending page has the sum and the models of the chosen period, and the usual ones stay" {
+    let words = view_words(view_page("rolling:365", [view_report(view_scan(), "rolling:365"), view_claude("rolling:365")]))
+    for x in ["Today", "$$3.00", "7 days", "30 days", "$$6.00", "90 days", "$$26.00", "365 days", "$$82.00", "old", "mid", "opus"] { assert words.contains(x) }
+    assert !words.contains("ancient")
+    let all = view_words(view_page(ALL_DAYS, [view_report(view_scan(), ALL_DAYS), view_claude(ALL_DAYS)]))
+    assert all.contains("All") && all.contains("$$482.00") && all.contains("ancient") && all.contains(period_gap(COST_KEPT_DAYS + 1))
+    // A short period and a month so far narrow the page.
+    let week = view_words(view_page("rolling:2", [view_report(view_scan(), "rolling:2")]))
+    assert week.contains("2 days") && week.contains("$$1.00") && week.contains("$$4.00")
+    let month = [view_report(CostReport { days: [view_day("2026-11-30", "mid", .Some(20.0), 200.0), view_day("2026-12-01", "new", .Some(3.0), 30.0)] }, MONTH_SO_FAR)]
+    assert view_words(view_page(MONTH_SO_FAR, month.to_vec())).contains("Month to date") && !view_words(view_page(MONTH_SO_FAR, month.to_vec())).contains("mid")
+}
+test "nothing changes on the spending page without a choice, or before the logs were read for it" {
+    let usual = [view_report(view_scan(), ""), view_claude("")]
+    let plain = view_page("", usual.to_vec())
+    assert !shown_words(plain, 0).contains("365 days")
+    // The reports are still from the time before the choice.
+    assert shown_words(view_page("rolling:365", usual.to_vec()), 0) == shown_words(plain, 0) && shown_words(view_page("rolling:30", usual.to_vec()), 0) == shown_words(plain, 0)
+    assert !view_words(view_page("rolling:365", [view_report(view_scan(), "rolling:365"), view_claude("")])).contains("365 days")
+}
+test "in a long period no day counts twice, and a provider's own report stays its own" {
+    let own = Report { provider: "cloudflare", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30", entries: [Entry { date: "2026-12-10", model: .Some("edge"), cost: 9.0, inputTokens: 5.0 }] }) }) }
+    let set = Settings { providers: ["codex", "claude", "cloudflare"], costPeriod: "rolling:365" }
+    let l = ledger_of(set, [view_report(view_scan(), "rolling:365"), view_claude("rolling:365"), own.clone()], "2026-12-30") ?? Ledger { sources: [], first: 0, last: 0 }
+    assert l.period.days == 365 && l.sum(l.period, 0).cost == 91.0 && day_text(l.first) == "2026-08-05"
+    let models = l.models(l.period, 0)
+    let sum = 0.0
+    for m in models { sum += m.spent.cost }
+    assert sum == 91.0 && models.map { m => m.name.clone() } == ["old", "mid", "edge", "opus", "new"] && !l.nameless(l.period, 0).any()
+    for i in 0..l.sources.len() { let part = 0.0; for m in l.models(l.period, i + 1) { part += m.spent.cost }; assert part == l.sum(l.period, i + 1).cost }
+    // One old month knows its sum, but not its models.
+    let august = Stretch { from: day_number("2026-08-01") ?? 0, days: 31 }
+    assert l.sum(august, 0).cost == 56.0 && l.models(august, 0).is_empty() && l.nameless(august, 0).any()
+    let words = view_words(view_page("rolling:365", [view_report(view_scan(), "rolling:365"), own]))
+    assert words.contains("Other providers than Codex and Claude may not report all of these days.")
+}
+test "today is the day in the time zone that costs are counted in" {
+    provide { std.sys.Host } {
+        // 21:00 in New York on December 28, 2026, which is the 29th in UTC and in Tokyo.
+        let now = 1798509600000.0
+        let wall = Wall { zone: -18000000.0 }
+        assert wall.day(now) == "2026-12-28" && cost_shift(Settings {}, now).is_none() && cost_shift(Settings { costZone: "Nowhere/City" }, now).is_none()
+        for (zone, shift) in [("Asia/Tokyo", 32400000.0f64), ("UTC", 0.0f64)] {
+            wall.costs = cost_shift(Settings { costZone: zone.clone() }, now)
+            assert wall.costs == .Some(shift) && wall.day(now) == "2026-12-29"
+        }
+        // Clock times stay those of this computer.
+        assert wall.here(now) == now - 18000000.0
+        let s = Settings { providers: ["codex"], costZone: "Asia/Tokyo" }
+        let r = Report { provider: "codex", at: now, costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-29", entries: [Entry { date: "2026-12-28", cost: 5.0 }, Entry { date: "2026-12-29", cost: 2.0 }] }) }
+        let menu = menu_deck(["codex"], [r.clone()], [], now, s, false, wall).spent ?? Lately {}
+        let linux = desktop_frame(s, [r.clone()], [], now, -18000000.0, cost_shift(s, now)).spending ?? Lately {}
+        assert menu.today == 2.0 && linux.today == 2.0 && menu.week == 7.0
+    }
 }

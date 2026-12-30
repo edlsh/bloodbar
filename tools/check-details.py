@@ -110,11 +110,16 @@ def main():
         (tools / "codex").write_text(usual)
         if run("cost", "--verbose").returncode != 1:
             bad.append("cost takes --verbose")
-        # Many copies at once, as the menu starts them. Every line must be whole.
+        # A copy that the menu starts never touches the log: the menu would wait for its end.
         settings = json.loads((data / "config.json").read_text())
         (data / "config.json").write_text(json.dumps({**settings, "logLevel": "steps"}))
+        run("usage", "--lines", "--no-cost", "--provider", "claude,codex")
+        if log.exists():
+            bad.append("a copy that is started with --lines writes the log")
+        # Many programs at once. Nobody waits for the log, so entries may be missing, but every line is whole.
+        asked = ["claude", "codex", "grok"]
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
-            for done in [pool.submit(run, "usage", "--lines", "--no-cost", "--provider", "claude,codex,grok") for _ in range(24)]:
+            for done in [pool.submit(run, "usage", "--no-cost", "--provider", ",".join(asked)) for _ in range(24)]:
                 done.result()
         text = log.read_text()
         clean("the log", text)
@@ -122,21 +127,35 @@ def main():
         for line in lines:
             if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (claude|codex|grok)(: [a-z -]+|  (source|request|browser|program|folder) .+)", line):
                 bad.append(f"the log has a damaged line: {line[:200]!r}")
-        checks = sum(1 for line in lines if re.search(r"Z (claude|codex|grok): ", line))
-        if not text.endswith("\n") or checks != 72:
-            bad.append(f"the log has {checks} checks instead of 72")
+        entries = lambda: re.findall(r"Z (claude|codex|grok): ", log.read_text() if log.exists() else "")
+        if not text.endswith("\n") or not entries() or len(entries()) > 72 or entries() != asked * (len(entries()) // 3):
+            bad.append(f"the entries in the log do not belong together: {entries()}")
         if stat.S_IMODE(log.stat().st_mode) != 0o600:
             bad.append("others may read the log")
-        # Another copy has the log for longer than usual, as in a queue on a busy Mac. The entry waits for its turn.
-        before = log.read_text().count("Z grok: ")
-        with open(data / ".bloodbar.log.lock") as turn:
-            fcntl.flock(turn, fcntl.LOCK_EX)
-            waiting = subprocess.Popen(["/usr/bin/sandbox-exec", "-f", str(rules), program, "usage", "--no-cost", "--provider", "grok"], env=env, cwd=temp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(2.5)
-            early = waiting.poll() is not None or log.read_text().count("Z grok: ") != before
-        waiting.communicate(timeout=120)
-        if early or log.read_text().count("Z grok: ") != before + 1:
-            bad.append("a check did not wait for its turn in the log")
+        # Another program has the log all the time. No result may come later for it, and the entry is dropped at the end.
+        for name, call in (("one provider", ["usage", "--no-cost", "--provider", "grok"]), ("three providers", ["usage", "--no-cost", "--provider", ",".join(asked)]),
+                           ("a time limit", ["usage", "--no-cost", "--timeout", "20", "--provider", ",".join(asked)]), ("guard", ["guard", "--provider", "grok"]),
+                           ("diagnose", ["diagnose", "--provider", "grok"]), ("cards", ["cards", "--no-cost", "--provider", "grok"]), ("dashboard", ["dashboard", "--no-cost", "--provider", "grok"])):
+            log.unlink(missing_ok=True)
+            # The best of three, because a busy Mac is slow at times.
+            spent = {}
+            for held in (False, True):
+                with open(data / ".bloodbar.log.lock", "w") as turn:
+                    if held:
+                        fcntl.flock(turn, fcntl.LOCK_EX)
+                        log.unlink(missing_ok=True)
+                    times = []
+                    for _ in range(3):
+                        started = time.monotonic()
+                        run(*call)
+                        times.append(time.monotonic() - started)
+                    spent[held] = min(times)
+                    if not held and len(entries()) != 3 * len(call[-1].split(",")):
+                        bad.append(f"{name}: the log has {entries()} after three calls")
+                    if held and log.exists():
+                        bad.append(f"{name}: written without the lock")
+            if spent[True] > spent[False] + 0.4:
+                bad.append(f"{name}: {spent[True]:.1f} s while the log is in use, and {spent[False]:.1f} s otherwise")
         # With a time limit each provider has a copy of its own. A program that hangs must not make its provider disappear.
         usual = (tools / "codex").read_text()
         (tools / "codex").write_text("#!/bin/sh\nexec /bin/sleep 30\n")

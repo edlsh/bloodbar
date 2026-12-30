@@ -373,26 +373,28 @@ esac; done
 
 
     # Commands before the first start of the menu bar app leave files, but nobody has chosen anything yet, so the first start still searches.
-    fresh, quiet = home / "fresh", home / "rules-fresh"
-    quiet.write_text(rules.read_text() + '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))\n')
-    names = ("codex", "claude")
-    for name in names:
-        (tools / name).write_text(f"#!/bin/sh\necho {name} >> '{started}'\nexit 1\n")
-        (tools / name).chmod(0o700)
-    env.update(BLOODBAR_HOME=str(fresh), SHELL="/nothing")
-    rules = quiet
-    for args, code in ((["usage"], 3), (["cards"], 3), (["guard", "--provider", "codex"], 69), (["dashboard"], 0), (["diagnose", "--provider", "codex"], 3), (["cost"], 0)):
-        shutil.rmtree(fresh, ignore_errors=True)
-        started.unlink(missing_ok=True)
-        run(*args, expected=code)
-        left_over = sorted(x.name for x in fresh.iterdir())
-        assert left_over and "config.json" not in left_over, (args, left_over)
-        assert ("no-browser" in left_over) == started.exists() == (args != ["cost"]), (args, left_over)
-        started.unlink(missing_ok=True)
-        run("first-start")
-        assert (fresh / "config.json").exists(), (args, "the first start took these files for use", left_over)
-        assert json.loads((fresh / "config.json").read_text())["providers"] == list(names) and not started.exists(), args
-    env["BLOODBAR_HOME"] = str(folder)
+    # Only macOS has the menu bar app and its first start.
+    if sys.platform == "darwin":
+        fresh, quiet = home / "fresh", home / "rules-fresh"
+        quiet.write_text(rules.read_text() + '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))\n')
+        names = ("codex", "claude")
+        for name in names:
+            (tools / name).write_text(f"#!/bin/sh\necho {name} >> '{started}'\nexit 1\n")
+            (tools / name).chmod(0o700)
+        env.update(BLOODBAR_HOME=str(fresh), SHELL="/nothing")
+        rules = quiet
+        for args, code in ((["usage"], 3), (["cards"], 3), (["guard", "--provider", "codex"], 69), (["dashboard"], 0), (["diagnose", "--provider", "codex"], 3), (["cost"], 0)):
+            shutil.rmtree(fresh, ignore_errors=True)
+            started.unlink(missing_ok=True)
+            run(*args, expected=code)
+            left_over = sorted(x.name for x in fresh.iterdir())
+            assert left_over and "config.json" not in left_over, (args, left_over)
+            assert ("no-browser" in left_over) == started.exists() == (args != ["cost"]), (args, left_over)
+            started.unlink(missing_ok=True)
+            run("first-start")
+            assert (fresh / "config.json").exists(), (args, "the first start took these files for use", left_over)
+            assert json.loads((fresh / "config.json").read_text())["providers"] == list(names) and not started.exists(), args
+        env["BLOODBAR_HOME"] = str(folder)
 
     # Help needs no settings, so it also works when they are damaged.
     (folder / "config.json").write_text("{")

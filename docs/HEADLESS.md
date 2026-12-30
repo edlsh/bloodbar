@@ -41,7 +41,8 @@ text and JSON stay as they were.
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
-`totalTokens` counts each token once. `lastActivity` is exact to the quarter hour. `--summary-only` prints CodexBar's summary, version 1.
+`totalTokens` counts each token once. `lastActivity` is exact to the quarter hour. The project "Not known" has costs that an older
+BloodBar counted without their folder. `--summary-only` prints CodexBar's summary, version 1.
 
 - **A cost that is not known is `null`,** never 0. `unpricedRequestCount` has the requests without a known price; their tokens count.
   `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.

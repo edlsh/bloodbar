@@ -45,9 +45,9 @@ struct Burn: Equatable {
     /// From the start to the check.
     let line: [Spot]
     /// Where the same speed leads: the moment when nothing is left, or the reset. Only when BloodBar forecasts it.
-    let ahead: Spot?
+    var ahead: Spot?
     /// When nothing is left, if that is clearly before the reset.
-    let empty: Date?
+    var empty: Date?
 
     /// Nothing for a window that a longer one blocks, because its own course says nothing then.
     init?(_ w: FigureWindow, checked: Date) {
@@ -125,13 +125,19 @@ extension ChartEntry {
     /// After the reset the old figure is wrong, and the new one is not known yet.
     func figure(_ w: FigureWindow) -> String { isOver(w) ? WidgetItem.unknown : w.figure }
 
+    /// The course to draw. A moment that has passed is no forecast any more, and nothing newer is known.
+    func course(_ w: FigureWindow, _ checked: Date) -> Burn? {
+        guard !isOver(w), var b = Burn(w, checked: checked) else { return nil }
+        if let empty = b.empty, empty <= date { (b.ahead, b.empty) = (nil, nil) }
+        return b
+    }
     /// What the course says in words, and the line below that.
     func outlook(_ w: FigureWindow, _ checked: Date) -> (String, String) {
         if isOver(w) { return ("Reset", "New figure not known yet") }
         let resets = w.reset.map { "Resets \(moment($0))" } ?? ""
         if let longer = w.blockedBy { return ("Blocked by \(longer)", resets) }
         if w.used >= 100 { return ("Used up", resets) }
-        if let empty = Burn(w, checked: checked)?.empty { return (empty <= date ? "May be used up now" : "Runs out \(moment(empty))", resets) }
+        if let empty = course(w, checked)?.empty { return ("Runs out \(moment(empty))", resets) }
         return (w.forecast == "start" ? "Just started" : w.forecast == "lasts" ? "Lasts until reset" : "", resets)
     }
 
@@ -212,7 +218,7 @@ struct ChartView: View {
                 Text(second).font(.system(size: 9)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: 108, alignment: .leading)
-            BurnChart(burn: entry.isOver(w) ? nil : Burn(w, checked: checked), late: w.late)
+            BurnChart(burn: entry.course(w, checked), late: w.late)
         }
         .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(spoken(w, checked, showUsed))
     }
@@ -228,7 +234,7 @@ struct ChartView: View {
                 Text(first.isEmpty ? "" : second).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(width: 136, alignment: .leading)
-            BurnChart(burn: entry.isOver(w) ? nil : Burn(w, checked: checked), late: w.late)
+            BurnChart(burn: entry.course(w, checked), late: w.late)
         }
         .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(spoken(w, checked, showUsed))
     }

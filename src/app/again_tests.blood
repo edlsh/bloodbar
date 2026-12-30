@@ -1,0 +1,186 @@
+namespace bloodbar
+
+priv const AGAIN_NOW: f64 = 1798468200000.0
+priv fn signed_out(id: str, kind: str) -> Report { Report { provider: id.clone(), at: AGAIN_NOW, kind: kind.clone(), error: "The sign-in has expired." } }
+
+test "only an account whose sign-in is missing or over gets a way back" {
+    assert needs_sign_in(signed_out("codex", "authentication-expired")) && needs_sign_in(signed_out("codex", "missing-credential"))
+    for kind in ["", "transport", "rate-limited", "permission-denied", "api-failure"] { assert !needs_sign_in(signed_out("codex", kind)) }
+    // macOS has the sign-in and only has to be asked.
+    let locked = signed_out("claude", "missing-credential")
+    locked.approvals = ["claude-code"]
+    assert !needs_sign_in(locked)
+}
+priv fn again_ways(id: str, s: Settings) -> Again {
+    let w = wiring(id) ?? return Again { id: "", title: "" }
+    let tools: Vec<str> = []
+    let apps: Vec<str> = []
+    if login_tool(w.kind()) is .Some((x, _)) { tools.push(x) }
+    if login_app(w.kind()) is .Some((x, _)) { apps.push(x) }
+    best_way(w, sign_ins(w, tools, apps, "Chrome", s), s)
+}
+priv fn again_set(id: str, mode: str) -> Settings { let s = Settings { providers: [id.clone()] }; if id.contains("@") { s.accounts = [id.clone()] }; assert set_mode(mut s, wiring(id) ?? Wiring { id: "", name: "", labels: [] }, mode); s }
+test "the way back is one that works on this Mac" {
+    let tool = again_ways("claude", Settings {})
+    assert tool.way == "tool" && tool.title == "Sign in with claude"
+    let w = wiring("factory") ?? return assert false
+    let both: Vec<SignIn> = [SignIn { way: "tool", title: "Sign in with droid", note: "", ready: false }, SignIn { way: "web", title: "Sign in on the web", note: "" }]
+    // What this Mac lacks is not offered.
+    assert best_way(w, both, Settings {}).way == "web"
+    both[0].ready = true
+    assert best_way(w, both, Settings {}).way == "tool"
+    let none = best_way(w, [], Settings {})
+    assert none.way.is_empty() && none.title == "Open its settings to sign in"
+}
+// One check as the app makes it, with these files and answers.
+priv fn again_check(folder: str, id: str, env: Vec<str>, files: Vec<CaseHeader>, replies: Vec<CaseReply>) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
+    let at = Place { home: folder.clone(), folder: "$folder/data", env: env.clone() }
+    provide { Http.Sourced(folder, replies), Keys.Fixed(Map.new()), Tool.Fixed(files, []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, Settings { providers: [id.clone()] }, at, "", false, mut k) }
+}
+test "a sign-in that the tool renews by itself gets no button, and a missing project no advice to sign in" {
+    for id in ["claude", "claude@Work", "claudeapi"] { assert !needs_sign_in(signed_out(id, "authentication-expired")) }
+    assert needs_sign_in(signed_out("claude", "missing-credential"))
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar again")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let old = std.sys.Clock.wall().ns.to_f64() / 1000000.0 - 86400000.0
+        let jwt = src_token("{\"exp\":${fixed(old / 1000.0, 0)}}")
+        let google = "{\"client_id\":\"a\",\"client_secret\":\"b\",\"refresh_token\":\"c\"}"
+        let cases: Vec<(str, str, str, str, str)> = [
+            ("codex", "$f/.codex/auth.json", "{\"tokens\":{\"access_token\":\"$jwt\",\"refresh_token\":\"r\"}}", "use", "Use Codex once")
+            ("gemini", "$f/.gemini/oauth_creds.json", "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expiry_date\":${fixed(old, 0)}}", "use", "Run `gemini` once")
+            ("gemini", "$f/.gemini/oauth_creds.json", "{\"access_token\":\"a\",\"expiry_date\":${fixed(old, 0)}}", "", "sign in with Google again")
+            ("vertexai", "$f/.config/gcloud/application_default_credentials.json", google, "other", "No Google Cloud project is set")
+            ("vertexai", "$f/none", "", "", "gcloud auth application-default login")
+        ]
+        for (id, path, text, remedy, words) in cases {
+            let r = again_check(f, id, [], [CaseHeader { name: path.clone(), value: text.clone() }], [])
+            assert r.remedy == remedy && r.error.contains(words) && needs_sign_in(r) == remedy.is_empty()
+            // Kept figures take over what helps now.
+            let kept: Vec<Report> = [Report { provider: id.clone(), at: 1.0, usage: .Some(Snapshot {}), remedy: "settings" }]
+            merge(mut kept, [Report { kind: "transport", ..r.clone() }], r.at)
+            assert kept[0].usage.is_some() && kept[0].remedy == remedy
+        }
+        // A key that the user gave comes before any sign-in.
+        let typed = again_check(f, "copilot", ["COPILOT_API_TOKEN=invented-key"], [], [src_answer("api.github.com", 401, "{}")])
+        assert typed.kind == "authentication-expired" && typed.remedy == "settings" && needs_sign_in(typed)
+    }
+    let shut = veil_of(Settings { hidePersonal: true })
+    assert shut.report(Report { remedy: "other", ..signed_out("vertexai", "missing-credential") }).error == "Vertex AI is not set up. The full message is hidden."
+}
+test "with a chosen source, a chosen browser profile or browsers turned off, the button opens Settings" {
+    for id in provider_ids() { for account in [id.clone(), "$id@Work"] {
+        let w = wiring(account) ?? continue
+        for mode in w.modes { if mode != "auto" { assert again_ways(account, again_set(account, mode)).way.is_empty() } }
+        let s = again_set(account, "auto")
+        s.cookies.insert(account.clone(), "off")
+        assert again_ways(account, s).way != "web"
+        s.cookies.insert(account.clone(), "on")
+        s.values.insert(secret_name(account, PROFILE), "Chrome/Profile 2")
+        assert again_ways(account, s).way != "web" && (!w.added() || again_ways(account, s).way != "app")
+    } }
+}
+test "only a sign-in that brings the figures is offered" {
+    // The website only adds budgets, team usage or a balance, or counts once it is the chosen source.
+    for id in ["copilot", "muse", "huggingface", "gemini", "siliconflow", "langdock"] {
+        let w = wiring(id) ?? return assert false
+        // Also for those whose website is off until the user turns it on.
+        let s = Settings {}
+        s.cookies.insert(id.clone(), "on")
+        assert best_way(w, sign_ins(w, [], [], "", s), s).way.is_empty()
+    }
+    assert again_ways("muse", Settings {}).title == "Sign in with muse" && again_ways("gemini", Settings {}).way == "tool"
+    // Kimi's app and tool belong to the Chinese site.
+    let s = Settings {}
+    assert again_ways("kimi", s).way == "tool"
+    s.values.insert("kimi/KIMI_REGION", "international")
+    assert again_ways("kimi", s).way == "web"
+    // GitHub's own sign-in replaces a token, so it helps also when there is one.
+    provide { std.sys.Host } {
+        let set = Settings { providers: ["copilot", "factory"] }
+        set.values.insert("copilot/COPILOT_DEVICE_CLIENT_ID", "invented-client")
+        let at = Place { home: "/nonexistent", folder: "/nonexistent", env: ["SHELL=/nothing"] }
+        let refused = Report { remedy: "settings", ..signed_out("factory", "authentication-expired") }
+        let gone: Vec<Report> = [Report { remedy: "settings", ..signed_out("copilot", "authentication-expired") }, refused.clone(), signed_out("mistral", "missing-credential")]
+        let back = ways_back(gone, set, at)
+        // Mistral is off, so nobody asks for its sign-in.
+        assert back.len() == 2 && back[0].id == "copilot" && back[0].way == "github"
+        // Any other sign-in would lose against a key that was typed in.
+        assert back[1].id == "factory" && back[1].way.is_empty()
+        refused.remedy = ""
+        assert ways_back([refused], set, at)[0].way == "web"
+    }
+}
+layer Keys.PastedCookie(text: str): Keys {
+    fn password(service: str, account: str, prompt: bool) -> Secret { if account.ends_with("COOKIE_HEADER") { .Found { value: text.clone() } } else { .Missing } }
+    fn internet(server: str, prompt: bool) -> Secret { .Missing }
+}
+test "every website that is offered is asked with its sign-in, without a change of the settings" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar again")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let n: u64 = 0
+        let unasked: Vec<str> = []
+        for id in provider_ids() {
+            let w = wiring(id) ?? continue
+            let s = Settings { providers: [id.clone()] }
+            let site = w.site ?? continue
+            if best_way(w, sign_ins(w, [], [], "", s), s).way != "web" { continue }
+            let parts: Vec<str> = []
+            for x in [site.names.clone(), site.required.clone(), site.any_of.clone()] { for y in x { if !y.contains("*") { parts.push("$y=ada-cookie") } } }
+            // Mistral looks for a name of its own.
+            if parts.is_empty() { parts.push("session=ada-cookie"); parts.push("ory_session_x=ada-cookie") }
+            let raw = std.text.join(parts, "; ")
+            if id == "zoommate" { raw = "curl 'https://ai.zoom.us/ai-computer/api/v1/credits/status' -H 'authorization: ada-cookie' -H 'cookie: $raw'" }
+            let _ = try std.sys.write_text("$f/sent.txt", "")
+            let _ = provide { Http.Sourced(f, []), Keys.PastedCookie(raw), Tool.Fixed([], []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, s, Place { home: f.clone(), folder: "$f/data", env: ["SHELL=/nothing"] }, "", false, mut k) }
+            if !file_text("$f/sent.txt").contains("ada-cookie") { unasked.push(id.clone()) }
+            n += 1
+        }
+        assert unasked == [] && n > 25
+    }
+}
+test "the page has a button for a new sign-in, which waits behind a locked Keychain item" {
+    let d = menu_deck(["codex"], [signed_out("codex", "authentication-expired")], [], AGAIN_NOW, Settings { providers: ["codex"] }, false)
+    assert extras_turn(d, View {}, { z => z.turn is .Do { act: DO_SIGN } }).is_none()
+    d.again = [Again { id: "codex", way: "tool", title: "Sign in with codex" }]
+    assert extras_said(d, View {}).contains("Sign in with codex…") && extras_turn(d, View {}, { z => z.turn is .Do { act: DO_SIGN } }).is_some()
+    d.locked = [Pending { id: "codex", item: "x", label: "Codex" }]
+    assert d.back(1).is_none() && extras_turn(d, View {}, { z => z.turn is .Do { act: DO_SIGN } }).is_none()
+}
+test "a click starts the sign-in, changes no setting, and says so when nothing opened" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar again")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let at = Place { home: folder.clone(), folder: folder.clone() }
+        let s = Settings { providers: ["claude", "factory", "mistral"] }
+        assert save_settings(folder, s)
+        let before = file_text("$folder/config.json")
+        provide { Hands.Noted(folder, true) } {
+            assert begin_sign_in(at, "/x/BloodBar", s, "claude", "tool")
+            assert file_text("$folder/hands.txt").contains("open $folder/sign-in-")
+            assert begin_sign_in(at, "/x/BloodBar", s, "factory", "web")
+            assert file_text("$folder/hands.txt").contains("open https://") && file_text("$folder/config.json") == before && !before.is_empty()
+            assert !begin_sign_in(at, "/x/BloodBar", s, "claude@Gone", "tool")
+            // The source was chosen after the menu was drawn.
+            assert set_mode(mut s, wiring("mistral") ?? return assert false, "api") && !begin_sign_in(at, "/x/BloodBar", s, "mistral", "web")
+        }
+        assert !provide { Hands.Noted(folder, false) } { begin_sign_in(at, "/x/BloodBar", s, "claude", "tool") }
+    }
+}
+test "credits and changelogs are offered only where there are some" {
+    let s = Settings {}
+    let codex = wiring("codex") ?? return assert false
+    assert credits_page(codex, s).starts_with("https://chatgpt.com/")
+    assert credits_page(wiring("claude") ?? return, s).is_empty()
+    s.optionalUsage = false
+    assert credits_page(codex, s).is_empty()
+    // Off until the user asks for them.
+    assert changelog_page("codex", s).is_empty()
+    assert apply_change(mut s, .Changelogs { on: true }).is_empty()
+    for id in ["codex", "claude", "gemini", "grok", "ibmbob"] { assert changelog_page(id, s).starts_with("https://") }
+    assert changelog_page("zai", s).is_empty()
+}

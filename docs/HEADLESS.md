@@ -106,8 +106,8 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
-`redacted` replaces the part before the @ of email addresses. The names of keys, models and the like in `pluginDetails` stay visible, so
-give a key a name that others may see, or use `none`. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
+`redacted` replaces the part before the @ of email addresses. Other names in `pluginDetails` stay visible, as in CodexBar: those of keys
+and models, but also of teams and computers. Use `none` when others must not see them. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
 replace the name of an added account, also in its ID; that ID works in `?provider=`.
 
 ### Not the same as CodexBar

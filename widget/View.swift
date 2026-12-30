@@ -69,7 +69,7 @@ struct QuotaView: View {
         // One column is easier to read, but has less room.
         let across = size == .medium || shown.count > 6 ? 2 : 1
         let more = data.more + data.items.count - shown.count
-        let stale = data.staleSince(entry.date)
+        let stale = data.staleSince(entry.date, first: shown.count)
         return VStack(alignment: .leading, spacing: 0) {
             if wide {
                 Grid(horizontalSpacing: 18, verticalSpacing: entry.title == nil ? 16 : 12) {
@@ -86,14 +86,13 @@ struct QuotaView: View {
             Spacer(minLength: 0)
             if stale != nil || more > 0 {
                 HStack(spacing: 4) {
-                    if let stale { Text("Checked \(moment(stale))") }
+                    if let stale { Text("\(shown.count > 1 ? "Oldest: " : "From ")\(moment(stale))") }
                     Spacer(minLength: 0)
                     if more > 0 { Text("+\(more) more") }
                 }
                 .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .opacity(stale == nil ? 1 : 0.6)
     }
 
     private func row(_ item: WidgetItem, _ showUsed: Bool) -> some View {
@@ -129,10 +128,11 @@ struct QuotaView: View {
             }
             .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
         }
+        .opacity(item.isStale(entry.date) ? 0.6 : 1)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.name)
         .accessibilityValue(over ? "\(spoken)reset, new figure not known yet" : blank ? item.label
-            : "\(spoken)\(item.figure) \(showUsed ? "used" : "left")\(late ? ", needs attention" : "")\(item.reset.map { ", resets \(moment($0))" } ?? "")")
+            : "\(spoken)\(item.figure) \(showUsed ? "used" : "left")\(late ? ", needs attention" : "")\(item.reset.map { ", resets \(moment($0))" } ?? "")\(item.isStale(entry.date) ? ", from \(moment(item.seen))" : "")")
     }
 
     /// "14:00" today, "Thu 14:00" this week, otherwise "17 Jan".

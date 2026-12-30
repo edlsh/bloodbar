@@ -422,6 +422,7 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 bloodbar usage                                       # everything that is on; add --json for scripts
 bloodbar cost                                        # Codex and Claude, last 30 days
 bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
+bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
@@ -435,6 +436,12 @@ bloodbar help
 ```
 
 `bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up.
+
+**When a provider fails,** its page in Settings has **Details of this check**: the sources that BloodBar tried, the servers with their
+HTTP status, the browsers it searched, and which program it uses. You can copy them or save them as a file in the settings folder. They
+come from the last check, and looking at them starts no new one. `bloodbar diagnose` checks now and prints the same, as JSON with `--json`
+or into a file with `--output FILE`. Neither has keys, cookies, email addresses, account names or answers in it. A folder that is not one of
+the usual ones shows only as "your own folder" or "a folder from your PATH", and a server of your own as "another server".
 
 **Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 

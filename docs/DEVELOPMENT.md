@@ -83,7 +83,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/preview`, `src/settings_preview`: save any card, any settings pane or the spending window as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
-  line there. `wall` has the clock times.
+  line there. `wall` has the clock times. `mac_day` says which day is today: add up or draw a
+  provider's costs only after `by_clock`, because many services count in UTC.
 
 ## Tools
 
@@ -163,6 +164,10 @@ older, an amount can go missing: once the older copy is touched, moved or copied
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.
+
+Use with tokens but a cost of 0 or none counts in `unpricedRequestCount`, unless the model is known to be free: see `free_model`,
+`pi_free` and `unpriced_requests`. This also holds for LiteLLM and Cloudflare. OpenRouter reports what it charged, so its 0 stays a 0.
+OpenCode writes cost and tokens together, so an answer without a cost is left out as unfinished.
 
 ## The quota feed
 

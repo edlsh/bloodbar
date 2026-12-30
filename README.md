@@ -111,15 +111,21 @@ looking at still shows up when it runs out early.
 company set for you.
 
 **Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
-percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**. An
-outage that a service reports shows in the menu, under its name.
+percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**.
+
+**Outages.** An outage that a service reports shows in the menu, under its name, with the time of the service's last update. For
+Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trouble.
+
+**Only the figures you want.** Each provider's page in Settings has a switch for every quota, amount and list in the menu.
+
+**Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget, in notices and under Usage in Settings. Accounts get numbers, and errors are
-shortened. Not covered: the command line, the web page (it has its own setting), the Linux window, the quota feed, and what you
-typed in Settings.
+organizations, in the menu, in the desktop widget, in notices, on the web page and under Usage in Settings. Accounts get numbers,
+and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, and
+what you typed in Settings.
 It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
@@ -463,7 +469,7 @@ come from the last check, and looking at them starts no new one. `bloodbar diagn
 or into a file with `--output FILE`. Neither has keys, cookies, email addresses, account names or answers in it. A folder that is not one of
 the usual ones shows only as "your own folder" or "a folder from your PATH", and a server of your own as "another server".
 
-**Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
+**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
 

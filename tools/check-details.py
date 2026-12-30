@@ -88,7 +88,8 @@ def main():
         (tools / "codex").write_text("#!/bin/sh\nexec /bin/sleep 30\n")
         late = run("diagnose", "--timeout", "3", "--provider", "codex,claude")
         clean("the output with a time limit", late.stdout + late.stderr)
-        for words in ("Codex: ", "Claude: no connection"):
+        # The record of the check that ran out of time is kept, so it says which program took so long.
+        for words in ("Codex: ", "  codex: gave no answer", "Claude: no connection"):
             if words not in late.stdout:
                 bad.append(f"with --timeout the output lacks {words!r}: {late.stdout[:300]}")
         if late.returncode != 3:

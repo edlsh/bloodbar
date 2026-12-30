@@ -1,5 +1,12 @@
 namespace bloodbar
 
+// 23:30 in New York on November 1, 2026, when summer time had ended that morning.
+priv const VIEW_DST_NOW: f64 = 1793593800000.0
+layer std.sys.Clock.CostPeriodDst: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: VIEW_DST_NOW.to_i64() * 1000000 } }
+    ..
+}
+
 // Today is 2026-12-30, a Wednesday.
 priv fn view_day(day: str, model: str, cost: Option<f64>, tokens: f64) -> CostDay { CostDay { day: day.clone(), model: model.clone(), input: tokens, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, requests: 1.0, cost, unpriced: if cost.is_none() { 1.0 } else { 0.0 } } }
 priv fn view_scan() -> CostReport { CostReport { days: [view_day("2025-02-10", "ancient", .Some(400.0), 4000.0), view_day("2026-08-05", "old", .Some(50.0), 500.0), view_day("2026-11-05", "mid", .Some(20.0), 200.0), view_day("2026-12-28", "new", .Some(3.0), 30.0), view_day("2026-12-30", "new", .Some(1.0), 10.0)] } }
@@ -158,6 +165,28 @@ test "nothing changes on the spending page without a choice, or before the logs 
     assert shown_words(view_page("rolling:365", usual.to_vec()), 0) == shown_words(plain, 0) && shown_words(view_page("rolling:30", usual.to_vec()), 0) == shown_words(plain, 0)
     assert !view_words(view_page("rolling:365", [view_report(view_scan(), "rolling:365"), view_claude("")])).contains("365 days")
 }
+priv fn view_all_row(days: Vec<CostDay>) -> bool {
+    let words = view_words(view_page(ALL_DAYS, [view_report(CostReport { days: days.clone() }, ALL_DAYS)]))
+    words.contains("All") && words.contains("30 days")
+}
+test "the spending page keeps the All row for short history" {
+    assert view_all_row([view_day("2026-12-24", "new", .Some(1.0), 10.0), view_day("2026-12-30", "new", .Some(2.0), 20.0)])
+    assert view_all_row([view_day("2026-12-29", "new", .Some(1.0), 10.0), view_day("2026-12-30", "new", .Some(2.0), 20.0)])
+    assert view_all_row([view_day("2026-12-01", "new", .Some(1.0), 10.0), view_day("2026-12-30", "new", .Some(2.0), 20.0)])
+}
+test "the spending page keeps the lower bound of period-only reports and their models" {
+    let short = CostReport { days: [view_day("2026-08-05", "old", .Some(50.0), 500.0)] }
+    short.short = true
+    let r = view_report(short, "rolling:365")
+    assert r.costs.is_none() && r.period is .Some(p) && p.short
+    let words = view_words(view_page("rolling:365", [r]))
+    assert words.contains("over $$50.00") && !words.contains("$$50.00") && words.contains("old")
+    let mixed = CostReport { days: [view_day("2026-08-05", "mixed", .Some(0.5), 50.0), view_day("2026-08-06", "mixed", .None, 50.0)] }
+    let r2 = view_report(mixed, "rolling:365")
+    assert r2.costs.is_none() && r2.period is .Some(p2) && !p2.short
+    let words2 = view_words(view_page("rolling:365", [r2]))
+    assert words2.contains("mixed") && words2.contains("over $$0.50") && !words2.contains("$$0.50")
+}
 test "in a long period no day counts twice, and a provider's own report stays its own" {
     let own = Report { provider: "cloudflare", at: 0.0, usage: .Some(Snapshot { costUsage: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30", entries: [Entry { date: "2026-12-10", model: .Some("edge"), cost: 9.0, inputTokens: 5.0 }] }) }) }
     let set = Settings { providers: ["codex", "claude", "cloudflare"], costPeriod: "rolling:365" }
@@ -307,6 +336,29 @@ test "a long period keeps over and no-price markers for unreadable logs and unpr
     for z in 0..page.zones.len() { if shown_words(page, z + 1).contains("Aug 1 – 31  ·  over $$0.50") { said = true } }
     assert said
 }
+test "a long period without prices counts tokens, never over dollars" {
+    let unpriced = view_report(CostReport { days: [view_day("2026-08-05", "odd", .None, 500.0)] }, "rolling:365")
+    let words = view_words(view_card(unpriced, 0))
+    assert words.contains("odd") && words.contains("500 tokens") && !words.any { w => w.contains("over $$") }
+    let short = CostReport { days: [view_day("2026-08-05", "zero", .Some(0.0), 500.0)] }
+    short.short = true
+    let words2 = view_words(view_card(view_report(short, "rolling:365"), 0))
+    assert words2.contains("zero") && words2.contains("500 tokens") && !words2.any({ w => w.contains("over $$") })
+}
+test "period-only reports count shared folders once, with and without recent days" {
+    for day in ["2025-06-01", "2026-11-01"] {
+        let c = CostReport { days: [view_day(day, "old", .Some(50.0), 500.0)] }
+        c.folders = [123u64]
+        let a = view_report(c, ALL_DAYS)
+        assert a.costs.is_none() && a.period is .Some(p) && p.folders == [123u64]
+        let b = a.clone(); b.provider = "claude@Work"
+        let set = Settings { providers: ["codex", "claude@Work"], costPeriod: ALL_DAYS }
+        let l = ledger_of(set, [a, b], "2026-12-30", 0.0) ?? Ledger { sources: [], first: 0, last: 0 }
+        let uses = Spent {}
+        for x in l.uses { uses.add(x) }
+        assert l.sources.len() == 1 && l.sum(l.period, 0).cost == 50.0 && (if day == "2026-11-01" { uses.cost == 50.0 } else { uses.cost == 0.0 })
+    }
+}
 test "long periods count shared folders once, in period sums and the activity map" {
     let c = CostReport { days: [view_day("2026-08-05", "old", .Some(50.0), 500.0), view_day("2026-12-29", "new", .Some(1.0), 10.0)] }
     c.folders = [123u64]
@@ -347,6 +399,26 @@ test "a chosen cost zone begins its day at the zone's own midnight when summer t
         let frame = desktop_frame(Settings { providers: ["codex", "claude"], costZone: "America/New_York" }, [logs, quiet], [], now, 0.0, cost_shift(s, now), day, began)
         let lately = frame.spending ?? Lately {}
         assert lately.today == 5.0 && lately.behind.is_none()
+    }
+}
+test "the Linux window takes the chosen cost zone across summer time from its data entry" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar dst window")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let s = Settings { providers: ["codex", "claude"], costZone: "America/New_York" }
+        let logs = Report { provider: "codex", at: VIEW_DST_NOW, costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-11-01", entries: [Entry { date: "2026-11-01", cost: 5.0 }] }) }
+        let late = parse_date("2026-11-01T04:30:00Z", 0.0) ?? 0.0
+        let quiet = Report { provider: "claude", at: late, usage: .Some(Snapshot {}) }
+        assert save_settings(folder, s.clone())
+        let all: Vec<Report> = [logs, quiet]
+        std.sys.write_text("$folder/reports.json", std.json.encode(all))?
+        provide { std.sys.Clock.CostPeriodDst, std.sys.Stdio.Capture } {
+            assert desktop_data("", Place { home: folder.clone(), folder: folder.clone() }, s, false, false) == 0
+            let f = std.json.decode<DesktopFrame>(std.sys.Stdio.Capture.stdout_text()?)?
+            let lately = f.spending ?? Lately {}
+            assert lately.today == 5.0 && lately.behind.is_none()
+        }
     }
 }
 test "the command groups days in the chosen cost zone, the same as reports" {

@@ -19,8 +19,15 @@ struct Spender { id: str, name: str, history: History, loose: Vec<Entry> = [], b
 // folders. Reports from a cache written before folders were recorded have none and are not dropped here; they clear on the first refresh.
 priv fn report_folders(r: Report) -> Vec<u64> {
     if r.usage is .Some(u) && u.costUsage.is_some() { return [] }
-    if r.costs is .Some(h) { return h.folders.clone() }
+    if r.costs is .Some(h) { if !h.folders.is_empty() { return h.folders.clone() } }
+    // A report with no use in the last 30 days keeps its folders only in its period sums.
+    if r.period is .Some(p) { return p.folders.clone() }
     []
+}
+priv fn report_short(r: Report) -> bool {
+    if r.costs is .Some(h) { if h.short == .Some(true) { return true } }
+    if r.period is .Some(p) { return p.short }
+    false
 }
 priv fn without_covered(reports: Vec<Report>, ids: Vec<str>) -> Vec<Report> {
     let out: Vec<Report> = []
@@ -225,12 +232,14 @@ priv fn page_period(set: Settings, ids: Vec<str>, reports: Vec<Report>, last: u6
     let usual = Stretch { from: if last >= PAGE_DAYS { last - PAGE_DAYS + 1 } else { 0 }, days: PAGE_DAYS }
     if p.name == period_of("", last).name { return usual }
     if p.days() <= PAGE_DAYS { return Stretch { from: p.first, days: p.days() } }
-    let first = if p.name == ALL_DAYS { usual.from } else { p.first }
+    // All history begins on the first day that the logs still hold.
+    let first = if p.name == ALL_DAYS { last + 1 } else { p.first }
     for r in without_covered(reports, ids.clone()) {
         if !ids.contains(r.provider) || (r.costs.is_none() && r.activity.is_empty() && r.period.is_none()) { continue }
         if r.period is .Some(q) { if q.name != p.name { return usual }; if p.name == ALL_DAYS { first = lesser(first, day_number(q.first) ?? first) }; continue }
         if r.activity.len() < p.days() { return usual }
     }
+    if p.name == ALL_DAYS && first > last { first = usual.from }
     Stretch { from: first, days: last - first + 1 }
 }
 priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
@@ -250,12 +259,14 @@ priv fn add_period(mut l: Ledger, set: Settings, ids: Vec<str>, reports: Vec<Rep
         if q.name != chosen || !ids.contains(r.provider) || wiring(r.provider).is_none() || (if r.usage is .Some(u) { u.costUsage.is_some() } else { false }) { continue }
         let start = day_number(q.first) ?? continue
         let k = l.place(set, r.provider)
+        // Unreadable logs make every sum of this source a lower bound too.
+        if q.short { l.sources[k].torn = true }
         for i in 0..q.costs.len() {
-            let x = Spent { cost: q.costs[i], input: q.tokens.get_cloned(i) ?? 0.0, unpriced: q.unpriced.get_cloned(i) ?? 0.0 }
+            let x = Spent { cost: q.costs[i], input: q.tokens.get_cloned(i) ?? 0.0, unpriced: q.unpriced.get_cloned(i) ?? 0.0, torn: q.short }
             if start + i + r.activity.len() <= (day_number(q.last) ?? 0) && x.any() { l.parts.push(SpentPart { day: start + i, source: k, model: "", spent: x }) }
         }
         whole.push(r.provider.clone())
-        for m in q.models { l.named.push(SpentPart { day: l.period.from, source: k, model: model_name(if set.hidePersonal { plain_model(m.name) } else { m.name }), spent: Spent { cost: m.cost, input: m.input, output: m.output, requests: m.requests, unpriced: m.unpriced, unfinished: m.unfinished } }) }
+        for m in q.models { l.named.push(SpentPart { day: l.period.from, source: k, model: model_name(if set.hidePersonal { plain_model(m.name) } else { m.name }), spent: Spent { cost: m.cost, input: m.input, output: m.output, requests: m.requests, unpriced: m.unpriced, unfinished: m.unfinished, torn: q.short } }) }
     }
     if whole.is_empty() { return }
     for x in l.parts { if l.period.has(x.day) && !whole.contains(l.sources[x.source].id) { l.named.push(x.clone()) } }
@@ -274,13 +285,15 @@ priv fn add_activity(mut l: Ledger, set: Settings, ids: Vec<str>, reports: Vec<R
         let end = l.last
         if r.costs is .Some(h) { end = day_number(h.windowEnd) ?? end }
         let k = l.place(set, r.provider)
+        let short = report_short(r)
+        if short { l.sources[k].torn = true }
         for i in 0..r.activity.len() {
             let day = end + i + 1
             if day < l.use_first + r.activity.len() || day > l.last + r.activity.len() + 1 { continue }
             day -= r.activity.len()
             // The clock was set back since the scan, as on a flight to the west. See by_clock.
             if day > l.last { day = l.last }
-            let x = Spent { cost: r.activity[i], input: r.activityTokens.get_cloned(i) ?? 0.0, unpriced: r.activityUnpriced.get_cloned(i) ?? 0.0, unfinished: r.activityUnfinished.get_cloned(i) ?? 0.0 }
+            let x = Spent { cost: r.activity[i], input: r.activityTokens.get_cloned(i) ?? 0.0, unpriced: r.activityUnpriced.get_cloned(i) ?? 0.0, unfinished: r.activityUnfinished.get_cloned(i) ?? 0.0, torn: short }
             let sum = l.uses[day - l.use_first]
             sum.add(x)
             l.uses[day - l.use_first] = sum
@@ -558,7 +571,7 @@ pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked
     let own: Vec<(str, Spent)> = []
     if period.days > RECENT_DAYS { let x = l.recent(RECENT_DAYS); own.push(("$RECENT_DAYS days${if still_open(l.behind, RECENT_DAYS) && !x.unknown() { " so far" } else { "" }}", x)) }
     let own_name = page_name(set, period)
-    if (period.days != PAGE_DAYS || set.costPeriod == MONTH_SO_FAR) && own_name != "7 days" { let x = whole; own.push(("${own_name}${if still_open(l.behind, period.days) && !x.unknown() { " so far" } else { "" }}", x)) }
+    if (period.days != PAGE_DAYS || set.costPeriod == MONTH_SO_FAR || set.costPeriod == ALL_DAYS) && own_name != "7 days" { let x = whole; own.push(("${own_name}${if still_open(l.behind, period.days) && !x.unknown() { " so far" } else { "" }}", x)) }
     if own.len() > 0 {
         let row = own.map { x => Stat { name: x.0.clone(), value: if x.1.unknown() { "–" } else { spent_dollars(x.1.cost, x.1.short(), 1000.0) }, note: "" } }
         // Below the three of the first row.

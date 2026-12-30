@@ -36,16 +36,18 @@ priv fn valid_rules(config: HookRules) -> bool {
 pub fn owner_file(path: str) -> bool needs { LocalAgents } {
     provide { std.mem.Arena } { LocalAgents.owned(std.ffi.CStr.from_str(path) ?? return false) }
 }
-priv fn hook_rules(folder: str) -> Option<(HookList, str)> needs { LocalAgents, std.sys.Fs } {
+priv fn hook_rules(folder: str) -> Option<(HookList, str)> needs { LocalAgents, std.sys.Fs } { hook_file(folder, owner_file("$folder/hooks.json"), owner_file("$folder/hooks.enabled")) }
+/// The rules, whether they may run, and the digest of their file. `mine` and `approved_by_me`: what owner_file says about the two files.
+pub fn hook_file(folder: str, mine: bool, approved_by_me: bool) -> Option<(HookList, str)> needs { std.sys.Fs } {
     let path = "$folder/hooks.json"
-    if !owner_file(path) { return .None }
+    if !mine { return .None }
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? return .None
     let config = std.json.decode_bytes<HookRules>(data.view_of()) ?? return .None
     if !valid_rules(config) { return .None }
     let hash = std.enc.hex_str(std.crypto.sha256(data.view_of()))
     let approval = "$folder/hooks.enabled"
     let enabled = false
-    if owner_file(approval) {
+    if approved_by_me {
         if (try std.sys.Fs.read_regular_bounded_nofollow(approval, 64)) is .Ok(b) { enabled = (b.to_str() ?? "") == hash }
     }
     .Some((HookList { enabled, events: config.events }, hash))
@@ -55,16 +57,47 @@ priv fn hook_rules(folder: str) -> Option<(HookList, str)> needs { LocalAgents, 
 priv struct Event {
     name: str, provider: str, at: f64, lane: str = "", status: str = ""
     first: Option<Limit> = .None, second: Option<Limit> = .None
+    // See hook_budget.
+    spent: Option<Cost> = .None
+    plan: Option<PlanSeen> = .None
 }
 
 // The same allowlist is used for stdin and the child environment. No raw reports,
 // email addresses, provider errors, tokens, command lines or account names.
-priv struct Message { fields: Vec<str> = [], env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"] }
+priv struct Message { fields: Vec<str> = [], env: Vec<str> = [] }
+// Everything else that BloodBar was started with can hold a key, so a new name belongs here only if it never does.
+priv const HOOK_NAMES: [str; 10] = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR"]
+/// The usual part of an environment, which a hook gets too.
+pub fn hook_env(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in HOOK_NAMES { for e in all { if e.starts_with("$name=") && e.len() > name.len() + 1 { out.push(e.clone()); break } } }
+    if !out.any({ e => e.starts_with("PATH=") }) { out.push("PATH=/usr/bin:/bin:/usr/sbin:/sbin") }
+    out
+}
+// Without the traces of adding up fractions.
+priv fn hook_amount(x: f64) -> str { show_num(round(x * 1000000.0) / 1000000.0) }
 priv fn Message.field(mut m: Message, key: str, variable: str, value: str, number: bool) {
     if value.is_empty() { return }
     m.fields.push("${std.json.encode(key)}:${if number { value.clone() } else { std.json.encode(value) }}")
     m.env.push("BLOODBAR_$variable=$value")
     m.env.push("CODEXBAR_$variable=$value")
+}
+// A service's own text, so nothing but a short plain name gets through.
+priv fn hook_word(s: str) -> str { if has(r"^[A-Za-z0-9][A-Za-z0-9 _.+-]{0,63}\z", s) { s.clone() } else { "" } }
+// Only what a hook is told, so that a service's long text cannot make the event too large to deliver.
+priv fn hook_limit(l: Option<Limit>) -> Option<Limit> {
+    let x = l ?? return .None
+    .Some(Limit { usedPercent: x.usedPercent, windowMinutes: x.windowMinutes, resetsAt: x.resetsAt, quotaLimit: x.quotaLimit, quotaUsed: x.quotaUsed, quotaUnit: some(hook_word(x.quotaUnit ?? "")) })
+}
+priv fn hook_plan(p: Option<PlanSeen>) -> Option<PlanSeen> {
+    let x = p ?? return .None
+    if hook_word(x.raw).is_empty() { .None } else { .Some(PlanSeen { raw: x.raw.clone(), source: hook_word(x.source) }) }
+}
+// What was spent of a budget, for a provider without any quota. Without a limit the amount can be what is left of a prepaid balance.
+priv fn hook_budget(u: Snapshot) -> Option<Cost> {
+    if u.primary.is_some() || u.secondary.is_some() || u.tertiary.is_some() || !u.extraWindows.is_empty() || u.quotasUnread == .Some(true) { return .None }
+    let c = u.cost ?? return .None
+    if c.limit > 0.0 { .Some(Cost { used: c.used, limit: c.limit, currency: hook_word(c.currency) }) } else { .None }
 }
 priv fn Event.message(e: Event) -> Message {
     let m = Message {}
@@ -77,11 +110,26 @@ priv fn Event.message(e: Event) -> Message {
         m.field("usagePercent", "USAGE_PERCENT", std.json.encode(clamp(a.usedPercent / 100.0, 0.0, 1.0)), true)
         if a.windowMinutes is .Some(n) { m.field("windowMinutes", "WINDOW_MINUTES", std.json.encode(n), true) }
         if a.resetsAt is .Some(t) { m.field("resetAt", "RESET_AT", iso(t), false) }
+        if a.quotaLimit is .Some(top) {
+            if a.quotaUsed is .Some(n) { m.field("used", "USED", hook_amount(n), true) }
+            m.field("limit", "LIMIT", hook_amount(top), true)
+            m.field("unit", "UNIT", a.quotaUnit ?? "", false)
+        }
     }
     if e.second is .Some(b) {
         m.field("secondaryUsagePercent", "SECONDARY_USAGE_PERCENT", std.json.encode(clamp(b.usedPercent / 100.0, 0.0, 1.0)), true)
         if b.windowMinutes is .Some(n) { m.field("secondaryWindowMinutes", "SECONDARY_WINDOW_MINUTES", std.json.encode(n), true) }
         if b.resetsAt is .Some(t) { m.field("secondaryResetAt", "SECONDARY_RESET_AT", iso(t), false) }
+    }
+    if e.spent is .Some(c) {
+        m.field("used", "USED", hook_amount(c.used), true)
+        m.field("limit", "LIMIT", hook_amount(c.limit), true)
+        m.field("unit", "UNIT", c.currency, false)
+    }
+    if e.plan is .Some(p) {
+        m.field("plan", "PLAN", p.raw, false)
+        m.field("planSource", "PLAN_SOURCE", p.source, false)
+        m.field("planObservedAt", "PLAN_OBSERVED_AT", iso(e.at), false)
     }
     m
 }
@@ -122,7 +170,13 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
     }
     if !r.kind.is_empty() { return [] }
     let u = r.usage.clone() ?? return []
-    if e.name == "usage_updated" { e.first = u.primary; e.second = u.secondary; return [e] }
+    if e.name == "usage_updated" {
+        e.first = hook_limit(u.primary)
+        e.second = hook_limit(u.secondary)
+        e.plan = hook_plan(u.planSeen)
+        e.spent = hook_budget(u)
+        return [e]
+    }
     let b = old.clone() ?? return []
     if changed_hands(b, r) { return [] }
     let a = b.usage ?? return []
@@ -161,7 +215,7 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
             _ => false
         }
         if fire {
-            e.first = .Some(y.clone())
+            e.first = hook_limit(.Some(y))
             e.lane = if i == 0 { "session" } else if i == 1 { "weekly" } else if i == 2 { "tertiary" } else { "extra" }
             out.push(e.clone())
         }
@@ -207,13 +261,16 @@ priv fn HookState.attempts(mut state: HookState, rules: HookList, before: Vec<Re
 }
 
 pub linear struct RunningHook { child: std.sys.IoChild, deadline: u64 }
-priv fn start_hook(a: Attempt) -> Option<RunningHook> needs { std.sys.Process, std.sys.Clock } {
+// `usual` comes from hook_env.
+priv fn start_hook(a: Attempt, usual: Vec<str>) -> Option<RunningHook> needs { std.sys.Process, std.sys.Clock } {
     let m = a.event.message()
     let data = "{${std.text.join(m.fields, ",")}}\n"
     if data.len() > 4096 { return .None }
     let command = std.sys.command(a.rule.executable)
     command.args = a.rule.arguments.clone()
-    command.env = .Some(m.env)
+    let env = usual.clone()
+    for x in m.env { env.push(x.clone()) }
+    command.env = .Some(env)
     command.cwd = "/"
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
     let .Ok(c) = try std.sys.spawn_io(command, opts) else { return .None }
@@ -226,12 +283,14 @@ priv fn start_hook(a: Attempt) -> Option<RunningHook> needs { std.sys.Process, s
 // It accepts only a rule ID and an observation, never an executable or environment.
 @derive(std.Json)
 priv struct Delivery { id: str, digest: str, event: Event }
-priv fn supervised(a: Attempt, folder: str, digest: str) -> Option<RunningHook> needs { std.sys.Process, std.sys.Clock } {
+priv fn supervised(a: Attempt, folder: str, digest: str, usual: Vec<str>) -> Option<RunningHook> needs { std.sys.Process, std.sys.Clock } {
     let data = std.json.encode(Delivery { id: a.rule.id.clone(), digest: digest.clone(), event: a.event.clone() })
     if data.len() > 4096 { return .None }
     let cmd = std.sys.command(std.sys.Process.self_path() ?? return .None)
     cmd.args = ["hooks", "deliver"]
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODBAR_HOME=$folder"])
+    let env = usual.clone()
+    env.push("BLOODBAR_HOME=$folder")
+    cmd.env = .Some(env)
     cmd.cwd = "/"
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
     let .Ok(c) = try std.sys.spawn_io(cmd, opts) else { return .None }
@@ -239,24 +298,26 @@ priv fn supervised(a: Attempt, folder: str, digest: str) -> Option<RunningHook> 
     c.close_stdin()
     .Some(RunningHook { child: move c, deadline: std.sys.Clock.now() + ((a.rule.timeoutSeconds + 5.0) * 1e9).to_u64() })
 }
-priv fn deliver(folder: str) -> u8 needs { LocalAgents, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn deliver(folder: str, usual: Vec<str>) -> u8 needs { LocalAgents, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let bytes = std.sys.Stdio.read_all_bytes(4096) ?? return 1
     let d = std.json.decode_bytes<Delivery>(bytes.view_of()) ?? return 1
     let (list, hash) = hook_rules(folder) ?? return 1
-    if !list.enabled || d.digest != hash || !has("^[a-z0-9-]{1,64}$", kind_of(d.event.provider)) { return 1 }
-    for rule in list.events {
-        if rule.id == d.id && rule.event == d.event.name && rule.matches(d.event.provider) {
-            return if invoke(Attempt { rule: rule.clone(), event: d.event.clone() }).success { 0 } else { 1 }
-        }
-    }
-    1
+    let rule = d.rule(list, hash) ?? return 1
+    invoke(Attempt { rule, event: d.event.clone() }, usual)
+}
+// The rule to run. The last look before a program starts: the file must still be the one for which the event was meant, and approved.
+priv fn Delivery.rule(d: Delivery, list: HookList, hash: str) -> Option<HookRule> {
+    if !list.enabled || d.digest != hash || !has("^[a-z0-9-]{1,64}$", kind_of(d.event.provider)) { return .None }
+    for rule in list.events { if rule.id == d.id && rule.event == d.event.name && rule.matches(d.event.provider) { return .Some(rule.clone()) } }
+    .None
 }
 
-pub fn run_menu_hooks(mut state: HookState, mut running: Vec<RunningHook>, folder: str, before: Vec<Report>, fresh: Vec<Report>) needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let rules = hook_rules(folder) ?? return
+pub fn run_menu_hooks(mut state: HookState, mut running: Vec<RunningHook>, at: Place, before: Vec<Report>, fresh: Vec<Report>) needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rules = hook_rules(at.folder) ?? return
+    let usual = hook_env(at.env)
     for a in state.attempts(rules.0, before, fresh, now_ms()) {
         if running.len() >= 32 { return }
-        if supervised(a, folder, rules.1) is .Some(job) { running.push_linear(move job) }
+        if supervised(a, at.folder, rules.1, usual) is .Some(job) { running.push_linear(move job) }
     }
 }
 pub fn stop_hook(move job: RunningHook) needs { std.sys.Process } { let RunningHook { child, .. } = move job; std.sys.IoChild.abort(move child) }
@@ -270,15 +331,30 @@ pub fn check_hooks(move running: Vec<RunningHook>) -> Vec<RunningHook> needs { s
 }
 
 @derive(std.Json)
-priv struct HookResult { id: str, provider: str, event: str, success: bool }
-priv fn invoke(a: Attempt) -> HookResult needs { std.sys.Clock, std.sys.Process } {
-    let ok = false
-    if start_hook(a) is .Some(job) {
-        if (try job.child.wait_within((a.rule.timeoutSeconds * 1e9).to_u64())) is .Ok(.Some(.Code(0))) { ok = true }
-        stop_hook(move job)
-    }
-    HookResult { id: a.rule.id.clone(), provider: kind_of(a.event.provider), event: a.event.name.clone(), success: ok }
+priv struct HookResult { id: str, provider: str, event: str, success: bool, @std.Json(omit_empty) reason: str = "" }
+// How a hook ended, which `hooks deliver` hands on as its exit code. 1 means that the rule may not run any more.
+priv const HOOK_FINE: u8 = 0
+priv const HOOK_UNSTARTED: u8 = 2
+priv const HOOK_LATE: u8 = 3
+priv const HOOK_REFUSED: u8 = 4
+priv fn invoke(a: Attempt, usual: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Process } {
+    let .Some(job) = start_hook(a, usual) else { return HOOK_UNSTARTED }
+    let end = match try job.child.wait_within((a.rule.timeoutSeconds * 1e9).to_u64()) { .Ok(.Some(.Code(0))) => HOOK_FINE, .Ok(.None) => HOOK_LATE, _ => HOOK_REFUSED }
+    stop_hook(move job)
+    end
 }
+priv fn hook_result(r: HookRule, event: str, provider: str, end: u8) -> HookResult needs { std.sys.Fs } {
+    let problem = if end == HOOK_FINE { "" } else { program_problem(r.executable) }
+    let reason = if !problem.is_empty() { problem } else { match end {
+        HOOK_FINE => ""
+        HOOK_UNSTARTED => "BloodBar could not start it, or could not hand it the event."
+        HOOK_LATE => "It did not end within ${show_num(r.timeoutSeconds)} seconds."
+        HOOK_REFUSED => "The program itself reported an error."
+        _ => "The hooks changed or were turned off meanwhile."
+    } }
+    HookResult { id: r.id.clone(), provider: kind_of(provider), event: event.clone(), success: end == HOOK_FINE, reason }
+}
+priv fn HookResult.line(r: HookResult) -> str { if r.success { "ok" } else { "failed. ${r.reason}" } }
 priv fn hook_sample(name: str, id: str, now: f64) -> Event {
     let e = Event { name: name.clone(), provider: id.clone(), at: now }
     if name == "refresh_failed" { e.status = "network_error" }
@@ -289,6 +365,15 @@ priv fn hook_sample(name: str, id: str, now: f64) -> Event {
         e.first = .Some(Limit { usedPercent: if name == "quota_reset" { 0.0 } else if name == "quota_reached" { 100.0 } else { 95.0 }, windowMinutes: .Some(300.0), resetsAt: .Some(now + 60000.0) })
     }
     e
+}
+priv fn drop_approval(folder: str) -> bool needs { std.sys.Fs } { let path = "$folder/hooks.enabled"; !(std.sys.Fs.exists(path) ?? true) || (try std.sys.Fs.remove(path)).is_ok() }
+/// Stops all hooks. At once, and again as soon as nobody else is at work on them, because an approval could just be being written. After
+/// two seconds it no longer waits for the others.
+pub fn hooks_off(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let _ = drop_approval(folder)
+    let held = hold_settings(folder)
+    defer free_settings(move held)
+    drop_approval(folder)
 }
 priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, json: bool) -> u8 needs { LocalAgents, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let state = HookState {}
@@ -311,8 +396,8 @@ priv fn watch_hooks(at: Place, program: str, picked: Vec<str>, interval: u64, js
             // A previous delivery might have taken minutes. Re-check approval before the next one.
             let current = hook_rules(at.folder) ?? return 1
             if !current.0.enabled || current.1 != rules.1 { return 1 }
-            let result = invoke(a)
-            say(if json { std.json.encode(result) } else { "${result.id}  ${result.event}  ${result.provider}  ${if result.success { "ok" } else { "failed" }}" })
+            let result = hook_result(a.rule, a.event.name, a.event.provider, invoke(a, hook_env(at.env)))
+            say(if json { std.json.encode(result) } else { "${result.id}  ${result.event}  ${result.provider}  ${result.line()}" })
         }
         for r in reports { if r.kind.is_empty() { merge(mut before, [r.clone()], now_ms()) } }
         std.sys.Clock.sleep(std.time.seconds(interval.to_i64()))
@@ -344,12 +429,20 @@ pub fn hooks_command(args: Vec<str>) -> u8 needs { LocalAgents, std.sys.Fs, std.
         i += 1
     }
     if folder.is_empty() { return 1 }
-    if verb == "deliver" && args.len() == 2 { return deliver(folder) }
-    let approved = "$folder/hooks.enabled"
+    let given: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { given.push("$name=$value") }
+    if verb == "deliver" && args.len() == 2 { return deliver(folder, hook_env(given)) }
     if verb == "disable" {
-        if std.sys.Fs.exists(approved) ?? true { if (try std.sys.Fs.remove(approved)).is_err() { return 1 } }
-        return 0
+        if hooks_off(folder) { return 0 }
+        std.sys.Stdio.eprintln("Could not remove hooks.enabled in the BloodBar settings folder, so the hooks may still run.")
+        return 1
     }
+    let approved = "$folder/hooks.enabled"
+    // Nobody may change the rules between reading and approving them.
+    let held: Option<std.sys.Fs.Lock> = if verb == "enable" { hold_settings(folder) } else { .None }
+    let busy = held.is_none()
+    defer free_settings(move held)
+    if verb == "enable" && busy { std.sys.Stdio.eprintln("Another BloodBar is changing the settings, so the hooks stay as they are. Try again."); return 1 }
     let (list, hash) = hook_rules(folder) ?? {
         if verb == "list" && !(std.sys.Fs.exists("$folder/hooks.json") ?? true) { say(if json { std.json.encode(HookList {}) } else { "No hooks configured." }); return 0 }
         std.sys.Stdio.eprintln("Expected a valid, user-owned hooks.json in the BloodBar settings folder.")
@@ -366,23 +459,22 @@ pub fn hooks_command(args: Vec<str>) -> u8 needs { LocalAgents, std.sys.Fs, std.
     }
     if !list.enabled { std.sys.Stdio.eprintln("Hooks are disabled or changed. Check hooks.json and run bloodbar hooks enable."); return 1 }
     if verb == "watch" {
-        let at = Place { home, folder }
-        for (name, value) in std.sys.Env.vars() { at.env.push("$name=$value") }
+        let at = Place { home, folder, env: given }
         return watch_hooks(at, std.sys.Process.self_path() ?? return 1, ids, interval, json)
     }
     if verb != "test" || !hook_event(event) || ids.len() != 1 || wiring(ids[0]).is_none() { return 64 }
     let results: Vec<HookResult> = []
     let sample = hook_sample(event, ids[0], now_ms())
     for r in list.events { if r.event == event && r.matches(ids[0]) {
-        let success = false
-        if supervised(Attempt { event: sample.clone(), rule: r.clone() }, folder, hash) is .Some(job) {
+        let end = HOOK_UNSTARTED
+        if supervised(Attempt { event: sample.clone(), rule: r.clone() }, folder, hash, hook_env(given)) is .Some(job) {
             let RunningHook { child, .. } = move job
-            success = (try std.sys.IoChild.close_exit(move child)) is .Ok(.Code(0))
+            if (try std.sys.IoChild.close_exit(move child)) is .Ok(.Code(n)) { end = n }
         }
-        results.push(HookResult { id: r.id.clone(), event: event.clone(), provider: kind_of(ids[0]), success })
+        results.push(hook_result(r, event, ids[0], end))
     } }
     if json { say(if args.contains("--pretty") { std.json.encode_pretty(results) } else { std.json.encode(results) }) }
-    else { for r in results { say("${r.id}: ${if r.success { "ok" } else { "failed" }}") } }
+    else { for r in results { say("${r.id}: ${r.line()}") } }
     if results.len() == 0 || (results.any { r => !r.success }) { 1 } else { 0 }
 }
 test "a confirmed outage survives a failed quota reading in hooks watch" {
@@ -485,4 +577,132 @@ test "real hook transitions are separate by account, consume throttle on attempt
     reset.at += 601000.0
     let healthy = state.attempts(list, [unknown], [reset], 2000000.0)
     assert healthy.len() == 2 && healthy[0].event.name == "usage_updated" && healthy[1].event.name == "provider_recovered"
+}
+
+priv const HOOK_NOW: f64 = 1798468215000.0
+priv fn updated(u: Snapshot) -> Message {
+    let rule = HookRule { id: "a", enabled: true, event: "usage_updated", executable: "/usr/bin/true" }
+    let all = candidates(rule, .None, Report { provider: "codex@Client", at: HOOK_NOW, usage: .Some(u.clone()) })
+    if all.len() == 1 { all[0].message() } else { Message {} }
+}
+priv fn told_by(e: Event) -> Vec<str> { e.message().env }
+// Fails when a name comes twice, because then a hook cannot know which one counts.
+priv fn told(m: Message, name: str) -> str {
+    let all = m.env.filter { e => e.starts_with("BLOODBAR_$name=") }
+    assert all.len() <= 1
+    if all.is_empty() { "" } else { all[0][name.len() + 10..all[0].len()].clone() }
+}
+
+test "a hook gets the amount, the limit and their unit, when the service has them" {
+    let m = updated(Snapshot { primary: .Some(Limit { usedPercent: 16.52, quotaLimit: .Some(250.0), quotaUsed: .Some(41.2 + 0.1), quotaUnit: .Some("credits") }), cost: .Some(Cost { used: 9.0, limit: 10.0 }) })
+    assert told(m, "USED") == "41.3" && told(m, "LIMIT") == "250" && told(m, "UNIT") == "credits"
+    let text = std.text.join(m.fields, ",")
+    assert text.contains("\"used\":41.3,\"limit\":250,\"unit\":\"credits\"") && m.env.contains("CODEXBAR_USED=41.3") && m.env.contains("CODEXBAR_LIMIT=250")
+    // More than the limit is the service's own amount, although the percentage stops at 100.
+    let over = updated(Snapshot { primary: .Some(Limit { usedPercent: 100.0, quotaLimit: .Some(250.0), quotaUsed: .Some(300.0), quotaUnit: .Some("credits") }) })
+    assert told(over, "USED") == "300" && told(over, "LIMIT") == "250" && told(over, "USAGE_PERCENT") == "1.0"
+    // With a limit alone the amount is not worked out.
+    let half = updated(Snapshot { primary: .Some(Limit { usedPercent: 50.0, quotaLimit: .Some(250.0) }) })
+    assert told(half, "USED").is_empty() && told(half, "LIMIT") == "250" && told(half, "UNIT").is_empty()
+    // A percentage alone is no amount, and what an account spent besides is not the window's.
+    let bare = updated(Snapshot { primary: .Some(Limit { usedPercent: 12.0 }), cost: .Some(Cost { used: 9.0 }) })
+    assert told(bare, "USAGE_PERCENT") == "0.12" && told(bare, "USED").is_empty() && told(bare, "LIMIT").is_empty()
+    // A provider without windows has what was spent of its budget. Without a limit the amount can be a balance that is left.
+    let spent = updated(Snapshot { cost: .Some(Cost { used: 7.5, limit: 20.0, currency: "EUR" }) })
+    assert told(spent, "USED") == "7.5" && told(spent, "LIMIT") == "20" && told(spent, "UNIT") == "EUR"
+    let left = updated(Snapshot { cost: .Some(Cost { used: 7.5, balance: .Some(7.5), period: .Some("Prepaid credits") }) })
+    assert told(left, "EVENT") == "usage_updated" && told(left, "USED").is_empty() && told(left, "LIMIT").is_empty() && told(left, "UNIT").is_empty()
+    // An event about one quota tells that quota's amount.
+    let rule = HookRule { id: "a", enabled: true, event: "quota_low", threshold: 0.5, executable: "/usr/bin/true" }
+    let week = Limit { usedPercent: 40.0, quotaLimit: .Some(500.0), quotaUsed: .Some(200.0), quotaUnit: .Some("credits") }
+    let day = Limit { usedPercent: 10.0, quotaLimit: .Some(80.0), quotaUsed: .Some(8.0), quotaUnit: .Some("credits") }
+    let seen: Option<PlanSeen> = .Some(PlanSeen { raw: "pro", source: "usage_response" })
+    let was = Report { provider: "codex", at: HOOK_NOW, usage: .Some(Snapshot { primary: .Some(day.clone()), secondary: .Some(week.clone()), planSeen: seen.clone() }) }
+    week.usedPercent = 60.0
+    week.quotaUsed = .Some(300.0)
+    let found = candidates(rule, .Some(was), Report { provider: "codex", at: HOOK_NOW + 1.0, usage: .Some(Snapshot { primary: .Some(day), secondary: .Some(week), planSeen: seen }) })
+    assert found.len() == 1 && told(found[0].message(), "WINDOW") == "weekly" && told(found[0].message(), "USED") == "300" && told(found[0].message(), "LIMIT") == "500"
+    // The plan goes only with new figures.
+    assert told(found[0].message(), "PLAN").is_empty() && !std.json.encode(found[0]).contains("\"pro\"")
+}
+test "a budget goes out only for a provider without any quota" {
+    let budget: Option<Cost> = .Some(Cost { used: 7.5, limit: 20.0 })
+    let w: Option<Limit> = .Some(Limit { usedPercent: 12.0, quotaLimit: .Some(50.0), quotaUsed: .Some(6.0), quotaUnit: .Some("credits") })
+    let extra: Vec<Extra> = [Extra { id: "x", title: "X", window: Limit { usedPercent: 12.0 } }]
+    assert told(updated(Snapshot { cost: budget.clone() }), "USED") == "7.5"
+    // The first window's own amounts, once. The others have no place for theirs.
+    let first = updated(Snapshot { primary: w.clone(), cost: budget.clone() })
+    assert told(first, "USED") == "6" && told(first, "LIMIT") == "50" && told(first, "UNIT") == "credits"
+    for u in [Snapshot { secondary: w.clone(), cost: budget.clone() }, Snapshot { tertiary: w.clone(), cost: budget.clone() }, Snapshot { extraWindows: extra, cost: budget.clone() }, Snapshot { cost: budget.clone(), quotasUnread: .Some(true) }] {
+        let m = updated(u)
+        assert told(m, "EVENT") == "usage_updated"
+        for name in ["USED", "LIMIT", "UNIT"] { assert told(m, name).is_empty() }
+    }
+}
+test "a service's long or odd words never stop a hook, and never reach it" {
+    let long = "x".repeat(5000)
+    let rule = HookRule { id: "a", enabled: true, event: "usage_updated", executable: "/usr/bin/true" }
+    for odd in [long.clone(), "ada@example.com", "two\nlines", "credits\n", ""] {
+        let w = Limit { usedPercent: 50.0, title: .Some(long.clone()), resetDescription: .Some(long.clone()), quotaLimit: .Some(10.0), quotaUsed: .Some(5.0), quotaUnit: .Some(odd.clone()) }
+        let u = Snapshot { primary: .Some(w.clone()), secondary: .Some(w.clone()), planSeen: .Some(PlanSeen { raw: odd.clone(), source: "usage_response" }) }
+        let all = candidates(rule, .None, Report { provider: "codex", at: HOOK_NOW, usage: .Some(u) })
+        let text = std.json.encode(Delivery { id: "a", digest: feed_digest("x"), event: all[0].clone() })
+        assert text.len() < 4096 && !text.contains("xxxx") && !text.contains("ada")
+        let m = all[0].message()
+        assert told(m, "USED") == "5" && told(m, "UNIT").is_empty() && told(m, "PLAN").is_empty() && told(m, "PLAN_SOURCE").is_empty()
+    }
+    // The same for an event about one quota.
+    let low = HookRule { id: "b", enabled: true, event: "quota_low", threshold: 0.5, executable: "/usr/bin/true" }
+    let before = Limit { usedPercent: 10.0 }
+    let after = Limit { usedPercent: 60.0, resetDescription: .Some(long.clone()), quotaLimit: .Some(10.0), quotaUnit: .Some(long.clone()) }
+    let one = candidates(low, .Some(Report { provider: "codex", at: 1.0, usage: .Some(Snapshot { primary: .Some(before) }) }), Report { provider: "codex", at: 2.0, usage: .Some(Snapshot { primary: .Some(after) }) })
+    assert one.len() == 1 && std.json.encode(one[0]).len() < 1000
+}
+test "a delivery runs only the rule it was meant for, from the file that is approved" {
+    let rule = HookRule { id: "a", enabled: true, event: "usage_updated", provider: "codex", executable: "/usr/bin/true" }
+    let list = HookList { enabled: true, events: [rule.clone()] }
+    let d = Delivery { id: "a", digest: "now", event: Event { name: "usage_updated", provider: "codex", at: HOOK_NOW } }
+    assert d.rule(list, "now").is_some()
+    // Approved again meanwhile, but with other rules than this event was meant for.
+    assert d.rule(list, "later").is_none()
+    assert d.rule(HookList { events: [rule.clone()] }, "now").is_none()
+    assert Delivery { id: "b", ..d.clone() }.rule(list, "now").is_none()
+    for (name, provider) in [("quota_low", "codex"), ("usage_updated", "claude"), ("usage_updated", "../codex")] { assert Delivery { event: Event { name: name.clone(), provider: provider.clone(), at: HOOK_NOW }, ..d.clone() }.rule(list, "now").is_none() }
+    rule.enabled = false
+    assert d.rule(HookList { enabled: true, events: [rule] }, "now").is_none()
+}
+test "a failed hook says why" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hooks")?
+        defer t.close_quiet()
+        for (name, text) in [("fails", "#!/bin/sh\nexit 3\n"), ("hangs", "#!/bin/sh\nexec /bin/sleep 5\n"), ("plain", "#!/bin/sh\n")] { std.sys.write_text("${t.path()}/$name", text)? }
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", "${t.path()}/fails", "${t.path()}/hangs"]
+        let _ = std.sys.Process.run_status(allow)?
+        let event = hook_sample("quota_low", "codex", HOOK_NOW)
+        for (path, words) in [("/usr/bin/true", ""), ("${t.path()}/fails", "reported an error"), ("${t.path()}/hangs", "within 0.2 seconds"), ("${t.path()}/plain", "not a program that can be run"), ("${t.path()}/gone", "no file at this path")] {
+            let rule = HookRule { id: "a", enabled: true, event: "quota_low", executable: path.clone(), timeoutSeconds: 0.2 }
+            // Time enough for a busy Mac, except for the one that hangs.
+            if !path.ends_with("hangs") { rule.timeoutSeconds = 10.0 }
+            let r = hook_result(rule, "quota_low", "codex", invoke(Attempt { rule: rule.clone(), event: event.clone() }, []))
+            assert r.success == words.is_empty() && r.reason.contains(words) && r.line().starts_with(if words.is_empty() { "ok" } else { "failed. " }) && std.json.encode(r).contains("\"reason\"") == !words.is_empty()
+        }
+    }
+}
+test "a hook gets the plan as the service names it, and nothing that could be a person" {
+    let m = updated(Snapshot { primary: .Some(Limit { usedPercent: 1.0 }), planSeen: .Some(PlanSeen { raw: "pro_lite", source: "usage_response" }), identity: .Some(Identity { email: .Some("ada@example.com"), loginMethod: .Some("Pro Lite") }) })
+    assert told(m, "PLAN") == "pro_lite" && told(m, "PLAN_SOURCE") == "usage_response" && told(m, "PLAN_OBSERVED_AT") == iso(HOOK_NOW)
+    assert std.text.join(m.fields, ",").contains("\"plan\":\"pro_lite\",\"planSource\":\"usage_response\",\"planObservedAt\":\"")
+    for raw in ["ada@example.com", "two\nlines", "", "x".repeat(65)] {
+        let odd = updated(Snapshot { primary: .Some(Limit { usedPercent: 1.0 }), planSeen: .Some(PlanSeen { raw: raw.clone(), source: "usage_response" }) })
+        assert told(odd, "USAGE_PERCENT") == "0.01" && told(odd, "PLAN").is_empty() && told(odd, "PLAN_SOURCE").is_empty()
+    }
+    // The title that people see is not the service's name.
+    let titled = updated(Snapshot { primary: .Some(Limit { usedPercent: 1.0 }), identity: .Some(Identity { email: .Some("ada@example.com"), loginMethod: .Some("Pro Lite") }) })
+    assert told(titled, "PLAN").is_empty() && !std.text.join(titled.env, "\n").contains("ada")
+}
+test "a hook gets the usual environment and none of the rest" {
+    let all: Vec<str> = ["ANTHROPIC_API_KEY=invented", "PATH=/opt/tools/bin:/usr/bin", "HOME=/Users/ada", "LANG=de_DE.UTF-8", "LC_CTYPE=UTF-8", "LC_SECRET=invented", "HOMEBREW_TOKEN=invented", "$SERVE_TOKEN=invented", "BLOODBAR_HOME=/x", "SHELL=/bin/zsh", "TERM=", "HTTPS_PROXY=http://ada:invented@proxy.example"]
+    assert hook_env(all) == ["PATH=/opt/tools/bin:/usr/bin", "HOME=/Users/ada", "SHELL=/bin/zsh", "LANG=de_DE.UTF-8", "LC_CTYPE=UTF-8"]
+    assert hook_env([]) == ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
 }

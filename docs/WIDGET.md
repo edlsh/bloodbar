@@ -10,7 +10,7 @@ Add them from the widget gallery of macOS under BloodBar.
 | Switcher | One account at a time, with arrows to the others | Small, medium, large |
 | Burn-Down | How one quota was used since its start, an even pace, and where the present speed leads | Medium |
 | Two Burn-Downs | The same for the short and the long quota of one account | Medium |
-| History | The highest use in each of up to 30 windows that are over, and in the present one | Medium, large |
+| History | The highest use of one quota in each of up to 30 windows that are over, and in the present one. Or what an account used on each of the last days, in tokens or money | Medium, large |
 | Amount | One balance or cost as a number, only while you allow it | Small |
 
 A quota that is nearly used up, or that ends before its reset, is red and has a sign. Where a quota leads is decided by the app, as for the menu, and not by the widget. While it is too early to say, Burn-Down says "Just started" and draws no line ahead. While checks fail, the forecast stays what it was at the time of the figure, and it goes once the moment it names has passed. A quota that a longer one blocks has no course, and History shows what it used itself. History always shows what was used, also when the menu shows what is left. To choose an account, a provider or a quota, right-click the widget and select the edit command. Until then it shows the first one in the menu. An account that you turn off is not replaced by another one: the widget says that it is off. When BloodBar has so many accounts that some have no room in the shared file, it says "Not in the list" instead.
@@ -33,13 +33,17 @@ There are two files. Both are readable by the user only. The Switcher keeps the 
 
 macOS keeps the ID of the account that a widget is set to, so the ID never has the account's name in it. It comes from the provider and the name alone. It stays the same when names are hidden or shown, and when other accounts are added, moved or removed. Someone who can guess the name can check the guess.
 
-The two are separate so that a widget and an app of different versions get along: an older widget still finds its four lines in `widget.json`, and a newer one that finds no `figures.json` says that it waits for BloodBar. New keys (the last ones are `emptyAt` and `end`, where a quota leads when working days count) must be optional, because each version ignores those it does not know and refuses a file that lacks one it needs.
+The two are separate so that a widget and an app of different versions get along: an older widget still finds its four lines in `widget.json`, and a newer one that finds no `figures.json` says that it waits for BloodBar. When an update or a step back leaves a file with another `version`, the widget says so until the next copy replaces it. New keys (the last ones are `emptyAt` and `end`, where a quota leads when working days count) must be optional, because each version ignores those it does not know and refuses a file that lacks one it needs.
 
 Email addresses, organizations, account IDs, keys, error messages and titles that came from a service are never in either file. A title that a service or a person wrote is not in `figures.json` either. When an account has main windows, a further quota with such a title is left out. When it has none, the quota is there under a neutral name, and several of them have numbers: "Monthly", "Monthly 2". The quota that `widget.json` shows for an account is always in `figures.json` too. Limits of single Claude models keep their name when it is only a well-known family and a version, such as "Opus 5". A copy that runs with `BLOODBAR_HOME` shares nothing.
 
+### The use of each day
+
+Accounts with session logs or a daily report of their provider also have one bar for each day, in percent of the highest day, and that day's use in words. The chart needs no quota, so an account that is signed out can have it too. A day of which something is missing has an outline: requests that never finished, requests without a known price while the chart shows money, or logs that were not all read yet. A day without any cost and without such requests was free. A day of which nothing is known has a circle and is never shown as zero. When a report has months or other labels instead of days, there is no chart. In a full file the days go together with the histories.
+
 ### Amounts of money
 
-Balances and costs are in neither file until the user turns on **Amounts in widgets** under General in the settings (`widgetAmounts` in `config.json`). Then `figures.json` also has, for each account that reports them: the balance, what today and the last days cost, and whether these costs are only session logs added up at list prices. They are finished texts, such as "$42.18", without names of models or projects. When a cost leaves out requests that have no known price or never finished, it is "over $42.18", and "Not known" when it leaves out all of them. The same goes for logs that were not all read yet, whose title is "Last 30 days so far". The balance is the one that the menu bar can show. An account that is signed out keeps the costs from its logs, with the time when they were read. Without a balance or cost the widget says that the provider does not report it, and never when it is only not known now. Turning the switch off removes them at once. When the new `figures.json` cannot be written then, the old one is deleted. `widget.json` never has any.
+Balances and costs are in neither file until the user turns on **Amounts in widgets** under General in the settings (`widgetAmounts` in `config.json`). Then `figures.json` also has, for each account that reports them: the balance, what today and the last days cost, and whether these costs are only session logs added up at list prices. They are finished texts, such as "$42.18", without names of models or projects. When a cost leaves out requests that have no known price or never finished, it is "over $42.18", and "Not known" when it leaves out all of them. The same goes for logs that were not all read yet, whose title is "Last 30 days so far". The balance is the one that the menu bar can show. An account that is signed out keeps the costs from its logs, with the time when they were read. Without a balance or cost the widget says that the provider does not report it, and never when it is only not known now. Turning the switch off removes them at once. The use of each day is then in tokens, and in money while the switch is on. When the new `figures.json` cannot be written then, the old one is deleted. `widget.json` never has any.
 
 ## Choices
 
@@ -61,7 +65,7 @@ Each part takes the group from its own signature. A development build has none, 
 | `sign APP IDENTITY TEAM` | Signs both parts and then APP with the hardened runtime and a timestamp, and runs `verify`. |
 | `verify APP TEAM` | Fails unless all three have the team's Developer ID, exactly the expected entitlements, and the same version, processor and oldest macOS. |
 | `choices APP` | Fails unless macOS can offer the choices of APP's widgets. |
-| `test` | Tests the shared copy. |
+| `test` | Tests the shared copy, also in another language and calendar. |
 | `preview DIR` | Draws every state, light and dark, from `widget/sample.json`. Installs and reads nothing. |
 
 ### Where the release calls it
@@ -78,7 +82,7 @@ These need a Developer ID and a real desktop, so no test covers them:
 2. Refresh after some use. The widget follows.
 3. Quit BloodBar for two hours. The figures turn pale, and the widget shows from when the oldest one is.
 4. Update from the previous release. Saved sign-ins still work without a Keychain question.
-5. Edit One Account, All Accounts and Burn-Down. Their lists have exactly the accounts, providers and quotas that are on. Turn the chosen one off: the widget says so.
+5. Edit One Account, All Accounts, Burn-Down and History. Their lists have exactly the accounts, providers and quotas that are on, and History also has "Tokens per day" for Codex and Claude. Turn the chosen one off: the widget says so.
 6. Add Amount. It says that amounts are off. Turn them on: the balance shows. Turn them off: it is gone.
 7. Click both arrows of the Switcher.
 8. Set a One Account to Claude and a Burn-Down to a quota of another provider, then use only Claude for a while. The log of `chronod` in Console shows no reload of `BloodBarBurnDown`. If it does, macOS does not tell the copy what the widgets are set to.

@@ -57,6 +57,54 @@ struct FigureMoney: Codable, Equatable {
     fileprivate var isSound: Bool { [left, today, day, sum].allSatisfy { ($0 ?? "").count <= 40 } && (1...366).contains(days ?? 1) }
 }
 
+/// What each day used, for the chart in History.
+struct FigureDays: Codable, Equatable {
+    /// The last day, such as "2026-12-28", and one bar for each day up to it, in percent of the highest.
+    var end: String
+    var bars: [Int]
+    /// "cost" or "tokens", and the highest day in words.
+    var unit: String
+    var peak: String
+    /// Places in `bars`: days of which something is missing, and days of which nothing is known.
+    var low: [Int]?
+    var unknown: [Int]?
+    /// Not all logs were read yet.
+    var partial: Bool?
+    /// Added up from the session logs at list prices.
+    var listed: Bool?
+    /// When the logs were read, in milliseconds since 1970, if that is not the time of the account's figures.
+    var at: Double?
+
+    var title: String { unit == "cost" ? "Cost per day" : "Tokens per day" }
+
+    fileprivate var isSound: Bool {
+        (2...62).contains(bars.count) && bars.allSatisfy((0...100).contains) && Day.date(end) != nil && unit.count <= 40 && peak.count <= 40
+            && ((low ?? []) + (unknown ?? [])).allSatisfy(bars.indices.contains)
+    }
+}
+extension FigureDays {
+    var timeless: FigureDays { var d = self; d.at = nil; return d }
+}
+/// Days as BloodBar writes them, whatever calendar the user prefers.
+enum Day {
+    private static func days(_ zone: TimeZone) -> Calendar {
+        var days = Calendar(identifier: .gregorian)
+        days.timeZone = zone
+        return days
+    }
+    static func name(_ date: Date, _ calendar: Calendar = .current) -> String {
+        let d = days(calendar.timeZone).dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", d.year!, d.month!, d.day!)
+    }
+    /// Noon of that day, which has the same date also when the clock changes.
+    static func date(_ name: String, _ calendar: Calendar = .current) -> Date? {
+        let parts = name.split(separator: "-").compactMap { Int($0) }
+        guard name.count == 10, parts.count == 3 else { return nil }
+        let date = days(calendar.timeZone).date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+        return date.flatMap { Self.name($0, calendar) == name ? $0 : nil }
+    }
+}
+
 struct FigureAccount: Codable, Equatable {
     /// BloodBar's own, without the name of an added account. A widget's settings remember it.
     var id: String
@@ -72,12 +120,13 @@ struct FigureAccount: Codable, Equatable {
     var first: Int?
     var windows: [FigureWindow]
     var money: FigureMoney?
+    var days: FigureDays?
 
     var title: String { account.map { "\(name) · \($0)" } ?? name }
 
     fileprivate var isSound: Bool {
         !id.isEmpty && id.count <= 80 && provider.count <= 40 && name.count <= 40 && (account ?? "").count <= 40 && (rank ?? 0) >= 0
-            && windows.count <= 8 && first.map(windows.indices.contains) != false && windows.allSatisfy(\.isSound) && money?.isSound != false
+            && windows.count <= 8 && first.map(windows.indices.contains) != false && windows.allSatisfy(\.isSound) && money?.isSound != false && days?.isSound != false
     }
 }
 
@@ -108,11 +157,17 @@ struct Figures: Codable, Equatable {
             d.accounts.map { a in
                 var a = a
                 (a.windows, a.rank, a.first, a.at) = ([], nil, nil, a.at.map { _ in 0 })
+                a.days = nil
                 if a.money?.at != nil { a.money?.at = 0 }
                 return a
             }
         }
         return amounts == other.amounts && (more > 0) == (other.more > 0) && timeless(self) == timeless(other)
+    }
+    /// Whether every chart of days would look the same with `other`.
+    func daysLike(_ other: Figures) -> Bool {
+        func days(_ d: Figures) -> [String: FigureDays] { Dictionary(uniqueKeysWithValues: d.accounts.compactMap { a in a.days.map { (a.id, $0.timeless) } }) }
+        return days(self) == days(other)
     }
     /// Whether every other widget would look the same with `other`. See WidgetData.looksLike.
     func looksLike(_ other: Figures) -> Bool {
@@ -121,6 +176,7 @@ struct Figures: Codable, Equatable {
             d.amounts = nil
             for i in d.accounts.indices {
                 d.accounts[i].money = nil
+                d.accounts[i].days = nil
                 d.accounts[i].at = d.accounts[i].at.map { _ in 0 }
                 for k in d.accounts[i].windows.indices { d.accounts[i].windows[k].points = nil }
             }
@@ -174,7 +230,7 @@ private extension FigureAccount {
 }
 
 extension SharedCopy {
-    private var figuresFile: URL { folder.appendingPathComponent("figures.json") }
+    var figuresFile: URL { folder.appendingPathComponent("figures.json") }
 
     /// Nothing also when an older BloodBar wrote the folder, which has only widget.json.
     func figures() -> Figures? { contents(of: figuresFile, most: Figures.mostBytes).flatMap(Figures.init(text:)) }

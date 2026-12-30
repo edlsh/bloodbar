@@ -83,6 +83,15 @@ struct Tests {
         check("asks for a redraw when any quota changes", try copy.write(figures: changed("\"used\":10,", "\"used\":11,")) == .visible)
         _ = try copy.write(figures: text)
         check("keeps the last good figures", (try? copy.write(figures: Data("{}".utf8))) == nil && copy.figures() == all)
+        func why(_ text: Data?) throws -> String {
+            let other = SharedCopy(folder: folder.appendingPathComponent("other"))
+            try? FileManager.default.removeItem(at: other.folder)
+            if let text { try other.replace(other.figuresFile, with: text) }
+            return QuotaEntry(date: Date(), state: other.missing(other.figuresFile, most: Figures.mostBytes)).words.0
+        }
+        check("says when another version wrote the figures", try why(changed("\"version\":1", "\"version\":2")) == "Another version" && why(Data("{\"version\":7}".utf8)) == "Another version")
+        check("waits when there are no figures yet, or none that can be read", try why(nil) == "Waiting for BloodBar" && why(Data("{\"vers".utf8)) == "Waiting for BloodBar" && why(changed("\"more\":0", "\"more\":-1")) == "Waiting for BloodBar")
+        check("replaces the figures of another version", try { let other = SharedCopy(folder: folder.appendingPathComponent("other")); try other.replace(other.figuresFile, with: changed("\"version\":1", "\"version\":2")); return try other.write(figures: text) == .visible && other.figures() == all }())
         check("leaves the file of older widgets alone", FileManager.default.contents(atPath: folder.appendingPathComponent("widget.json").path) == sample)
         let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("figures.json").path)[.posixPermissions] as? Int
         check("lets only this user read the figures", mode == 0o600)
@@ -162,6 +171,7 @@ struct Tests {
         check("removes amounts that are turned off when the disk is full, and otherwise keeps the last figures", isGone && isKept)
         _ = try copy.write(figures: text)
         try charts(all, now)
+        days(all, now)
         amounts(all)
         placed(all)
         check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is not in the list" && ProviderChoice.name("factory", in: all) == "Droid")
@@ -240,6 +250,76 @@ struct Tests {
         let both = ChartEntry.two(work.id, in: all, date: now)
         check("draws the short and the long quota together", labels(both) == ["Session", "Weekly"] && labels(.two(nil, in: all, date: now)) == ["Session", "Weekly"])
         check("redraws a chart at the reset", ChartEntry(date: checked + 5000, kind: .two, state: both.state).moments.contains(checked + 5385))
+    }
+
+    static func days(_ all: Figures, _ now: Date) {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let codex = all.accounts[2]
+        let d = codex.days!
+        func kept(_ e: ChartEntry) -> FigureDays? { if case .days(let d, _) = e.state { d } else { nil } }
+        func words(_ e: ChartEntry) -> String { if case .other(let s) = e.state { QuotaEntry(date: now, state: s).words.0 } else { "" } }
+        check("reads what each day used", d.bars.count == 30 && d.bars.suffix(4) == [50, 0, 100, 25] && d.unit == "tokens" && d.low == [26] && d.unknown == [21])
+        func sound(_ change: (inout FigureDays) -> Void) -> Bool {
+            var all = all
+            change(&all.accounts[2].days!)
+            return Figures(text: try! JSONEncoder().encode(all)) != nil
+        }
+        check("refuses days that cannot be", sound { _ in } && !sound { $0.bars[3] = 101 } && !sound { $0.low = [30] } && !sound { $0.unknown = [-1] } && !sound { $0.end = "2026-02-30" } && !sound { $0.end = "28.12.2026" }
+            && !sound { $0.bars = [5] } && !sound { $0.bars = Array(repeating: 1, count: 63) } && !sound { $0.peak = String(repeating: "9", count: 41) })
+
+        check("offers the days next to the quotas, and only in History", all.histories == ["\(all.accounts[1].id)|Session", "\(all.accounts[1].id)|Weekly", "\(all.accounts[1].id)|Daily Routines", "codex|Session", "codex|Weekly", "codex|per day", "factory|Weekly"]
+            && !all.timed.contains("codex|per day"))
+        var paid = all
+        paid.accounts[2].days!.unit = "cost"
+        check("names the days by what they count", HistoryChoice.name("codex|per day", in: all) == "Codex: Tokens per day" && HistoryChoice.name("codex|per day", in: paid) == "Codex: Cost per day" && HistoryChoice.name("codex|Weekly", in: all) == "Codex: Weekly"
+            && HistoryChoice.name("zai|per day", in: all) == "z.ai / GLM: Use per day" && HistoryChoice.name("gone|per day", in: all) == "Chart that is not in the list")
+        let chosen = ChartEntry.past("codex|per day", in: all, date: now)
+        check("draws the chosen days", kept(chosen) == d && chosen.title == "Codex" && chosen.corner == "Tokens per day")
+        check("says why there are no days", words(.past("zai|per day", in: all, date: now)) == "No chart" && words(.past("gone|per day", in: all, date: now)) == "Turned off" && kept(.past("codex|Weekly", in: all, date: now)) == nil)
+        // Signed out and without any quota, but the logs are there.
+        var alone = all
+        for i in alone.accounts.indices { alone.accounts[i].windows = []; alone.accounts[i].first = nil }
+        alone.accounts[2].at = nil
+        alone.accounts[2].days!.at = 1798468215000
+        check("shows the days of an account without a quota also without a choice", kept(.past(nil, in: alone, date: now)) != nil && kept(.past(nil, in: all, date: now)) == nil)
+
+        let look = chosen.look(d, utc)
+        check("tells days that are too low and days that are not known from the others", look.bars[26] == .init(high: 50, mark: .low) && look.bars[21] == .init(high: 0, mark: .unknown) && look.bars[20] == .init(high: 0, mark: .whole) && look.legend == "outline: too low · circle: not known")
+        check("speaks each day with its date", look.spoken.hasPrefix("Highest 1.6M tokens.") && look.spoken.contains("\(look.start) 0%") && look.spoken.contains(" over 50%") && look.spoken.components(separatedBy: "not known").count == 2 && look.spoken.hasSuffix("\(look.end) 25%"))
+        // In the words of the user's own language and calendar.
+        func short(_ day: String) -> String {
+            var style = Date.FormatStyle.dateTime.day().month(.abbreviated)
+            style.timeZone = utc.timeZone
+            return Day.date(day, utc)!.formatted(style)
+        }
+        let noon = Day.date("2026-12-28", utc)!
+        check("has the dates of the first and the last day", Day.name(noon, utc) == "2026-12-28" && look.start == short("2026-11-29") && look.end == short("2026-12-28") && look.start != look.end)
+        func on(_ day: String) -> DaysLook { ChartEntry(date: Day.date(day, utc)!, kind: .past, state: chosen.state).look(d, utc) }
+        check("marks the last day only while it lasts", on("2026-12-28").isLastToday && !on("2026-12-29").isLastToday)
+        var some = d
+        (some.partial, some.listed, some.peak, some.low, some.unknown) = (true, true, "over $2.50", nil, nil)
+        check("says when the days are not complete or nobody is billed for them", chosen.look(some, utc).title == "Last 30 days so far · list prices, not billed" && chosen.look(some, utc).peak == "Highest over $2.50" && chosen.look(some, utc).legend.isEmpty && look.title == "Last 30 days")
+        let old = ChartEntry.past("codex|per day", in: all, date: now + 7200)
+        check("says how old the days are", old.corner == "Tokens per day · From \(QuotaView.moment(now - 60, now: now + 7200))")
+        let late = utc.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 23, minute: 50))!
+        let early = utc.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 9))!
+        check("redraws the days once they are old", ChartEntry(date: early, kind: .past, state: chosen.state).dayMoments(early + 60 - WidgetData.stale, utc) == [early, early + 60])
+        var twice = all
+        twice.accounts[2].days!.at = now.timeIntervalSince1970 * 1000 - 9 * 3600000
+        check("dates the days by their own source before the account's figures", ChartEntry.past("codex|per day", in: twice, date: now).age == "From \(QuotaView.moment(now - 9 * 3600, now: now))" && chosen.age == nil)
+        var both = d
+        (both.low, both.unknown) = ([26], [26])
+        check("does not call a day too low when nothing is known about it", chosen.look(both, utc).bars[26].mark == .unknown)
+        check("redraws the days at midnight", ChartEntry(date: late, kind: .past, state: chosen.state).dayMoments(late, utc) == [late, late + 600])
+
+        var later = all, more = all
+        later.accounts[2].days!.at = 1798468999000
+        more.accounts[2].days!.bars[29] = 30
+        let placed = [Placed(kind: "BloodBarHistory", size: .medium, choice: .quota("codex|per day"))], other = [Placed(kind: "BloodBarHistory", size: .medium, choice: .quota("codex|Weekly"))]
+        func redrawn(_ p: [Placed], _ new: Figures) -> [String] { Placed.redrawn(p, possible: WidgetData.redrawn(quotas: .none, written: .unseen, from: all, to: new, large: true), quotas: false, from: all, to: new, page: nil, date: now) }
+        check("redraws only the widget that shows the days when they change", WidgetData.redrawn(quotas: .none, written: .unseen, from: all, to: more, large: true) == ["BloodBarHistory"] && redrawn(placed, more) == ["BloodBarHistory"] && redrawn(other, more).isEmpty && more.looksLike(all))
+        check("redraws no days for a newer time", later.daysLike(all) && redrawn(placed, later).isEmpty)
     }
 
     static func amounts(_ all: Figures) {
@@ -332,7 +412,7 @@ struct Tests {
         var dayOne = on, dayTwo = on
         dayOne.accounts[2].money = FigureMoney(today: "$0.00", day: "2026-12-28", sum: "$80.00", days: 30, listed: true)
         dayTwo.accounts[2].money = FigureMoney(today: "$0.00", day: "2026-12-29", sum: "$80.00", days: 30, listed: true)
-        let morning = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 9))!
+        let morning = Day.date("2026-12-29")!
         check("redraws the cost of today on a new day with the same amount", !dayTwo.costsLike(dayOne)
             && Placed.redrawn(amount("codex", .today), possible: ["BloodBarAmount"], quotas: false, from: dayOne, to: dayTwo, page: nil, date: morning) == ["BloodBarAmount"]
             && Placed.redrawn(amount("codex", .sum), possible: ["BloodBarAmount"], quotas: false, from: dayOne, to: dayTwo, page: nil, date: morning).isEmpty)

@@ -140,7 +140,7 @@ It is off at first.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own. Until you change something, the menu bar stays as it is.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. Until you change something, the menu bar stays as it is.
 
 **Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 

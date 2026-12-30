@@ -236,6 +236,11 @@ browser session shows spend, tokens and models of the last 30 days for every acc
 
 Kilo's settings list your organizations after **Check Now**. Turn one on to see its credits next to your personal account.
 
+For Grok Build (Cursor), the list of browser profiles shows the account of each one after **Check Now**.
+
+Augment: **Refresh Session** in the menu asks its site about your browser session at once. **Keep the browser session alive** does so
+during the usual checks, at most every 30 minutes. It is off by default.
+
 Muse Code: when macOS does not let BloodBar read Muse's sign-in, **Automatic** asks the installed `muse` for its usage instead.
 **Command line tool** always does that, and **OAuth sign-in** never does.
 

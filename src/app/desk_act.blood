@@ -16,9 +16,23 @@ pub service Hands {
     /// Registers or removes the login item. Returns what macOS said against it, or "".
     fn set_login(on: bool) -> str
     fn login_items()
+    /// Whether a file belongs to the user, is no link, and nobody else may change it.
+    fn mine(path: str) -> bool
     /// Where macOS lets BloodBar raise windows of other apps. With `ask` it asks the user if that is nowhere, but since
     /// macOS 27.3 it may show no question.
     fn may_raise(ask: bool) -> Reach
+}
+/// Where nothing can be opened, such as a sign-in in a terminal on Linux.
+pub layer Hands.Nothing: Hands {
+    fn open(_what: str) -> bool { false }
+    fn launch(_app: str, _args: Vec<str>) -> bool { false }
+    fn keep(_account: str, _value: str) -> bool { false }
+    fn forget(_account: str) -> bool { false }
+    fn login() -> i64 { 0 }
+    fn set_login(_on: bool) -> str { "" }
+    fn login_items() {}
+    fn mine(_path: str) -> bool { false }
+    fn may_raise(_ask: bool) -> Reach { .Nowhere }
 }
 pub bundle DeskWork = { Hands, Keys, std.sys.Fs, std.sys.Clock, std.sys.Process }
 
@@ -31,6 +45,8 @@ pub enum Step {
     Confirm
     // Asks before an account goes.
     ConfirmDrop { id: str }
+    // Asks before the hooks may run.
+    ConfirmHooks { digest: str }
     // Puts the keyboard in the field for a new account.
     NameAccount
     Find
@@ -43,6 +59,7 @@ priv fn edit(mut d: Desk, c: Change) -> bool needs { std.sys.Fs, std.sys.Clock }
     defer free_settings(move held)
     let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return false }
     let before = std.json.encode(s)
+    let (order, by_name) = (s.providers.clone(), s.listByName)
     if c is .Value { id, name, .. } { hold_region(mut s, id, name, d.at) }
     let problem = apply_change(mut s, c)
     if c is .Value { id, name, text } {
@@ -57,6 +74,7 @@ priv fn edit(mut d: Desk, c: Change) -> bool needs { std.sys.Fs, std.sys.Clock }
     if std.json.encode(s) != before && !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return false }
     if s.hidePersonal != d.settings.hidePersonal { d.share = true }
     d.settings = s
+    note_order(mut d, c, order, by_name)
     d.reports.retain { r => in_space(r, d.settings) }
     true
 }
@@ -89,7 +107,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             }
             if edit(mut d, c) { if c is .Value { name, .. } { if name == FOLDER || name == GITHUB_CLIENT || name == "GROK_HOME" { look_up(mut d) } }; if c is .AgentWindow(on) { d.reach = if on { Hands.may_raise(true) } else { .Nowhere } } }
         }
-        .Pane(key) => { d.adding = false; if key != d.pane && (!key.contains("@") || is_known(key, d.settings)) { d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
+        .Pane(key) => { d.adding = false; if key != d.pane && (!key.contains("@") || is_known(key, d.settings)) { leave_page(mut d); d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
         .Search(text) => { d.search = text.clone() }
         .Check(id) => {
             let one = shown_id(d, id)
@@ -194,6 +212,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             if problem.is_empty() && !save_settings(d.at.folder, s) { problem = "BloodBar could not save the settings." }
             if !problem.is_empty() { d.refused.insert(key, ("", problem)); return .Done }
             d.settings = s
+            leave_page(mut d)
             d.pane = "$kind@${trim(secret)}"
             d.adding = false
             d.note = ""
@@ -231,9 +250,17 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             d.login = Hands.login()
         }
         .LoginItems => Hands.login_items()
+        .Hooks(on) => {
+            if !on { stop_hooks(mut d) } else if hooks_as_shown(mut d) && !d.hooks.list.enabled && !d.hooks.digest.is_empty() { return .ConfirmHooks { digest: d.hooks.digest.clone() } }
+        }
+        .AllowHooks(digest) => allow_hooks(mut d, digest)
+        .Hook { mark, change, key } => edit_hook(mut d, mark, change, key)
+        .AddHook(mark) => add_hook(mut d, mark, secret)
         .Accessibility => { if !Hands.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { d.note = "macOS did not open System Settings." } }
         .Find => return .Find
         .Close => return .Close
+        .UndoOrder => { if order_back(d) is .Some(c) { let _ = edit(mut d, c) } }
+        .Turn(back) => turn_page(mut d, back)
     }
     .Done
 }
@@ -258,6 +285,7 @@ pub fn look_up(mut d: Desk) needs { DeskWork } {
     if d.pane == "general" { d.login = Hands.login() }
     if d.pane == "menu" && d.settings.agentWindow { d.reach = Hands.may_raise(false) }
     if d.pane == "advanced" { d.link = link_state(d.at.home, d.program) }
+    if d.pane == "hooks" { d.hooks = read_hooks(d.at.folder) }
 }
 /// What the last check of the shown account found: Kilo's organizations, Cursor's accounts, or for Codex the workspaces, whose
 /// sign-in it is, and maybe the command line tool.
@@ -293,6 +321,7 @@ pub fn reread(mut d: Desk, now: f64) -> bool needs { DeskWork } {
     }
     for r in desk_reports(d.at.folder, now) { if is_known(r.provider, d.settings) && in_space(r, d.settings) && put_report(mut d.reports, r, now) { news = true } }
     if news { look_spaces(mut d) }
+    if d.pane == "hooks" { let was = d.hooks.clone(); d.hooks = read_hooks(d.at.folder); if was.digest != d.hooks.digest || was.bad != d.hooks.bad || was.stale != d.hooks.stale || was.list.enabled != d.hooks.list.enabled || was.broken != d.hooks.broken { news = true } }
     news
 }
 /// What the automatic checks know. A failure is on the row of the update; anything else that did not work is below the choice.

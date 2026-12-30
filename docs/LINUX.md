@@ -2,7 +2,9 @@
 
 The CLI and providers are compiled from the same Blood source as the Mac app. The desktop is a GTK 3 window with a tray menu on systems with an AppIndicator host. If the panel has no tray, the window works on its own. The desktop uses the CLI to ask up to six providers at once. It shows quotas, resets, spending and alerts, and can turn providers on and off, save keys and add accounts.
 
-A quota that will run out before its reset says when, such as "Runs out in 1h, 3h early". **Details** below a provider has its plan, further limits and other figures of the service, and the reason when a check failed. **Copy Summary** puts all quotas on the clipboard as text. Both leave out the email address, organization, account and workspace of the sign-in, by the same rule as the [redacted dashboard](HEADLESS.md). Other names that a service lists with its figures stay, such as those of keys, projects or gateways, Muse's team or Amp's workspaces. So do the names that you gave added accounts. Look at the text before you share it. The window itself also lists the accounts of claude-swap and tcr by the names these programs use, which can be email addresses.
+A quota that will run out before its reset says when, such as "Runs out in 1h, 3h early". **Details** below a provider has its plan, further limits and other figures of the service, and the reason when a check failed. **Copy Summary** puts all quotas on the clipboard as text. Both leave out the email address, organization, account and workspace that a service reports for the sign-in, by the same rule as the [redacted dashboard](HEADLESS.md). The reason for a failed check is only in Details. Email addresses in it lose their names, but a workspace that a service names in its own words stays, and so can the start of an address at the place where a long message was cut off. Other names that a service lists with its figures stay, such as those of keys, projects or gateways, Muse's team or Amp's workspaces. So do the names that you gave added accounts. Look at the text before you share it. The window itself also lists the accounts of claude-swap and tcr by the names these programs use, which can be email addresses.
+
+**Charts** below a provider shows how its quotas were used, what each day cost, and the service's own charts. The history builds up while the window or its tray icon runs. Point at a chart to see the figures of one place.
 
 ## Install on Ubuntu 24.04
 
@@ -11,7 +13,7 @@ Choose the Linux tarball for your machine: `arm64` for aarch64, `x86_64` for amd
 ```sh
 sudo apt install curl ca-certificates libsecret-1-0 sqlite3
 # For the desktop:
-sudo apt install python3-gi gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
 bloodbar menu
 ```
 
@@ -23,10 +25,31 @@ bloodbar enable --provider openrouter
 bloodbar usage --provider openrouter
 ```
 
-Use a provider's own CLI login or a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
+**Sign In…** on a provider's page runs the provider's own tool in a terminal, such as `claude auth login`. **Sign Out…** is there for Codex and Claude, and asks first. For an added account both use only that account's folder. Its tool can open your browser, but BloodBar does not tell it the way to your D-Bus session, where the keyring has the main account's sign-in. BloodBar checks again when the tool is done. In a terminal, `bloodbar login --provider claude` and `bloodbar logout --provider claude` do the same.
+
+You can also use a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
 
 The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. For Grok Build (Cursor), BloodBar uses the sign-in of the app, or else the one of `cursor-agent login`, in `$XDG_CONFIG_HOME` or `~/.config`. It only reads them. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
 
+## Start at login
+
+This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. If the file has a command of your own, BloodBar leaves it alone and says so. After you moved BloodBar, turn the switch on again. On a desktop without a tray, open BloodBar like any other app to see the window.
+
+## Control from scripts
+
+While BloodBar runs, a script or a panel of the same user can ask it:
+
+| Command | What it does |
+| --- | --- |
+| `bloodbar window figures` | Prints what the window knows as JSON. It asks no provider. |
+| `bloodbar window refresh` | Starts a check of all providers, as the timer does. It never pays again for an answer that costs money. |
+| `bloodbar window quit` | Ends BloodBar. |
+| `bloodbar window background` | Starts BloodBar in the tray, if it does not run yet. |
+
+The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
+
+`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `summary`, `note`, `at` (when it was checked), `seen` (when the figures were noted, or 0 if that was during the check) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+
 ## Build
 
-Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.
+Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libglib2.0-bin libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.

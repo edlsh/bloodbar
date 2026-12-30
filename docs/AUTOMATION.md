@@ -13,9 +13,9 @@ Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop app
 
 `state` is `active` for an agent that works and `idle` for one that waits:
 
-- Claude Code says so itself in `sessions/PID.json` in its folder. BloodBar uses that file when it is there.
+- Claude Code says so itself in `sessions/PID.json` in its folder. BloodBar uses that file when it is there and its start time shows that this process wrote it.
 - Otherwise an agent works if its log changed in the last two minutes. A long command without output can look like waiting.
-- When nothing shows which log belongs to an agent, for example with two in one folder, `state` is `active`, `lastActivityAt` is missing, and the menu and the table say `running`.
+- With several agents of one kind in one folder, BloodBar does not guess whose log is whose. An agent that does not say itself what it does then has `state` `active` and no `lastActivityAt`, and the menu and the table say `running`. The same goes for Codex terminals that let one shared process do the work; its sessions in that folder are then not listed apart from the terminals.
 
 BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It stores nothing from these files, and it does not read what was said unless you turn on names, as described below.
 

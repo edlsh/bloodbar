@@ -193,16 +193,73 @@ test "every page of the spending report counts, or there is no amount" {
         for i in 0..30 { endless.push(page_of("&page=p${29 - i}x", [a.clone()], REFRESHED, "p${30 - i}x")) }
         endless.push(page_of(PAST_DAYS, [a.clone()], REFRESHED, "p1x"))
         let e = failure_of(SpendTry { more: endless }.at(f, 0.0))
-        assert e.kind == "api-failure" && e.message.contains("longer than BloodBar reads") && spend_sent(f).len() == 20
+        assert e.kind == "api-failure" && e.message.contains("longer than BloodBar reads") && spend_sent(f).len() == 30
         // A report that is renewed again and again costs no more pages than one that is too long.
         let _ = try std.sys.Fs.remove("$f/state.json")
-        let renewed: Vec<CaseReply> = [CaseReply { matches: "&page=p8x", status: 410, body: "{}" }]
-        for i in 1..8 { renewed.push(page_of("&page=p${i}x", [a.clone()], REFRESHED, "p${i + 1}x")) }
+        let renewed: Vec<CaseReply> = [CaseReply { matches: "&page=p12x", status: 410, body: "{}" }]
+        for i in 1..12 { renewed.push(page_of("&page=p${i}x", [a.clone()], REFRESHED, "p${i + 1}x")) }
         renewed.push(page_of(PAST_DAYS, [a.clone()], REFRESHED, "p1x"))
-        assert failure_of(SpendTry { more: renewed }.at(f, 0.0)).kind == "provider-unavailable" && spend_sent(f).len() == 20
+        assert failure_of(SpendTry { more: renewed }.at(f, 0.0)).kind == "provider-unavailable" && spend_sent(f).len() == 30
         // So is an answer that is too large.
         let _ = try std.sys.Fs.remove("$f/state.json")
         assert failure_of(SpendTry { more: [CaseReply { matches: PAST_DAYS.clone(), error: "$TOO_LARGE the 5 MB limit" }] }.at(f, 0.0)).message.contains("longer than BloodBar reads")
+    }
+}
+// A report of so many pages, with 500 rows on each as long as there are any.
+priv fn pages_of(what: str, tag: str, count: u64, rows: Vec<str>) -> Vec<CaseReply> {
+    let out: Vec<CaseReply> = []
+    let n = rows.len()
+    for i in 1..count { out.push(page_of("&page=$tag${i}x", rows.slice(std.num.min(i * 500, n), std.num.min((i + 1) * 500, n)), REFRESHED, if i + 1 < count { "$tag${i + 1}x" } else { "" })) }
+    out.push(page_of(what, rows.slice(0, std.num.min(500, n)), REFRESHED, if count > 1 { "${tag}1x" } else { "" }))
+    out
+}
+test "all questions of one check share their requests" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let shares: Vec<str> = [cost_row("2026-11-29", "2026-12-28T14", "", "", "wrkspc_a", "100.000000"), cost_row("2026-11-29", "2026-12-28T14", "", "", "wrkspc_b", "900.000000")]
+        // Pages of the past days, today, the tokens and the workspaces. The last case also asks for the names of the workspaces.
+        let cases: Vec<(u64, u64, u64, u64, u64, bool)> = [(19, 19, 19, 19, 30, false), (8, 8, 8, 8, 30, false), (27, 1, 1, 2, 30, false), (26, 1, 1, 2, 30, true), (25, 1, 1, 2, 30, true)]
+        for (past, today, tokens, spaces, asked, fits) in cases {
+            let _ = try std.sys.Fs.remove("$f/state.json")
+            let more = pages_of(PAST_DAYS, "a", past, [cost_row("2026-12-27", "2026-12-28T00", "claude-sonnet-5", "tokens", "", "300.000000")])
+            for (what, tag, count) in [(THIS_DAY, "b", today), (ALL_TOKENS, "c", tokens)] { for r in pages_of(what, tag, count, []) { more.push(r.clone()) } }
+            for r in pages_of(BY_SPACE, "d", spaces, shares) { more.push(r.clone()) }
+            more.push(CaseReply { matches: "/workspaces?", body: "{\"data\":[{\"id\":\"wrkspc_b\",\"name\":\"Rocket Team\"}],\"has_more\":false}" })
+            let got = SpendTry { spaces: "on", more }.at(f, 0.0)
+            assert spend_sent(f).len() == asked && got.is_ok() == fits
+            // Without a request left for the names, the IDs show.
+            match got {
+                .Ok(s) => { assert rows_of(s, SPEND_TITLE)[1] == "Yesterday (Dec 27): $$3.00" && rows_of(s, SPACES_TITLE)[0] == "${if past == 25 { "Rocket Team" } else { "wrkspc_b" }}: $$9.00" }
+                .Err(e) => { assert e.kind == "api-failure" && e.message.contains("longer than BloodBar reads") }
+            }
+        }
+        // The past days were renewed twice, which took the requests that today needs. That says nothing about the length.
+        let _ = try std.sys.Fs.remove("$f/state.json")
+        let more: Vec<CaseReply> = [CaseReply { matches: "&page=a9x", status: 410, body: "{}" }]
+        for r in pages_of(PAST_DAYS, "a", 10, []) { more.push(r.clone()) }
+        let e = failure_of(SpendTry { more }.at(f, 0.0))
+        assert e.kind == "provider-unavailable" && spend_sent(f).len() == 30
+    }
+}
+test "a large organization fits into one check" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar spend")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // 29 days with 60 rows each, 60 models today, and 600 workspaces, on pages of 500 rows.
+        let past: Vec<str> = []
+        for d in 0..29 { for m in 0..60 { past.push(cost_row(iso_day(SPEND_NOW - (29.0 - d.to_f64()) * DAY), "${iso_day(SPEND_NOW - (28.0 - d.to_f64()) * DAY)}T00", "model-$m", "tokens", "", "100.000000")) } }
+        let today: Vec<str> = []
+        let tokens: Vec<str> = []
+        for m in 0..60 { today.push(cost_row("2026-12-28", "2026-12-28T14", "model-$m", "tokens", "", "100.000000")); tokens.push(token_row("model-$m", 1, 0, 0, 0)) }
+        let spaces: Vec<str> = []
+        for i in 0..600 { spaces.push(cost_row("2026-11-29", "2026-12-28T14", "", "", "wrkspc_$i", "100.000000")) }
+        let more: Vec<CaseReply> = []
+        for (what, tag, count, rows) in [(PAST_DAYS, "a", 4u64, past), (THIS_DAY, "b", 1u64, today), (ALL_TOKENS, "c", 1u64, tokens), (BY_SPACE, "d", 2u64, spaces)] { for r in pages_of(what, tag, count, rows) { more.push(r.clone()) } }
+        let s = SpendTry { spaces: "on", more }.at(f, 0.0)?
+        assert spend_sent(f).len() == 9 && (s.cost ?? Cost { used: 0.0 }).used == 1800.0 && rows_of(s, SPACES_TITLE)[20] == "Other workspaces: $$580.00"
     }
 }
 test "a spending report in an unknown form gives an error and never an amount" {

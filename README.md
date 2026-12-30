@@ -316,6 +316,7 @@ Before that, no check uses its key or sends it anywhere. Settings only looks whe
 - **Spending by workspace** is a switch in the provider's options, off by default. It needs one more request.
 - The report is a beta of Anthropic's. When it changes its form, or is longer than BloodBar reads, you get an error and no amount.
   Organizations with HIPAA readiness cannot use it.
+- One check sends at most 30 requests, because an organization has 60 a minute for all its programs.
 - After a change of a saved key, the old amounts are gone at once. BloodBar notices another key in the environment only when the menu
   or the Linux window starts.
 

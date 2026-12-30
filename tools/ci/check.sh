@@ -30,5 +30,5 @@ blood build settings_preview.main -o "$desk/MacOS/preview"
 python3 -I tools/desk_home.py "$temp/home"
 "$desk/MacOS/preview" "$temp/home" fill dark
 "$desk/MacOS/preview" "$temp/home" drive 2>&1 | tee "$temp/controls"
-awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 58)}' "$temp/controls"
+awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 59)}' "$temp/controls"
 git diff --exit-code -- package.lock

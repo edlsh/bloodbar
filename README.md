@@ -106,8 +106,8 @@ looking at still shows up when it runs out early.
 company set for you.
 
 **Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
-percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**. An
-outage that a service reports shows in the menu, under its name.
+percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**.
+**Send a test** in the same place shows whether notices reach you. An outage that a service reports shows in the menu, under its name.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 

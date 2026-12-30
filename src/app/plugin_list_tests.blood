@@ -1,0 +1,184 @@
+namespace bloodbar
+
+priv const PLUG_NOW: f64 = 1798600000000.0
+priv fn acme() -> ShownPlugin {
+    ShownPlugin { id: "acme-usage", name: "Acme Usage", digest: std.text.join(Vec.filled(64, "a"), ""), source: std.text.join(Vec.filled(64, "b"), ""), letters: "AC", color: 0x336699 }
+}
+priv fn with_acme() -> Settings { Settings { providers: ["codex", "claude"], plugins: [acme()] } }
+
+test "a plugin is never a provider for what handles keys, sign-ins and settings" {
+    let id = acme().key()
+    let s = with_acme()
+    assert id == "plugin:acme-usage" && is_plugin(id) && !is_plugin("codex")
+    assert wiring(id).is_none() && !is_known(id, s) && !takes_accounts(id) && add_account(mut s, id, "Work") != ""
+    assert !valid_settings(Settings { providers: ["codex", id.clone()] })
+    assert shown(id, []).is_none() && shown("plugin:other", s.plugins).is_none()
+    let w = shown(id, s.plugins) ?? Wiring { id: "", name: "", labels: [] }
+    assert w.name == "Acme Usage" && w.fields.is_empty() && w.modes.is_empty() && w.routes.is_empty() && w.links.is_empty()
+    assert !by_browser(w) && !on_web(w) && main_secret(w).is_none() && !by_folder(w.kind()) && !cookies_on(w, s)
+    assert shown("codex", s.plugins).is_some()
+}
+
+test "only an approved plugin with the same source is on, and config.json never names one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-plugins")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        std.sys.Fs.make_dir_all("$folder/providers")?
+        std.sys.write_text("$folder/providers/acme-usage.js", "defineProvider({})")?
+        let p = acme()
+        p.source = plugin_source(folder, "acme-usage")
+        assert save_shown(folder, [p.clone()])
+        assert load_shown(folder).is_empty()
+        std.sys.write_text("$folder/plugin-acme-usage.enabled", p.digest)?
+        assert load_shown(folder).len() == 1
+        // The settings carry it in memory only. Older versions would refuse or drop it.
+        assert save_settings(folder, Settings { providers: ["codex"], plugins: [p.clone()] })
+        assert !std.sys.Fs.read_text("$folder/config.json")?.contains("plugin")
+        let s = load_settings(folder) ?? Settings { providers: [] }
+        assert shown_ids(s) == ["codex", "plugin:acme-usage"]
+        std.sys.write_text("$folder/providers/acme-usage.js", "defineProvider({changed: true})")?
+        assert load_shown(folder).is_empty()
+        std.sys.write_text("$folder/providers/acme-usage.js", "defineProvider({})")?
+        assert load_shown(folder).len() == 1
+        let fresh = reset_settings(folder).0 ?? with_acme()
+        assert fresh.plugins.is_empty() && load_shown(folder).is_empty() && std.sys.Fs.exists("$folder/plugin-acme-usage.enabled")?
+        assert save_shown(folder, [p.clone()]) && load_shown(folder).len() == 1
+        std.sys.write_text("$folder/plugin-acme-usage.enabled", acme().source)?
+        assert load_shown(folder).is_empty()
+        std.sys.write_text("$folder/plugins.json", "damaged")?
+        assert load_shown(folder).is_empty() && load_settings(folder).is_some()
+    }
+}
+
+test "a plugin is asked by hand only, until background refresh is on" {
+    let s = with_acme()
+    assert plugins_due(s, false).is_empty() && plugins_due(s, true) == ["plugin:acme-usage"]
+    s.plugins[0].background = true
+    assert plugins_due(s, false) == ["plugin:acme-usage"]
+    assert s.providers == ["codex", "claude"] && shown_ids(s) == ["codex", "claude", "plugin:acme-usage"]
+}
+
+test "text from a plugin stays on one line and has a limit" {
+    assert foreign("  Acme\n\u{1b}[31m Usage\u{7f} ", 40) == "Acme  [31m Usage"
+    let cut = foreign(std.text.join(Vec.filled(200, "é"), ""), 40)
+    let n: u64 = 0
+    for _ in cut.chars() { n += 1 }
+    assert n <= 41 && cut.starts_with("éé")
+    let long = acme()
+    long.name = std.text.join(Vec.filled(41, "x"), "")
+    assert !valid_shown(long)
+    long.name = "two\nlines"
+    assert !valid_shown(long) && valid_shown(acme())
+}
+
+test "plugins stay out of the widgets' file and the feed" {
+    let u = Snapshot { primary: .Some(Limit { usedPercent: 91.0, title: .Some("Private title") }) }
+    let r = Report { provider: acme().key(), at: PLUG_NOW, usage: .Some(u) }
+    let widgets = std.json.encode(widget_data(with_acme(), [r.clone()], PLUG_NOW))
+    let feed = std.json.encode(feed_accounts(with_acme(), [r.clone()], PLUG_NOW))
+    for text in [widgets, feed] { assert !text.contains("Acme") && !text.contains("Private title") && !text.contains("acme") }
+}
+
+test "a plugin that hangs holds up no provider and is not asked twice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-hang")?
+        defer t.close_quiet()
+        // Stands in for BloodBar: the last argument is the ID, and the plugin takes far longer than the test.
+        let program = "${t.path()}/copy"
+        std.sys.write_text(program, "#!/bin/sh\nfor id; do :; done\n[ \"$$id\" = plugin:acme-usage ] && exec /bin/sleep 60\nprintf '{\"provider\":\"%s\",\"at\":1}\\n' \"$$id\"\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", program.clone()]
+        let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+        let at = Place { home: t.path().clone(), folder: t.path().clone() }
+        let s = with_acme()
+        let jobs = Vec.new_linear<Job>()
+        let plugging = Vec.new_linear<Job>()
+        let plugged: Vec<str> = []
+        let done: Vec<str> = []
+        let start = std.sys.Clock.now()
+        // Two refreshes in a row, the second while the plugin of the first still hangs.
+        for _ in 0..2 {
+            let queue = s.providers.clone()
+            queue_plugins(mut plugged, plugging, s, true)
+            while (jobs.len() > 0 || !queue.is_empty()) && std.sys.Clock.now() - start < 20000000000 {
+                let out: Vec<Report> = []
+                jobs = step_jobs(move jobs, mut queue, mut out, program, at, now_ms(), true)
+                plugging = step_plugins(move plugging, mut plugged, mut out, program, at, now_ms())
+                for r in out { done.push(r.provider.clone()) }
+            }
+            assert plugging.len() == 1 && plugged.is_empty()
+        }
+        stop_jobs(move jobs)
+        stop_jobs(move plugging)
+        assert done.len() == 4 && !done.contains("plugin:acme-usage")
+    }
+}
+
+priv fn acme_report(cost: f64) -> Report {
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-29", entries: [Entry { date: "2026-12-29", cost, requests: 1.0 }] }
+    Report { provider: acme().key(), at: PLUG_NOW, source: "plugin", usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 40.0, title: .Some("Requests") }), costUsage: .Some(h) }) }
+}
+priv fn texts_of(s: Scene) -> str {
+    let out: Vec<str> = []
+    for i in s.items { if i.shape is .Words { text, .. } { out.push(text.clone()) } }
+    std.text.join(out, "|")
+}
+
+test "a plugin has a tile, a page and letters in its colour like a provider" {
+    let s = with_acme()
+    s.theme = COLOR.clone()
+    let pages = menu_pages(s)
+    assert pages == [OVERVIEW.clone(), "codex", "claude", "plugin:acme-usage"]
+    let deck = menu_deck(pages, [acme_report(2.5)], [], PLUG_NOW, s, false)
+    let all = provide { Ruler.Even } { deck.scene(View { page: 1 }) }
+    let own = provide { Ruler.Even } { deck.scene(View { page: 4 }) }
+    assert texts_of(all).contains("Acme Usage") && texts_of(all).contains("AC") && texts_of(own).contains("Requests")
+    let colored = false
+    for i in all.items { if i.shape is .Words { text, ink, .. } { if text == "AC" && ink is .Rgb { rgb } { colored = rgb == 0x336699 } } }
+    assert colored
+    // Its page offers no key, no web page and no settings of a provider.
+    for z in own.zones { if z.turn is .Do { act } { assert act != DO_KEY && act != DO_WEB && act != DO_PANE } }
+    // Off means gone, also from what was kept.
+    let off = Settings { providers: ["codex", "claude"] }
+    let kept: Vec<Report> = [acme_report(2.5)]
+    let past: Vec<Track> = [Track { provider: acme().key(), account: "", label: "Requests", minutes: 300.0, reset: PLUG_NOW }]
+    forget_strangers(mut kept, mut past, off)
+    assert menu_pages(off).len() == 3 && kept.is_empty() && past.is_empty()
+}
+
+test "a plugin's costs count in the spending overview only while it is on" {
+    let s = with_acme()
+    let all: Vec<Report> = [acme_report(2.5)]
+    let sum = spent_lately(shown_ids(s), all, s.plugins) ?? Lately {}
+    assert sum.today == 2.5 && sum.month == 2.5
+    assert spent_lately(shown_ids(s), all, []).is_none()
+    assert texts_of(provide { Ruler.Even } { spending_scene(Settings { providers: shown_ids(s), plugins: s.plugins }, all) } ?? Scene { width: 0.0 }).contains("Acme Usage")
+}
+
+test "a failed check of a plugin keeps its last figures with the reason" {
+    let kept: Vec<Report> = [acme_report(2.5)]
+    merge(mut kept, [Report { provider: acme().key(), at: PLUG_NOW + 1000.0, kind: "script", error: "The plugin stopped with an error." }], PLUG_NOW + 1000.0)
+    assert kept.len() == 1 && kept[0].usage.is_some() && kept[0].at == PLUG_NOW && kept[0].error == "The plugin stopped with an error."
+}
+
+test "a plugin that is called like a provider says what it is, and its texts are cut" {
+    assert menu_name("codex") == "codex (plugin)" && menu_name("Acme") == "Acme" && menu_name("\n") == "Plugin"
+    let long = std.text.join(Vec.filled(200, "x"), "")
+    let u = tame(Snapshot { primary: .Some(Limit { usedPercent: 1.0, title: .Some("a\nb"), resetDescription: .Some(long.clone()) }), identity: .Some(Identity { email: .Some(long.clone()) }) })
+    let l = u.primary ?? Limit { usedPercent: 0.0 }
+    assert l.title == .Some("a b") && (l.resetDescription ?? long).len() < 100 && ((u.identity ?? Identity {}).email ?? long).len() < 100
+}
+
+test "a plugin keeps its tile when providers are chosen, and its letters and percentage in small places" {
+    let s = with_acme()
+    assert apply_change(mut s, .Has { id: "claude", on: false }) == "" && s.overviewProviders == ["codex"]
+    assert overview_ids(s) == ["codex"] && tile_ids(s) == ["codex", "plugin:acme-usage"]
+    assert report_quota(.Some(acme_report(0.0)), PLUG_NOW) is .Some(q) && q.label == "Requests" && q.limit.usedPercent == 40.0
+    assert texts_of(status_icon("plugin:acme-usage", .Some(acme_report(0.0)), PLUG_NOW, false, s.plugins)) == "AC"
+    let only = Settings { providers: [], plugins: [acme()] }
+    assert menu_pages(only) == ["plugin:acme-usage"] && tile_ids(only) == ["plugin:acme-usage"]
+    let past: Vec<Track> = []
+    note_reports(mut past, [acme_report(0.0)])
+    assert past.is_empty()
+}

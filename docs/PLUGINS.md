@@ -1,6 +1,6 @@
 # Local provider plugins
 
-Use this CLI for a provider BloodBar doesn't know. It is separate from background refresh. Plugins run only when you request them, not when the menu opens or a client asks the dashboard for data.
+Use a plugin for a provider BloodBar doesn't know. You install and approve it in the terminal, and can then show it in the Mac menu. A plugin runs only after you approved it: when you fetch it, when you click Refresh, and at every refresh if you turn that on. Neither opening the menu nor a client that asks the dashboard runs one.
 
 Install a supported Node.js LTS release (22.13+ for TypeScript) in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`. No npm install is needed with a packaged app. Put one file per plugin in `~/.config/bloodbar/providers/`, or under `$BLOODBAR_HOME/providers/`. The filename must be its lowercase manifest ID plus `.js` or `.ts`. Use only files you own, without symlinks or write permission for other users.
 
@@ -35,6 +35,22 @@ bloodbar plugins disable acme-usage
 Approval pins the source, the declared permissions and the server addresses. Changing any of them invalidates the approval and access to the saved keys. Remove the keys before removing the plugin file. For temporary use you can set `BLOODBAR_PLUGIN_10_ACME_USAGE_API_KEY`. The number is the ID length; the setting name keeps its original case. For declared plain settings, create a sibling `acme-usage.json` with string values; the plugin sees only those settings via `ctx.settings.get`.
 
 If a plugin fails, `bloodbar plugins fetch acme-usage --log` also prints what it wrote with `ctx.log`, and its own error.
+
+## In the menu
+
+```sh
+bloodbar plugins show acme-usage                # asked when you click Refresh
+bloodbar plugins show acme-usage --background   # asked at every refresh, too
+bloodbar plugins hide acme-usage
+```
+
+An approved plugin gets a tile and a page like a provider. Dollar costs in `costUsage` count in the spending overview. If a check fails, the last figures stay with the reason. The menu has room for 16 plugins. Two run at a time, apart from the providers, so a slow one delays nobody.
+
+A plugin can bring its own look: `icon: {monogram: "AC", tint: "#336699", svg: "<svg …>"}`. The SVG may have plain shapes only, as in [CodexBar's rules](https://github.com/steipete/CodexBar/blob/v0.88.3/docs/plugins.md#manifest-reference), and up to 8 KB. Otherwise its letters show.
+
+If you change a plugin, or another program does, it disappears from the menu until you approve and show it again. The list is in `plugins.json`, because older versions of BloodBar refuse a `config.json` with a provider they don't know.
+
+Plugins are not in the widgets, the quota feed, the web dashboard, notifications, hooks or the Linux window.
 
 ## A server address from a setting
 

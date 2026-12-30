@@ -290,7 +290,7 @@ priv fn render_one(status: Obj, mut m: Menu, state: State, now: f64, view: View,
         deck.swap = state.swap.clone()
         draw_pages(mut m, menu, deck, page, state, view)
     } else { m.text(menu, "Turn on a provider in Settings"); m.line(menu); draw_app(mut m, menu, state) }
-    let id = if group.is_empty() { state.settings.providers.get_cloned(0) ?? "" } else { m.pages[page - 1].clone() }
+    let id = if group.is_empty() { shown_ids(state.settings).get_cloned(0) ?? "" } else { m.pages[page - 1].clone() }
     draw_button(Cocoa.button(status), state, id, group, now)
     Cocoa.set_menu(status, menu)
 }
@@ -298,13 +298,13 @@ priv fn render_one(status: Obj, mut m: Menu, state: State, now: f64, view: View,
 priv fn draw_button(button: Obj, state: State, id: str, group: str, now: f64) needs { Cocoa, Canvas } {
     let first: Option<Report> = .None
     for x in state.reports { if x.provider == id { first = .Some(x.clone()) } }
-    let image = template_image(if group.is_empty() { meter_icon(first, now, state.settings.showUsed) } else { status_icon(group, first, now, state.settings.showUsed) })
+    let image = template_image(if group.is_empty() { meter_icon(first, now, state.settings.showUsed) } else { status_icon(group, first, now, state.settings.showUsed, state.settings.plugins) })
     Canvas.set_image(button, image)
     Cocoa.release(image)
-    let words = if group.is_empty() { "BloodBar" } else { short_name(group) }
+    let words = if group.is_empty() { "BloodBar" } else { short_name(group, state.settings.plugins) }
     let title = ""
     if first is .Some(x) {
-        if wiring(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
+        if shown(id, state.settings.plugins) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
         if state.settings.barText { title = " ${headline(x, now, state.settings.showUsed)}" }
     }
     Canvas.image_side(button, if title.is_empty() { 1 } else { 2 })
@@ -433,7 +433,7 @@ priv fn start_feed(program: str, at: Place) -> Option<std.sys.IoChild> needs { s
     (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
 }
 // When the settings were last written, by the settings window, the command line or this menu.
-priv fn settings_stamp(folder: str) -> u64 needs { std.sys.Fs } { file_stamp("$folder/config.json") }
+priv fn settings_stamp(folder: str) -> (u64, u64) needs { std.sys.Fs } { (file_stamp("$folder/config.json"), file_stamp("$folder/plugins.json")) }
 priv fn file_stamp(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { s.modified.ns.to_u64() } else { 0 } }
 // The last figures and troubles, for the feed and so that a restart does not begin with nothing. No keys or cookies are in them.
 // A one-account check in Settings and a longer menu refresh can overlap. Only
@@ -447,11 +447,12 @@ priv fn publish_in(folder: str, fresh: Vec<Report>, start: Option<Place>) -> Opt
     defer std.sys.Fs.Lock.release(move lock)
     let s = load_settings(folder) ?? return .None
     let reports = all_reports(folder)
-    reports.retain { r => s.providers.contains(r.provider) && in_space(r, s) }
+    let on = shown_ids(s)
+    reports.retain { r => on.contains(r.provider) && in_space(r, s) }
     if start is .Some(at) { reports.retain { r => same_shell(r, at) } }
     for i in 0..reports.len() { reports[i].switchers = switchers_of(reports[i], s) }
     for r in fresh {
-        if s.providers.contains(r.provider) && in_space(r, s) { merge(mut reports, [r.clone()], now_ms()) }
+        if on.contains(r.provider) && in_space(r, s) { merge(mut reports, [r.clone()], now_ms()) }
     }
     let body = std.json.encode(reports)
     if body.len() > 4194304 || (try write_private(path, body)).is_err() { return .None }
@@ -500,6 +501,9 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     // The providers that this refresh still has to ask, and the copies that are asking.
     let queue: Vec<str> = []
     let jobs = Vec.new_linear<Job>()
+    // Plugins, which never hold up the providers.
+    let plugging = Vec.new_linear<Job>()
+    let plugged: Vec<str> = []
     // Whether the user asked for the next refresh, and for the one that runs.
     let wished = false
     let by_hand = false
@@ -620,9 +624,12 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             by_hand = false
             for i in 0..state.reports.len() { if state.reports[i].provider == only { state.reports[i].retry = .None } }
         }
-        if jobs.len() == 0 && queue.is_empty() && now >= due && state.settings.providers.len() > 0 {
+        if jobs.len() == 0 && queue.is_empty() && now >= due && shown_ids(state.settings).len() > 0 {
             queue = state.settings.providers.clone()
             by_hand = wished
+            // One that was edited since does not count any more.
+            state.settings.plugins = load_shown(at.folder)
+            queue_plugins(mut plugged, plugging, state.settings, by_hand)
             wished = false
             state.busy = true
             asked = now
@@ -632,6 +639,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         // Each provider's figures show as soon as they are there.
         let fresh: Vec<Report> = []
         jobs = step_jobs(move jobs, mut queue, mut fresh, program, at, now, by_hand)
+        plugging = step_plugins(move plugging, mut plugged, mut fresh, program, at, now)
         if fresh.len() > 0 {
             state.note = ""
             let before = state.reports.clone()
@@ -682,7 +690,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         }
         if auto.len() == 0 && own && (plan.asked || !Power.saving()) {
             let free = granting.len() == 0 && copies.len() == 0
-            let done = swap.rests(running.len() + syncing.len() + jobs.len() + queue.len())
+            let done = swap.rests(running.len() + syncing.len() + jobs.len() + queue.len() + plugging.len())
             // A click does not wait for ten idle minutes, only for what a restart would cut off.
             if plan.asked && plan.waiting && done && now >= plan.next {
                 let was = plan.blocked
@@ -723,6 +731,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     SwapWork.leave(move swap)
     syncing.drain_with { move c => std.sys.IoChild.abort(move c) }
     stop_jobs(move jobs)
+    stop_jobs(move plugging)
     sweep_requests(at.folder, std.sys.Clock.wall().ns)
     feed.drain_with { move c => std.sys.IoChild.abort(move c) }
     0

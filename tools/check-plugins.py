@@ -384,15 +384,86 @@ def verify_storage(p):
     assert p.values.read_text() == "damaged"
 
 
+def verify_menu(p):
+    """What the menu does with a plugin, without a menu: turn it on, ask it, change it."""
+    home = p.folder.parent
+    listed, config = home / "plugins.json", home / "config.json"
+
+    def ask():
+        result = subprocess.run([p.binary, "usage", "--lines", "--provider", "plugin:unit"], text=True, capture_output=True,
+                                env=p.env, timeout=30, stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout)
+
+    look = {"icon": {"monogram": "U1", "tint": "#336699"}}
+    p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", **look)
+    p.cli("show", "unit", ok=False)
+    assert not listed.exists()
+    count = len(p.server.received)
+    assert ask()["kind"] == "permission-denied"
+    p.approve()
+    assert ask()["kind"] == "permission-denied"
+    p.cli("show", "unit")
+    entry = json.loads(listed.read_text())["plugins"][0]
+    assert (entry["id"], entry["name"], entry["letters"], entry["color"], entry["background"]) == ("unit", "Meter", "U1", 0x336699, False)
+    report = ask()
+    assert (report["provider"], report["usage"]["primary"]["usedPercent"], report["error"]) == ("plugin:unit", 12, "")
+    assert "mask" not in entry
+    if sys.platform == "darwin":
+        # The left half is solid. The shape is stored from the bottom up, 0 where it is solid.
+        half = '<svg viewBox="0 0 16 16"><path d="M0 0h8v16H0z"/></svg>'
+        p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", icon={"monogram": "U1", "svg": half})
+        p.approve()
+        p.cli("show", "unit")
+        shape = base64.b64decode(json.loads(listed.read_text())["plugins"][0]["mask"])
+        assert len(shape) == 1024 and (shape[0], shape[15], shape[16], shape[1023]) == (0, 0, 255, 255)
+        p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", icon={"svg": half.replace("<path", "<image/><path")})
+        p.approve()
+        p.cli("show", "unit")
+        assert "mask" not in json.loads(listed.read_text())["plugins"][0]
+        p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", **look)
+        p.approve()
+    p.cli("show", "unit", "--background")
+    assert json.loads(listed.read_text())["plugins"][0]["background"] is True
+    # No other command knows it as a provider, so none can save a key for it or change its settings.
+    for command in (["enable"], ["key", "set"], ["key", "delete"], ["set", "--name", "X", "--value", "y"], ["login"], ["account", "add", "--name", "Work"],
+                    ["source", "--set", "api"], ["browser", "--set", "on"], ["guard"], ["cost"], ["usage"], ["allow", "--name", "saved"]):
+        done = subprocess.run([p.binary, *command, "--provider", "plugin:unit"], text=True, capture_output=True, env=p.env, timeout=30, input="invented-key")
+        assert done.returncode != 0, command
+    assert not config.exists() or "plugin" not in config.read_text()
+    # Changed since the approval: neither asked nor listed, until it is approved and turned on again.
+    p.make("return {primary: {usedPercent: 13}}", **look)
+    assert ask()["kind"] == "permission-denied"
+    assert len(p.server.received) == count
+    p.approve()
+    p.cli("show", "unit")
+    assert ask()["usage"]["primary"]["usedPercent"] == 13
+    p.cli("hide", "unit")
+    assert ask()["kind"] == "permission-denied" and p.inspect()["approved"]
+    # Two at the same time: neither change gets lost.
+    names = [f"twin{i}" for i in range(6)]
+    for name in names:
+        (p.folder / f"{name}.js").write_text(p.source.read_text().replace('"id": "unit"', f'"id": "{name}"'))
+        p.cli("approve", name, json.loads(p.cli("inspect", name))["digest"])
+    running = [subprocess.Popen([p.binary, "plugins", "show", name], env=p.env, stdin=subprocess.DEVNULL) for name in names]
+    assert [r.wait(30) for r in running] == [0] * 6
+    assert sorted(x["id"] for x in json.loads(listed.read_text())["plugins"]) == names
+    for name in names:
+        p.cli("disable", name)
+        (p.folder / f"{name}.js").unlink()
+    p.cli("show", "unit")
+    p.cli("disable", "unit")
+    assert json.loads(listed.read_text())["plugins"] == []
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Data) as server:
         server.received, server.requests = [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage]:
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_menu]:
                 plugins.settings(TENANT="usage")
                 check(plugins)
         finally:
             server.shutdown()
-    print("Plugin isolation, approval, functions, figures, addresses, keys and stored values passed.")
+    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values and menu passed.")

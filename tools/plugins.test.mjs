@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { addMonths, currency, nextDailyReset } from "../plugins/calc.mjs";
+import { safeSvg } from "../plugins/svg.mjs";
 
 const at = (text) => Date.parse(text);
 const iso = (ms) => new Date(ms).toISOString().replace(".000Z", "Z");
@@ -43,4 +44,27 @@ test("money is rounded and written as in CodexBar", () => {
     [1234.5, "CNY", "CN¥1,234.50"], [1234.5, "JPY", "¥1,234"], [49.585, "KWD", "KWD\u00a049.585"],
   ]) assert.equal(currency(value, code), expected);
   assert.throws(() => currency(1, "dollars"));
+});
+
+// The cases are those of CodexBar's own tests.
+test("an icon keeps plain shapes only", () => {
+  const open = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">';
+  for (const paint of ["none", "currentColor", "#fff", "#336699cc", "rgb(1, 2, 3)", "rgba(0,0,0,50%)"])
+    assert.ok(safeSvg(`${open}<path d="M2 2h12v12H2z" fill="${paint}" stroke="${paint}" transform="rotate(45 8 8)"/></svg>`), paint);
+  assert.equal(
+    safeSvg("<?xml version='1.0'?><!-- a --><svg width='16px' height='16'><title>Any <g>words</g></title><g><circle r='4'/></g></svg>"),
+    '<svg width="16px" height="16" xmlns="http://www.w3.org/2000/svg"><g><circle r="4"/></g></svg>');
+  const path = (attributes) => `${open}<path d="M0 0h1v1z" ${attributes}/></svg>`;
+  for (const bad of [
+    '<svg width="1000000000" height="16"><path d="M0 0h1v1z"/></svg>', '<svg viewBox="0 0 1e100 16"/>', '<svg width="16" viewBox="0 0 16 1e-99"/>', "<svg/>",
+    `${open}<script>alert(1)</script></svg>`, `${open}<style>path{fill:red}</style></svg>`, `${open}<foreignObject><div/></foreignObject></svg>`,
+    `${open}<image href="https://example.com/x.png"/></svg>`, `${open}<use href="#a"/></svg>`, `${open}<a href="https://example.com"><path d=""/></a></svg>`,
+    path('fill="url(#g)"'), path('onload="x()"'), path('fill="u\\72l(https://example.com/p.svg#x)"'), path('fill="&#117;rl(#g)"'), path('fill="red;background:url(x)"'),
+    path('fill="/**/red"'), path('fill="image-set(x.png 1x)"'), path('stroke="paint(x)"'), path('fill="var(--x)"'), path('fill="red\0"'), path('style="fill:red"'),
+    path('xlink:href="https://example.com/x"'), path('xmlns="https://example.com/other"'), path('fill="red" fill="blue"'),
+    '<svg xmlns="https://example.com/other" viewBox="0 0 16 16"/>', '<svg viewBox="0 0 16 16" xml:base="https://example.com/"/>',
+    '<!DOCTYPE svg [<!ENTITY x "y">]><svg viewBox="0 0 16 16"/>', '<?xml-stylesheet href="https://example.com/s.css"?><svg viewBox="0 0 16 16"/>',
+    '<g><path d="M0 0h1v1z"/></g>', `${open}</svg>${open}</svg>`, `${open}<g></svg></g>`, `${open}<path d=""/>`, `${open}words</svg>`,
+    `${open}<path d="${"M0 0h1v1z".repeat(1000)}"/></svg>`, "", null, 4,
+  ]) assert.equal(safeSvg(bad), "", String(bad).slice(0, 80));
 });

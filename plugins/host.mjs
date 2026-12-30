@@ -321,7 +321,7 @@ async function run() {
   const plugin = await sandbox(js);
   const checked = validate(plugin.call("manifest", 500), given.settings);
   const digest = createHash("sha256").update(JSON.stringify([raw, checked.manifest])).digest("hex");
-  if (mode === "inspect") return {...checked.manifest, digest};
+  if (mode === "inspect") return {...checked.manifest, digest, ...checked.look};
   requireThat(mode === "fetch" && digest === approval && !checked.manifest.missingSettings);
   return fetchUsage(plugin, checked, given);
 }

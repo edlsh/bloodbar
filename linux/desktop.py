@@ -402,7 +402,7 @@ class Desktop(Gtk.Application):
                 pause = self.frame["seconds"] if self.frame else (0 if self.manual_setting() else 300)
                 self.due = self.asked + (pause if works else 300) if pause else float("inf")
                 self.plan()
-            for title, body in frame["notices"] if works else []:
+            for title, body in frame["notices"] if works and current else []:
                 notice = Gio.Notification.new(title)
                 notice.set_body(body)
                 self.send_notification(None, notice)
@@ -740,7 +740,7 @@ class Desktop(Gtk.Application):
             row = Gtk.ListBoxRow()
             row.provider = p
             row.set_border_width(5)
-            row.add(label(p["name"] if "lines" in p else ("● " if p["on"] else "○ ") + p["name"]))
+            row.add(label(p["name"] if p["id"] == "general" else ("● " if p["on"] else "○ ") + p["name"]))
             listing.add(row)
             if p["id"] == self.focus_id:
                 focus = row
@@ -754,8 +754,8 @@ class Desktop(Gtk.Application):
         message = label(self.problem)
         self.problem = ""
         detail.add(message)
-        if "lines" in p:
-            self.general(detail, p["lines"])
+        if p["id"] == "general":
+            self.general(detail, "general", p["lines"])
         else:
             self.configure(detail, p, message)
         detail.show_all()
@@ -776,15 +776,27 @@ class Desktop(Gtk.Application):
                     self.load(True)
         self.run_cli(["desktop-change", "--json", "--name", key, "--value", text], done)
 
-    def general(self, detail, lines):
+    def general(self, detail, page, lines):
         for line in lines:
             key = line["key"]
-            if line["options"]:
+            if line.get("hint") is not None:
+                control = box()
+                field = Gtk.Entry(text=line["now"], placeholder_text=line["hint"])
+                control.pack_start(field, True, True, 0)
+
+                def store(k=key, entry=field):
+                    self.change(detail, page, k, entry.get_text())
+                field.connect("activate", lambda _, run=store: run())
+                control.add(button("Save", store))
+                title = label(line["title"])
+                title.set_mnemonic_widget(field)
+                detail.add(title)
+            elif line["options"]:
                 control = Gtk.ComboBoxText()
                 for value, title in line["options"]:
                     control.append(value, title)
                 control.set_active_id(line["now"])
-                control.connect("changed", lambda sel, k=key: self.change(detail, "general", k, sel.get_active_id()))
+                control.connect("changed", lambda sel, k=key: self.change(detail, page, k, sel.get_active_id()))
                 title = label(line["title"])
                 title.set_mnemonic_widget(control)
                 detail.add(title)
@@ -792,13 +804,14 @@ class Desktop(Gtk.Application):
                 control = Gtk.CheckButton(label=line["title"], active=line["now"] == "on")
                 # Only these change what the providers are asked. Without incidents there is nothing new to ask.
                 control.connect("toggled", lambda sel, k=key: self.change(
-                    detail, "general", k, "on" if sel.get_active() else "off",
+                    detail, page, k, "on" if sel.get_active() else "off",
                     k == "extra" or (k == "incidents" and sel.get_active())))
             detail.add(control)
-            note = label(line["note"])
-            note.set_margin_bottom(8)
-            note.get_style_context().add_class("bloodbar-secondary")
-            detail.add(note)
+            if line["note"]:
+                note = label(line["note"])
+                note.set_margin_bottom(8)
+                note.get_style_context().add_class("bloodbar-secondary")
+                detail.add(note)
 
     def configure(self, detail, p, message):
         ident = p["id"]
@@ -859,6 +872,7 @@ class Desktop(Gtk.Application):
                 if value:
                     save(["key", "set", "--name", k], value)
             detail.add(button("Save key", store))
+        self.general(detail, ident, p["lines"])
         if "@" not in ident:
             name = Gtk.Entry(placeholder_text="New account name")
             detail.add(name)

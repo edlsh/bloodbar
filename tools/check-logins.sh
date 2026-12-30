@@ -5,7 +5,10 @@ cd "$(dirname "$0")/.."
 bb=${1:-build/bb}
 case "$bb" in /*) ;; *) bb="$PWD/$bb";; esac
 test -x "$bb"
-temp=$(cd "$(mktemp -d)" && pwd -P)
+made=$(mktemp -d) || exit 1
+# `cd ""` stays where it is, and the project would be deleted at the end.
+[ -n "$made" ] || { echo "There is no temporary folder." >&2; exit 1; }
+temp=$(cd "$made" && pwd -P)
 trap 'rm -rf "$temp"' EXIT
 # BloodBar also looks for programs in the usual folders. Whatever goes wrong here, none that is installed on this Mac may start.
 real=$(cd "$(dirname "$bb")" && pwd -P)/$(basename "$bb")

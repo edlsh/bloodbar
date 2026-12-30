@@ -32,7 +32,7 @@ struct FigureAccount: Codable, Equatable {
     var id: String
     var provider: String
     var name: String
-    /// The name that the user gave an added account.
+    /// The name that the user gave an added account, or "Account 2" while names are hidden.
     var account: String?
     /// Milliseconds since 1970. Nothing before the first figures.
     var at: Double?

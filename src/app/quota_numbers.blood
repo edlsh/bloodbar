@@ -1,0 +1,81 @@
+namespace bloodbar
+
+// People name some of their quotas themselves, such as a budget. Where those names must not show, each such quota has a number instead.
+// The number comes from a list in the settings folder and not from the name, because a short name can be guessed from its hash. It does
+// not come from the order either, because some services sort their quotas by use.
+
+/// The IDs of the quotas with a chosen name, by account. The place in the list is the number.
+pub struct QuotaNumbers { of: Map<str, Vec<str>> = Map.new() }
+priv const NUMBERS: str = "quota-numbers.json"
+priv const NUMBERS_ROOM: u64 = 1048576
+priv const MOST_NUMBERS: u64 = 1000
+
+// With two numbers, because somebody can call a budget "Budget 1".
+priv fn chosen_name(kind: str, e: Extra) -> bool { plain_title(kind, e.title, 1) != e.title || plain_title(kind, e.title, 2) != e.title }
+// Bifrost's own limits for tokens and requests: a chosen name is only in their title.
+priv fn own_quota_id(id: str) -> bool { has("^bifrost-([a-z]+-[0-9]+-)?(token|request)s-[0-9]+$", id) }
+// The quotas of a report with a chosen name: their place in it, and what the list calls them. An ID that comes twice counts as two.
+priv fn named_quotas(r: Report) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let u = r.usage ?? return out
+    for i in 0..u.extraWindows.len() {
+        if !chosen_name(kind_of(r.provider), u.extraWindows[i]) { continue }
+        let mark = u.extraWindows[i].id.clone()
+        while out.any({ x => x.1 == mark }) { mark.push(" ") }
+        out.push((i, mark))
+    }
+    out
+}
+priv fn QuotaNumbers.of_quota(n: QuotaNumbers, provider: str, mark: str) -> Option<u64> {
+    let list = n.of.lookup(provider) ?? return .None
+    for i in 0..list.len() { if list[i] == mark { return .Some(i + 1) } }
+    .None
+}
+/// Adds the quotas that have no number yet, and says whether there were any.
+priv fn QuotaNumbers.learn(mut n: QuotaNumbers, reports: Vec<Report>) -> bool {
+    let news = false
+    for r in reports {
+        let fresh = named_quotas(r).map({ x => x.1.clone() }).filter { x => n.of_quota(r.provider, x).is_none() }
+        if fresh.is_empty() { continue }
+        let list = n.of.lookup(r.provider) ?? []
+        if list.len() + fresh.len() > MOST_NUMBERS { list = []; fresh = named_quotas(r).map { x => x.1.clone() } }
+        for x in fresh { list.push(x.clone()) }
+        n.of.insert(r.provider.clone(), list)
+        news = true
+    }
+    news
+}
+priv fn read_numbers(folder: str) -> QuotaNumbers needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/$NUMBERS", NUMBERS_ROOM) else { return QuotaNumbers {} }
+    QuotaNumbers { of: std.json.decode_bytes<Map<str, Vec<str>>>(b) ?? Map.new() }
+}
+/// The numbers of the quotas in these reports, which stay the same from one answer to the next.
+pub fn quota_numbers(folder: str, s: Settings, reports: Vec<Report>) -> QuotaNumbers needs { std.sys.Fs, std.sys.Clock } {
+    if !reports.any({ r => !named_quotas(r).is_empty() }) { return QuotaNumbers {} }
+    let n = read_numbers(folder)
+    if !n.learn(reports) { return n }
+    // Another program may have added some since. Without the lock the new ones count for this answer only.
+    let lock = std.sys.Fs.lock_path_within("$folder/$NUMBERS", std.time.seconds(1)) ?? return n
+    defer std.sys.Fs.Lock.release(move lock)
+    n = read_numbers(folder)
+    let _ = n.learn(reports)
+    let gone: Vec<str> = []
+    for id in n.of.keys_view() { if id.contains("@") && !s.accounts.contains(id) { gone.push(id.clone()) } }
+    for id in gone { let _ = n.of.remove(id) }
+    let _ = try write_private("$folder/$NUMBERS", std.bytes.of_str(std.json.encode(n.of)).view_of())
+    n
+}
+/// A report without the names that people chose, not even in the IDs of quotas.
+pub fn without_names(r: Report, n: QuotaNumbers) -> Report {
+    let out = Veil { on: true }.report(r)
+    let u = out.usage.clone() ?? return out
+    let was = r.usage ?? return out
+    let known = if n.of.lookup(r.provider) is .Some(list) { list.len() } else { 0 }
+    for (i, mark) in named_quotas(r) {
+        let number = n.of_quota(r.provider, mark) ?? known + i + 1
+        u.extraWindows[i].title = plain_title(kind_of(r.provider), was.extraWindows[i].title, number)
+        if !own_quota_id(mark) { u.extraWindows[i].id = "quota-$number" }
+    }
+    out.usage = .Some(u)
+    out
+}

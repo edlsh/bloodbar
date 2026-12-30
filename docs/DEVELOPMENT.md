@@ -79,6 +79,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     name the source puts together from parts shows as "another".
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
+  - `warnings` and `more_notices` decide what is worth a notice and remember what was told in `notices.json`. `notify` and `banner`
+    show it, each in a short-lived copy of the app.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.

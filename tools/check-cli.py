@@ -71,6 +71,19 @@ def check(cli, home):
     assert "only for usage" in run("disable", "--provider", "claude", "--account", "My Work", expected=64)
     assert (folder / "config.json").read_bytes() == before, "a flag for one call changed the settings"
 
+    # The formats, and what the text shows. No service is asked: the sandbox has no network.
+    shown = ["usage", "--provider", "claude", "--source", "statusline", "--no-cost"]
+    text = run(*shown)
+    assert "80% left" in text and "[=========---]" in text and "Status" not in text, text
+    assert run(*shown, "--json", "--format", "text") == text
+    rows = json.loads(run(*shown, "--format", "json"))
+    toon = run(*shown, "--format", "toon")
+    assert toon.startswith("[1]:\n  - provider: claude\n") and "usedPercent: 20\n" in toon, toon
+    assert all(f"{name}:" in toon for name in rows[0])
+    assert "Status: " in run(*shown, "--status")
+    assert run("usage", "--provider", "nothing", "--format", "toon", expected=1).startswith("error: ")
+    run("guard", "--provider", "claude", "--format", "toon", expected=64)
+
     # A provider's program that hangs costs the time limit and does not stay behind, also what it started itself.
     asking = ["--provider", "amp", "--source", "cli"]
     run("source", "--provider", "amp", "--set", "cli")

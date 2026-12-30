@@ -1,0 +1,105 @@
+namespace bloodbar
+
+// Invented figures.
+priv const TEXT_NOW: f64 = 1798468215000.0
+priv const TEXT_HOUR: f64 = 3600000.0
+priv fn text_report() -> Report {
+    Report { provider: "codex", at: TEXT_NOW, source: "oauth", usage: .Some(Snapshot {
+        primary: .Some(Limit { usedPercent: 80.0, windowMinutes: .Some(300.0), resetsAt: .Some(TEXT_NOW + 2.5 * TEXT_HOUR) })
+        secondary: .Some(Limit { usedPercent: 25.0, windowMinutes: .Some(10080.0), resetsAt: .Some(TEXT_NOW + 84.0 * TEXT_HOUR) })
+        cost: .Some(Cost { used: 0.0, currency: "Credits", period: .Some("Extra usage"), balance: .Some(12.5) })
+        identity: .Some(Identity { email: .Some("ada@example.com"), loginMethod: .Some("Pro") })
+        details: [Section { rows: [Row { label: "Credits this month", value: "310 used", secondaryValue: .Some("No limit") }] }, Section { title: .Some("Resets"), rows: [Row { label: "Left", value: "2" }] }]
+    }) }
+}
+priv fn shown_text(r: Report, want: TextWants) -> str { std.text.join(usage_text(r, TEXT_NOW, want), "\n") }
+
+test "usage shows a bar, the pace and when a quota runs out, under the lines it always had" {
+    let r = text_report()
+    let .Some(w) = wiring("codex") else { assert false; return }
+    let shown = usage_text(r, TEXT_NOW, TextWants {})
+    assert shown[0] == "Codex"
+    assert shown[1] == "  Session  20% left  ·  resets in 2h 30m"
+    assert shown[2] == "    [==----------]  30% in deficit | Expected 50% used | Runs out in 38m"
+    assert shown[3].starts_with("  Weekly  75% left")
+    assert shown[4] == "    [=========---]  25% in reserve | Expected 50% used | Lasts until reset"
+    // Scripts still find every line from before, in the same order.
+    let at: u64 = 0
+    for line in lines_for(r, w, TEXT_NOW, false).main { while at < shown.len() && shown[at] != "  $line" { at += 1 }; assert at < shown.len() }
+    assert shown_text(r, TextWants { show_used: true }).contains("80% used  ·  resets in 2h 30m\n    [=========---]")
+}
+test "a bar never says empty while something is left, and an unknown quota has none" {
+    for (left, bar) in [(100.0f64, "[============]"), (0.4, "[=-----------]"), (0.0, "[------------]"), (-20.0, "[------------]"), (130.0, "[============]"), (50.0, "[======------]")] { assert meter(left) == bar }
+    let r = Report { provider: "antigravity", at: TEXT_NOW, usage: .Some(Snapshot { extraWindows: [Extra { id: "x", title: "Claude weekly", usageKnown: false, window: Limit { usedPercent: 0.0 } }] }) }
+    assert shown_text(r, TextWants {}).contains("Claude weekly") && !shown_text(r, TextWants {}).contains("[")
+}
+test "two quotas with the same line both have a bar" {
+    let one = Limit { usedPercent: 50.0 }
+    let r = Report { provider: "cloudflare", at: TEXT_NOW, usage: .Some(Snapshot { extraWindows: [Extra { id: "a", title: "Daily cap", window: one.clone() }, Extra { id: "b", title: "Daily cap", window: one }] }) }
+    assert shown_text(r, TextWants {}).split("[======------]").len() == 3
+}
+test "usage shows trouble that a service reports, and with --status also that there is none" {
+    let r = text_report()
+    assert !shown_text(r, TextWants {}).contains("Status")
+    assert shown_text(r, TextWants { status: true }).ends_with("\n  Status: unknown")
+    r.statusKnown = true
+    assert !shown_text(r, TextWants {}).contains("Status") && shown_text(r, TextWants { status: true }).ends_with("\n  Status: Operational")
+    r.trouble = .Some(Trouble { level: "major", words: "Partial outage" })
+    assert shown_text(r, TextWants {}).ends_with("\n  Status: Partial outage")
+    // It matters most when there are no figures.
+    assert shown_text(Report { provider: "codex", at: TEXT_NOW, kind: "transport", error: "Could not reach Codex.", trouble: r.trouble.clone() }, TextWants {}) == "Codex\n  Could not reach Codex.\n  Status: Partial outage"
+}
+test "--no-credits leaves out only Codex's credits, and never touches the figures of others" {
+    let with = shown_text(text_report(), TextWants {})
+    let without = shown_text(text_report(), TextWants { credits: false })
+    assert with.contains("Extra usage") && with.contains("Credits this month")
+    assert !without.contains("Extra usage") && !without.contains("Credits this month")
+    assert without.contains("20% left") && without.contains("Resets\n    Left: 2") && without.contains("ada@example.com")
+    let limit = text_report()
+    limit.usage = .Some(Snapshot { cost: .Some(Cost { used: 5.0, limit: 20.0, currency: "USD", period: .Some("Monthly spending limit") }) })
+    assert shown_text(limit, TextWants { credits: false }).contains("Monthly spending limit")
+    let other = text_report()
+    other.provider = "kiro"
+    assert shown_text(other, TextWants { credits: false }) == shown_text(other, TextWants {})
+}
+test "text from a service cannot control the terminal in usage either" {
+    let bad = "a\x1b]0;x\x07b\u{202e}c"
+    let r = Report { provider: "codex", at: TEXT_NOW, trouble: .Some(Trouble { level: "major", words: bad.clone() }), usage: .Some(Snapshot {
+        primary: .Some(Limit { usedPercent: 5.0, title: .Some(bad.clone()), resetDescription: .Some(bad.clone()) }), identity: .Some(Identity { email: .Some(bad.clone()) })
+        details: [Section { title: .Some(bad.clone()), rows: [Row { label: bad.clone(), value: bad.clone(), secondaryValue: .Some(bad) }] }]
+    }) }
+    for x in [r.clone(), Report { provider: "codex", at: TEXT_NOW, kind: "api-failure", error: "no\x1b[2J" }] {
+        let text = shown_text(x, TextWants {})
+        assert !text.contains("\x1b") && !text.contains("\x07") && !text.contains("\u{202e}")
+    }
+    // The bar is found by its line, also when that line had to be cleaned.
+    assert shown_text(r, TextWants {}).contains("[===========-]")
+}
+
+// The expected texts are those of CodexBar's own tests.
+test "TOON makes a table of equal rows and a list of others" {
+    assert toon_text("{\"rows\":[{\"id\":1,\"label\":\"Ada\"},{\"id\":2,\"label\":\"Bob\"}]}") == "rows[2]{id,label}:\n  1,Ada\n  2,Bob"
+    assert toon_text("{\"rows\":[{\"id\":1,\"note\":\"hi\"},{\"id\":2}]}") == "rows[2]:\n  - id: 1\n    note: hi\n  - id: 2"
+    assert toon_text("{\"rows\":[{\"id\":1,\"inner\":{\"x\":9}},{\"id\":2,\"inner\":{\"x\":8}}]}") == "rows[2]:\n  - id: 1\n    inner:\n      x: 9\n  - id: 2\n    inner:\n      x: 8"
+    assert toon_text("{\"tags\":[\"admin\",\"ops\",\"dev\"],\"none\":[],\"empty\":{}}") == "tags[3]: admin,ops,dev\nnone: []\nempty:"
+    assert toon_text("[{\"a\":[{\"b\":1}],\"c\":null},{},[1,2],\"x\"]") == "[4]:\n  - a[1]{b}:\n      1\n    c: null\n  -\n  - [2]: 1,2\n  - x"
+    assert toon_text("[]") == "[]" && toon_text("{}") == "{}" && toon_text("{\"x\":") == ""
+}
+test "TOON quotes what would read as something else" {
+    for (json, toon) in [("hello, world", "\"hello, world\""), ("true", "\"true\""), ("42", "\"42\""), ("-negative", "\"-negative\""), ("1970-01-01T00:00:00Z", "\"1970-01-01T00:00:00Z\""), ("", "\"\""), (" x", "\" x\""), ("4.2k", "4.2k"), ("1e5", "\"1e5\""), ("Grün · 5", "Grün · 5"), ("a [b]", "\"a [b]\""), ("#1", "\"#1\"")] { assert toon_text("{\"a\":${std.json.encode(json)}}") == "a: $toon" }
+    assert toon_text("{\"a b\":\"x\\n\\t\\\"\\\\\\u0001\"}") == "\"a b\": \"x\\n\\t\\\"\\\\\\u0001\""
+    assert toon_text("{\"n\":80.0,\"f\":42.5,\"b\":false,\"z\":-0.25}") == "n: 80\nf: 42.5\nb: false\nz: -0.25"
+}
+test "TOON has every field of the JSON" {
+    let all: Vec<Report> = [text_report()]
+    let json = std.json.encode(all)
+    let toon = toon_text(json)
+    let .Ok(d) = try std.json.Doc.parse(json) else { assert false; return }
+    for name in J.of(d).at(0).keys() { assert toon.contains("$name:") }
+    assert toon.starts_with("[1]:\n  - provider: codex\n") && toon.contains("usedPercent: 80\n") && toon.len() < json.len() * 2
+}
+
+priv fn format_of(line: str) -> str { let .Some(o) = options(line.split("|")) else { return "refused" }; if o.flags.contains("toon") { "toon" } else if o.flags.contains("json") { "json" } else { "text" } }
+test "the format can be named as in CodexBar" {
+    for (line, format) in [("usage", "text"), ("usage|--json", "json"), ("usage|--json-only", "json"), ("usage|--format|json", "json"), ("usage|--format|TOON", "toon"), ("usage|--json|--format|text", "text"), ("usage|--format|toon|--format|json", "json"), ("guard|--format|json", "json"), ("--format|toon", "toon"), ("guard|--format|toon", "refused"), ("usage|--format|xml", "refused"), ("usage|--format", "refused")] { assert format_of(line) == format }
+}

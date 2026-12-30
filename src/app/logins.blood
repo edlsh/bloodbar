@@ -5,7 +5,7 @@ namespace bloodbar
 
 /// One way, as a row with a button.
 pub struct SignIn {
-    // "tool", "github", "app" or "web".
+    // "tool", "github", "app", "web" or "switch".
     way: str
     title: str
     note: str
@@ -118,7 +118,7 @@ pub fn sign_ins_here(w: Wiring, at: Place, s: Settings) -> Vec<SignIn> needs { M
     let browser = if w.added() && by_browser(w) { if own_browser(w, at) is .Some(b) { b.0.clone() } else { "" } } else { "" }
     let out = sign_ins(w, tools, apps, browser, s)
     if !lost.is_empty() { for i in 0..out.len() { if out[i].way == "tool" { out[i].note = lost.clone() } } }
-    out
+    with_switch(w, at, move out)
 }
 priv fn app_path(app: str, at: Place) -> Option<str> needs { std.sys.Fs } {
     for folder in ["/Applications", "${at.person()}/Applications"] { if std.sys.Fs.exists("$folder/$app.app") ?? false { return .Some("$folder/$app.app") } }
@@ -195,13 +195,15 @@ pub fn select_login(mut s: Settings, id: str, way: str) -> bool {
         if w.added() { select_profile(mut s, w, OWN_WINDOW) }
         else {
             s.cookies.insert(id.clone(), "on")
-            if w.modes.contains("web") { let _ = set_mode(mut s, w, "web") }
+            turn_to_browser(mut s, w)
         }
         if w.kind() == "copilot" { s.values.insert(secret_name(id, "COPILOT_BUDGETS"), "on") }
-    } else if way == "app" || way == "tool" {
+    } else if way == "app" || way == "tool" || way == SWITCH {
         // Codex's sources read the file that `codex login` writes, and the tool itself reports the fewest figures. Only the one for
         // access tokens would not see this sign-in.
         if w.kind() == "codex" { return s.modes.lookup(id) != .Some("api") || set_mode(mut s, w, "auto") }
+        // Each of Muse's sources reads what `muse login` writes, and the sign-in itself also gives the team's figures.
+        if w.kind() == "muse" { return true }
         // A previous browser-only or status-line choice would hide a fresh tool sign-in.
         let old = s.modes.lookup(id) ?? "auto"
         if old == "web" || old == "statusline" || old == "api" || (way == "tool" && w.modes.contains("cli")) {
@@ -227,7 +229,7 @@ pub fn start_sign_in(at: Place, program: str, s: Settings, id: str, way: str) ->
     if w.added() && !make_own_folder(at.folder, id) { return "BloodBar could not make a folder for this account." }
     let home = if w.added() { own_folder(at.folder, id) } else { at.home.clone() }
     match way {
-        "tool" | "github" => {
+        "tool" | "github" | "switch" => {
             // Each request gets its own launch file, even if two accounts are opened in quick succession.
             let path = "${at.folder}/sign-in-${std.sys.Process.pid()}-${std.sys.Clock.now()}.command"
             let text = terminal_script(program, id, way, at.var("BLOODBAR_HOME"))
@@ -260,10 +262,29 @@ pub fn start_sign_in(at: Place, program: str, s: Settings, id: str, way: str) ->
     }
 }
 
-/// The environment for a tool that signs in: the account's own, with what a terminal needs.
-pub fn login_env(at: Place, place: Place, folders: Vec<str>) -> Vec<(str, str)> {
+/// What a program needs to open a window on the user's Linux desktop, but nothing that leads to the user's D-Bus session: through that, a
+/// tool of an added account could reach the main account's sign-in in the keyring. $XDG_RUNTIME_DIR alone leads there, so the Wayland
+/// socket goes along with its whole path. Without any address programs look for the session in other places, so they get one where
+/// nobody answers.
+pub fn window_env(at: Place) -> Vec<str> {
+    let out: Vec<str> = ["DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null"]
+    let screen = at.var("DISPLAY")
+    if !screen.is_empty() {
+        let key = at.var("XAUTHORITY")
+        out.push("DISPLAY=$screen")
+        // The usual place is in the home folder, and an added account has another one.
+        out.push("XAUTHORITY=${if key.is_empty() { "${at.home}/.Xauthority" } else { key }}")
+    }
+    let socket = at.var("WAYLAND_DISPLAY")
+    let folder = at.var("XDG_RUNTIME_DIR")
+    if socket.starts_with("/") { out.push("WAYLAND_DISPLAY=$socket") } else if !socket.is_empty() && folder.starts_with("/") { out.push("WAYLAND_DISPLAY=$folder/$socket") }
+    out
+}
+/// The environment for a tool that signs in: the account's own, with what a terminal and, on Linux, the browser need.
+pub fn login_env(at: Place, place: Place, folders: Vec<str>, linux: bool) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let all = place.env.clone()
+    if linux && !place.user.is_empty() { for e in window_env(at) { all.push(e.clone()) } }
     if !place.user.is_empty() { for name in ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLUMNS", "LINES"] { let v = at.var(name); if !v.is_empty() { all.push("$name=$v") } } }
     for e in all {
         let eq = e.find("=") ?? continue
@@ -272,24 +293,48 @@ pub fn login_env(at: Place, place: Place, folders: Vec<str>) -> Vec<(str, str)> 
     out.push(("PATH", std.text.join(folders, ":")))
     out
 }
+/// The sign-in tools that this computer has, and why one that the user chose cannot be used. It never waits for the login shell.
+pub fn sign_in_tools(at: Place, s: Settings) -> (Vec<str>, Vec<(str, str)>) needs { Machine } {
+    let place = at.with_choices(s)
+    let out: Vec<str> = []
+    let lost: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for kind in provider_ids() { if login_tool(kind) is .Some((tool, _)) {
+        if seen.contains(tool) { continue }
+        seen.push(tool.clone())
+        if find_tool(place, tool, .No).is_some() { out.push(tool) } else if !lost_choice(place, tool).is_empty() { lost.push((tool.clone(), lost_words(place, tool, s))) }
+    } }
+    (out, lost)
+}
+/// How the same tool signs out, where BloodBar knows it.
+pub fn logout_words(kind: str) -> Option<str> { match kind { "codex" => .Some("logout"), "claude" => .Some("auth logout"), _ => .None } }
 /// Runs a provider's tool in this terminal. Returns why it failed, or "".
-pub fn run_login_tool(at: Place, s: Settings, id: str) -> str needs { Machine } {
+pub fn run_login_tool(at: Place, s: Settings, id: str) -> str needs { Machine } { run_sign_tool(at, s, id, false) }
+/// The same, or with `leave` the tool's sign-out.
+pub fn run_sign_tool(at: Place, s: Settings, id: str, leave: bool) -> str needs { Machine } {
     let w = wiring(id) ?? return "Unknown provider."
     if !is_known(id, s) { return "This account no longer exists." }
     let (tool, words) = login_tool(w.kind()) ?? return "${w.name} has no command line tool that signs in."
+    if leave { words = logout_words(w.kind()) ?? return "BloodBar does not know how $tool signs out." }
     let place = account_place(at, id, s)
     let found = find_tool(place, tool, .Now) ?? return if lost_choice(place, tool).is_empty() { "Install the $tool command line tool first." } else { lost_words(place, tool, s) }
+    run_sign_with(at, s, w, found, tool, words, leave)
+}
+/// The same with a tool that was found.
+pub fn run_sign_with(at: Place, s: Settings, w: Wiring, found: Program, tool: str, words: str, leave: bool) -> str needs { Machine } {
+    let id = w.id.clone()
+    let place = account_place(at, id, s)
     if w.added() {
         if !place.own() || !make_own_folder(at.folder, id) { return "Use this account's private folder to sign in." }
         if folder_variable(w.kind()) is .Some((_, inside)) { if !make_profile(place.home, inside) { return "Could not prepare the $tool profile." } }
     }
     let argv: Vec<std.bytes.Bytes> = [text_bytes(found.path)]
     for x in words.split(" ") { if !x.is_empty() { argv.push(text_bytes(x)) } }
-    if tool == "bl" && (s.values.lookup(secret_name(id, "ALIBABA_TOKEN_PLAN_REGION")) ?? "").starts_with("intl") {
+    if tool == "bl" && !leave && (s.values.lookup(secret_name(id, "ALIBABA_TOKEN_PLAN_REGION")) ?? "").starts_with("intl") {
         argv.push(text_bytes("--console-site"))
         argv.push(text_bytes("international"))
     }
-    let .Ok(env) = try std.sys.EnvMap.from(login_env(at, place, found.folders)) else { return "The environment has a value that $tool cannot get." }
+    let .Ok(env) = try std.sys.EnvMap.from(login_env(at, place, found.folders, std.os.target_os() == 0u8)) else { return "The environment has a value that $tool cannot get." }
     let cmd = std.sys.RawCommand { argv, cwd: if w.added() { place.home.clone() } else { at.home.clone() }, env: .Some(env) }
     match try std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) {
         .Ok(.Code(c)) if c == 0 => ""

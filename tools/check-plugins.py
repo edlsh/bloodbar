@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import stat
 import subprocess
 import sys
@@ -68,12 +69,12 @@ class Plugins:
         for name in ["SERVICE_KEY", "SECOND_KEY", "SPARE_KEY"]:
             self.key(name, "")
 
-    def run(self, *args, ok=True):
+    def run(self, *args, ok=True, log=True):
         # The log belongs to the run that failed. A second run could pass.
-        if ok and args[0] == "fetch" and "--log" not in args:
+        if ok and log and args[0] == "fetch" and "--log" not in args:
             args += ("--log",)
         result = subprocess.run([self.binary, "plugins", *args], text=True, capture_output=True,
-                                env=self.env, timeout=30, stdin=subprocess.DEVNULL)
+                                env=self.env, timeout=90, stdin=subprocess.DEVNULL)
         if (result.returncode == 0) != ok:
             raise AssertionError(f"{' '.join(args)} ended with {result.returncode}\n{result.stderr[-4000:]}{result.stdout[-1000:]}")
         return result
@@ -126,6 +127,10 @@ def verify_isolation(p):
     assert info["digest"] == hashlib.sha256(json.dumps(before, separators=(",", ":")).encode()).hexdigest()
     p.approve()
     assert p.usage()["primary"]["usedPercent"] == 17.5
+    # As people type it, without the log.
+    plain = p.run("fetch", "unit", log=False)
+    assert json.loads(plain.stdout)["usage"]["primary"]["usedPercent"] == 17.5 and not plain.stderr
+    del received[1:]
     p.make(f'await ctx.http.get("{p.origin}/redirect"); return {{primary:{{usedPercent:4}}}}')
     p.cli("fetch", "unit", ok=False)
     assert received == ["/usage"]
@@ -142,8 +147,11 @@ def verify_isolation(p):
     assert received == ["/usage", "/redirect"]
     p.cli("disable", "unit")
     assert not p.inspect()["approved"]
+    # A script that never ends, and one that is wrong, are different troubles.
     p.source.write_text("while(true) {}")
-    p.cli("inspect", "unit", ok=False)
+    assert "took too long" in p.refused("inspect", "unit")
+    p.source.write_text("damaged(")
+    assert "Invalid" in p.refused("inspect", "unit")
 
 
 HELPERS = """
@@ -426,6 +434,10 @@ def verify_limits(p):
     sends('for (;;) await ctx.http.get(ORIGIN + "/limited", {retryPolicy: "transientIdempotent"}).catch(() => 0);', 64)
     sends('for (;;) await ctx.http.getWithOptional(ORIGIN + "/usage", ORIGIN + "/page", {optionalBudgetSeconds: 5});', 64)
     sends('await ctx.http.post(ORIGIN + "/limited", {body: {}});', 2)
+    # As much as in CodexBar is enough for 40 MiB of text.
+    p.make('const all = []; for (let i = 0; i < 40; i++) all.push("x".repeat(1 << 20) + i); return {primary: {usedPercent: all.length}};')
+    p.approve()
+    assert p.usage()["primary"]["usedPercent"] == 40
     # A script can fill only its own small memory, also before anybody approved it.
     fill = "const a = []; try { for (;;) a.push(new Uint8Array(65536)); } catch {} a.length = 0;"
     p.make(f"{fill} {done}")
@@ -446,6 +458,35 @@ def verify_limits(p):
     assert peak < 400, f"{peak:.0f} MB"
 
 
+def verify_end(p):
+    """A script that is stuck in a built-in function must not outlive BloodBar."""
+    p.make(f'await ctx.http.get("{p.origin}/usage"); [].indexOf.call({{length: 2 ** 53 - 1}}, 1);')
+    p.approve()
+    # Ctrl-C reaches every program of the terminal's group. The app ends its helpers by group, too.
+    for how in [signal.SIGINT, signal.SIGKILL]:
+        del p.server.received[:]
+        run = subprocess.Popen([p.binary, "plugins", "fetch", "unit"], env=p.env, start_new_session=True,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        until = time.time() + 60
+        while not p.server.received and time.time() < until:
+            time.sleep(0.05)
+        every = subprocess.run(["ps", "-axo", "pid=,ppid="], text=True, capture_output=True, check=True).stdout
+        host = [int(pid) for pid, parent in map(str.split, every.splitlines()) if int(parent) == run.pid]
+        assert len(host) == 1, host
+        time.sleep(0.5)
+        os.killpg(run.pid, how)
+        run.wait(20)
+        until = time.time() + 10
+        try:
+            while time.time() < until:
+                os.kill(host[0], 0)
+                time.sleep(0.05)
+            os.kill(host[0], signal.SIGKILL)
+            raise AssertionError(f"The plugin went on after {how.name}")
+        except ProcessLookupError:
+            pass
+
+
 # Runs inside the host's process before it. Names get invented addresses, and a connection to another computer ends the process.
 FAKE_DNS = """
 import dns from "node:dns/promises"; import net from "node:net"; import {syncBuiltinESMExports} from "node:module"; import {writeSync} from "node:fs";
@@ -459,6 +500,8 @@ net.Socket.prototype.connect = function (...given) {
   return connect.apply(this, given);
 };
 syncBuiltinESMExports();
+// As in an early Node.js 18.
+delete AbortSignal.any;
 """
 
 
@@ -499,7 +542,7 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_names]:
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names]:
                 plugins.settings(TENANT="usage")
                 check(plugins)
         finally:

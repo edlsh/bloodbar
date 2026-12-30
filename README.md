@@ -291,6 +291,7 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   from `agy` itself it shows all of them. Settings always does.
 - **Options → Fullest quota in the menu bar** shows the five-hour or weekly quota with the least left, of all families. It is off by
   default; then Gemini comes first. A quota that you chose under **Quota in the menu bar** counts more.
+- The chart of a quota that names no period shows what BloodBar saw, at most once an hour. It doesn't guess resets or fill gaps.
 
 </details>
 

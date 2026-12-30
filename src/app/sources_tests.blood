@@ -229,6 +229,14 @@ test "MiMo's own count on this computer shows only when there is neither a key n
         assert u.primary.is_none() && row_of(u, "Last counted").is_empty() && src_plan(one.at(f).0) == "Local"
         let old = SrcTry { files: [src_counted(iso(now_ms() - 34.5 * DAY))], ..one.clone() }.at(f).0.usage ?? Snapshot {}
         assert row_of(old, "Last counted") == "34d ago"
+        // A session that has ended is told next to the count, and a pasted header that is none too.
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, "${jar_plain(".mi.com", "userId", "7")}${jar_plain("mimo.mi.com", "mimo-mi-st_serviceToken", "old")}")
+        let (ended, asked) = SrcTry { replies: [src_answer("/balance", 401, "{}")], ..one.clone() }.at(f)
+        assert ended.source == "mimo-web" && row_of(ended.usage ?? Snapshot {}, "Today") == "2.2k tokens" && row_of(ended.usage ?? Snapshot {}, "Browser session") == "Ended. Sign in again." && asked.contains("serviceToken=old")
+        assert row_of(u, "Browser session").is_empty()
+        let pasted = provide { Http.Kept(f, []), Tool.Fixed([src_counted(iso(SRC_NOW))], []), Memory.Fixed([]) } { run_provider("mimo-web", SRC_NOW, "UTC", set_of([("COOKIE_MODE", "manual"), ("MIMO_LOCAL_USAGE_PATH", "/counted.json")]), [Session { id: "pasted", header: "userId=7" }])? }
+        assert row_of(pasted, "Today") == "2.2k tokens" && row_of(pasted, "Browser session") == "Pasted header incomplete"
+        std.sys.Fs.remove("$f/Library/Application Support/Google/Chrome/Default/Cookies")?
         // The browser as the source, or a key, never ends in the local count.
         assert SrcTry { mode: "web", ..one.clone() }.at(f).0.kind == "missing-credential"
         for mode in ["auto", "api"] {
@@ -239,6 +247,92 @@ test "MiMo's own count on this computer shows only when there is neither a key n
         for text in ["", "{not json", "{\"windows\":{\"today\":{},\"week\":{}}}"] {
             assert SrcTry { files: [CaseHeader { name: "/counted.json", value: text.clone() }], ..one.clone() }.at(f).0.kind == "missing-credential"
         }
+    }
+}
+test "MiMo's local count leaves the offer to allow a locked browser" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 24, "${jar_sealed(".mi.com", "userId", JAR_NEW)}${jar_sealed("mimo.mi.com", "mimo-mi-st_serviceToken", JAR_NEW)}")
+        let one = SrcTry { id: "mimo", env: ["MIMO_LOCAL_USAGE_PATH=/counted.json"], files: [src_counted(iso(now_ms() - 3600000.0))] }
+        let (r, sent) = one.at(f)
+        assert row_of(r.usage ?? Snapshot {}, "Today") == "2.2k tokens" && r.approvals == ["browser:Chrome"] && sent.is_empty()
+        let offers = pending_items([r], ["mimo"], Settings { providers: ["mimo"] })
+        assert offers.len() == 1 && offers[0].item == "browser:Chrome" && offers[0].label == "Chrome · Browser sign-in"
+        // Without the file the reason is told as before.
+        let (none, _) = SrcTry { files: [], ..one.clone() }.at(f)
+        assert none.usage.is_none() && none.approvals == ["browser:Chrome"] && none.error == ACCESS_HINT
+    }
+}
+test "a MiMo plan that has ended shows no quota" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let replies = src_mimo().filter { r => !r.matches.contains("detail") }
+        replies.push(src_answer("/tokenPlan/detail", 200, "{\"code\":0,\"data\":{\"planCode\":\"standard\",\"currentPeriodEnd\":\"2026-11-05 23:59:59\",\"expired\":true}}"))
+        let s = src_web("mimo-web", [SRC_MIMO.clone()], [], t.path(), replies).0?
+        assert s.primary.is_none() && (s.identity ?? Identity {}).loginMethod == .Some("Standard (expired)") && row_of(s, "Balance").starts_with("$$25.51")
+    }
+}
+test "MiMo's user ID counts only from the cookie that Xiaomi's sites share" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let dir = "$f/Library/Application Support/Google/Chrome/Default"
+        let token = jar_plain("mimo.mi.com", "mimo-mi-st_serviceToken", "invented")
+        for host in ["mimo.mi.com", ".mimo.mi.com", "mi.com", "store.mi.com"] {
+            let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, "${jar_plain(host, "userId", "other")}$token")
+            let (r, sent) = SrcTry { id: "mimo", replies: src_mimo() }.at(f)
+            assert r.kind == "missing-credential" && sent.is_empty()
+            std.sys.Fs.remove("$dir/Cookies")?
+        }
+        // The nearer one of another account does not win either.
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 20, "${jar_plain("mimo.mi.com", "userId", "other")}${jar_plain(".mi.com", "userId", "7")}$token")
+        let (r, sent) = SrcTry { id: "mimo", replies: src_mimo() }.at(f)
+        assert r.usage.is_some() && sent.contains("userId=7") && !sent.contains("other")
+    }
+}
+test "Venice asks for access only when a cookie can be a sign-in" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let dir = "$f/Library/Application Support/Google/Chrome/Default"
+        for (name, asks) in [("_ga", false), ("__session_", false), ("__sessions", false), ("__session", true), ("__session_abc", true), ("__venice-auth.session-token", true), ("__venice-auth.session-token.0", true)] {
+            let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed("venice.ai", name, JAR_NEW))
+            let (r, _) = SrcTry { id: "venice", mode: "web" }.at(f)
+            assert (r.approvals == ["browser:Chrome"]) == asks && file_text("$f/looked.txt").is_empty() != asks
+            std.sys.Fs.remove("$dir/Cookies")?
+        }
+    }
+}
+test "with API as the source and no key, the message is about the key" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        for (id, other) in [("commandcode", "Automatic"), ("venice", "Browser session"), ("mimo", "Automatic")] {
+            let (r, sent) = SrcTry { id: id.clone(), mode: "api" }.at(t.path())
+            assert r.kind == "missing-credential" && r.error.contains("API key") && r.error.contains("choose $other as the source") && !r.error.contains("Sign in at") && sent.is_empty()
+            assert SrcTry { id: id.clone() }.at(t.path()).0.error == desk_need(wiring(id))?.sign_in
+        }
+    }
+}
+test "Droid with API as the source reads neither the saved header nor the browser" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = jar_chromium(f, "Google Chrome", "Google/Chrome/Default", 24, jar_sealed("app.factory.ai", "session", JAR_NEW))
+        // Every saved item is locked, so what is read is asked for.
+        let (api, _) = SrcTry { id: "factory", mode: "api", shut: true }.at(f)
+        assert api.approvals == ["FACTORY_API_KEY"] && file_text("$f/looked.txt").is_empty()
+        let (keyed, sent) = SrcTry { id: "factory", mode: "api", env: ["FACTORY_API_KEY=invented-key"] }.at(f)
+        assert keyed.approvals.is_empty() && file_text("$f/looked.txt").is_empty() && sent.contains("Bearer invented-key") && !sent.contains("Cookie:")
+        // The other sources do read them.
+        let (web, _) = SrcTry { id: "factory", mode: "web", shut: true }.at(f)
+        assert web.approvals.contains("COOKIE_HEADER") && !web.approvals.contains("FACTORY_API_KEY") && web.approvals.contains("browser:Chrome")
     }
 }
 test "MiMo takes the key first, then the console's cookies from the browser, each only when its source is chosen" {

@@ -436,8 +436,8 @@ bloodbar plugins list                                # local JavaScript and Type
 bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. With `--timeout`, a slow service
-ends in exit code 69 after that many seconds; without it, a check can take minutes.
+`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. The same goes for Kimi’s
+monthly total. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
 **Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
@@ -453,7 +453,7 @@ ends in exit code 69 after that many seconds; without it, a check can take minut
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names and keeping the Mac awake are optional | Remote SSH hosts and richer session metadata |
 | Automation | `hooks` for quota and service changes, `plugins` in the Mac menu and the terminal | In-app plugin management and browser sign-ins for plugins |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

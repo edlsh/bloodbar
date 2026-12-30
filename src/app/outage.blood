@@ -1,0 +1,114 @@
+namespace bloodbar
+
+// Which parts of a service have trouble. The status page is asked for them only while it reports a trouble.
+
+/// A part with trouble. `level` is one of those of Trouble.
+@derive(std.Json)
+pub struct Part { name: str, level: str }
+/// The parts with trouble, the worst first, and how many others work.
+@derive(std.Json)
+pub struct Parts { bad: Vec<Part> = [], fine: u64 = 0 }
+
+// The pages whose parts are worth showing, as in CodexBar, and those that share one of them.
+priv fn has_parts(kind: str) -> bool { match kind { "claude" | "claudeapi" | "codex" | "openai" | "augment" | "zoommate" => true, _ => false } }
+// Zoom's page has many products. These concern ZoomMate.
+priv const ZOOM_PARTS: [str; 7] = ["Zoom Meetings", "ZoomMate", "My Notes", "Zoom Workflows", "Zoom Developer Platform", "Zoom Support", "Zoom Website"]
+priv fn part_level(status: str) -> str {
+    match status { "degraded_performance" => "minor", "partial_outage" => "major", "major_outage" | "full_outage" => "critical", "under_maintenance" => "maintenance", _ => "" }
+}
+pub fn part_words(level: str) -> str { match level { "minor" => "Slow or unreliable", "major" => "Partial outage", "critical" => "Outage", "maintenance" => "Maintenance", _ => "" } }
+priv fn part_rank(level: str) -> u64 { match level { "critical" => 0, "major" => 1, "minor" => 2, _ => 3 } }
+priv const MOST_PARTS: u64 = 24
+priv fn Parts.add(mut p: Parts, name: str, status: str) {
+    let level = part_level(status)
+    if level.is_empty() { p.fine += 1 } else if p.bad.len() < MOST_PARTS { p.bad.push(Part { name: first_chars(plain_line(name), 80), level }) }
+}
+priv fn Parts.sorted(move p: Parts) -> Parts {
+    // The page's own order within a level.
+    let out = Parts { fine: p.fine }
+    for rank in 0..4 { for x in p.bad { if part_rank(x.level) == rank { out.bad.push(x.clone()) } } }
+    out
+}
+/// Statuspage's answer, api/v2/components.json.
+pub fn page_parts(text: str, kind: str) -> Option<Parts> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let all = J.of(d).get("components")
+    if !all.is_list() { return .None }
+    let out = Parts {}
+    for x in all.list() {
+        let name = x.get("name").text() ?? continue
+        // A group only repeats what its parts say.
+        if x.get("group").is_true() || (kind == "zoommate" && !ZOOM_PARTS.any({ z => z == name })) { continue }
+        out.add(name, x.get("status").str() ?? "")
+    }
+    .Some(Parts.sorted(move out))
+}
+/// incident.io's answer, which OpenAI's page uses. It lists only the parts with trouble by their ID, and all names in groups.
+pub fn incident_parts(text: str) -> Option<Parts> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let s = J.of(d).get("summary")
+    let items = s.get("structure").get("items")
+    if !items.is_list() || items.len() == 0 { return .None }
+    let bad: Map<str, str> = Map.new()
+    for x in s.get("affected_components").list() { if x.get("component_id").str() is .Some(id) { bad.insert(id, x.get("status").str() ?? "") } }
+    let out = Parts {}
+    for i in items.list() {
+        let g = i.get("group")
+        if g.is_obj() {
+            if g.get("hidden").is_true() { continue }
+            let group = g.get("name").text() ?? ""
+            for c in g.get("components").list() {
+                if c.get("hidden").is_true() { continue }
+                let name = c.get("name").text() ?? continue
+                out.add(if group.is_empty() || group == name { name } else { "$group · $name" }, bad.lookup(c.get("component_id").str() ?? "") ?? "")
+            }
+            continue
+        }
+        let c = i.get("component")
+        if c.get("hidden").is_true() { continue }
+        out.add(c.get("name").text() ?? continue, bad.lookup(c.get("component_id").str() ?? "") ?? "")
+    }
+    .Some(Parts.sorted(move out))
+}
+/// Asks for the parts of a page that reports a trouble. `base` has no slash at its end.
+pub fn ask_parts(kind: str, base: str) -> Option<Parts> needs { Http } {
+    if !has_parts(kind) { return .None }
+    if (try Http.send(ask("$base/proxy/${host_of(base)}").within(8))) is .Ok(r) { if r.ok() { if incident_parts(r.body) is .Some(p) { return .Some(p) } } }
+    if (try Http.send(ask("$base/api/v2/components.json").within(8))) is .Ok(r) { if r.ok() { return page_parts(r.body, kind) } }
+    .None
+}
+
+/// The list of parts on a page, among the lists that open.
+pub const PARTS_LIST: u64 = 200
+/// What the service itself reports, with its age, under the name of the provider. A click shows which parts have trouble.
+pub fn Scene.outage(mut s: Scene, t: Trouble, now: f64, open: bool) needs { Ruler } {
+    s.height += 4.0
+    let y = s.height
+    let more = t.parts.bad.len() > 0
+    if more {
+        let at = Box { x: PAD - 6.0, y: y - 1.0, w: INNER + 12.0, h: 17.0 }
+        let zone = s.zone(Zone { at, turn: .Rows { list: PARTS_LIST, on: !open } })
+        s.items.push(Item { shape: .Fill { at, round: 5.0, ink: .Track, alpha: 1.0 }, zone })
+        s.arrow(PAD + INNER - 4.0, y + 7.5, open, .Faint)
+    }
+    let right = PAD + INNER - (if more { 14.0 } else { 0.0 })
+    let when = if t.at is .Some(at) { "updated ${age(most(0.0, now - at))}" } else { "" }
+    let room = if when.is_empty() { 0.0 } else { std.f64.ceil(Ruler.width(when, 11.0, REGULAR)) + 2.0 }
+    s.fill(Box { x: PAD, y: y + 4.0, w: 7.0, h: 7.0 }, 3.5, trouble_ink(t.level), 1.0)
+    s.words(Box { x: PAD + 13.0, y, w: right - PAD - 13.0 - room - (if room > 0.0 { 6.0 } else { 0.0 }), h: 15.0 }, t.words, 11.0, MEDIUM, .Label, .Left)
+    s.words(Box { x: right - room, y, w: room, h: 15.0 }, when, 11.0, REGULAR, .Faint, .Right)
+    s.height += 15.0
+    s.spoken = "${s.spoken}. ${t.words}${if when.is_empty() { "" } else { ", $when" }}"
+    if !open || !more { return }
+    for p in t.parts.bad {
+        s.height += 3.0
+        s.fill(Box { x: PAD + 13.0, y: s.height + 4.5, w: 5.0, h: 5.0 }, 2.5, trouble_ink(p.level), 1.0)
+        let says = part_words(p.level)
+        let w = std.f64.ceil(Ruler.width(says, 11.0, REGULAR)) + 2.0
+        s.words(Box { x: PAD + 24.0, y: s.height, w: INNER - 24.0 - w - 6.0, h: 15.0 }, p.name, 11.0, REGULAR, .Label, .Left)
+        s.words(Box { x: PAD + INNER - w, y: s.height, w, h: 15.0 }, says, 11.0, REGULAR, .Faint, .Right)
+        s.height += 15.0
+        s.spoken = "${s.spoken}. ${p.name}: $says"
+    }
+    if t.parts.fine > 0 { s.height += 3.0; s.words(Box { x: PAD + 24.0, y: s.height, w: INNER - 24.0, h: 15.0 }, if t.parts.fine == 1 { "1 other part works" } else { "${t.parts.fine} other parts work" }, 11.0, REGULAR, .Faint, .Left); s.height += 15.0 }
+}

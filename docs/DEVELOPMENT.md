@@ -67,19 +67,23 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
+    `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times.
+- `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
+  to a sign-in, the credits page and the changelogs.
 
 ## Tools
 
@@ -105,6 +109,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
@@ -149,10 +154,16 @@ Pi, OMP and OpenCode Go report costs by day and model themselves, with the amoun
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.
 
+Use with tokens but a cost of 0 or none counts in `unpricedRequestCount`, unless the model is known to be free: see `free_model`,
+`pi_free` and `unpriced_requests`. This also holds for LiteLLM and Cloudflare. OpenRouter reports what it charged, so its 0 stays a 0.
+OpenCode writes cost and tokens together, so an answer without a cost is left out as unfinished.
+
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which
-BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it.
+BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it, or its number while **Hide personal information**
+is on. The ID then has a part of a SHA-256 in place of the name. It is worked out from the name, so somebody who has the ID can find
+a simple name, such as "Work", by trying.
 
 ## Memory
 

@@ -86,7 +86,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times. `mac_day` says which day is today: add up or draw a
-  provider's costs only after `by_clock`, because many services count in UTC.
+  provider's costs only after `by_clock`, because many services count in UTC. A sum is "so far" while a
+  provider's figures end earlier, and "–" instead of $0, see `days_behind`.
 - `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
   to a sign-in, the credits page and the changelogs.
 

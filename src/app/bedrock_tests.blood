@@ -164,6 +164,48 @@ test "AWS is asked again when it did not answer, and when the sign-in is another
         }
     }
 }
+/// Cost Explorer that takes `slow` seconds for each of its `pages`. It notes whether the request was remembered before it went out.
+layer Http.Slow(folder: str, slow: u64, pages: u64): Http needs { std.sys.Fs, std.sys.Clock } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        if !a.url.contains("://ce.") { fail offline("no answer") }
+        let old = std.sys.Fs.read_text("$folder/paid") ?? ""
+        let _ = try std.sys.write_text("$folder/paid", "$old${if (std.sys.Fs.read_text("$folder/state.json") ?? "").contains(BEDROCK_ASKED) { "+" } else { "-" }}")
+        std.sys.Clock.sleep(std.time.seconds((if a.seconds < slow { a.seconds } else { slow }).to_i64()))
+        if a.seconds < slow { fail offline("the request timed out") }
+        Reply { status: 200, body: paid_page("42.5", if pages > 1 && !a.body.contains("NextPageToken") { ",\"NextPageToken\":\"p2\"" } else { "" }) }
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { _ => Result<Reply, Failure>.Err(offline("no answer")) } }
+}
+// Calls a minute apart, each with this limit in seconds, where 0 means none. A "+" or "-" for each request, and a word for each call.
+priv fn slow_calls(slow: u64, pages: u64, limits: Vec<u64>, by_hand: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.remove("/desk/state.json")
+    let _ = try std.sys.Fs.remove("/desk/paid")
+    let set: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", "AKIA-invented-token"), ("AWS_SECRET_ACCESS_KEY", "s")]
+    if by_hand { set.push(("BY_HAND", "1")) }
+    let said = ""
+    for i in 0..limits.len() {
+        let until = if limits[i] == 0 { 0 } else { std.sys.Clock.now() + limits[i] * 1000000000 }
+        let r = provide { Http.Slow("/desk", slow, pages), Tool.Fixed([], []), Memory.File("/desk", "") } { provide { Http.Until(until), Memory.Until(until) } { try run_provider("bedrock", PAID_NOW + i.to_f64() * 60000.0, "UTC", set_of(set), []) } }
+        said.push(match r { .Ok(_) => " spend", .Err(f) if f.message.contains("time limit of an earlier call") => " earlier", .Err(_) => " late" })
+    }
+    "${std.sys.Fs.read_text("/desk/paid") ?? ""}$said"
+}
+test "a paid AWS request that a time limit cuts off is not paid again by the next call with a limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        std.sys.Fs.make_dir_all("/desk")?
+        assert slow_calls(5, 1, [3, 3, 3, 3, 3], false) == "+ late earlier earlier earlier earlier"
+        // The app has no limit. It asks although the earlier request is still marked, waits, and its answer is then everybody's.
+        assert slow_calls(5, 1, [3, 0, 3, 0], false) == "++ late spend spend spend"
+        assert slow_calls(5, 1, [0, 3], false) == "- spend spend"
+        // In time, and when the user pays again on purpose.
+        assert slow_calls(1, 1, [3, 3], false) == "+ spend spend"
+        assert slow_calls(5, 1, [3, 9, 3], true) == "+++ late spend late"
+        // The limit ends between two pages. That says nothing about AWS, so the app does not take it for its last answer.
+        assert slow_calls(2, 2, [3, 3, 0, 3], false) == "++++ late earlier spend spend"
+        assert slow_calls(2, 2, [9, 3], false) == "++ spend spend"
+    }
+}
 test "the mark of the AWS account stays out of what others may see" {
     let good_one = Report { provider: "bedrock", at: PAID_NOW, usage: .Some(Snapshot { identity: .Some(Identity { loginMethod: .Some("Spend: 3"), accountID: .Some("mark-1") }) }) }
     let bad_one = Report { provider: "bedrock", at: PAID_NOW, kind: "provider-unavailable", error: "x", owner: "mark-1" }

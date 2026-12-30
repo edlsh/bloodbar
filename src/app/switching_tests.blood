@@ -6,6 +6,8 @@ priv const SWITCH_NOW: f64 = 1798468215000.0
 priv const SWITCH_ROSTER: str = "{\"activeAccountNumber\":1,\"accounts\":{\"1\":{\"email\":\"ada@example.com\",\"organizationUuid\":\"\"},\"2\":{\"email\":\"ben@example.com\",\"organizationUuid\":\"firm\"}}}"
 priv const SWITCHED: str = "{\"schemaVersion\":1,\"switched\":true,\"from\":{\"number\":1,\"email\":\"ada@example.com\"},\"to\":{\"number\":2,\"email\":\"ben@example.com\"},\"reason\":\"switched\",\"message\":\"Switched\"}"
 priv fn to_ben() -> SwapWish { SwapWish { number: 2, email: "ben@example.com", space: "firm", name: "ben@example.com" } }
+// Until the test lets it go on, but not after its folder is gone, and never much longer than 20 seconds.
+priv const WAITS: str = "n=0; while [ ! -f 'HOME_HERE/go' ] && [ -d 'HOME_HERE' ] && [ $$n -lt 800 ]; do /bin/sleep .02; n=$$((n + 1)); done"
 /// A home with claude-swap's list, and a claude-swap that writes down how it was called and then does what `script` says.
 priv fn switch_home(home: str, script: str) -> (Place, Settings) needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     std.sys.Fs.make_dir_all("$home/.claude-swap-backup/cache")?
@@ -28,7 +30,7 @@ test "a click on an account starts exactly one switch and tells what came of it"
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
         defer t.close_quiet()
-        let (at, s) = switch_home(t.path(), "/usr/bin/python3 -I -c 'import os; print(os.getsid(0) == os.getppid())' > 'HOME_HERE/leads'\nwhile [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'\nexit 3")?
+        let (at, s) = switch_home(t.path(), "/usr/bin/python3 -I -c 'import os; print(os.getsid(0) == os.getppid())' > 'HOME_HERE/leads'\n$WAITS\nprintf '%s' '$SWITCHED'\nexit 3")?
         provide { Memory.File(at.folder, "") } { Memory.keep("claude.blocked", "9") }
         let SwapStart { run, why, child } = start_swap(to_ben(), s, at, false, SWITCH_NOW)
         assert why.is_empty() && child.len() == 1
@@ -65,7 +67,7 @@ test "claude-swap goes on when BloodBar lets go of it" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
         defer t.close_quiet()
-        let (at, s) = switch_home(t.path(), "/usr/bin/touch 'HOME_HERE/begun'\nwhile [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '{\"schemaVersion\":1,\"accounts\":[]}'\n/usr/bin/touch 'HOME_HERE/done'")?
+        let (at, s) = switch_home(t.path(), "/usr/bin/touch 'HOME_HERE/begun'\n$WAITS\nprintf '%s' '{\"schemaVersion\":1,\"accounts\":[]}'\n/usr/bin/touch 'HOME_HERE/done'")?
         let SwapStart { why, child, .. } = start_swap(SwapWish {}, s, at, false, SWITCH_NOW)
         assert why.is_empty() && switch_wait("${t.path()}/begun")
         leave_swap(move child)
@@ -180,7 +182,7 @@ test "the menu starts one switch, asks Claude after it, and does not restart mea
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
         defer t.close_quiet()
-        let (at, s) = switch_home(t.path(), "while [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'")?
+        let (at, s) = switch_home(t.path(), "$WAITS\nprintf '%s' '$SWITCHED'")?
         assert save_settings(at.folder, s)
         let state = State { settings: s }
         let w = first_work(mut state, at.folder, SWITCH_NOW)
@@ -211,7 +213,7 @@ test "claude-swap goes on after the menu has quit, and the next start finds it" 
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
         defer t.close_quiet()
-        let (at, s) = switch_home(t.path(), "/usr/bin/touch 'HOME_HERE/begun'\nwhile [ ! -f 'HOME_HERE/go' ]; do /bin/sleep .02; done\nprintf '%s' '$SWITCHED'\n/usr/bin/touch 'HOME_HERE/done'")?
+        let (at, s) = switch_home(t.path(), "/usr/bin/touch 'HOME_HERE/begun'\n$WAITS\nprintf '%s' '$SWITCHED'\n/usr/bin/touch 'HOME_HERE/done'")?
         assert save_settings(at.folder, s)
         let state = State { settings: s.clone() }
         let w = first_work(mut state, at.folder, SWITCH_NOW)
@@ -319,6 +321,32 @@ test "after a refused switch the menu shows the list as it is now, and why" {
         assert switch_calls(t.path()).is_empty()
     }
 }
+test "Claude is asked again after a click that a new list refused, and after no other refusal" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        let (at, s) = switch_home(t.path(), "exit 0")?
+        let off = s.clone()
+        off.values.insert("claude/CLAUDE_SWAP", "off")
+        let lost = s.clone()
+        lost.values.insert("claude/CLAUDE_SWAP_PATH", "${t.path()}/missing")
+        let cases: Vec<(str, Settings, bool)> = [(SWITCH_ROSTER.replace("ben@", "cleo@"), s.clone(), true), (SWITCH_ROSTER.clone(), off, false), (SWITCH_ROSTER.clone(), lost, false)]
+        for (people, settings, asks) in cases {
+            std.sys.write_text("${t.path()}/.claude-swap-backup/sequence.json", people)?
+            assert save_settings(at.folder, settings)
+            let state = State { settings: settings.clone(), reports: [Report { provider: "claude", at: SWITCH_NOW - 60000.0, usage: .Some(Snapshot { primary: limit(21.0) }) }] }
+            let w = first_work(mut state, at.folder, SWITCH_NOW)
+            w.click(mut state, to_ben(), at, SWITCH_NOW)
+            let refused = w.run.is_none() && state.swap.bad
+            let queue: Vec<str> = []
+            let first = w.follow(mut queue, 0)
+            let twice = w.follow(mut queue, 0) || queue.len() > 1
+            SwapWork.leave(move w)
+            assert refused && first == asks && queue.contains("claude") == asks && !twice
+        }
+        assert switch_calls(t.path()).is_empty()
+    }
+}
 test "a refusal stays to be read, and good news goes once it was seen" {
     let bad = SwapNote { words: "Not switched", bad: true }
     assert !bad.over(0.0, true) && !bad.over(3599000.0, true) && bad.over(3601000.0, false)
@@ -381,13 +409,15 @@ test "a program that cannot run does not hide a good one in a later folder" {
         std.sys.Fs.make_dir_all("${t.path()}/a/$name")?
         std.sys.write_text("${t.path()}/b/$name", "not a program")?
         let folders: Vec<str> = ["${t.path()}/a", "${t.path()}/b", "${t.path()}/c"]
-        assert first_program(folders, "$name-missing").is_none()
-        assert first_program(folders, name) == .Some("${t.path()}/a/$name")
+        let at = Place { home: t.path().clone(), folder: t.path().clone(), env: ["SHELL=/nothing"] }
+        assert look_for(at, "$name-missing", folders, [], .No).is_none()
+        // When there is no good one, starting the bad one tells what is wrong. A folder is no program at all.
+        assert (if look_for(at, name, folders, [], .No) is .Some(x) { x.path.clone() } else { "" }) == "${t.path()}/b/$name"
         std.sys.write_text("${t.path()}/c/$name", "#!/bin/sh\n")?
         let allow = std.sys.command("/bin/chmod")
         allow.args = ["755", "${t.path()}/c/$name"]
         let _ = std.sys.Process.run(allow)?
-        assert first_program(folders, name) == .Some("${t.path()}/c/$name")
+        assert (if look_for(at, name, folders, [], .No) is .Some(x) { x.path.clone() } else { "" }) == "${t.path()}/c/$name"
     }
 }
 

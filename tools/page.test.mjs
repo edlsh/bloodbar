@@ -79,7 +79,7 @@ test("the chart has every day, and says which costs leave requests out and why",
   const said = days.map((g) => g.querySelectorAll("title")[0].textContent);
   assert.match(said[0], /: \$0\.00$/);
   assert.match(said[1], /: cost not known\. Not counted: 1 request without a known price\.$/);
-  assert.match(said[2], /: \$4\.00\. Not counted: 1,200 requests without a known price and 1 request that never finished\.$/);
+  assert.match(said[2], /: over \$4\.00\. Not counted: 1,200 requests without a known price and 1 request that never finished\.$/);
   assert.deepEqual(days.map((g) => g.querySelectorAll("rect").filter((x) => x.className === "gap").length), [0, 1, 1, 0]);
   // The dearest day is the highest, and half of it is half as high.
   const high = days.map((g) => g.querySelectorAll("rect").filter((x) => !x.className && !("fill-opacity" in x.attributes)).map((x) => +x.attributes.height)[0] ?? 0);
@@ -89,6 +89,22 @@ test("the chart has every day, and says which costs leave requests out and why",
   assert.ok(asked.every((p) => p.startsWith("/dashboard/v1/snapshot")), "the costs must not need another scan");
 });
 
+test("a cost with requests missing in it is rounded down", async () => {
+  const cost = (n) => ({ todayUSD: 4.999, last30DaysUSD: 0.06 - 0.05, todayUnpricedRequestCount: n, last30DaysUnpricedRequestCount: n, daily: [{ date: "2026-12-29", costUSD: 4.999, unpricedRequestCount: n }] });
+  const { cards } = await open([row("codex", { cost: cost(3) }), row("claude", { cost: cost(0) })]);
+  const texts = cards().map((c) => c.textContent);
+  // A sum in binary can be a little below the cent that it stands for.
+  assert.ok(texts[0].includes("Todayover $4.99Last 30 daysover $0.01") && texts[0].includes(": over $4.99. Not counted: 3"));
+  assert.ok(texts[1].includes("Today$5.00Last 30 days$0.01") && !texts[1].includes("over"));
+});
+
+test("less than a cent is not known either when requests are missing in it", async () => {
+  const day = { date: "2026-12-29", costUSD: 0.004, unpricedRequestCount: 3 };
+  const { cards } = await open([row("codex", { cost: { todayUSD: 0.004, last30DaysUSD: 0.004, todayUnpricedRequestCount: 3, last30DaysUnpricedRequestCount: 3, daily: [day] } }), row("claude", { cost: { todayUSD: 0.004, last30DaysUSD: 0.004, daily: [] } })]);
+  assert.ok(cards()[0].textContent.includes("Todaynot knownLast 30 daysnot known") && !cards()[0].textContent.includes("over $"));
+  assert.ok([...cards()[0].querySelectorAll("title")].some((x) => x.textContent.includes(": cost not known.")));
+  assert.ok(cards()[1].textContent.includes("Today$0.00") && !cards()[1].textContent.includes("not known"));
+});
 test("costs that are not known are not shown as zero", async () => {
   const { cards } = await open([row("codex", { cost: { todayUSD: null, last30DaysUSD: null, todayUnpricedRequestCount: 3, last30DaysUnpricedRequestCount: 3, daily: [{ date: "2026-12-29", costUSD: null, unpricedRequestCount: 3 }] } })]);
   assert.ok(cards()[0].textContent.includes("Todaynot knownLast 30 daysnot known") && cards()[0].querySelectorAll("svg").length === 0);

@@ -152,8 +152,8 @@ continued Codex session goes on after the log that it continues is gone, what is
 `cost_source` returns.
 
 Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
-form while a second copy stays as it was, the difference can count twice. When a continued session has two copies and one is deleted
-after the other was unused for days, an amount can go missing later.
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
 The Grok CLI, Muse Code and Antigravity are counted the same way once the user turns on `LOCAL_COSTS` in their settings; until then none
 of their logs is opened. `cost_more.blood` has their scans, and each reader has a file of its own. An Antigravity conversation that

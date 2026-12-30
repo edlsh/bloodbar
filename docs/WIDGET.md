@@ -20,7 +20,7 @@ There are two files. Both are readable by the user only.
 
 The two are separate so that a widget and an app of different versions get along: an older widget still finds its four lines in `widget.json`, and a newer one that finds no `figures.json` says that it waits for BloodBar. New keys must be optional, because each version ignores those it does not know and refuses a file that lacks one it needs.
 
-Email addresses, organizations, account IDs, keys, balances, error messages and titles that came from a service are never in either file. A quota whose title a service or a person wrote, such as one for a single model or a budget, is left out of `figures.json`. A copy that runs with `BLOODBAR_HOME` shares nothing.
+Email addresses, organizations, account IDs, keys, balances, error messages and titles that came from a service are never in either file. A title that a service or a person wrote is not in `figures.json` either. When an account has main windows, a further quota with such a title is left out. When it has none, the quota is there under a neutral name, and several of them have numbers: "Monthly", "Monthly 2". The quota that `widget.json` shows for an account is always in `figures.json` too. A copy that runs with `BLOODBAR_HOME` shares nothing.
 
 ## Signing
 

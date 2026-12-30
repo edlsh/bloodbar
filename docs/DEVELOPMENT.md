@@ -74,6 +74,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 

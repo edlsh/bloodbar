@@ -1,0 +1,146 @@
+namespace bloodbar
+
+// Invented accounts. Nothing here asks a provider.
+
+priv fn call_settings() -> Settings {
+    let s = Settings { providers: ["codex", "claude@Work"], accounts: ["claude@Work", "claude@Home 2"] }
+    s.modes.insert("claude", "cli")
+    s
+}
+// The arguments are separated by "|".
+priv fn asks(line: str) -> str {
+    let .Some(o) = options(line.split("|")) else { return "unknown argument" }
+    match one_call(call_settings(), call_flags(o)) { .Ok(x) => std.text.join(x.ids, ","), .Err(why) => why.clone() }
+}
+
+test "one account can be named by its name or number" {
+    assert asks("usage|--provider|claude|--account|work") == "claude@Work"
+    assert asks("guard|--provider|claude|--account| Home 2 ") == "claude@Home 2"
+    for (n, id) in [("1", "claude"), ("2", "claude@Work"), ("3", "claude@Home 2")] { assert asks("usage|--provider|claude|--account-index|$n") == id }
+    for n in ["0", "4", "-1", "1.5", "x", ""] { assert asks("usage|--provider|claude|--account-index|$n") == "Claude has the accounts 1 to 3. 1 is the main one." }
+}
+test "a wrong account asks nobody and says what there is" {
+    assert asks("usage|--provider|claude|--account|Ghost") == "Claude has no account with this name. Its added accounts: Work, Home 2."
+    assert asks("usage|--provider|codex|--account|Work").starts_with("Codex has no added accounts.")
+    // An empty name, as from an unset variable, must not fall back to the main account.
+    assert asks("guard|--provider|claude|--account|").starts_with("Claude has no account with this name.")
+    for line in ["usage|--account|Work", "usage|--provider|both|--account|Work", "usage|--provider|all|--account-index|1"] { assert asks(line) == "Choose one --provider for the account." }
+    assert asks("usage|--provider|claude@Work|--account|Home 2").starts_with("The provider already names an account.")
+    for more in ["--account-index|1", "--all-accounts"] { assert asks("usage|--provider|claude|--account|Work|$more").starts_with("Use only one of") }
+}
+test "all accounts of a provider also include those that are off" {
+    assert asks("usage|--provider|claude|--all-accounts") == "claude,claude@Work,claude@Home 2"
+    assert asks("usage|--all-accounts") == "codex,claude,claude@Work,claude@Home 2"
+    assert asks("usage") == "codex,claude@Work"
+    assert asks("usage|--provider|both") == "codex,claude"
+}
+test "another source counts for one call and only for the accounts it asks" {
+    let s = call_settings()
+    match one_call(s, CallFlags { provider: "claude@Work", source: .Some("oauth") }) {
+        .Ok(x) => { assert x.s.modes.lookup("claude@Work") == .Some("oauth") && x.s.modes.lookup("claude") == .Some("cli") }
+        .Err(_) => { assert false }
+    }
+    match one_call(s, CallFlags { provider: "claude", source: .Some("auto") }) { .Ok(x) => { assert x.s.modes.lookup("claude").is_none() }, .Err(_) => { assert false } }
+    assert s.modes.lookup("claude") == .Some("cli") && s.modes.len() == 1
+    for bad in ["", "nothing"] { assert asks("usage|--provider|codex|--source|$bad") == "Codex supports: auto, oauth, api, cli." }
+}
+test "commands that would ignore these flags refuse them" {
+    for command in ["", "usage", "guard", "cards"] { assert stray_flag(command, CallFlags { account: .Some("Work"), number: .Some("1"), source: .Some("cli") }) == "" }
+    for command in ["key", "login", "disable", "allow", "dashboard", "cost"] {
+        assert stray_flag(command, CallFlags { account: .Some("") }).starts_with("--account is only for")
+        assert stray_flag(command, CallFlags { number: .Some("2") }).starts_with("--account-index is only for")
+        assert stray_flag(command, CallFlags { source: .Some("cli") }).starts_with("--source is only for")
+        assert stray_flag(command, CallFlags { provider: "codex", all: true }) == ""
+    }
+}
+
+test "a time limit is a number of seconds up to a day" {
+    for (typed, ms) in [("", 0.0f64), ("0", 0.0), ("0.5", 500.0), ("30", 30000.0), ("000030", 30000.0), ("86400", 86400000.0)] { assert limit_of(typed) == .Some(ms) }
+    for bad in ["-1", "86401", "1e3", "0x10", "five", " 5", "1.", "Infinity"] { assert limit_of(bad).is_none() }
+}
+test "a copy ends before the call that started it" {
+    for left in [40.0f64, 400.0, 1000.0, 2000.0, 60000.0, 86400000.0] {
+        let own = limit_of(copy_limit(left)) ?? 0.0
+        assert own > 0.0 && own < left && left - own <= 501.0
+    }
+    // A limit of 0 would mean none.
+    for left in [0.0f64, 0.2, 1.0] { assert (limit_of(copy_limit(left)) ?? 0.0) > 0.0 }
+}
+test "a copy is told the limit, the source and what to leave out" {
+    let plain = CopyAsk {}
+    assert plain.args("codex", 0.0) == copy_args("codex", .All)
+    let ask = CopyAsk { check: true, fresh: true, source: .Some("cli") }
+    assert std.text.join(ask.args("claude@My Work", 10000.0), "|") == "guard|--lines|--fresh|--source|cli|--timeout|9.500|--provider|claude@My Work"
+}
+layer Http.Seconds(folder: str): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { let _ = try std.sys.write_text("$folder/seconds", "${a.seconds}"); Reply { status: 200 } }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let _ = try std.sys.write_text("$folder/seconds", std.text.join(all.map { a => "${a.seconds}" }, " ")); all.map { _ => Result<Reply, Failure>.Ok(Reply { status: 200 }) } }
+}
+test "requests and programs get no more than the time that is left" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Http.Seconds("") } {
+            let now = std.sys.Clock.now()
+            let long = ask("https://a.test/").within(20)
+            provide { Http.Until(0) } { assert Http.send(long)?.ok() }
+            assert std.sys.Fs.read_text("/seconds")? == "20"
+            provide { Http.Until(now + 2500000000) } {
+                assert Http.send(long)?.ok()
+                assert std.sys.Fs.read_text("/seconds")? == "3"
+                assert Http.send_all([long.clone(), ask("https://b.test/").within(1)]).len() == 2
+                assert std.sys.Fs.read_text("/seconds")? == "3 1"
+            }
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let _ = std.sys.Fs.remove("/seconds")?
+            provide { Http.Until(now + 1) } {
+                assert (try Http.send(long)).is_err()
+                for r in Http.send_all([long.clone()]) { assert r.is_err() }
+            }
+            assert !std.sys.Fs.exists("/seconds")?
+            assert room(0, 5000000000) == 5000000000 && room(now + 1, 5000000000) == 1000000
+            assert room(std.sys.Clock.now() + 2000000000, 5000000000) == 2000000000
+        }
+    }
+}
+test "a call that ran out of time does not keep the app from asking" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let now = std.sys.Clock.now()
+        provide { Memory.File("/desk", "") } {
+            std.sys.Fs.make_dir_all("/desk")?
+            for (until, kept) in [(now - 1, false), (now + 1000000000, true), (0, true)] {
+                for key in ["codex.renewal", "status.codex", "claude.blocked", "bedrock.spend"] { Memory.keep(key, "") }
+                provide { Memory.Until(until) } { for key in ["codex.renewal", "status.codex", "claude.blocked", "bedrock.spend"] { Memory.keep(key, "x") } }
+                assert (Memory.recall("codex.renewal") == "x") == kept && (Memory.recall("status.codex") == "x") == kept
+                assert Memory.recall("claude.blocked") == "x" && Memory.recall("bedrock.spend") == "x"
+            }
+        }
+    }
+}
+test "guard says that the time was over, and nothing else changes" {
+    let late = guard_quota(timed_out("codex", 1000.0), "session", 10.0, false, 1000.0)
+    assert late.decision == "unknown" && late.exitCode == 69 && late.unavailableReason == .Some("timeout")
+    assert guard_quota(timed_out("codex", 1000.0), "session", 10.0, true, 1000.0).exitCode == 0
+    let failed = guard_quota(Report { provider: "codex", at: 1000.0, kind: "transport", error: "Could not reach Codex." }, "session", 10.0, false, 1000.0)
+    assert failed.exitCode == 69 && failed.unavailableReason == .Some("fetch-failed")
+}
+
+test "help for one command shows that command only" {
+    let usage = help_text(HELP, ["usage", "--help"])
+    assert usage.starts_with("bloodbar usage ") && usage.contains("--account-index N") && usage.contains("Exit code") && !usage.contains("bloodbar hooks")
+    assert help_text(HELP, ["help", "usage"]) == usage && help_text(HELP, ["-h", "usage"]) == usage
+    // One line for several commands, several lines for one, and lines that go on.
+    assert help_text(HELP, ["disable", "-h"]).starts_with("bloodbar enable|disable ")
+    assert help_text(HELP, ["antigravity-statusline", "-h"]).starts_with("bloodbar claude-statusline ")
+    assert help_text(HELP, ["hooks", "-h"]).split("\n").len() == 3
+    assert help_text(HELP, ["plugin", "-h"]).starts_with("bloodbar plugin secret ")
+    assert help_text(HELP, ["serve", "-h"]).contains("BLOODBAR_DASHBOARD_TOKEN")
+    for line in ["--help", "help", "nothing|--help", "-h|--help"] { assert help_text(HELP, line.split("|")) == HELP }
+}
+test "every command in the help has a part of its own" {
+    for line in HELP.split("\n") {
+        if !line.starts_with("bloodbar ") { continue }
+        let command = line.split(" ")[1].split("|")[0].clone()
+        let shown = help_text(HELP, [command, "--help"])
+        assert shown.contains(line) && shown != HELP
+    }
+}

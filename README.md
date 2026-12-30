@@ -377,7 +377,7 @@ bloodbar plugins list                                # local JavaScript and Type
 bloodbar help
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up.
+`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. The same goes for Kimi’s monthly total.
 
 **Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 

@@ -529,6 +529,8 @@ bloodbar cost --period month-to-date --group-by project    # or --days 7, --grou
 bloodbar cost --provider codex --remote mini         # this computer and another one, through your SSH
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
+bloodbar usage --status --no-credits                  # ask the status pages; leave out Codex credits
+bloodbar usage --format toon                          # JSON fields as TOON for agents
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
 bloodbar account rename --provider factory@Work --name Office   # changes only the name that is shown
@@ -542,6 +544,12 @@ bloodbar hooks list                                  # local event rules, disabl
 bloodbar plugins list                                # local JavaScript and TypeScript providers
 bloodbar help                                        # or bloodbar usage --help for one command
 ```
+
+`bloodbar usage` keeps its lines as before and adds a line under each quota with a bar, the pace and when it runs out. Trouble that a service
+reports shows as `Status:`. `--status` also asks the status pages when Settings has outages off, and says when all is well. `--no-credits`
+leaves Codex's credits out of `usage` and `cards`. `--format text|json|toon` picks the output: TOON has the same fields in the same order as
+`--json` and is for `usage` only; `--json-only` is the same as `--json`. Text from a service is cleaned so that it cannot send control
+codes to the terminal. With `--json`, the output does not change.
 
 `bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or the month for a week.
 A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and

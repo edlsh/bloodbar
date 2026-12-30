@@ -29,12 +29,13 @@ extension WidgetData {
     /// nothing when they had to go.
     static func redrawn(quotas: SharedCopy.Change, written: SharedCopy.Change?, from before: Figures?, to now: Figures?, large: Bool) -> [String] {
         let isGone = before != nil && now == nil
-        return redrawn(quotas: quotas, figures: isGone ? .visible : written ?? .none, money: isGone || now.map { n in before.map(n.costsLike) != true } ?? false, large: large)
+        return redrawn(quotas: quotas, figures: isGone ? .visible : written ?? .none, money: isGone || now.map { n in before.map(n.costsLike) != true } ?? false,
+                       days: now.map { n in before.map(n.daysLike) != true } ?? false, large: large)
     }
     /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
     /// does not count here, so a change of one account also redraws the widgets of the others.
-    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, money: Bool = false, large: Bool) -> [String] {
-        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"] : []) + (money ? ["BloodBarAmount"] : [])
+    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, money: Bool = false, days: Bool = false, large: Bool) -> [String] {
+        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"] : days ? ["BloodBarHistory"] : []) + (money ? ["BloodBarAmount"] : [])
     }
 }
 
@@ -84,7 +85,7 @@ struct SharedCopy {
     enum Change { case none, unseen, visible }
 
     let folder: URL
-    private var file: URL { folder.appendingPathComponent("widget.json") }
+    var file: URL { folder.appendingPathComponent("widget.json") }
 
     init(folder: URL) { self.folder = folder }
 

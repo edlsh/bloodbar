@@ -8,6 +8,7 @@ priv fn gem_put(home: str, creds: str, names: str) needs { std.sys.Fs } {
     if !creds.is_empty() { assert (try std.sys.write_text("$home/.gemini/oauth_creds.json", creds)).is_ok() }
     if !names.is_empty() { assert (try std.sys.write_text("$home/.gemini/google_accounts.json", names)).is_ok() }
 }
+priv fn gem_mode(mode: str) -> Map<str, str> { let m: Map<str, str> = Map.new(); m.insert("gemini", mode.clone()); m }
 priv fn has_switch(all: Vec<SignIn>) -> bool { all.any({ x => x.way == SWITCH }) }
 priv fn gem_now(home: str) -> (str, str) needs { std.sys.Fs } { (file_text("$home/.gemini/oauth_creds.json"), file_text("$home/.gemini/google_accounts.json")) }
 
@@ -43,6 +44,46 @@ test "Gemini CLI changes its account only after a complete new sign-in" {
         assert end_switch(at, last, "") == "" && gem_now(home) == (gem_login("third"), "")
     }
 }
+test "a sign-in that cannot be saved leaves Gemini CLI's list of names as it was" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
+        defer t.close_quiet()
+        for old in ["", "{\"active\":\"old@example.com\"}"] {
+            for new in ["", "{\"active\":\"new@example.com\"}"] {
+                let home = "${t.path()}/home ${old.len()} ${new.len()}"
+                let fresh = "$home/fresh"
+                gem_put(home, "", old)
+                // Nothing can take the place of a folder that is not empty.
+                jar_folder("$home/.gemini/oauth_creds.json/x")
+                gem_put(fresh, gem_login("new"), new)
+                assert take_gemini(fresh, home).contains("could not be saved") && file_text("$home/.gemini/google_accounts.json") == old
+                assert std.sys.Fs.exists("$home/.gemini/google_accounts.json")? != old.is_empty()
+            }
+        }
+    }
+}
+priv const GEM_AT: str = "cloudcode-pa.googleapis.com/v1internal:"
+priv fn gem_saved(email: str) -> str { "{\"access_token\":\"a-invented\",\"refresh_token\":\"r\",\"expiry_date\":64092211200000,\"id_token\":\"${src_token(if email.is_empty() { "{}" } else { "{\"email\":\"$email\"}" })}\"}" }
+test "after a change of Gemini's account the old one's figures do not stay" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let quota = src_answer("${GEM_AT}retrieveUserQuota", 200, "{\"buckets\":[{\"modelId\":\"gemini-3-pro\",\"remainingFraction\":0.4}]}")
+        let file = "$f/.gemini/oauth_creds.json"
+        let (good, _) = src_try(SrcTry { id: "gemini", replies: [quota], files: [CaseHeader { name: file.clone(), value: gem_saved("Old@Example.com") }] }, f)
+        assert good.usage.is_some()
+        for (email, stays) in [("OLD@example.com", true), ("new@example.com", false), ("", false)] {
+            for trouble in [src_answer("${GEM_AT}retrieveUserQuota", 429, ""), src_answer("${GEM_AT}retrieveUserQuota", 503, ""), CaseReply { matches: "${GEM_AT}retrieveUserQuota", error: "no answer" }] {
+                let (bad, _) = src_try(SrcTry { id: "gemini", replies: [trouble.clone()], files: [CaseHeader { name: file.clone(), value: gem_saved(email) }] }, f)
+                assert bad.usage.is_none() && brief_trouble(bad.kind)
+                let list: Vec<Report> = [good.clone()]
+                merge(mut list, [bad.clone()], bad.at)
+                assert list.len() == 1 && list[0].usage.is_some() == stays && list[0].kind == bad.kind
+            }
+        }
+    }
+}
 test "a sign-in that a closed Terminal window left behind is used once and never stays" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar gemini")?
@@ -56,16 +97,24 @@ test "a sign-in that a closed Terminal window left behind is used once and never
         sweep_switches(at, now)
         // That one still belongs to a program that runs.
         assert std.sys.Fs.exists(running)? && gem_now(home).0 == gem_login("old")
+        assert save_settings(at.folder, Settings { providers: ["gemini"], modes: gem_mode("web") })
+        let settings = "${at.folder}/config.json"
+        jar_run("/usr/bin/touch", ["-t", "202001010000", settings.clone()])
         let left = "${at.folder}/gemini-switch-999999999"
         gem_put(left, gem_login("new"), "")
         jar_run("/usr/bin/touch", ["-t", "209901010000", "$left/.gemini/oauth_creds.json"])
         sweep_switches(at, now)
         assert !std.sys.Fs.exists(left)? && gem_now(home).0 == gem_login("new") && std.sys.Fs.exists(running)?
+        // As after a window that was not closed early: the source fits, and the menu sees a new file and checks soon.
+        assert (load_settings(at.folder) ?? Settings {}).modes.lookup("gemini").is_none() && now - (std.sys.Fs.stat(settings)?).modified.ns < 3600000000000
+        jar_run("/usr/bin/touch", ["-t", "202001010000", settings.clone()])
         // Gemini CLI has signed in again since, so the older one only goes.
         gem_put(left, gem_login("stale"), "")
         jar_run("/usr/bin/touch", ["-t", "202001010000", "$left/.gemini/oauth_creds.json"])
         sweep_switches(at, now)
         assert !std.sys.Fs.exists(left)? && gem_now(home).0 == gem_login("new")
+        // Nothing changed, so there is no extra check.
+        assert now - (std.sys.Fs.stat(settings)?).modified.ns > 3600000000000
         // Another program can have the number by now.
         jar_run("/usr/bin/touch", ["-t", "202001010000", running.clone()])
         jar_run("/usr/bin/touch", ["-t", "202001010000", "$running/.gemini/oauth_creds.json"])

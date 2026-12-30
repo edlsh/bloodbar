@@ -1,0 +1,179 @@
+namespace bloodbar
+
+// Notices that are off until the user turns them on, besides the warnings at a percentage: a quota that will not last, one that has
+// started again, a week or saved resets that end unused, and sign-ins. The rules are CodexBar's.
+
+pub const TELL_PACE: str = "pace"
+pub const TELL_RESET: str = "reset"
+pub const TELL_UNUSED: str = "unused"
+pub const TELL_SAVED: str = "saved"
+pub const TELL_SIGN_IN: str = "sign-in"
+/// Every kind with the title and the note of its switch.
+pub const MORE_NOTICES: [(str, str, str); 5] = [
+    ("pace", "Quota will not last", "When Codex or Claude runs out before the reset at your present speed. Once per window.")
+    ("reset", "Quota has started again", "After a session, a week or a longer window was reset.")
+    ("unused", "Codex’s week ends unused", "One day and one hour before the reset, while something is left.")
+    ("saved", "Saved limit resets expire", "Three days, one day and one hour before, for Codex and Claude.")
+    ("sign-in", "Sign-in ended or worked", "Once when a provider needs you to sign in again, and when a sign-in from Settings has worked.")
+]
+pub fn tells(s: Settings, what: str) -> bool { s.moreNotices.contains(what) }
+/// Turns one kind on or off. Returns why not, or "".
+pub fn set_tells(mut s: Settings, what: str, on: bool) -> str {
+    if !MORE_NOTICES.any({ n => n.0 == what }) { return "Unknown setting." }
+    s.moreNotices.retain { x => x != what }
+    if on { s.moreNotices.push(what.clone()) }
+    ""
+}
+pub fn more_notice_lines(s: Settings) -> Vec<DeskLine> {
+    let out: Vec<DeskLine> = []
+    for (what, title, note) in MORE_NOTICES { out.push(DeskLine { key: "tell/$what", title: title.clone(), note: note.clone(), control: .Switch { on: tells(s, what) } }) }
+    out
+}
+
+// What was told about one window, under a name that begins with the kind of notice.
+pub fn NoticeLog.told(log: NoticeLog, r: Report, account: str, name: str) -> Option<Told> {
+    for t in log.more { if t.about(r, account, name) { return .Some(t.clone()) } }
+    .None
+}
+pub fn NoticeLog.forget(mut log: NoticeLog, r: Report, account: str, name: str) { log.more.retain { t => !t.about(r, account, name) } }
+pub fn NoticeLog.note(mut log: NoticeLog, r: Report, account: str, name: str, level: u64, reset: f64) {
+    log.forget(r, account, name)
+    log.more.push(Told { provider: r.provider.clone(), account: account.clone(), window: name.clone(), level, reset })
+}
+priv fn span_of(w: Limit) -> f64 { (w.windowMinutes ?? 300.0) * 60000.0 }
+// Services move the end of a window by a little. A new window ends much later.
+priv fn same_end(a: f64, b: f64, span: f64) -> bool { std.f64.abs(a - b) < span / 4.0 }
+
+priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, mut out: Vec<Notice>) {
+    let kind = w.kind()
+    if kind != "codex" && kind != "claude" { return }
+    let names = window_labels(w, u, r.at)
+    let slots = [u.primary.clone(), u.secondary.clone()]
+    for i in 0..2 {
+        let .Some(l) = slots[i] else { continue }
+        // Nothing is left of a session while the week is used up, however it is used.
+        if i == 0 && blocked_window(kind, u, r.at).is_some() { continue }
+        let p = pace_of(kind, l, r.at) ?? continue
+        let reset = l.resetsAt ?? continue
+        let title = window_title(l, names[i])
+        let name = "$TELL_PACE/$title"
+        // It lasts again, so running out is news the next time.
+        if p.empty_in >= p.rest { log.forget(r, account, name); continue }
+        if !p.early { continue }
+        let known = if log.told(r, account, name) is .Some(t) { same_end(t.reset, reset, span_of(l)) } else { false }
+        log.note(r, account, name, 0, reset)
+        if !known { out.push(Notice { title: "${w.name}: ${title} will not last", words: "At this speed it runs out in ${span_text(p.empty_in)}, ${span_text(p.rest - p.empty_in)} before the reset." }) }
+    }
+}
+/// Whether a window has started again between two checks. A smaller share alone can also be a correction by the service.
+priv fn started_again(old: Limit, new: Limit, at: f64) -> bool {
+    if old.usedPercent <= 1.0 { return false }
+    let few = new.usedPercent <= 1.0
+    let .Some(end) = old.resetsAt else { return few && new.resetsAt.is_none() }
+    let passed = end <= at
+    // After a day off, a session that ended yesterday is no news.
+    if passed && at - end > span_of(old) { return false }
+    // An unused window can have no end yet.
+    let .Some(next) = new.resetsAt else { return passed && few }
+    if next <= end || same_end(next, end, span_of(old)) { return false }
+    passed || (new.usedPercent <= 5.0 && new.usedPercent < old.usedPercent)
+}
+priv fn reset_news(mut log: NoticeLog, before: Vec<Report>, r: Report, u: Snapshot, w: Wiring, account: str, said: Vec<Notice>, now: f64, mut out: Vec<Notice>) {
+    for b in before {
+        if b.provider != r.provider || b.at == r.at || b.outdates(r, now) || changed_hands(b, r) { continue }
+        let old = b.usage ?? continue
+        let lanes: Vec<str> = []
+        // The notice that an empty session is back says the same.
+        if said.any({ n => n.title == back_title(w.name) }) { lanes.push(SESSION.clone()) }
+        for x in warned_windows(r, u) {
+            for y in warned_windows(b, old) {
+                if y.name != x.name || y.window.windowMinutes != x.window.windowMinutes || !started_again(y.window, x.window, r.at) { continue }
+                let name = "$TELL_RESET/${x.name}"
+                let end = x.window.resetsAt ?? r.at + span_of(x.window)
+                let known = if log.told(r, account, name) is .Some(t) { x.window.resetsAt.is_none() || same_end(t.reset, end, span_of(x.window)) } else { false }
+                log.note(r, account, name, 0, end)
+                // The limits of models start again together with the week.
+                if known || lanes.contains(x.lane) { continue }
+                lanes.push(x.lane.clone())
+                out.push(Notice { title: "${w.name}: ${x.title} has started again", words: "${percent_text(x.window.usedPercent, false)} left." })
+            }
+        }
+    }
+}
+// The hours before an end at which it is told: the last of `stages` that has begun, which go from many hours to few.
+priv fn stage_of(rest: f64, stages: Vec<u64>) -> Option<u64> {
+    let out: Option<u64> = .None
+    for h in stages { if rest > 0.0 && rest <= h.to_f64() * 3600000.0 { out = .Some(h) } }
+    out
+}
+priv fn unused_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, now: f64, mut out: Vec<Notice>) {
+    if w.kind() != "codex" { return }
+    for slot in [u.primary.clone(), u.secondary.clone()] {
+        let .Some(l) = slot else { continue }
+        let reset = l.resetsAt ?? continue
+        let hours = stage_of(reset - now, [24, 1]) ?? continue
+        if l.windowMinutes != .Some(10080.0) || l.usedPercent >= 100.0 { continue }
+        if log.told(r, account, TELL_UNUSED) is .Some(t) { if same_end(t.reset, reset, span_of(l)) && t.level <= hours { continue } }
+        log.note(r, account, TELL_UNUSED, hours, reset)
+        out.push(Notice { title: "${w.name}: part of the week is unused", words: "${percent_text(l.usedPercent, false)} left. It is lost when the week starts again in ${span_text(reset - now)}." })
+    }
+}
+priv fn saved_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, now: f64, mut out: Vec<Notice>) {
+    let count: u64 = 0
+    let first = std.f64.INFINITY
+    for d in u.details {
+        let seen: Vec<str> = []
+        for end in d.ends {
+            let hours = stage_of(end - now, [72, 24, 1]) ?? continue
+            let name = "$TELL_SAVED/${fixed(end, 0)}"
+            // Several can end at the same moment.
+            if !seen.contains(name) {
+                if log.told(r, account, name) is .Some(t) { if t.level <= hours { continue } }
+                seen.push(name.clone())
+                log.note(r, account, name, hours, end)
+            }
+            count += 1
+            first = least(first, end)
+        }
+    }
+    if count == 1 { out.push(Notice { title: "${w.name}: a saved limit reset expires", words: "Use it in the next ${span_text(first - now)}, or it is lost." }) }
+    if count > 1 { out.push(Notice { title: "${w.name}: $count saved limit resets expire", words: "The first one is lost in ${span_text(first - now)}." }) }
+}
+/// Whether the user has to sign in again. A sign-in that its own program renews at the next use has not ended, and a locked Keychain
+/// item is still there. One that is missing has ended only if it brought figures before.
+priv fn sign_in_ended(before: Vec<Report>, r: Report) -> bool {
+    if r.kind == "authentication-expired" { return r.error != CLAUDE_LAPSED && r.error != GROK_LAPSED }
+    if r.kind != "missing-credential" || !r.approvals.is_empty() { return false }
+    before.any { b => b.provider == r.provider && b.usage.is_some() }
+}
+priv fn sign_in_news(mut log: NoticeLog, before: Vec<Report>, r: Report, w: Wiring, mut out: Vec<Notice>) {
+    if r.kind.is_empty() && r.usage.is_some() { log.forget(r, "", TELL_SIGN_IN); return }
+    if !sign_in_ended(before, r) || log.told(r, "", TELL_SIGN_IN).is_some() { return }
+    log.note(r, "", TELL_SIGN_IN, 0, 0.0)
+    out.push(Notice { title: "${w.name} needs you to sign in", words: "There are no new figures until then. Open ${w.name} in BloodBar’s Settings." })
+}
+/// The notice after the sign-in of `id` that was started in Settings, once a check brought its figures.
+pub fn signed_in_notice(d: Desk, id: str) -> Option<Notice> {
+    if id.is_empty() || !d.waiting.is_empty() { return .None }
+    let r = d.report(id) ?? return .None
+    if !tells(d.settings, TELL_SIGN_IN) || r.usage.is_none() || !r.kind.is_empty() { return .None }
+    .Some(Notice { title: "${(wiring(id) ?? return .None).name}: sign-in worked", words: "BloodBar has its figures now.", sound: d.settings.noticeSound })
+}
+/// What these kinds have to tell after a refresh. `log` then has it. `said` are the notices that this refresh already brings.
+priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, said: Vec<Notice>, s: Settings, now: f64) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    log.more.retain { t => s.providers.contains(t.provider) && tells(s, t.window.split("/")[0]) && (t.reset == 0.0 || t.reset > now) }
+    for r in after {
+        if !s.providers.contains(r.provider) || now - r.asked() > 900000.0 || r.asked() - now > AHEAD { continue }
+        let w = wiring(r.provider) ?? continue
+        if tells(s, TELL_SIGN_IN) { sign_in_news(mut log, before, r, w, mut out) }
+        if !r.kind.is_empty() { continue }
+        let u = r.usage ?? continue
+        let account = account_mark(w.kind(), u)
+        if tells(s, TELL_PACE) { pace_news(mut log, r, u, w, account, mut out) }
+        if tells(s, TELL_RESET) { reset_news(mut log, before, r, u, w, account, said, now, mut out) }
+        if tells(s, TELL_UNUSED) { unused_news(mut log, r, u, w, account, now, mut out) }
+        if tells(s, TELL_SAVED) { saved_news(mut log, r, u, w, account, now, mut out) }
+    }
+    out
+}

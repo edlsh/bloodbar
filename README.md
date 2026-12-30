@@ -169,10 +169,15 @@ Or download the [latest release](https://github.com/edlsh/bloodbar/releases/late
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
-3. Click the drop in the menu bar, then the gear. Choose **Add Provider…** and turn on yours.
+3. Click the drop in the menu bar, then the gear. Choose **Add Provider…** and turn on yours. A new install already has those of
+   Codex, Claude, Gemini and Antigravity that it finds on your Mac. **Settings → General → Find installed providers** looks again and
+   asks before it turns one on.
 
 If an item is locked, click **Allow Keychain Access…** in the menu, and macOS asks you. For the `bloodbar` command, open
 **Settings → Advanced** and link it.
+
+Sign-ins with a command line tool open in your Mac's default terminal, or in the one you choose in **Settings → General → Terminal**:
+Terminal, iTerm, Ghostty, Warp or Rex.
 
 <details>
 <summary><strong>Update</strong></summary>
@@ -413,6 +418,8 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide
   how they store their own sessions. Treat the whole folder as sensitive.
+- A new install uses `$XDG_CONFIG_HOME/bloodbar` instead of `~/.config/bloodbar` when that variable is set. Settings that are already
+  in the usual folder stay in use.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
   counts only with a key from the environment.
 - There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for

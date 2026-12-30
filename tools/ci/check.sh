@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
 node tools/generate.mjs --all
-git diff --exit-code -- src/app/wiring_data.blood src/app/looks_data.blood src/providers/registry.blood
+git diff --exit-code -- src/app/licences_data.blood src/app/wiring_data.blood src/app/looks_data.blood src/providers/registry.blood
 blood check
 blood lint
 tools/test.sh
@@ -28,5 +28,5 @@ blood build settings_preview.main -o "$desk/MacOS/preview"
 python3 -I tools/desk_home.py "$temp/home"
 "$desk/MacOS/preview" "$temp/home" fill dark
 "$desk/MacOS/preview" "$temp/home" drive 2>&1 | tee "$temp/controls"
-awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 45)}' "$temp/controls"
+awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 48)}' "$temp/controls"
 git diff --exit-code -- package.lock

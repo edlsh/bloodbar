@@ -1,0 +1,123 @@
+namespace bloodbar
+
+// Invented programs and folders. Nothing that is installed on this computer is looked for or started.
+
+priv const START_NOW: f64 = 1766900000000.0
+priv fn start_place(folder: str) -> Place { Place { home: "$folder/home", folder: "$folder/home/.config/bloodbar", env: ["SHELL=/nothing"] } }
+priv fn start_line(d: Desk, key: str) -> Option<DeskLine> { for g in desk_page(d, START_NOW).groups { for l in g.lines { if l.key == key { return .Some(l.clone()) } } }; .None }
+
+test "a new install finds the tools and apps that are here, and starts none" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar start")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = start_place(f)
+        let apps: Vec<str> = ["$f/apps"]
+        assert installed_in(at, ["$f/bin"], apps, .No).is_empty()
+        for name in ["agy", "gemini", "claude"] { program_file("$f/bin/$name", "#!/bin/sh\n/usr/bin/touch \"$$0.started\"\n")? }
+        // Gemini's tool counts only with a sign-in.
+        assert installed_in(at, ["$f/bin"], apps, .No) == ["claude", "antigravity"]
+        std.sys.Fs.make_dir_all("${at.home}/.gemini")?
+        std.sys.write_text("${at.home}/.gemini/oauth_creds.json", "{}")?
+        program_file("$f/bin/codex", "#!/bin/sh\n/usr/bin/touch \"$$0.started\"\n")?
+        assert installed_in(at, ["$f/bin"], apps, .No) == ["codex", "claude", "gemini", "antigravity"]
+        for name in ["agy", "gemini", "claude", "codex"] { assert !std.sys.Fs.exists("$f/bin/$name.started")? }
+        // An app alone is enough for Claude, and a file that cannot run is no tool.
+        std.sys.Fs.make_dir_all("$f/apps/Claude.app")?
+        std.sys.Fs.make_dir_all("$f/other")?
+        std.sys.write_text("$f/other/codex", "text")?
+        assert installed_in(at, ["$f/other"], apps, .No) == ["claude"]
+    }
+}
+test "only an unused folder begins with the providers that were found" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar start")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert never_used("$f/new") && begin_with("$f/new", ["claude", "antigravity"]) is .Some(_)
+        assert (load_settings("$f/new") ?? return assert false).providers == ["claude", "antigravity"] && !never_used("$f/new")
+        // Nothing found: as before, Codex.
+        assert (begin_with("$f/none", []) ?? return assert false).providers == ["codex"]
+        // Someone who never changed a setting has no config.json, but the figures of the last check.
+        std.sys.Fs.make_dir_all("$f/used")?
+        std.sys.write_text("$f/used/reports.json", "[]")?
+        let at = start_place(f)
+        at.folder = "$f/used"
+        assert !never_used("$f/used") && first_start(at).is_none() && !std.sys.Fs.exists("$f/used/config.json")?
+        // Settings that are there are never replaced, not even by a copy that looked before they were saved.
+        assert save_settings("$f/kept", Settings { providers: ["zai"] })
+        assert (begin_with("$f/kept", ["claude"]) ?? return assert false).providers == ["zai"] && (load_settings("$f/kept") ?? return assert false).providers == ["zai"]
+        std.sys.write_text("$f/kept/config.json", "{ broken")?
+        assert begin_with("$f/kept", ["claude"]).is_none() && std.sys.Fs.read_text("$f/kept/config.json")? == "{ broken"
+    }
+}
+test "looking again asks before it turns anything on" {
+    let d = Desk { settings: Settings { providers: ["codex"] }, at: Place { home: "/nonexistent", folder: "/nonexistent" } }
+    assert wanted("find-installed", false, "") is .Some(.FindInstalled)
+    let .OfferFound(ids) = offer_found(mut d, ["codex", "claude", "gemini"]) else { return assert false }
+    assert ids == ["claude", "gemini"] && names_of(ids) == "Claude and Gemini" && d.settings.providers == ["codex"] && d.searched.is_empty()
+    assert offer_found(mut d, ["codex"]) is .Done && d.searched.contains("Already on: Codex")
+    assert (start_line(d, "find-installed") ?? return assert false).note == d.searched
+    assert offer_found(mut d, []) is .Done && d.searched == "None of them was found."
+    // The answer belongs to this visit of the page.
+    leave_page(mut d)
+    assert (start_line(d, "find-installed") ?? return assert false).note.contains("Codex, Claude, Gemini and Antigravity")
+}
+test "XDG_CONFIG_HOME counts only while the usual folder has no settings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar start")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let usual = "$f/.config/bloodbar"
+        for config in ["$f/xdg", "$f/xdg/"] { assert settings_place(f, "", config) == "$f/xdg/bloodbar" }
+        // Without the variable, with one that is no full path, and with BloodBar's own variable, nothing changes.
+        assert settings_place(f, "", "") == usual && settings_place(f, "", "xdg") == usual && settings_place(f, "/own", "$f/xdg") == "/own"
+        assert settings_place("", "", "$f/xdg") == "$f/xdg/bloodbar"
+        // Someone who uses BloodBar already keeps the folder, also without a config.json.
+        std.sys.Fs.make_dir_all(usual)?
+        assert settings_place(f, "", "$f/xdg") == "$f/xdg/bloodbar"
+        std.sys.write_text("$usual/reports.json", "[]")?
+        assert settings_place(f, "", "$f/xdg") == usual
+        // An older version that ran for a moment left something there, but no settings.
+        assert save_settings("$f/xdg/bloodbar", Settings {})
+        assert settings_place(f, "", "$f/xdg") == "$f/xdg/bloodbar"
+        assert save_settings(usual, Settings {})
+        assert settings_place(f, "", "$f/xdg") == usual
+    }
+}
+test "a sign-in opens in the chosen terminal, or else in the Mac's default" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar start")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        for name in ["Terminal", "Ghostty", "Rex"] { std.sys.Fs.make_dir_all("$f/apps/$name.app")? }
+        // Another program with the name rex is not the terminal's.
+        program_file("$f/other/rex", "#!/bin/sh\n/usr/bin/touch \"$$0.started\"\n")?
+        assert terminals_in(["$f/apps"], "$f/other/rex").map({ x => x.0.clone() }) == ["Terminal", "Ghostty"]
+        program_file("$f/com.superlogical.rex/bin/rex", "#!/bin/sh\n/usr/bin/touch \"$$0.started\"\n")?
+        std.sys.Fs.make_dir_all("$f/links")?
+        std.sys.Fs.symlink("$f/com.superlogical.rex/bin/rex", "$f/links/rex")?
+        let all = terminals_in(["$f/apps"], "$f/links/rex")
+        assert all == [("Terminal", "$f/apps/Terminal.app"), ("Ghostty", "$f/apps/Ghostty.app"), ("Rex", "$f/links/rex")]
+        provide { Hands.Noted(f, true) } {
+            assert open_script("Ghostty", all, "Droid", "/s.command") && open_script("", all, "Droid", "/s.command") && open_script("Warp", all, "Droid", "/s.command")
+        }
+        // The app refuses: the script still opens the usual way.
+        provide { Hands.Noted(f, false) } { assert !open_script("Rex", all, "Droid", "/s.command") }
+        assert std.sys.Fs.read_text("$f/hands.txt")? == "open /s.command in Ghostty with $f/apps/Ghostty.app as BloodBar: Droid sign-in\nopen /s.command\nopen /s.command\nopen /s.command in Rex with $f/links/rex as BloodBar: Droid sign-in\nopen /s.command\n"
+        // No way here lets BloodBar control another app, for which macOS would ask.
+        for x in all { for step in open_steps(x.0, x.1, "Title", "/s.command") { assert !std.text.join(step, " ").contains("osascript") && step.any({ w => w == x.1 || w == "com.superlogical.rex" }) } }
+    }
+}
+test "the choice of a terminal is saved, and an unknown one stays the Mac's default" {
+    let d = Desk { settings: Settings {}, at: Place { home: "/nonexistent", folder: "/nonexistent" }, terminals: [("Terminal", "/t"), ("Rex", "/r")] }
+    let .Some(.Edit(c)) = wanted("terminal", false, "Rex") else { return assert false }
+    assert carries("terminal") is .Choice && apply_change(mut d.settings, c) == "" && d.settings.terminal == "Rex"
+    let line = start_line(d, "terminal") ?? return assert false
+    assert line.note.contains("macOS needs no permission") && line.note.contains("Rex gets a new session")
+    if line.control is .Choice { options, now } { assert now == "Rex" && options.map({ o => o.0.clone() }) == ["", "Terminal", "Rex"] } else { assert false }
+    // Its app is gone.
+    d.terminals = []
+    if (start_line(d, "terminal") ?? return assert false).control is .Choice { options, now } { assert now == "Rex" && options[1].1 == "Rex (not found)" } else { assert false }
+    assert !choose_terminal(mut d.settings, "/bin/evil").is_empty() && d.settings.terminal == "Rex" && choose_terminal(mut d.settings, "") == ""
+}

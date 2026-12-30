@@ -115,7 +115,7 @@ time of the service's last update. For Claude, Codex, OpenAI, Augment and ZoomMa
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
 organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
-It is off at first.
+Notices and the command line still name accounts. It is off at first.
 
 **Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
 

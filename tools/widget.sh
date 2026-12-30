@@ -105,9 +105,9 @@ build:4)
     mkdir -p "$app/$appex/Contents/MacOS" "$app/$sync/Contents/MacOS"
     # An extension starts in Foundation, which then finds the code marked @main.
     compile "$app/$appex/Contents/MacOS/BloodBarWidget" "$arch" -parse-as-library -application-extension -module-name BloodBarWidget \
-        -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip "$source"/{Data,View,Widget}.swift
+        -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip "$source"/{Data,Figures,View,Widget}.swift
     compile "$app/$sync/Contents/MacOS/BloodBarWidgetSync" "$arch" -parse-as-library -emit-library -module-name BloodBarWidgetSync \
-        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Sync}.swift
+        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Figures,Sync}.swift
     strip -x "$app/$appex/Contents/MacOS/BloodBarWidget" "$app/$sync/Contents/MacOS/BloodBarWidgetSync" 2>/dev/null
     plist "$app/$appex/Contents/Info.plist" "$id.widget" BloodBarWidget 'XPC!' "$version" "$build" \
         '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict>'
@@ -133,8 +133,8 @@ sign:3)
     ;;
 verify:2) verify "$@" ;;
 test:0)
-    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Tests}.swift
-    "$temp/tests" "$source/sample.json"
+    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Tests}.swift
+    "$temp/tests" "$source/sample.json" "$source/figures.json"
     ;;
 preview:1)
     mkdir -p "$1"

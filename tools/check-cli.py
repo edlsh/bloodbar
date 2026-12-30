@@ -112,6 +112,18 @@ def check(cli, home):
     assert "7%" in cards and "80%" not in cards, cards
     assert "Its added accounts: My Work." in run("guard", "--provider", "claude", "--account", "Ghost", expected=64)
     assert "only for usage" in run("disable", "--provider", "claude", "--account", "My Work", expected=64)
+    # Another name to show. Both names work, and the ID stays.
+    run("account", "rename", "--provider", "claude@My Work", "--name", "Office")
+    for name in ("office", "My Work"):
+        cards = run("cards", "--provider", "claude", "--source", "statusline", "--account", name, "--no-cost")
+        assert "Claude (Office)" in cards and "My Work" not in cards, cards
+    named = {x["provider"]: x["name"] for x in json.loads(run("providers", "--json"))}
+    assert named["claude@My Work"] == "Claude (Office)"
+    assert "Give the new name with --name" in run("account", "rename", "--provider", "claude@My Work", expected=1)
+    assert {x["provider"]: x["name"] for x in json.loads(run("providers", "--json"))}["claude@My Work"] == "Claude (Office)"
+    assert "already an account" in run("account", "rename", "--provider", "claude@My Work", "--name", "main", expected=1)
+    assert "main account" in run("account", "rename", "--provider", "claude@My Work", "--name", "Main account", expected=1)
+    run("account", "rename", "--provider", "claude@My Work", "--name", "")
     for args in (["disable", "--provider", "claude"], ["allow", "--provider", "claude", "--name", "x"], ["cost"]):
         assert "--all-accounts is only for" in run(*args, "--all-accounts", expected=64)
     # Other names, also in lists: where one command takes several providers, and where it takes one.
@@ -181,11 +193,22 @@ def check(cli, home):
     # On a busy computer the copy that asks can start late, and its own limit with it. Its program is still found.
     stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
     command = subprocess.Popen([*box, "guard", *asking, "--timeout", "3"], env=env, stdout=subprocess.DEVNULL)
-    copy, until = None, time.monotonic() + 10
+    # guard first starts short helpers such as scutil --proxy on macOS. Stop the copy that asks for the provider, not those.
+    copy, until = 0, time.monotonic() + 10
     while not copy and time.monotonic() < until:
-        rows = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines()
-        copy = next((int(r.split()[0]) for r in rows if int(r.split()[1]) == command.pid), None)
-    os.kill(copy, signal.SIGSTOP)
+        rows = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout.splitlines()
+        for row in rows:
+            parts = row.strip().split(None, 2)
+            if len(parts) != 3 or not parts[1].isdigit() or int(parts[1]) != command.pid: continue
+            words = parts[2].split()
+            if "guard" not in words or "--lines" not in words: continue
+            try:
+                os.kill(int(parts[0]), signal.SIGSTOP)
+                copy = int(parts[0])
+                break
+            except ProcessLookupError:
+                pass
+    assert copy, "guard's copy of the provider did not start"
     time.sleep(.8)
     os.kill(copy, signal.SIGCONT)
     assert command.wait(timeout=20) == 69 and not stay(15) and not helpers(3), "programs of a late copy stayed behind"

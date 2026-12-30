@@ -51,7 +51,7 @@ async function run(script, then, { interrupt = "", limit = LONG * 1000, began = 
   try {
     mkdirSync(join(folder, "tools"));
     mkdirSync(join(folder, "src"));
-    copyFileSync(join(here, "test.sh"), join(folder, "tools/test.sh"));
+    for (const name of ["test.sh", "clipboard.mjs"]) copyFileSync(join(here, name), join(folder, "tools", name));
     writeFileSync(join(folder, "package.blood"), `Package {\n    name: "leftovers"\n    toolchain: "${toolchain}"\n}\n`);
     writeFileSync(join(folder, "src/leftovers_tests.blood"), source(folder, script, then.replace("FOLDER", folder)));
     // In a group of its own, as a command in a terminal is, so that Ctrl-C reaches all of it and nothing else.

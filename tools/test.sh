@@ -36,7 +36,7 @@ above() { for x in "$@"; do while x=$(dirname "$x"); [ "$x" != / ]; do printf ' 
 ours=("$repo" "$cache")
 # Services of macOS that save or do something for a program, outside of its sandbox: preferences (also window positions), recent documents,
 # the list of known apps, notices, login items, windows to reopen, downloads in the background, the newer Keychain, and messages to other
-# programs. Each is the beginning of a name. The clipboard is not here: a test may use one of its own, and macOS has one service for all.
+# programs. Each is the beginning of a name. The clipboard is not here, because a test may use one of its own. See tools/clipboard.mjs.
 services=(cfprefsd. coreservices.sharedfilelistd. lsd.modifydb usernotifications. usernoted. backgroundtaskmanagement xpc.smd
     appkit.restoration_storage window_proxies nsurlsessiond securityd.xpc distributed_notifications)
 # The compiler can be in a folder with other programs, so only its own files count. $1 is that folder.
@@ -142,6 +142,8 @@ if clean /usr/bin/defaults read "$invented" >/dev/null 2>&1; then
     rm -f "$home/Library/Preferences/$invented.plist"
     leak "a preference can be saved"
 fi
+# The user's clipboard is behind the same service as a test's own, so only the source can tell.
+node tools/clipboard.mjs || exit 1
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
 echo "Installed programs, the home folder with its Keychain and preferences, and other computers are out of the tests' reach."
 

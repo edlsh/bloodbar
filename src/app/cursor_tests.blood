@@ -1,0 +1,185 @@
+namespace bloodbar
+
+// Cursor's sign-ins on Linux, and the accounts of several browser profiles by name. Every sign-in and answer is invented.
+
+priv fn cur_token(user: str, end: str) -> str { src_token("{\"sub\":\"auth0|$user\",\"exp\":$end}") }
+priv const CUR_LATER: str = "1799000000"
+priv const CUR_CONFIG: str = "/home/ada/.config"
+priv fn cur_hex(s: str) -> str { std.enc.hex_str(std.bytes.of_str(s)) }
+/// What the app and the command line tool keep. Returns the result and the requests.
+priv fn cur_linux(folder: str, app: str, agent: str, sessions: Vec<Session>, more: Vec<(str, str)>, refused: str) -> (Result<Snapshot, Failure>, str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.write_text("$folder/sent.txt", "")
+    let set: Vec<(str, str)> = [("CURSOR_CONFIG_HOME", CUR_CONFIG), ("HOME", "/home/ada")]
+    for x in more { set.push(x.clone()) }
+    let tools: Vec<CaseHeader> = if app.is_empty() { [] } else { [CaseHeader { name: "$CUR_CONFIG/Cursor/User/globalStorage/state.vscdb", value: cur_hex(app) }] }
+    let files: Vec<CaseHeader> = if agent.is_empty() { [] } else { [CaseHeader { name: "$CUR_CONFIG/cursor/auth.json", value: agent.clone() }] }
+    let r = provide { Http.Cursor(folder, refused), Tool.Fixed(files, tools), Memory.File(folder, "") } { try run_provider("cursor", SRC_NOW, "UTC", set_of(set), sessions) }
+    (r, file_text("$folder/sent.txt"))
+}
+/// cursor.com with an account for each session. `refused` is a part of the cookie that it does not accept.
+layer Http.Cursor(folder: str, refused: str): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { src_note(folder, a); cur_answer(a, refused) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { src_note(folder, a); out.push(.Ok(cur_answer(a, refused))) }; out }
+}
+priv fn cur_answer(a: Ask, refused: str) -> Reply {
+    let cookies = ""
+    for h in a.headers { if h.name == "Cookie" { cookies = h.value.clone() } }
+    if refused == "down" { return Reply { status: 503, body: "" } }
+    if !refused.is_empty() && cookies.contains(refused) { return Reply { status: 401, body: "{}" } }
+    if a.url.ends_with("/api/usage-summary") { return Reply { status: 200, body: "{\"membershipType\":\"pro\",\"individualUsage\":{\"plan\":{\"totalPercentUsed\":41}}}" } }
+    if a.url.ends_with("/api/auth/me") {
+        if cookies.contains("ada") { return Reply { status: 200, body: "{\"name\":\"Ada\",\"email\":\"ada@x.test\",\"sub\":\"auth0|ada\"}" } }
+        if cookies.contains("bob") { return Reply { status: 200, body: "{\"email\":\"bob@x.test\"}" } }
+        if cookies.contains("busy") { return Reply { status: 503, body: "" } }
+    }
+    Reply { status: 404, body: "{}" }
+}
+priv fn cur_session(profile: str, value: str) -> Session { Session { id: "$profile/cursor.com", header: "WorkosCursorSessionToken=$value", domain: "cursor.com" } }
+priv fn cur_used(r: Result<Snapshot, Failure>) -> f64 { if r is .Ok(s) { if s.primary is .Some(w) { return w.usedPercent } }; -1.0 }
+
+test "Cursor on Linux takes the app's sign-in, then the one of cursor-agent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar cursor")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let app = cur_token("app", CUR_LATER)
+        let agent = "{\"accessToken\":\" ${cur_token("agent", CUR_LATER)} \",\"refreshToken\":\"secret-refresh\"}"
+        let (both, sent) = cur_linux(f, app, agent, [], [], "")
+        assert cur_used(both) == 41.0 && sent.contains("WorkosCursorSessionToken=app%3A%3A$app") && !sent.contains("agent%3A%3A") && !sent.contains("secret-refresh")
+        for line in sent.lines() { assert line.starts_with("GET https://cursor.com/") || line.starts_with("POST https://cursor.com/") }
+        // Without the app, with an old sign-in there, or with one that is refused, the tool's own counts.
+        for (first, refused) in [("", ""), (cur_token("app", "1798468000"), ""), (app.clone(), "app%3A%3A"), ("cursor-safe-storage:v1:AAAA", "")] {
+            let (r, asked) = cur_linux(f, first, agent, [], [], refused)
+            assert cur_used(r) == 41.0 && asked.contains("WorkosCursorSessionToken=agent%3A%3A") && !asked.contains("secret-refresh")
+        }
+        // Both ended: an expired sign-in is told as one, whichever of them it is.
+        for (first, second) in [(cur_token("app", "1798468000"), "{}"), ("", "{\"accessToken\":\"${cur_token("agent", "1798468000")}\"}"), (cur_token("app", "1798468000"), "{\"accessToken\":\"x\"}")] {
+            let (r, asked) = cur_linux(f, first, second, [], [], "")
+            assert src_fault(r) == "authentication-expired" && asked.is_empty()
+        }
+        for text in ["", "{", "[]", "{\"accessToken\":7}", "{\"accessToken\":\"a.b\"}"] { let (r, asked) = cur_linux(f, "", text, [], [], ""); assert src_fault(r) == "missing-credential" && asked.is_empty() }
+        // A pasted header or the web source uses neither.
+        for more in [("COOKIE_MODE", "manual"), ("SOURCE_MODE", "web")] {
+            let (r, asked) = cur_linux(f, app, agent, [cur_session("Pasted/x", "ada")], [more.clone()], "")
+            assert cur_used(r) == 41.0 && !asked.contains("app%3A%3A") && !asked.contains("agent%3A%3A")
+        }
+    }
+}
+test "an outage does not take the figures of cursor-agent away because the app comes first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar cursor")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let app = cur_token("app", CUR_LATER)
+        let agent: fn(str) -> str = { who => "{\"accessToken\":\"${cur_token(who, CUR_LATER)}\"}" }
+        let (good, _) = cur_linux(f, app, agent("agent"), [], [], "app%3A%3A")
+        let down = "down"
+        assert src_stays(good, cur_linux(f, app, agent("agent"), [], [], down).0, "cursor")
+        assert !src_stays(good, cur_linux(f, app, agent("other"), [], [], down).0, "cursor")
+        assert !src_stays(good, cur_linux(f, app, "", [], [], down).0, "cursor")
+    }
+}
+test "Cursor's files on the Mac stay where they were" {
+    provide { std.sys.Host } {
+        let app = cur_token("app", CUR_LATER)
+        let tools: Vec<CaseHeader> = [CaseHeader { name: "/Users/ada/Library/Application Support/Cursor/User/globalStorage/state.vscdb", value: cur_hex(app) }]
+        let files: Vec<CaseHeader> = [CaseHeader { name: "/Users/ada/.config/cursor/auth.json", value: "{\"accessToken\":\"${cur_token("agent", CUR_LATER)}\"}" }, CaseHeader { name: "/cursor/auth.json", value: "{\"accessToken\":\"${cur_token("agent", CUR_LATER)}\"}" }]
+        let t = std.r#test.TempDir.with_prefix("bloodbar cursor")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let set = set_of([("HOME", "/Users/ada")])
+        assert provide { Http.Cursor(f, ""), Tool.Fixed(files, tools), Memory.Fixed([]) } { cur_used(try run_provider("cursor", SRC_NOW, "UTC", set, [])) } == 41.0
+        assert provide { Http.Cursor(f, ""), Tool.Fixed(files, []), Memory.Fixed([]) } { src_fault(try run_provider("cursor", SRC_NOW, "UTC", set, [])) } == "missing-credential"
+    }
+}
+test "Linux programs' settings are where XDG_CONFIG_HOME says, if that is a whole path" {
+    for (env, want) in [("X=y", "/home/ada/.config"), ("XDG_CONFIG_HOME=/data/config", "/data/config"), ("XDG_CONFIG_HOME=config", "/home/ada/.config"), ("XDG_CONFIG_HOME=", "/home/ada/.config")] {
+        assert config_home(Place { home: "/home/ada", folder: "/x", env: [env.clone()] }) == want
+    }
+    // An added account never sees the main account's folder.
+    provide { std.sys.Host } {
+        let s = Settings { providers: ["cursor", "cursor@Work"], accounts: ["cursor@Work"] }
+        let place = account_place(Place { home: "/home/ada", folder: "/x", env: ["XDG_CONFIG_HOME=/data/config"] }, "cursor@Work", s)
+        assert config_home(place) == "${place.home}/.config" && place.home != "/home/ada"
+    }
+}
+test "a check by hand learns who is signed in in each browser profile, and any other check does not ask" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar cursor")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let all: Vec<Session> = [cur_session("Chrome/Default", "ada"), cur_session("Chrome/Profile 1", "bob"), cur_session("Arc/Default", "gone"), Session { id: "Brave/Default/cursor.com", header: "_ga=ada" }]
+        let (_, quiet) = cur_linux(f, "", "", all, [], "")
+        assert !quiet.contains("bob") && provide { Memory.File(f, "") } { kept_cursor_people() }.is_empty()
+        let hand: Vec<(str, str)> = [("BY_HAND", "1")]
+        let (r, sent) = cur_linux(f, "", "", all, hand, "gone")
+        let known = provide { Memory.File(f, "") } { kept_cursor_people() }
+        assert cur_used(r) == 41.0 && known.len() == 2 && known[0].profile == "Chrome/Default" && known[0].name == "Ada" && known[0].email == "ada@x.test"
+        assert known[1].profile == "Chrome/Profile 1" && known[1].name.is_empty() && known[1].email == "bob@x.test"
+        assert !sent.contains("_ga") && !file_text("$f/state.json").contains("WorkosCursorSessionToken")
+        // With a chosen profile only that one is read, and the others stay known. A service in trouble says nothing about anyone.
+        let one = hand.clone()
+        one.push(("BROWSER_PROFILE", "Chrome/Default"))
+        let _ = cur_linux(f, "", "", [cur_session("Chrome/Default", "ada busy")], one, "")
+        assert provide { Memory.File(f, "") } { kept_cursor_people() }.len() == 2
+        let _ = cur_linux(f, "", "", [cur_session("Chrome/Default", "busy"), cur_session("Chrome/Profile 1", "bob")], hand, "")
+        assert provide { Memory.File(f, "") } { kept_cursor_people() }.len() == 2
+        // Whoever has signed out is gone.
+        let _ = cur_linux(f, "", "", [cur_session("Chrome/Default", "ada"), cur_session("Chrome/Profile 1", "bob")], hand, "bob")
+        assert provide { Memory.File(f, "") } { kept_cursor_people() }.len() == 1
+        // A pasted header is no browser profile.
+        let _ = cur_linux(f, "", "", [Session { id: "pasted", header: "WorkosCursorSessionToken=bob" }], [("BY_HAND", "1"), ("COOKIE_MODE", "manual")], "")
+        assert provide { Memory.File(f, "") } { kept_cursor_people() }.len() == 1
+    }
+}
+test "the app's sign-in does not keep Cursor's browser profiles from getting their names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar cursor")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let two: Vec<Session> = [cur_session("Chrome/Default", "ada"), cur_session("Chrome/Profile 1", "bob")]
+        let hand: Vec<(str, str)> = [("BY_HAND", "1")]
+        let app = cur_token("app", CUR_LATER)
+        // The figures stay the app's own, and any other check asks nobody else.
+        let (r, quiet) = cur_linux(f, app, "", two, [], "")
+        assert cur_used(r) == 41.0 && !quiet.contains("=ada") && !quiet.contains("=bob")
+        let (_, sent) = cur_linux(f, app, "", two, hand, "")
+        assert sent.contains("GET https://cursor.com/api/usage-summary | Cookie: WorkosCursorSessionToken=app%3A%3A") && !sent.contains("usage-summary | Cookie: WorkosCursorSessionToken=ada")
+        assert provide { Memory.File(f, "") } { kept_cursor_people() }.len() == 2
+        // A check that did not get to see the browsers forgets nobody.
+        let _ = cur_linux(f, app, "", [], hand, "")
+        assert provide { Memory.File(f, "") } { kept_cursor_people() }.len() == 2
+        // Ended everywhere: the names of those who are still signed in help to choose.
+        let (_, again) = cur_linux(f, app, "", two, hand, "app%3A%3A")
+        assert again.contains("api/auth/me | Cookie: WorkosCursorSessionToken=bob")
+    }
+}
+test "Cursor's browser profiles are chosen by the name of their account" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar cursor")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        assert save_settings(f, Settings { providers: ["cursor", "cursor@Work", "claude"], accounts: ["cursor@Work"] })
+        let _ = cur_linux(f, "", "", [cur_session("Chrome/Default", "ada"), cur_session("Chrome/Profile 1", "bob")], [("BY_HAND", "1")], "")
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: f.clone(), folder: f.clone() }, "/test/BloodBar", "cursor", DESK_NOW)
+            d.profiles = [("Chrome/Default", "Chrome: Default"), ("Chrome/Profile 1", "Chrome: Side (Profile 1)"), ("Arc/Default", "Arc: Default")]
+            let line = desk_need(line_of(desk_page(d, DESK_NOW), "pick/cursor/$PROFILE"))?
+            assert line.control is .Choice { options, now } && now.is_empty() && options == [("", "Automatic"), ("Chrome/Default", "Ada, ada@x.test · Chrome: Default"), ("Chrome/Profile 1", "bob@x.test · Chrome: Side (Profile 1)"), ("Arc/Default", "Arc: Default")]
+            assert line.note.starts_with("2 browser profiles are signed in at cursor.com.")
+            // Neither the people nor the names of the profiles show while names are hidden.
+            d.settings.hidePersonal = true
+            let shut = desk_need(line_of(desk_page(d, DESK_NOW), "pick/cursor/$PROFILE"))?
+            assert shut.control is .Choice { options, .. } && options == [("", "Automatic"), ("Chrome/Default", "Chrome: Default"), ("Chrome/Profile 1", "Chrome: Profile 1"), ("Arc/Default", "Arc: Default")] && !shut.note.contains("name")
+            d.settings.hidePersonal = false
+            let _ = perform(mut d, desk_need(wanted("pick/cursor/$PROFILE", false, "Chrome/Profile 1"))?, "")
+            assert profile_choice("cursor", desk_need(load_settings(f))?) == "Chrome/Profile 1"
+            // An added account has read no browser yet, but may choose from the same names.
+            let _ = perform(mut d, .Pane { key: "cursor@Work" }, "")
+            assert d.people.len() == 2
+            let _ = perform(mut d, .Pane { key: "claude" }, "")
+            assert d.people.is_empty()
+        }
+        assert names_accounts("cursor@Work") && !names_accounts("claude")
+    }
+}

@@ -141,7 +141,7 @@ It is off at first.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own. Until you change something, the menu bar stays as it is.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. Until you change something, the menu bar stays as it is.
 
 **Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
@@ -180,7 +180,7 @@ brew install --cask edlsh/tap/bloodbar
 
 This installs the app and the `bloodbar` command. Then open BloodBar from Applications.
 
-Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
+Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball, or the one with `linux-musl` in its name for Alpine, and follow the [Linux guide](docs/LINUX.md).
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
@@ -298,6 +298,25 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
 - When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
   check at most.
+
+</details>
+
+<details>
+<summary><strong>Claude: Claude Code or claude.ai</strong></summary>
+
+| Source | What it uses |
+| --- | --- |
+| Automatic | Claude Code's sign-in, else its status line. Never a browser. |
+| OAuth sign-in | Only Claude Code's sign-in |
+| Status line | Only what Claude Code last told its status line |
+| Browser session | Only claude.ai, with the sign-in of your browser |
+
+- **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
+  is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
+- **Organization** lists those of the browser's sign-in after the first check. If the chosen one is gone, BloodBar says so and never shows
+  another one instead. In a terminal: `bloodbar set --provider claude --name CLAUDE_ORGANIZATION --value "Name or ID"`.
+- BloodBar sends only the session key, only to claude.ai, and only reads there. It never signs you in or out.
+- When claude.ai asks for a check that only a browser can pass, BloodBar says so and doesn't try to get around it. Another network can help.
 
 </details>
 
@@ -461,8 +480,10 @@ bloodbar plugins list                                # local JavaScript and Type
 bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. The same goes for Kimi’s
-monthly total. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
+`bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or the month for a week.
+A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and
+`remainingPercent` stays what the service said. `--fail-open` only covers what isn’t known, so a used-up week still ends in exit code 1.
+Paid credits don’t count. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
 **When a provider fails,** its page in Settings has **Details of this check**: the sources that BloodBar tried, the servers with their
 HTTP status, the browsers it searched, and which program it uses. You can copy them or save them as a file in the settings folder. They

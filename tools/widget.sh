@@ -63,7 +63,7 @@ choices() { # APPEX ARCH, after compile wrote $temp/choices.swiftconstvalues
     fi
     sdk=$(xcrun --sdk macosx --show-sdk-path)
     mkdir -p "$out"
-    printf '%s\n' "$source"/{Data,Figures,Choices,View,Charts,Amount,Widget}.swift > "$temp/sources"
+    printf '%s\n' "$source"/{Data,Figures,Choices,View,Charts,Days,Amount,Widget}.swift > "$temp/sources"
     echo "$temp/choices.swiftconstvalues" > "$temp/values"
     "$tool" --toolchain-dir "$(dirname "$(dirname "$(dirname "$tool")")")" --module-name BloodBarWidget --sdk-root "$sdk" \
         --xcode-version "$(xcodebuild -version | awk '/^Build version/ {print $3}')" --platform-family macOS --deployment-target "$min" \
@@ -76,7 +76,7 @@ offers() { # APPEX: fails unless macOS can find every choice
     missing=$(python3 -I - "$1/Contents/Resources/Metadata.appintents/extract.actionsdata" 2>/dev/null <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
-want = {"actions": ["ChooseAccount", "ChooseProvider", "ChooseQuota", "ChooseAmount", "TurnPage"], "entities": ["AccountChoice", "ProviderChoice", "QuotaChoice"], "queries": ["AccountChoices", "ProviderChoices", "QuotaChoices"], "enums": ["AmountKind"]}
+want = {"actions": ["ChooseAccount", "ChooseProvider", "ChooseQuota", "ChooseHistory", "ChooseAmount", "TurnPage"], "entities": ["AccountChoice", "ProviderChoice", "QuotaChoice", "HistoryChoice"], "queries": ["AccountChoices", "ProviderChoices", "QuotaChoices", "HistoryChoices"], "enums": ["AmountKind"]}
 print(" ".join(name for kind, names in want.items() for name in names if name not in (data[kind] if isinstance(data[kind], dict) else [x["identifier"] for x in data[kind]])))
 PY
     ) || fail "the widget has no data about its choices, so nobody could choose an account or provider in it. Build it with Xcode."
@@ -138,10 +138,10 @@ build:4)
     # An extension starts in Foundation, which then finds the code marked @main.
     compile "$app/$appex/Contents/MacOS/BloodBarWidget" "$arch" -parse-as-library -application-extension -module-name BloodBarWidget \
         -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip -emit-const-values-path "$temp/choices.swiftconstvalues" \
-        -Xfrontend -const-gather-protocols-file -Xfrontend "$temp/intents.json" "$source"/{Data,Figures,Choices,View,Charts,Amount,Widget}.swift
+        -Xfrontend -const-gather-protocols-file -Xfrontend "$temp/intents.json" "$source"/{Data,Figures,Choices,View,Charts,Days,Amount,Widget}.swift
     choices "$app/$appex" "$arch"
     compile "$app/$sync/Contents/MacOS/BloodBarWidgetSync" "$arch" -parse-as-library -emit-library -module-name BloodBarWidgetSync \
-        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Figures,Choices,View,Charts,Amount,Placed,Sync}.swift
+        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Figures,Choices,View,Charts,Days,Amount,Placed,Sync}.swift
     strip -x "$app/$appex/Contents/MacOS/BloodBarWidget" "$app/$sync/Contents/MacOS/BloodBarWidgetSync" 2>/dev/null
     plist "$app/$appex/Contents/Info.plist" "$id.widget" BloodBarWidget 'XPC!' "$version" "$build" \
         '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict>'
@@ -169,12 +169,17 @@ sign:3)
 verify:2) verify "$@" ;;
 choices:1) offers "$1/$appex" ;;
 test:0)
-    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Amount,Placed,Tests}.swift
+    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Days,Amount,Placed,Tests}.swift
     "$temp/tests" "$source/sample.json" "$source/figures.json"
+    # Again in another language and calendar, because dates and amounts must not depend on English.
+    if ! other=$("$temp/tests" "$source/sample.json" "$source/figures.json" -AppleLanguages "(fa)" -AppleLocale "fa_IR@calendar=persian"); then
+        grep '^FAIL' <<< "$other" || true
+        fail "these tests fail in Persian with the Persian calendar"
+    fi
     ;;
 preview:1)
     mkdir -p "$1"
-    compile "$temp/preview" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Amount,Preview}.swift
+    compile "$temp/preview" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Days,Amount,Preview}.swift
     "$temp/preview" "$source/sample.json" "$1" "$source/figures.json"
     ;;
 *) usage ;;

@@ -2,7 +2,7 @@ import SwiftUI
 import WidgetKit
 
 struct QuotaEntry: TimelineEntry {
-    enum State { case figures(WidgetData), off, unlisted, noChart, noAmount, waiting, unsupported }
+    enum State { case figures(WidgetData), off, unlisted, noChart, noDays, noAmount, waiting, otherVersion, unsupported }
     let date: Date
     let state: State
     /// Whose quotas these are, when the widget shows only one account or provider.
@@ -156,12 +156,22 @@ extension QuotaEntry {
         switch state {
         case .figures: title == nil ? ("No quotas", "No provider that is on has a quota to show.") : ("No quota", "There is nothing to show yet, or the provider has no quota.")
         case .noChart: ("No chart", "This account has no such quota now, or its quota has no fixed length.")
+        case .noDays: ("No chart", "BloodBar does not know what this account used each day.")
         case .noAmount: ("No amount", "BloodBar has no figures to show here yet.")
         case .unlisted: ("Not in the list", "It is turned off, or BloodBar has too many accounts to share them all.")
         case .off: ("Turned off", "Turn it on in BloodBar, or edit this widget and choose another one.")
         case .waiting: ("Waiting for BloodBar", "Open BloodBar to see your quotas here.")
+        case .otherVersion: ("Another version", "A newer or older BloodBar wrote the figures. Open BloodBar to get new ones.")
         case .unsupported: ("Not in this build", "The widget needs a signed release of BloodBar.")
         }
+    }
+}
+extension SharedCopy {
+    /// Why there are no figures in this file. After an update or a step back, it can still be the one of the other version.
+    func missing(_ file: URL, most: Int) -> QuotaEntry.State {
+        struct Header: Decodable { var version: Int }
+        guard let text = contents(of: file, most: most), let header = try? JSONDecoder().decode(Header.self, from: text) else { return .waiting }
+        return header.version == 1 ? .waiting : .otherVersion
     }
 }
 extension Figures {

@@ -264,8 +264,8 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 ## Claude API spending
 
 **Claude** shows the limits of your subscription. **Claude API** is a provider of its own for an organization in the Claude
-Console: today so far, yesterday, the last 7 and 30 days, and the largest costs by model. It is off until you turn it on, and
-BloodBar does not read its key before that.
+Console: today so far, yesterday, the last 7 and 30 days, and the largest costs by model. It is off until you turn it on.
+Before that, no check uses its key or sends it anywhere. Settings only looks whether one is saved.
 
 1. An admin of the organization creates an [Admin API key](https://platform.claude.com/keys/admin-keys). Such a key can also
    manage the organization, so give BloodBar one of its own that expires. BloodBar only reads with it.

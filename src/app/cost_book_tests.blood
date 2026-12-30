@@ -379,3 +379,69 @@ test "a variable that names the usual folder shows the same as none, also after 
         assert files == ["costs2-claude.bin", "costs2-codex.bin"]
     }
 }
+
+test "Codex: what continues a deleted session never counts the inherited part" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let lines: Vec<str> = [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0]), cx_count("2026-11-09T15:02:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0])]
+        let next: Vec<str> = [cx_meta("2026-11-09T16:00:00.000Z", "b", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T16:00:01.000Z", "t2", "gpt-5.5"), cx_count("2026-11-09T16:01:00.000Z", [350, 0, 0, 0], [50, 0, 0, 0])]
+        costs_put(cx_file(d, "a"), lines)?
+        costs_put(cx_file(d, "b"), next)?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=350"
+        std.sys.Fs.remove(cx_file(d, "a"))?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=350"
+        // A new file with the same lines is read from its start, and the session that it continues is gone. What was known stays.
+        costs_put(cx_file(d, "b"), next)?
+        for _ in 0..2 { assert costs_days(costs_ask("codex", d)) == "2026-11-09=350" }
+        // Only the beginning of "a" is back when "c" turns up. Taken from that, "c" would have 260 tokens of its own instead of 60.
+        costs_put(cx_file(d, "a"), lines.slice(0, 3))?
+        costs_put(cx_file(d, "c"), [cx_meta("2026-11-09T17:00:00.000Z", "c", ",\"forked_from_id\":\"a\""), cx_turn("2026-11-09T17:00:01.000Z", "t3", "gpt-5.5"), cx_count("2026-11-09T17:01:00.000Z", [360, 0, 0, 0], [60, 0, 0, 0])])?
+        for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=350" && r.note.contains("1 continued Codex session is not counted") }
+        // All of "a" is back.
+        costs_put(cx_file(d, "a"), lines)?
+        for _ in 0..2 { let r = costs_ask("codex", d); assert costs_days(r) == "2026-11-09=410" && r.note.is_empty() }
+    }
+}
+
+priv fn book_answer(n: i64) -> str { "${cl("2026-11-09T15:00:00.000Z", "m$n", "q$n", "claude-haiku-4-5", [n, 0, 0, 0], "")}\n" }
+test "Claude: only the beginning of a deleted log comes back under its old name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let p = "$d/.claude/projects/p/one.jsonl"
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+        std.sys.write_text(p, "${book_answer(5)}${book_answer(70)}")?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=75"
+        std.sys.Fs.remove(p)?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=75"
+        std.sys.write_text(p, book_answer(5))?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=75" }
+        // It goes on with a new answer, and is deleted again.
+        costs_into(p, "${book_answer(5)}${book_answer(800)}")?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=875" }
+        std.sys.Fs.remove(p)?
+        for _ in 0..2 { assert costs_days(costs_ask("claude", d)) == "2026-11-09=875" }
+    }
+}
+
+test "damaged bytes of a log are not used, and the log is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let p = "$d/.claude/projects/p/one.jsonl"
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+        std.sys.write_text(p, book_answer(5))?
+        assert costs_text(costs_ask("claude", d)) == "2026-11-09 claude-haiku-4-5 5 0 0 0 1 0.000005"
+        // The last byte of the file belongs to the output tokens of that request.
+        let path = cost_path("$d/data", "claude")
+        let raw = std.sys.Fs.read(path)?
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 1
+        std.sys.Fs.write_atomic(path, raw)?
+        costs_into(p, "${book_answer(5)}${book_answer(70)}")?
+        for _ in 0..2 { assert costs_text(costs_ask("claude", d)) == "2026-11-09 claude-haiku-4-5 75 0 0 0 2 0.000075" }
+    }
+}

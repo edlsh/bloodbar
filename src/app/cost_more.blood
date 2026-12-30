@@ -10,10 +10,12 @@ priv const MORE_COSTS: [str; 3] = ["antigravity", "grok", "muse"]
 priv const MORE_FOLDERS: [str; 5] = ["GROK_HOME", "MUSE_SESSIONS_DIR", "XDG_DATA_HOME", "GEMINI_CLI_HOME", "TOKSCALE_CONFIG_DIR"]
 
 pub fn more_costs(kind: str) -> bool { MORE_COSTS.any({ x => x == kind }) }
+/// The same for a name of sums, which is not always a provider.
+pub fn more_sums(name: str) -> bool { more_costs(name) || name == OCX }
 /// Whether BloodBar adds up the logs of this provider or account.
 pub fn counts_logs(id: str, s: Settings) -> bool {
     let kind = kind_of(id)
-    kind == "codex" || kind == "claude" || (id == kind && more_costs(kind) && clean(s.values.lookup(secret_name(id, LOCAL_COSTS)) ?? "") == "on")
+    kind == "codex" || kind == "claude" || ocx_counts(id, s) || (id == kind && more_costs(kind) && clean(s.values.lookup(secret_name(id, LOCAL_COSTS)) ?? "") == "on")
 }
 /// What Settings says below the switch.
 pub fn more_note(kind: str) -> str {
@@ -42,6 +44,7 @@ priv fn more_given(env: Vec<Header>, name: str) -> str { for h in env { if h.nam
 priv fn more_place(env: Vec<Header>, name: str, usual: str) -> str { let own = more_given(env, name); if own.starts_with("/") { own } else { usual.clone() } }
 /// Where the logs are. For Antigravity: the home folder, Gemini's folder, Tokscale's copies, and the folders of other profiles.
 priv fn more_roots(kind: str, home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
+    if kind == OCX { return [ocx_path(home, more_given(env, "OPENCODEX_HOME"))] }
     if kind == "grok" { return [more_place(env, "GROK_HOME", "$home/.grok")] }
     if kind == "muse" { return [muse_root(home, more_given(env, "MUSE_SESSIONS_DIR"), more_given(env, "XDG_DATA_HOME"))] }
     let out: Vec<str> = [home.clone(), more_place(env, "GEMINI_CLI_HOME", "$home/.gemini"), "${more_place(env, "TOKSCALE_CONFIG_DIR", "$home/.config/tokscale")}/antigravity-cache/sessions"]
@@ -58,7 +61,16 @@ priv fn more_roots(kind: str, home: str, env: Vec<Header>) -> Vec<str> needs { s
     for m in more { out.push(m.clone()) }
     out
 }
-pub fn more_folders(kind: str, s: Settings, at: Place) -> Vec<str> needs { std.sys.Fs } { if more_costs(kind) { more_roots(kind, at.home, cost_env(kind, s, at)) } else { [] } }
+pub fn more_folders(kind: str, s: Settings, at: Place) -> Vec<str> needs { std.sys.Fs } { if more_sums(kind) { more_roots(kind, at.home, cost_env(kind, s, at)) } else { [] } }
+/// Whose sums a switch of this provider is about.
+pub fn sums_of(id: str) -> str { if id == "codex" { OCX.clone() } else { id.clone() } }
+/// After one of the switches was changed: forgets sums that no longer count, see drop_more_costs.
+pub fn drop_uncounted(s: Settings, at: Place, id: str, name: str, seconds: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if name != LOCAL_COSTS && name != OCX_COSTS { return }
+    let sums = sums_of(id)
+    if if sums == OCX { ocx_on(s) } else { counts_logs(id, s) } { return }
+    let _ = drop_more_costs(at.folder, sums, more_folders(sums, s, account_place(at, id, s)), seconds)
+}
 // Whether the sums are also those of a log that is no longer there. Nothing could make them again.
 priv fn more_gone(kind: str, book: CostBook, roots: Vec<str>) -> bool needs { std.sys.Fs } {
     let there: Set<str> = Set.new()
@@ -66,10 +78,11 @@ priv fn more_gone(kind: str, book: CostBook, roots: Vec<str>) -> bool needs { st
         for a in agy_files(agy_roots(roots[0], roots[1], roots.slice(3, roots.len())), ".db") ?? return true { let _ = there.insert(a.name.clone()) }
         for a in agy_files([roots[2].clone()], ".jsonl") ?? return true { let _ = there.insert("tokscale/${a.name}") }
     }
+    if kind == OCX { there = ocx_there(roots[0]) }
     for f in book.logs {
         if f.kept { return true }
         if !f.has_bytes() { continue }
-        let here = match kind { "antigravity" => there.contains(f.name), "grok" => cost_stat("${f.name}/usage.json").is_some() || cost_stat("${f.name}/signals.json").is_some(), _ => cost_stat(f.name).is_some() }
+        let here = match kind { "antigravity" | "opencodex" => there.contains(f.name), "grok" => cost_stat("${f.name}/usage.json").is_some() || cost_stat("${f.name}/signals.json").is_some(), _ => cost_stat(f.name).is_some() }
         if !here { return true }
     }
     false
@@ -86,7 +99,7 @@ priv fn more_files(folder: str, kind: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn costs_left(folder: str, kind: str) -> bool needs { std.sys.Fs } { !more_files(folder, kind).is_empty() }
 /// Once these logs no longer count: removes the sums that could be made again from the logs. False when some stay.
 pub fn drop_more_costs(folder: str, kind: str, roots: Vec<str>, seconds: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !more_costs(kind) { return true }
+    if !more_sums(kind) { return true }
     let clean = true
     for source in more_files(folder, kind) {
         let kept = if cost_load(cost_path(folder, CostSource { name: source.clone() })) is .Some(b) { more_gone(kind, b, roots) } else { false }
@@ -101,7 +114,7 @@ pub fn more_source(kind: str, home: str, env: Vec<Header>) -> CostSource needs {
     if now == std.text.join(more_roots(kind, home, []).map { r => cost_real(r) }, "|") { CostSource { name: kind.clone() } } else { CostSource { name: "$kind#${cost_hash(now)}" } }
 }
 priv fn more_scan(kind: str, mut run: CostRun, mut book: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    match kind { "grok" => grok_logs(mut run, mut book, roots), "muse" => muse_scan(mut run, mut book, roots), _ => agy_scan(mut run, mut book, roots) }
+    match kind { "opencodex" => ocx_scan(mut run, mut book, roots[0]), "grok" => grok_logs(mut run, mut book, roots), "muse" => muse_scan(mut run, mut book, roots), _ => agy_scan(mut run, mut book, roots) }
 }
 
 // ---- What a scan remembers of a log. The bytes stay in the cache file until somebody asks for them.
@@ -526,6 +539,7 @@ priv fn grok_rate(model: str) -> Option<CostRate> {
 }
 /// Prices of the models in these logs, or nothing for the names of Codex and Claude Code.
 priv fn more_model(whose: str, model: str, list: CostPrices) -> Option<CostModel> {
+    if whose.starts_with("$OCX/") { return .Some(ocx_price(whose[OCX.len() + 1..whose.len()].clone(), model, list)) }
     match whose {
         "grok" => .Some(CostModel { rate: grok_rate(model) })
         "muse" => .Some(CostModel { rate: muse_rate(model) })

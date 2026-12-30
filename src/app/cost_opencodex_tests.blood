@@ -1,0 +1,56 @@
+namespace bloodbar
+
+// Invented lines of OpenCodex. The expected numbers were worked out by hand.
+
+priv fn ocx(id: str, provider: str, model: str, usage: str) -> str { "{\"requestId\":\"$id\",\"timestamp\":1784179200000,\"provider\":\"$provider\",\"model\":\"$model\",\"usageStatus\":\"reported\",\"conversationId\":\"c\",\"usage\":{$usage}}" }
+priv fn ocx_show(u: OcxUse) -> str { "${show_num(u.input)} ${show_num(u.cached)} ${show_num(u.written)} ${show_num(u.output)} ${show_num(u.reasoning)}${if u.priced { " priced" } else { "" }}${if u.empty { " empty" } else { "" }}" }
+priv fn ocx_tell(line: str) -> str { if ocx_line(line) is .Some(u) { ocx_show(u) } else { "none" } }
+
+test "OpenCodex: the kinds of tokens, which OpenAI counts differently from everybody else" {
+    let n = "\"inputTokens\":100,\"outputTokens\":20,\"cacheReadInputTokens\":10,\"cacheCreationInputTokens\":5,\"reasoningOutputTokens\":7"
+    assert ocx_tell(ocx("a", "openai", "gpt-x", n)) == "85 10 5 20 7 priced"
+    assert ocx_tell(ocx("a", "anthropic", "claude-x", n)) == "100 10 5 20 7 priced"
+    // An older line, where the model names the real route.
+    assert ocx_tell(ocx("a", "openai", "deepseek/x", n)) == "100 10 5 20 7 priced"
+    // More cached than read, the older name for cached, and more reasoning than output.
+    assert ocx_tell(ocx("a", "openai", "gpt-x", "\"inputTokens\":8,\"outputTokens\":2,\"cachedInputTokens\":10,\"cacheCreationInputTokens\":5,\"reasoningOutputTokens\":9")) == "0 8 0 2 2 priced"
+    // Without one of the two counts there is no right price. A count that is none leaves the others.
+    assert ocx_tell(ocx("a", "openai", "gpt-x", "\"outputTokens\":20,\"cachedInputTokens\":3,\"inputTokens\":-1")) == "0 3 0 20 0"
+    assert ocx_tell(ocx("a", "openai", "gpt-x", "\"inputTokens\":12.9,\"outputTokens\":1e40")) == "12 0 0 0 0"
+    // Only a sum, and nothing at all.
+    assert ocx_tell(ocx("a", "x", "y", "\"totalTokens\":50")) == "50 0 0 0 0" && ocx_tell(ocx("a", "x", "y", "")) == "0 0 0 0 0 empty"
+    assert ocx_tell(ocx("a", "openai", "gpt-x", n).replace("reported", "unsupported")) == "85 10 5 20 7"
+    for bad in ["", "not json", ocx("", "x", "y", n), ocx("a", " ", "y", n), ocx("a", "x", "", n), ocx("a", "x", "y", n).replace("1784179200000", "0"), ocx("a", "x", "y", n).replace("1784179200000", "true")] { assert ocx_tell(bad) == "none" }
+    for at in ["1784179200", "\"1784179200000\"", "\"2026-07-16T05:20:00.000Z\""] { assert (ocx_line(ocx("a", "x", "y", n).replace("1784179200000", at)) ?? OcxUse { key: 0, at: 0.0, provider: "", model: "" }).at == 1784179200000.0 }
+}
+
+test "OpenCodex: who served a request" {
+    for (provider, model, route, owner) in [
+        ("openai", "gpt-x", "openai", "codex"), ("OpenAI ", "opencode-go/glm", "opencode-go", "opencodego"), ("openai", "kimi-coding/k3", "kimi-coding", "kimi")
+        ("nous", "h", "nous", "nous"), ("openai", "mystery/x", "openai", "codex"), ("opencode", "x", "opencode", "")
+        // A model of OpenAI's that somebody else serves is no use of the Codex subscription.
+        ("openrouter", "openai/gpt-x", "openrouter", ""), ("litellm", "deepseek/x", "litellm", "")
+    ] { assert ocx_route(provider, model) == route && ocx_owner(provider, model) == owner }
+}
+
+test "OpenCodex: a later line replaces an earlier one, and a line that still grows is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = ocx_path(t.path(), "")
+        assert p == "${t.path()}/.opencodex/usage.jsonl" && ocx_path("/home", " /own ") == "/own/usage.jsonl"
+        assert ocx_read(p, 0).sure && ocx_read(p, 0).uses.is_empty()
+        let line = (ocx("a", "x", "y", "\"inputTokens\":1,\"outputTokens\":0"), ocx("b", "x", "y", "\"inputTokens\":2,\"outputTokens\":0"), ocx("a", "x", "y", "\"inputTokens\":4,\"outputTokens\":0"))
+        costs_put(p, [line.0.clone(), "broken", "{\"junk\":\"${std.text.repeat("x", 1200000)}\"}", line.1.clone()])?
+        let first = ocx_read(p, 0)
+        assert first.uses.len() == 2 && first.next == std.sys.Fs.stat(p)?.len
+        // The last line has no end yet. It counts, but the next reading begins before it.
+        let whole = std.sys.Fs.read_text(p)?
+        std.sys.write_text(p, "$whole${line.2}")?
+        let more = ocx_read(p, first.next)
+        assert more.uses.len() == 1 && more.next == first.next
+        assert more.uses[0].key == first.uses[0].key && more.uses[0].input == 4.0
+        std.sys.write_text(p, "$whole${line.2[0..line.2.len() / 2]}")?
+        assert ocx_read(p, first.next).uses.is_empty() && ocx_read(p, first.next).next == first.next
+    }
+}

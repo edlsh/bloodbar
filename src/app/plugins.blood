@@ -43,20 +43,52 @@ priv fn Plugin.key_notes(p: Plugin) -> Vec<str> {
     out
 }
 
-priv fn plugin_run(node: str, script: str, path: str, digest: str, input: PluginInput) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command(node)
-    let inspect = digest.is_empty()
-    cmd.args = ["--no-warnings", script.clone(), path.clone(), if inspect { "inspect" } else { "fetch" }, digest.clone()]
+// Why there is no answer. A busy computer must not make a working plugin look broken.
+@derive(Eq)
+priv enum PluginStop { Slow, Failed }
+priv fn PluginStop.reading(w: PluginStop) -> str {
+    match w {
+        .Slow => "Reading this plugin took too long. The computer may be very busy, or the script never ends. Try again in a moment."
+        .Failed => "Invalid or missing provider. Check its name, permissions, supported capabilities and Node version."
+    }
+}
+// The host's exit code when the script used up its time.
+priv const PLUGIN_SLOW: u8 = 3
+priv const READ_WITHIN: u64 = 20000000000
+// The run itself has 20 seconds, and starting it can take as long as reading.
+priv const RUN_WITHIN: u64 = 45000000000
+priv fn plugin_run(node: str, script: str, path: str, digest: str, input: PluginInput, within: u64) -> Result<str, PluginStop> needs { std.sys.Process } {
+    // The system ends a script that is stuck after a minute of calculating, also when nobody is left to do it.
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "ulimit -t 60; exec \"$$0\" \"$$@\"", node.clone(), "--no-warnings", script.clone(), path.clone(), if digest.is_empty() { "inspect" } else { "fetch" }, digest.clone()]
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C"])
     cmd.cwd = "/"
-    cmd.timeout_ns = if inspect { 4000000000 } else { 27000000000 }
-    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) ?? return .None
+    cmd.timeout_ns = within
+    // In the same group, so that Ctrl-C and the end of BloodBar also end a script that is stuck.
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .Err(.Failed)
     let payload = std.json.encode(input)
-    if payload.len() > 1048576 || (try c.write_all(std.bytes.of_str(payload).view_of())).is_err() { std.sys.IoChild.abort(move c); return .None }
+    if payload.len() > 1048576 || (try c.write_all(std.bytes.of_str(payload).view_of())).is_err() { std.sys.IoChild.abort(move c); return .Err(.Failed) }
     c.close_stdin()
-    let result = std.sys.IoChild.close(move c) ?? return .None
-    if !(result.status is .Code(0)) || result.stdout.len() > 2097152 { return .None }
-    .Some(result.stdout.clone())
+    let result = match try std.sys.IoChild.close(move c) { .Ok(x) => x, .Err(e) => return .Err(if e.kind is .TimedOut { .Slow } else { .Failed }) }
+    if result.status is .Code(n) { if n == PLUGIN_SLOW { return .Err(.Slow) } }
+    if !(result.status is .Code(0)) || result.stdout.len() > 2097152 { return .Err(.Failed) }
+    .Ok(result.stdout.clone())
+}
+test "a plugin that is read too slowly is not called invalid" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-slow")?
+        defer t.close_quiet()
+        // Stands in for Node.js.
+        let node = "${t.path()}/node"
+        let cases: Vec<(str, u64, Result<str, PluginStop>)> = [("printf hello", READ_WITHIN, .Ok("hello")), ("ulimit -t", READ_WITHIN, .Ok("60\n")), ("exit 3", READ_WITHIN, .Err(.Slow)), ("exit 1", READ_WITHIN, .Err(.Failed)), ("exec /bin/sleep 30", 200000000, .Err(.Slow))]
+        for (does, within, expected) in cases {
+            std.sys.write_text(node, "#!/bin/sh\n/bin/cat > /dev/null\n$does\n")?
+            let allow = std.sys.command("/bin/chmod")
+            allow.args = ["700", node.clone()]
+            let _ = std.sys.Process.run(allow)?
+            assert plugin_run(node, "", "", "", PluginInput {}, within) == expected
+        }
+    }
 }
 priv fn plugin_error(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); 1 }
 priv fn plugin_id(name: str) -> bool { has("^[a-z][a-z0-9-]{0,63}$", name) && !provider_ids().contains(name) }
@@ -76,29 +108,28 @@ priv fn plugin_values(path: str) -> Option<Map<str, str>> needs { LocalAgents, s
     if store.version != 1 { return .None }
     .Some(store.values)
 }
-priv fn plugin_at(node: str, script: str, base: str, id: str) -> Option<(Plugin, str)> needs { LocalAgents, std.sys.Process, std.sys.Fs } {
-    if !plugin_id(id) { return .None }
+priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin, str), PluginStop> needs { LocalAgents, std.sys.Process, std.sys.Fs } {
+    if !plugin_id(id) { return .Err(.Failed) }
     let path = "$base/providers/$id.js"
     let ts = "$base/providers/$id.ts"
     if std.sys.Fs.exists(ts) ?? false {
-        if std.sys.Fs.exists(path) ?? true { return .None }
+        if std.sys.Fs.exists(path) ?? true { return .Err(.Failed) }
         path = ts
     }
-    if !owner_file(path) { return .None }
-    let settings = plugin_settings(base, id) ?? return .None
-    let text = plugin_run(node, script, path, "", PluginInput { settings }) ?? return .None
-    let p = std.json.decode<Plugin>(text) ?? return .None
-    if p.id != id || !has("^[0-9a-f]{64}$", p.digest) { return .None }
+    if !owner_file(path) { return .Err(.Failed) }
+    let settings = plugin_settings(base, id) ?? return .Err(.Failed)
+    let text = match plugin_run(node, script, path, "", PluginInput { settings }, READ_WITHIN) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let p = std.json.decode<Plugin>(text) ?? return .Err(.Failed)
+    if p.id != id || !has("^[0-9a-f]{64}$", p.digest) { return .Err(.Failed) }
     let approval = "$base/plugin-$id.enabled"
     if owner_file(approval) {
         if (try std.sys.Fs.read_regular_bounded_nofollow(approval, 64)) is .Ok(b) { p.approved = (b.to_str() ?? "") == p.digest }
     }
-    .Some((p, path))
+    .Ok((p, path))
 }
 priv fn readable_plugin(base: str, id: str) -> Option<Plugin> needs { LocalAgents, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let .Ok((node, script)) = plugin_host() else { return .None }
-    let (p, _) = plugin_at(node, script, base, id) ?? return .None
-    .Some(p)
+    match plugin_at(node, script, base, id) { .Ok((p, _)) => .Some(p), .Err(_) => .None }
 }
 priv fn plugin_keys(home: str, p: Plugin, args: Vec<str>) -> u8 needs { Security, std.sys.Stdio, std.sys.Fs } {
     if args.len() != 5 { return 64 }
@@ -163,7 +194,7 @@ priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { Security
 priv fn no_answer(kind: str, text: str) -> PluginAnswer { PluginAnswer { kind: kind.clone(), error: text.clone() } }
 // `file` is where the plugin's stored values are, or empty when it may not store any.
 priv fn plugin_ask(node: str, script: str, path: str, p: Plugin, input: PluginInput, file: str) -> PluginAnswer needs { std.sys.Process, std.sys.Fs } {
-    let result = plugin_run(node, script, path, p.digest, input) ?? return no_answer("script", "Plugin refused, timed out or failed. No data was saved.")
+    let result = match plugin_run(node, script, path, p.digest, input, RUN_WITHIN) { .Ok(x) => x, .Err(why) => return no_answer("script", if why is .Slow { "The plugin took too long. No data was saved." } else { "Plugin refused or failed. No data was saved." }) }
     let answer = std.json.decode<PluginAnswer>(result) ?? return no_answer("script", "Invalid plugin response.")
     let raw = std.mem.take(mut answer.usage)
     if answer.values is .Some(values) {
@@ -216,7 +247,7 @@ pub fn plugin_report(id: str, s: Settings, folder: str) -> Report needs { LocalA
     let out = Report { provider: id.clone(), at: now_ms(), source: "plugin", kind: "permission-denied" }
     let on = plugin_of(id, s.plugins) ?? { out.error = "This plugin is off, or it changed since you approved it."; return out }
     let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => { out.kind = "script"; out.error = why; return out } }
-    let (p, path) = plugin_at(node, script, folder, on.id) ?? { out.kind = "script"; out.error = "BloodBar cannot read this plugin."; return out }
+    let (p, path) = match plugin_at(node, script, folder, on.id) { .Ok(x) => x, .Err(why) => { out.kind = "script"; out.error = if why is .Slow { why.reading() } else { "BloodBar cannot read this plugin." }; return out } }
     if !p.approved || p.digest != on.digest { out.error = "This plugin or its server address changed. Approve it again."; return out }
     let answer = plugin_fetch(folder, node, script, path, p)
     out.kind = answer.kind.clone()
@@ -295,15 +326,17 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents
             for f in std.sys.Fs.list(folder) ?? return 1 {
                 if !has("^[a-z][a-z0-9-]{0,63}\\.(js|ts)$", f.name) { continue }
                 let name = f.name[0..f.name.len() - 3].clone()
-                if plugin_at(node, script, base, name) is .Some(pair) { list.push(pair.0.clone()) }
-                else { std.sys.Stdio.eprintln("Cannot inspect $name. Check its manifest, name and permissions.") }
+                match plugin_at(node, script, base, name) {
+                    .Ok((p, _)) => list.push(p)
+                    .Err(why) => std.sys.Stdio.eprintln("Cannot inspect $name. ${if why is .Slow { why.reading() } else { "Check its manifest, name and permissions." }}")
+                }
             }
         }
         if given.contains("--json") || given.contains("--pretty") { say(if given.contains("--pretty") { std.json.encode_pretty(list) } else { std.json.encode(list) }) }
         else { for p in list { say("${p.id}   ${p.name}   ${if p.approved { "approved" } else { "not approved" }}${if p.missingSettings.is_empty() { "" } else { "   needs an address in ${std.text.join(p.missingSettings, ", ")}" }}") } }
         return 0
     }
-    let (p, path) = plugin_at(node, script, base, id) ?? return plugin_error("Invalid or missing provider. Check its name, permissions, supported capabilities and Node version.")
+    let (p, path) = match plugin_at(node, script, base, id) { .Ok(x) => x, .Err(why) => return plugin_error(why.reading()) }
     if verb == "inspect" && args.len() == 3 { say(std.json.encode_pretty(p)); return 0 }
     if verb == "approve" && args.len() >= 4 {
         if args[3] != p.digest { return plugin_error("The plugin or its server address changed. Inspect it again before approving.") }

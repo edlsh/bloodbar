@@ -54,11 +54,16 @@ test("a plugin gets few date and money formatters, and each is made once", async
   assert.deepEqual(made, { DateTimeFormat: 32, NumberFormat: 32 });
 });
 
-test("money is rounded and written as in CodexBar", () => {
+test("money is rounded and written as in CodexBar", async (t) => {
   for (const [value, code, expected] of [
     [49.585, "USD", "$49.58"], [49.595, "USD", "$49.60"], [-0, "USD", "-$0.00"], [1e-7, "USD", "$0.00"],
     [1234.5, "CNY", "CN¥1,234.50"], [1234.5, "JPY", "¥1,234"], [49.585, "KWD", "KWD\u00a049.585"],
   ]) assert.equal(currency(value, code), expected);
+  // Node.js 18 ignores roundingMode.
+  const real = Intl.NumberFormat;
+  t.mock.method(Intl, "NumberFormat", function (locale, { roundingMode, ...options }) { return new real(locale, options); });
+  const old = await import("../plugins/calc.mjs?old");
+  assert.deepEqual([49.585, 49.595, -49.585, 0.125].map((x) => old.currency(x, "USD")), ["$49.58", "$49.60", "-$49.58", "$0.12"]);
   assert.throws(() => currency(1, "dollars"));
 });
 

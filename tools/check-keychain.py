@@ -6,7 +6,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import socket
 import subprocess
@@ -27,36 +26,26 @@ def free_port():
         return s.getsockname()[1]
 
 
-def check(cli, node):
+def check(cli):
     cli = str(Path(cli).resolve())
     appdir = str(Path(cli).parent.parent.resolve())
     real = Path.home().resolve()
-    node_paths, node_prefixes = [], []
-    if node:
-        for path in (node, str(Path(node).resolve())):
-            if path not in node_paths:
-                node_paths.append(path)
-            for prefix in (str(Path(path).parent), str(Path(path).parent.parent)):
-                if prefix not in ("", "/") and prefix not in node_prefixes:
-                    node_prefixes.append(prefix)
-    node_rule = "".join(f' (literal "{path}")' for path in node_paths)
-    prefix_rule = "".join(f' (subpath "{prefix}")' for prefix in node_prefixes)
     with tempfile.TemporaryDirectory(prefix="bloodbar keychain ") as top:
         root = Path(top).resolve()
         rules = root / "rules"
         rules.write_text(f"""(version 1)
 (allow default)
 (deny process-exec (subpath "/Applications") (subpath "/opt") (subpath "/usr/local") (subpath "{real}") (literal "/usr/bin/open") (literal "/usr/bin/osascript"))
-(allow process-exec (subpath "{root}") (subpath "{appdir}"){prefix_rule} (literal "{cli}"){node_rule})
+(allow process-exec (subpath "{root}") (subpath "{appdir}") (literal "{cli}"))
 (deny file-read* file-write* (subpath "{real}"))
-(allow file-read* (subpath "{appdir}"){prefix_rule} (literal "{cli}"))
+(allow file-read* (subpath "{appdir}") (literal "{cli}"))
 (deny lsopen appleevent-send job-creation)
 (deny network-outbound)
 (deny mach-lookup (global-name-prefix "com.apple.SecurityServer") (global-name-prefix "com.apple.securityd") (global-name-prefix "com.apple.secd") (with send-signal SIGKILL))
 """)
         count = 0
 
-        def run(name, args, off=True, extra=None, stdin="", plugin=False, approval=None, hold=None, no_config=False, expect_killed=False, wait=40):
+        def run(name, args, off=True, extra=None, stdin="", hold=None, no_config=False, expect_killed=False, wait=40):
             nonlocal count
             count += 1
             case = root / f"{count:02d}-{name}"
@@ -75,14 +64,6 @@ def check(cli, node):
             if not no_config:
                 (folder / "config.json").write_text(json.dumps(config))
                 (folder / "config.json").chmod(0o600)
-            if plugin:
-                providers = folder / "providers"
-                providers.mkdir()
-                (providers / "unit.js").write_text('defineProvider({"id":"unit","name":"Meter","endpoints":["https://example.invalid"],'
-                    '"settings":[{"key":"SERVICE_KEY"}],'
-                    'async fetchUsage(ctx) { return {primary: {usedPercent: 1}}; }});')
-            if approval:
-                (folder / "plugin-unit.enabled").write_text(approval)
             lock = None
             if hold:
                 lock = open(folder / hold, "a+")
@@ -152,11 +133,7 @@ def check(cli, node):
         saved = json.loads((folder / "config.json").read_text())
         assert r.returncode == 0 and "Keychain access is off" in norm(r.stdout + r.stderr) and saved["accounts"] == []
         assert saved["keysToDelete"] == ["zai@Work/Z_AI_API_KEY"]
-        inspected, _, _ = run("plugin-inspect", ["plugins", "inspect", "unit"], plugin=True)
-        assert inspected.returncode == 0, (inspected.returncode, inspected.stdout, inspected.stderr[-500:])
-        digest = json.loads(inspected.stdout)["digest"]
-        r, _, _ = run("plugin-secret", ["plugins", "secret", "set", "unit", "SERVICE_KEY"], stdin="invented-value\n", plugin=True, approval=digest)
-        assert r.returncode == 1 and OFF in norm(r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
+        # A plugin's keys are covered by the unit tests: saving or reading one needs Node and an approved script.
 
         # The helper copies that BloodBar starts for the menu, the window and the setup.
         r, folder, case = run("first-start", ["first-start"], no_config=True)
@@ -186,6 +163,5 @@ def check(cli, node):
 
 
 if __name__ == "__main__":
-    node = next((p for p in ("/usr/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node") if Path(p).exists()), None) or shutil.which("node")
-    check(sys.argv[1], node)
+    check(sys.argv[1])
     print("With Keychain access off, no command or helper reached the Keychain; with access on, the Keychain calls were stopped.")

@@ -80,7 +80,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
-  line there. `wall` has the clock times.
+  line there. `wall` has the clock times. `mac_day` says which day is today: add up or draw a
+  provider's costs only after `by_clock`, because many services count in UTC.
 
 ## Tools
 

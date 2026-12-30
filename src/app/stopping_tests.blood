@@ -1,0 +1,90 @@
+namespace bloodbar
+
+// Invented programs that hang. Nothing that is installed starts here.
+
+priv fn still_runs(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+priv fn noted_pids(path: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") { if all_digits(line) && !line.is_empty() { out.push(to_number(line).to_u64()) } }
+    out
+}
+priv fn wait_for(path: str, count: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10000000000
+    while noted_pids(path).len() < count && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+}
+// How many of them stay, and ends those.
+priv fn left_over(pids: Vec<u64>) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 15000000000
+    while (pids.any { p => still_runs(p) }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+    let stay = pids.filter { p => still_runs(p) }
+    for p in stay { let _ = try std.sys.Process.kill(p, 9) }
+    stay.len()
+}
+// Stands in for a copy of BloodBar. As there, the provider's program is in a process group of its own, and it starts another program.
+priv fn hanging_copy(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = "$folder/copy"
+    std.sys.write_text(program, "#!/bin/sh\nset -m\n/bin/sh -c '/bin/sleep 60 & echo $$! >> \"$$0\"; echo $$$$ >> \"$$0\"; wait' '$folder/started' &\nwait\n")?
+    let allow = std.sys.command("/bin/chmod")
+    allow.args = ["700", program.clone()]
+    let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+    program
+}
+
+test "when the menu ends, the programs of its checks end too, and nobody else's" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar stop")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let program = hanging_copy(folder)?
+        // The user's own program with the same name.
+        let own = std.sys.command("/bin/sleep")
+        own.args = ["60"]
+        let other = std.sys.spawn_io(own, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let queue: Vec<str> = ["codex"]
+        let out: Vec<Report> = []
+        let jobs = step_jobs(Vec.new_linear<Job>(), mut queue, mut out, program, Place { home: folder.clone(), folder: folder.clone() }, now_ms(), false)
+        wait_for("$folder/started", 2)
+        let pids = noted_pids("$folder/started")
+        stop_jobs(move jobs)
+        let stay = left_over(pids)
+        let untouched = (try other.try_wait()) is .Ok(.None)
+        std.sys.IoChild.abort(move other)
+        assert pids.len() == 2
+        assert stay == 0
+        assert untouched
+    }
+}
+test "a check that is stuck ends with everything it started" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar stuck")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let program = hanging_copy(folder)?
+        let .Some(c) = start_refresh(program, Place { home: folder.clone(), folder: folder.clone() }, "", false, ["codex"]) else { assert false; return }
+        wait_for("$folder/started", 2)
+        let pids = noted_pids("$folder/started")
+        assert !finish_copy(move c, .Stuck)
+        let stay = left_over(pids)
+        assert pids.len() == 2
+        assert stay == 0
+    }
+}
+// Like Codex renewing its sign-in: it notices that BloodBar is gone, and then needs a moment to finish its file.
+test "a program that is saving something may finish, and nobody waits for it" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar saving")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let program = hanging_copy(folder)?
+        std.sys.write_text(program, "#!/bin/sh\nset -m\n/bin/sh -c 'echo $$$$ >> \"$$0/started\"; while kill -0 $$PPID 2>/dev/null; do /bin/sleep .05; done; /bin/sleep 1; echo whole > \"$$0/saved\"' '$folder' &\nwait\n")?
+        let .Some(c) = start_refresh(program, Place { home: folder.clone(), folder: folder.clone() }, "", false, ["codex"]) else { assert false; return }
+        wait_for("$folder/started", 1)
+        let pids = noted_pids("$folder/started")
+        stop_copy(move c)
+        // The program needs a second from here, so it was not waited for.
+        let early = std.sys.Fs.exists("$folder/saved")?
+        let stay = left_over(pids)
+        assert pids.len() == 1 && !early && stay == 0
+        assert std.sys.Fs.read_text("$folder/saved")? == "whole\n"
+    }
+}

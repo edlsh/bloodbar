@@ -127,6 +127,10 @@ loads these files; the short-lived copies do. `cost_book.blood` has the format, 
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 
+Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
+session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
+combined spending leaves out what Pi used through it, up to the last day of that report.
+
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which

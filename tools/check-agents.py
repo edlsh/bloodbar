@@ -1,8 +1,10 @@
 """Offline tests through the installed CLI: no personal config, secrets or live requests."""
 import json
 import os
+import pwd
 import signal
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,8 +15,14 @@ def check(cli, home):
     marker = "must-not-be-inherited"
     env = {"HOME": str(home), "BLOODBAR_HOME": str(home), "UNRELATED": marker,
            "PATH": "/usr/bin:/bin", "BLOODBAR_DASHBOARD_TOKEN": marker}
+    # The list also has the agents of whoever runs this. Their logs stay closed.
+    guard = []
+    if sys.platform == "darwin":
+        real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        folders = " ".join(f'(subpath "{real / name}")' for name in [".codex", ".claude", ".config/claude", ".pi", ".omp"])
+        guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny file-read-data {folders})"]
     def run(*args, expected=0, data=None):
-        result = subprocess.run([cli, *args], env=env, input=data, timeout=6, capture_output=True, text=True)
+        result = subprocess.run([*guard, cli, *args], env=env, input=data, timeout=6, capture_output=True, text=True)
         if result.returncode != expected:
             raise AssertionError((args[0], result.returncode, result.stderr[:200]))
         return result.stdout
@@ -37,12 +45,41 @@ def check(cli, home):
     run("sessions", "focus", row["id"], expected=1)
     helper = home / "codex"
     agent.rename(helper)
-    child = subprocess.Popen([str(helper), "-s", "read-only", "-a", "never", "app-server"], cwd=home, env=env)
+    def rows_of(program, *args, **more):
+        child = subprocess.Popen([str(program), *args], cwd=home, env=env, **more)
+        try:
+            return [r for r in json.loads(run("sessions", "--json")) if r["pid"] == child.pid]
+        finally:
+            child.kill()
+            child.wait()
+    server = ["-s", "read-only", "-a", "never", "app-server"]
+    assert not rows_of(helper, *server), "counted refresh helper"
+
+    # One Codex process runs the sessions of an app or an editor. Each log that it has open is one.
+    logs = []
+    for name, who in [("one", "Codex Desktop"), ("two", "codex_vscode")]:
+        log = home / f"rollout-{name}.jsonl"
+        log.write_text(json.dumps(dict(type="session_meta", payload=dict(
+            id=name, session_id=name, cwd=f"/work/{name}", originator=who, source="vscode"))) + "\n")
+        logs.append(os.open(log, os.O_RDONLY))
     try:
-        assert not any(r["pid"] == child.pid for r in json.loads(run("sessions", "--json"))), "counted refresh helper"
+        found = {(r["projectName"], r["source"], r["state"]) for r in rows_of(helper, *server, pass_fds=logs)}
+        assert found == {("one", "desktopApp", "active"), ("two", "ide", "active")}, found
+        # A terminal's own log says when it last did something.
+        os.utime(home / "rollout-one.jsonl", (time.time() - 600,) * 2)
+        row, = rows_of(helper, pass_fds=logs[:1])
+        assert row["state"] == "idle" and row["source"] == "cli" and row["lastActivityAt"]
     finally:
-        child.kill()
-        child.wait()
+        for log in logs:
+            os.close(log)
+    # Claude's desktop app and an editor's extension bring their own Claude Code.
+    for folder, source in [("Library/Application Support/Claude/claude-code/9.9.9", "desktopApp"),
+                           (".vscode/extensions/anthropic.claude-code-9.9.9/resources", "ide"), ("bin", "cli")]:
+        own = home / folder / "claude"
+        own.parent.mkdir(parents=True)
+        shutil.copy(helper, own)
+        row, = rows_of(own)
+        assert row["source"] == source, (row["source"], source)
 
     script = home / "record"
     dest = home / "event"

@@ -18,15 +18,19 @@ pub fn sooner(due: f64, asked: f64, s: Settings, opened: f64, now: f64) -> f64 n
 
 /// What a provider's status page says. No words means that all is well, or that nobody knows.
 @derive(std.Json)
-pub struct Trouble { level: str, words: str }
+pub struct Trouble { level: str, words: str
+    // When the service last changed what it says.
+    @std.Json(omit_empty) at: Option<f64> = .None
+    parts: Parts = Parts {}
+}
 /// Reads the common answer of status pages, api/v2/status.json.
 pub fn status_trouble(text: str) -> Option<Trouble> {
     let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
     let s = J.of(d).get("status")
     let level = s.get("indicator").str() ?? ""
     if level != "minor" && level != "major" && level != "critical" && level != "maintenance" { return .None }
-    let words = trim(s.get("description").str() ?? "")
-    .Some(Trouble { level: level.clone(), words: if words.is_empty() { "Service trouble" } else { words[0..words.floor_char_boundary(least(words.len().to_f64(), 120.0).to_u64())].clone() } })
+    let words = plain_line(s.get("description").str() ?? "")
+    .Some(Trouble { level: level.clone(), words: if words.is_empty() { "Service trouble" } else { first_safe(words, 120) }, at: timestamp(J.of(d).get("page").get("updated_at").str() ?? "") })
 }
 /// Google's list of incidents, for the product in the page's address. One without an end is still open.
 pub fn google_trouble(text: str, product: str) -> Option<Trouble> {
@@ -38,20 +42,20 @@ pub fn google_trouble(text: str, product: str) -> Option<Trouble> {
         if !mine { continue }
         let kind = x.get("status_impact").str() ?? ""
         if kind == "SERVICE_INFORMATION" { continue }
-        return .Some(Trouble { level: if kind == "SERVICE_OUTAGE" { "critical" } else { "major" }, words: if kind == "SERVICE_OUTAGE" { "Service outage" } else { "Service disruption" } })
+        return .Some(Trouble { level: if kind == "SERVICE_OUTAGE" { "critical" } else { "major" }, words: if kind == "SERVICE_OUTAGE" { "Service outage" } else { "Service disruption" }, at: or(or(timestamp(x.get("most_recent_update").get("when").str() ?? ""), timestamp(x.get("modified").str() ?? "")), timestamp(x.get("begin").str() ?? "")) })
     }
     .None
 }
+// What a page said last, for the time in which nobody asks it again.
+@derive(std.Json)
+priv struct StatusKept { until: f64 = 0.0, known: bool = false, trouble: Option<Trouble> = .None }
 /// Asks the status page, at most every ten minutes.
 pub fn service_status(id: str, now: f64) -> (bool, Option<Trouble>) needs { Http, Memory } {
     let page = look(id).status
     if !page.starts_with("https://") { return (false, .None) }
-    let key = "status2.${kind_of(id)}"
-    let kept = Memory.recall(key).split("|")
-    if kept.len() == 3 && to_number(kept[0]) > now {
-        if kept[1] == "unknown" { return (false, .None) }
-        return (true, if kept[1].is_empty() { .None } else { .Some(Trouble { level: kept[1].clone(), words: kept[2].clone() }) })
-    }
+    let key = "status3.${kind_of(id)}"
+    let kept = std.json.decode<StatusKept>(Memory.recall(key)) ?? StatusKept {}
+    if kept.until > now { return (kept.known, kept.trouble.clone()) }
     let product = pick("/products/([A-Za-z0-9]+)/", page) ?? ""
     let base = if page.ends_with("/") { page[0..page.len() - 1].clone() } else { page.clone() }
     let out: Option<Trouble> = .None
@@ -66,8 +70,8 @@ pub fn service_status(id: str, now: f64) -> (bool, Option<Trouble>) needs { Http
             known = if product.is_empty() { out.is_some() || root.get("status").get("indicator").str() == .Some("none") } else { root.is_list() }
         } }
     } else { pause = 600000.0 }
-    let (level, words) = if out is .Some(t) { (t.level.clone(), t.words.replace("|", "/")) } else { ("", "") }
-    Memory.keep(key, "${fixed(now + pause, 0)}|${if known { level } else { "unknown" }}|$words")
+    if out is .Some(t) { if product.is_empty() { if ask_parts(kind_of(id), base) is .Some(p) { out = .Some(Trouble { parts: p, ..t.clone() }) } } }
+    Memory.keep(key, std.json.encode(StatusKept { until: now + pause, known, trouble: out.clone() }))
     (known, out)
 }
 
@@ -86,10 +90,47 @@ pub fn session_window(id: str, u: Snapshot) -> Option<Limit> {
     if id == "copilot" { u.secondary.clone() } else { .None }
 }
 priv fn session_left(r: Report) -> Option<f64> {
-    if r.usage is .Some(u) { if session_window(kind_of(r.provider), u) is .Some(w) { return .Some(100.0 - w.usedPercent) } }
-    .None
+    let u = r.usage ?? return .None
+    let kind = kind_of(r.provider)
+    let w = session_window(kind, u) ?? return .None
+    // While a longer window is used up the session cannot be used, so it is not back yet.
+    if u.primary.is_some() && blocked_slot(kind, u, 0, r.at) { return .Some(0.0) }
+    .Some(100.0 - w.usedPercent)
+}
+/// How much was left of a session. `who` is a mark of the account, for providers whose figures can change hands; "" when they named
+/// nobody.
+@derive(std.Json)
+pub struct LastSession { who: str = "", left: f64 }
+priv fn this_session(r: Report) -> Option<LastSession> {
+    let left = session_left(r) ?? return .None
+    let who = whose(r)
+    .Some(LastSession { who: if who.is_empty() { "" } else { mark_of(who) }, left })
+}
+/// What to remember of the session when `r` takes the place of `old`: a check without a session, or one that names nobody, must not
+/// swallow the next notice. Nothing when `r` says it itself.
+pub fn kept_session(old: Report, r: Report) -> Option<LastSession> {
+    let last = this_session(old)
+    if last is .Some(x) { if x.who.is_empty() { if old.session is .Some(named) { if !named.who.is_empty() { last = .Some(named.clone()) } } } } else { last = old.session.clone() }
+    let x = last.clone() ?? return .None
+    let y = this_session(r) ?? return last
+    if !y.who.is_empty() || x.who.is_empty() { return .None }
+    // What two checks without a name have told is not told again once the account is known.
+    if this_session(old) is .Some(b) { if b.who.is_empty() && (b.left <= 0.0001) != (y.left <= 0.0001) { return .Some(LastSession { who: x.who.clone(), left: y.left }) } }
+    last
 }
 pub fn used_up_title(name: str) -> str { "$name session used up" }
+/// The same title for the longer window, whoever tells it.
+pub fn window_up_title(name: str, title: str) -> str { "$name: $title is used up" }
+// A session that a longer window blocks can have much left, so the longer one is named.
+priv fn used_up_news(name: str, a: Report, now: f64) -> (str, str) {
+    if a.usage is .Some(u) { if wiring(a.provider) is .Some(w) { if u.primary.is_some() { if stopping_limit(w, u, 0, a.at) is .Some((title, until)) {
+        let when = if until is .Some(t) { if t > now { "Sessions work again ${countdown(t - now)}. " } else { "" } } else { "" }
+        // Of a week and a month the month is told, which stops the week too.
+        let longest = if stopping_limit(w, u, 1, a.at) is .Some((month, _)) { month } else { title }
+        return (window_up_title(name, longest), "${when}BloodBar tells you when they do.")
+    } } } }
+    (used_up_title(name), "0% left. BloodBar tells you when it is available again.")
+}
 /// Titles and texts for sessions that ran out or came back between two refreshes.
 pub fn session_news(before: Vec<Report>, after: Vec<Report>, on: Vec<str>, now: f64) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
@@ -97,11 +138,15 @@ pub fn session_news(before: Vec<Report>, after: Vec<Report>, on: Vec<str>, now: 
         if !on.contains(a.provider) { continue }
         let name = if wiring(a.provider) is .Some(w) { w.name.clone() } else { a.provider.clone() }
         for b in before {
-            if b.provider != a.provider || b.asked() == a.asked() || b.outdates(a, now) || changed_hands(b, a) { continue }
-            let was = session_left(b) ?? continue
-            let is_now = session_left(a) ?? continue
-            if (was <= 0.0001) == (is_now <= 0.0001) { continue }
-            if is_now <= 0.0001 { out.push((used_up_title(name), "0% left. BloodBar tells you when it is available again.")) } else { out.push(("$name session is back", "Session quota is available again.")) }
+            if b.provider != a.provider || b.asked() == a.asked() || b.outdates(a, now) { continue }
+            let is_now = this_session(a) ?? continue
+            // As in changed_hands.
+            for x in [this_session(b), b.session.clone()] {
+                let was = x ?? continue
+                if was.who != is_now.who { continue }
+                if (was.left <= 0.0001) != (is_now.left <= 0.0001) { out.push(if is_now.left <= 0.0001 { used_up_news(name, a, now) } else { ("$name session is back", "Session quota is available again.") }) }
+                break
+            }
         }
     }
     out

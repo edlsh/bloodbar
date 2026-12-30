@@ -8,9 +8,13 @@ pub service Hands {
     fn open(what: str) -> bool
     /// Another copy of an app, by its path.
     fn launch(app: str, args: Vec<str>) -> bool
+    /// Puts a text without secrets on the clipboard.
+    fn copy_plain(text: str) -> bool { false }
     /// Keys in the login Keychain, by "provider/NAME".
     fn keep(account: str, value: str) -> bool
     fn forget(account: str) -> bool
+    /// Puts a secret on the clipboard, marked so that programs that keep its history leave it out.
+    fn copy(secret: str) -> bool
     /// SMAppService's status: 0 off, 1 on, 2 waits for approval, 3 never registered.
     fn login() -> i64
     /// Registers or removes the login item. Returns what macOS said against it, or "".
@@ -28,13 +32,14 @@ pub layer Hands.Nothing: Hands {
     fn launch(_app: str, _args: Vec<str>) -> bool { false }
     fn keep(_account: str, _value: str) -> bool { false }
     fn forget(_account: str) -> bool { false }
+    fn copy(_secret: str) -> bool { false }
     fn login() -> i64 { 0 }
     fn set_login(_on: bool) -> str { "" }
     fn login_items() {}
     fn mine(_path: str) -> bool { false }
     fn may_raise(_ask: bool) -> Reach { .Nowhere }
 }
-pub bundle DeskWork = { Hands, Keys, std.sys.Fs, std.sys.Clock, std.sys.Process }
+pub bundle DeskWork = { Hands, Keys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random }
 
 /// What is left for the window after an action.
 pub enum Step {
@@ -140,6 +145,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
         }
         .KeyPage(id) => { if !Hands.open(key_page(wiring(id) ?? return .Done, d.settings, d.at)) { d.note = "macOS did not open the page." } }
         .File(id) => { d.note = open_sign_in_file(wiring(id) ?? return .Done, d.settings, d.at) }
+        .Details { id, how } => use_details(mut d, id, how)
         .Page(url) => { if !url.starts_with("https://") || !Hands.open(url) { d.note = "macOS did not open the page." } }
         .Link => { d.note = make_link(d.at.home, d.program); d.link = link_state(d.at.home, d.program) }
         .AskReset => return .Confirm
@@ -227,14 +233,16 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             let held = hold_settings(d.at.folder)
             defer free_settings(move held)
             let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
+            let before = s.clone()
             remove_account(mut s, id)
             if !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return .Done }
+            drop_details(d.at.folder, before, id)
             let removed = drop_own_folder(d.at.folder, id)
             if d.waiting == id { d.waiting = "" }
             d.settings = s
             d.reports.retain { r => r.provider != id }
             d.pane = w.kind()
-            d.note = if removed { "" } else { "The account was removed, but its private folder could not be deleted." }
+            d.note = if removed { "" } else { "The account was removed, but some of its private files could not be deleted." }
             d.refused = Map.new()
             look_up(mut d)
         }
@@ -249,6 +257,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
         .AllowHooks(digest) => allow_hooks(mut d, digest)
         .Hook { mark, change, key } => edit_hook(mut d, mark, change, key)
         .AddHook(mark) => add_hook(mut d, mark, secret)
+        .Web { change, key } => change_web(mut d, change, key)
         .Accessibility => { if !Hands.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { d.note = "macOS did not open System Settings." } }
         .Find => return .Find
         .Close => return .Close
@@ -277,13 +286,15 @@ pub fn look_up(mut d: Desk) needs { DeskWork } {
     look_spaces(mut d)
     if d.pane == "general" { d.login = Hands.login() }
     if d.pane == "menu" && d.settings.agentWindow { d.reach = Hands.may_raise(false) }
-    if d.pane == "advanced" { d.link = link_state(d.at.home, d.program); d.proxy_script = proxy_rules("", d.at).automatic }
+    if d.pane == "advanced" { d.link = link_state(d.at.home, d.program); d.web = look_web(d); d.proxy_script = proxy_rules("", d.at).automatic }
     if d.pane == "hooks" { d.hooks = read_hooks(d.at.folder) }
 }
-/// What the last check of the shown Codex account found: the workspaces, whose sign-in it is, and maybe the command line tool.
+/// What the last check of the shown account found. For Codex the workspaces, whose sign-in it is, and maybe the command line tool; for
+/// claude.ai the organizations.
 pub fn look_spaces(mut d: Desk) needs { DeskWork } {
     d.spaces = CodexSpaces {}
     d.lender = ""
+    if kind_of(d.pane) == "claude" { provide { Memory.File(d.at.folder, account_of(d.pane)) } { d.spaces = claude_spaces() } }
     if kind_of(d.pane) == "codex" { provide { Memory.File(d.at.folder, account_of(d.pane)) } { d.spaces = kept_spaces(); d.lender = Memory.recall(OTHER_KEY) }; if wiring(d.pane) is .Some(w) { d.ways = sign_ins_here(w, d.at, d.settings) } }
 }
 /// Reads the files again. True when something changed, by the menu or the command line.
@@ -305,6 +316,7 @@ pub fn reread(mut d: Desk, now: f64) -> bool needs { DeskWork } {
     }
     for r in desk_reports(d.at.folder, now) { if is_known(r.provider, d.settings) && in_space(r, d.settings) && put_report(mut d.reports, r, now) { news = true } }
     if news { look_spaces(mut d) }
+    if d.pane == "advanced" { let was = d.web.clone(); d.web = look_web(d); if was.runs != d.web.runs || was.problem != d.web.problem { news = true } }
     if d.pane == "hooks" { let was = d.hooks.clone(); d.hooks = read_hooks(d.at.folder); if was.digest != d.hooks.digest || was.bad != d.hooks.bad || was.stale != d.hooks.stale || was.list.enabled != d.hooks.list.enabled || was.broken != d.hooks.broken { news = true } }
     news
 }

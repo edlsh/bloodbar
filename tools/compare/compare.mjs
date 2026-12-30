@@ -229,7 +229,7 @@ function snapshot(v, overage) {
       };
     }),
     subscriptionRenewsAt: when(v.subscriptionRenewsAt), subscriptionExpiresAt: when(v.subscriptionExpiresAt),
-    dataConfidence: text(v.dataConfidence), empty: v.empty === true,
+    dataConfidence: text(v.dataConfidence), tokensPerMinute: v.tokensPerMinute, empty: v.empty === true,
   };
   if (v.cost) {
     const c = v.cost;

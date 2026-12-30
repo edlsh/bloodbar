@@ -16,6 +16,13 @@ const openaiReplies = [
   { matches: "/organization/costs", data: page([bucket(today, [{ amount: { value: 0.255, currency: "usd" }, line_item: "gpt-a, input" }, { amount: null, line_item: null }]), bucket(today + DAY, [])], { has_more: true, next_page: " p 2 " }) },
   { matches: "/usage/completions", data: page([bucket(today - DAY, [tokens("gpt-a", 1000)]), bucket(today, [tokens("gpt-a", 2500000), tokens(" gpt-b ", 7)])]) },
 ];
+const busy = [
+  { matches: "bucket_width=1m", data: page([59, 58, 40, 12, 11, 7, 2, 0].map((ago, i) => ({ start_time: minute - ago * 60, end_time: minute - ago * 60 + 60, results: ago === 7 ? [] : [tokens("gpt-a", 1000 * (i + 1)), tokens("gpt-b", 40000 / (ago + 1), { batch: ago % 2 === 0 })] }))) },
+  { matches: "/organization/costs", data: page([9, 8, 7, 6, 5, 2, 1, 0].map((ago) => bucket(today - ago * DAY, [{ amount: { value: 10 ** (ago % 4), currency: "usd" }, line_item: "gpt-a" }]))) },
+  { matches: "/usage/completions", data: page([9, 7, 6, 3, 0].map((ago) => bucket(today - ago * DAY, [tokens("gpt-a", 100 ** (ago % 3 + 1))]))) },
+];
+// Nothing for more than ten minutes, so the last complete minute counts as none.
+const quiet = [{ matches: "bucket_width=1m", data: page([[59, 9], [30, 70000], [12, 5]].map(([ago, n]) => ({ start_time: minute - ago * 60, end_time: minute - ago * 60 + 60, results: [tokens("gpt-a", n)] }))) }, ...busy.slice(1)];
 const denied = [{ matches: "/organization/", status: 403 }];
 const grants = { matches: "/credit_grants", data: { total_granted: 100, total_used: 25.5, total_available: 74.5, grants: { data: [{ grant_amount: 50, used_amount: 1, expires_at: now + 9 * DAY }, { expires_at: now + 3 * DAY }, { expires_at: now - DAY }] } } };
 
@@ -26,6 +33,19 @@ const compact = (x) => {
   while (x >= 999.95 && u < 4) { x /= 1000; u++; }
   return `${Math.round(x * 10) / 10}${["", "K", "M", "B", "T"][u]}`;
 };
+const clock = (seconds) => {
+  const d = new Date(seconds * 1000);
+  return `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "AM" : "PM"}`;
+};
+// The minutes that CodexBar's Swift code counts as reported (reportingFrontier in OpenAILiveUsage.swift).
+function reported(live) {
+  const grid = Array.from({ length: 60 }, (_, i) => ({ start: live.startTime + i * 60, tokens: 0 }));
+  for (const b of live.buckets) for (const m of b.models) grid[(b.startTime - live.startTime) / 60].tokens += m.inputTokens + m.outputTokens;
+  const complete = grid.filter((m) => m.start + 60 <= live.fetchedAt);
+  const last = complete.at(-1).start;
+  const frontier = complete.findLast((m) => m.start >= last - 9 * 60 && m.tokens > 0)?.start ?? last;
+  return grid.filter((m) => m.start <= frontier);
+}
 // CodexBar draws the history on a card of its own; the port lists the same numbers.
 function openaiCard(v) {
   const card = v.card?.openAIAPIUsage;
@@ -44,7 +64,13 @@ function openaiCard(v) {
     for (const l of d.lineItems) add(lines, l.name, l);
   }
   const t = total.get("");
-  const rows = [{ label: "Requests", value: group(t.requests) }, { label: "Tokens", value: group(t.totalTokens), secondaryValue: `${compact(t.inputTokens)} in · ${compact(t.cachedInputTokens)} cached · ${compact(t.outputTokens)} out` }];
+  const span = (label, days) => {
+    if (!days.length) return [];
+    const sum = (key) => days.reduce((s, d) => s + d[key], 0);
+    return [{ label, value: money(sum("costUSD")), secondaryValue: `${compact(sum("totalTokens"))} tokens · ${compact(sum("requests"))} requests` }];
+  };
+  const since = (days) => card.daily.filter((d) => d.endTime > today - days * DAY);
+  const rows = [{ label: "Requests", value: group(t.requests) }, { label: "Tokens", value: group(t.totalTokens), secondaryValue: `${compact(t.inputTokens)} in · ${compact(t.cachedInputTokens)} cached · ${compact(t.outputTokens)} out` }, ...(card.daily.length > 7 ? span("Last 7 days", since(6)) : []), ...span("Today (UTC)", since(0))];
   if (card.live) {
     const all = card.live.buckets.flatMap((b) => b.models);
     rows.push({ label: "Last 60 minutes", value: `${group(all.reduce((s, m) => s + m.inputTokens + m.outputTokens, 0))} tokens`, secondaryValue: `${group(all.reduce((s, m) => s + m.requests, 0))} requests` });
@@ -53,11 +79,26 @@ function openaiCard(v) {
   const by = (key) => (a, b) => b[1][key] - a[1][key] || (a[0] < b[0] ? -1 : 1);
   const top = (map, key, show) => [...map].sort(by(key)).slice(0, 8).map(show);
   const details = [{ title: "API usage", rows, chart: points.length ? { title: "Daily spend", unit: "USD", points } : undefined }];
+  const minutes = card.live && reported(card.live);
+  if (minutes?.some((m) => m.tokens)) {
+    const peak = minutes.reduce((a, m) => (m.tokens > a.tokens ? m : a));
+    const recent = minutes.slice(-5);
+    details.push({
+      title: "Tokens per minute",
+      rows: [
+        { label: "Latest", value: group(minutes.at(-1).tokens), secondaryValue: clock(minutes.at(-1).start) },
+        { label: "Peak", value: group(peak.tokens), secondaryValue: clock(peak.start) },
+        { label: "Average of 5 minutes", value: group(Math.round(recent.reduce((s, m) => s + m.tokens, 0) / recent.length)) },
+      ],
+      chart: { title: "Last hour", unit: "tokens", points: minutes.map((m) => ({ label: clock(m.start), value: m.tokens })) },
+    });
+  }
   const spend = top(lines, "costUSD", ([label, x]) => ({ label, value: money(x.costUSD) }));
   const used = top(models, "totalTokens", ([label, x]) => ({ label, value: `${group(x.totalTokens)} tokens`, secondaryValue: `${group(x.requests)} requests` }));
   if (spend.length) details.push({ title: "Top costs", rows: spend });
   if (used.length) details.push({ title: "Top models", rows: used });
-  return { ...v, usage: { ...v.usage, details } };
+  const tokensPerMinute = minutes && { values: minutes.map((m) => m.tokens), lastMinute: minutes.at(-1).start * 1000 };
+  return { ...v, usage: { ...v.usage, details, tokensPerMinute } };
 }
 
 const activity = (date, model, more) => ({ date, model_permaslug: model, model, endpoint_id: "e1", provider_name: "P", prompt_tokens: 100, completion_tokens: 50, reasoning_tokens: 70, requests: 3, usage: 0.25, byok_usage_inference: 0.05, ...more });
@@ -86,6 +127,8 @@ export default {
     cases: [
       { settings: { OPENAI_HISTORY_DAYS: "40", OPENAI_PROJECT_ID: "proj 1" }, replies: openaiReplies },
       { name: "today", settings: { OPENAI_HISTORY_DAYS: "1", OPENAI_LIVE_MINUTES: "0" }, replies: openaiReplies },
+      { name: "busy", replies: busy },
+      { name: "quiet", replies: quiet },
       { name: "balance", settings: { OPENAI_ALLOW_BALANCE_FALLBACK: "1", OPENAI_ORGANIZATION_ID: "org" }, replies: [...denied, grants] },
       { name: "no fallback", replies: denied },
     ],

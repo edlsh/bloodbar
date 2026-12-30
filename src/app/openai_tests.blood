@@ -1,0 +1,150 @@
+namespace bloodbar
+
+// OpenAI's organization figures: days, minutes and limits. Every answer here is invented.
+
+priv const OPENAI_MINUTE: f64 = 1798468200.0
+priv fn openai_use(model: str, input: u64, requests: u64, more: str) -> str { "{\"model\":\"$model\",\"input_tokens\":$input,\"input_cached_tokens\":0,\"output_tokens\":0,\"num_model_requests\":$requests$more}" }
+priv fn openai_page(buckets: Vec<str>) -> str { "{\"data\":[${std.text.join(buckets, ",")}],\"has_more\":false}" }
+priv fn openai_bucket(start: f64, long: f64, results: Vec<str>) -> str { "{\"start_time\":${show_num(start)},\"end_time\":${show_num(start + long)},\"results\":[${std.text.join(results, ",")}]}" }
+// So many minutes before the one that runs now.
+priv fn ago(minutes: f64, results: Vec<str>) -> str { openai_bucket(OPENAI_MINUTE - minutes * 60.0, 60.0, results) }
+priv fn began(minutes: f64) -> f64 { (OPENAI_MINUTE - minutes * 60.0) * 1000.0 }
+priv fn openai_answers(minutes: Vec<str>, days: Vec<(f64, str, u64)>) -> Vec<CaseReply> {
+    let costs: Vec<str> = []
+    let uses: Vec<str> = []
+    let today = std.f64.floor(OTHER_NOW / DAY) * 86400.0
+    for (before, cost, tokens) in days {
+        costs.push(openai_bucket(today - before * 86400.0, 86400.0, ["{\"amount\":{\"value\":$cost,\"currency\":\"usd\"},\"line_item\":\"gpt-5\"}"]))
+        uses.push(openai_bucket(today - before * 86400.0, 86400.0, [openai_use("gpt-5", tokens, 3, "")]))
+    }
+    [reply_to("bucket_width=1m", openai_page(minutes)), reply_to("/organization/costs", openai_page(costs)), reply_to("/usage/completions", openai_page(uses))]
+}
+priv fn openai_check(folder: str, set: Vec<(str, str)>, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let all: Vec<(str, str)> = [("OPENAI_API_KEY", "k"), ("OPENAI_HISTORY_DAYS", "30")]
+    for x in set { all.push(x.clone()) }
+    other_run("openai", folder, all, [], [], replies)
+}
+// "Label: value · note", for a whole section.
+priv fn openai_rows(u: Snapshot, title: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in u.details { if d.title == .Some(title.clone()) { for r in d.rows { out.push("${r.label}: ${r.value}${if r.secondaryValue is .Some(x) { " · $x" } else { "" }}") } } }
+    out
+}
+priv const PER_MINUTE: str = "Tokens per minute"
+priv const LIMITS_TITLE: str = "Busiest minute and your limits"
+
+test "OpenAI's card has figures for today and the last 7 days" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let days: Vec<(f64, str, u64)> = [(8.0, "100", 9000), (7.0, "50", 8000), (6.0, "4", 700), (5.0, "0", 0), (4.0, "0", 0), (2.0, "3.5", 60), (1.0, "0", 0), (0.0, "0.25", 5)]
+        let rows = openai_rows(openai_check(t.path(), [], openai_answers([], days))?, "API usage")
+        assert rows.contains("Today (UTC): $$0.25 · 5 tokens · 3 requests") && rows.contains("Last 7 days: $$7.75 · 765 tokens · 18 requests")
+        // Without a bucket for today, nobody knows. A week without use is one, and a shorter history is not 7 days.
+        let old = openai_rows(openai_check(t.path(), [], openai_answers([], days.slice(0, 7)))?, "API usage")
+        assert !old.any({ r => r.starts_with("Today") }) && !old.any({ r => r.starts_with("Last 7 days") })
+        let few = openai_rows(openai_check(t.path(), [], openai_answers([], days.slice(4, 8)))?, "API usage")
+        assert few.any({ r => r.starts_with("Today") }) && !few.any({ r => r.starts_with("Last 7 days") })
+    }
+}
+
+test "OpenAI's last hour is kept minute by minute, up to the last one that OpenAI has counted" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let minutes: Vec<str> = [ago(59.0, [openai_use("gpt-5", 7, 1, "")]), ago(30.0, [openai_use("gpt-5", 90000, 4, ""), openai_use("gpt-4.1", 10000, 1, ",\"batch\":true")]), ago(4.0, [openai_use("gpt-5", 1000, 1, "")]), ago(3.0, [openai_use("gpt-5", 2500, 1, "")]), ago(0.0, [openai_use("gpt-5", 999999, 1, "")])]
+        let u = openai_check(f, [], openai_answers(minutes, []))?
+        // Neither the running minute nor the two before it, which OpenAI has not counted yet.
+        let per = desk_need(u.tokensPerMinute.clone())?
+        assert per.values.len() == 57 && per.lastMinute == began(3.0)
+        assert per.values[0] == 7.0 && per.values[1] == 0.0 && per.values[29] == 100000.0 && per.values[55] == 1000.0 && per.values[56] == 2500.0
+        assert openai_rows(u, PER_MINUTE) == ["Latest: 2,500 · ${clock_text(began(3.0))}", "Peak: 100,000 · ${clock_text(began(30.0))}", "Average of 5 minutes: 700"]
+        for d in u.details { if d.title == .Some(PER_MINUTE.clone()) { let c = desk_need(d.chart.clone())?; assert c.points.len() == 57 && c.points[29].value == 100000.0 && c.points[56].label == clock_text(began(3.0)) } }
+        // Ten minutes without anything are no delay any more.
+        let still = desk_need((openai_check(f, [], openai_answers([ago(10.0, [openai_use("gpt-5", 5, 1, "")])], []))?).tokensPerMinute.clone())?
+        assert still.values.len() == 50 && still.lastMinute == began(10.0)
+        let none = openai_check(f, [], openai_answers([ago(11.0, [openai_use("gpt-5", 5, 1, "")])], []))?
+        assert (desk_need(none.tokensPerMinute.clone())?).values.len() == 59 && openai_rows(none, PER_MINUTE)[0].starts_with("Latest: 0")
+        // An hour without use needs no chart, and the switch in Settings stops the question itself.
+        let idle = openai_check(f, [], openai_answers([], []))?
+        assert openai_rows(idle, PER_MINUTE).is_empty() && (desk_need(idle.tokensPerMinute.clone())?).values.len() == 59
+        let _ = other_sent(f)
+        let off = openai_check(f, [("OPENAI_LIVE_MINUTES", "0")], openai_answers(minutes, []))?
+        assert off.tokensPerMinute.is_none() && openai_rows(off, PER_MINUTE).is_empty() && !other_sent(f).contains("bucket_width=1m")
+    }
+}
+
+priv fn minutes_fit(values: Vec<f64>, last: f64) -> bool { (try finish(Snapshot { empty: true, tokensPerMinute: .Some(PerMinute { values: values.clone(), lastMinute: last }) }, false)).is_ok() }
+test "the kept minutes hold only what others can draw" {
+    assert minutes_fit([0.0], OTHER_NOW) && minutes_fit(Vec.filled<f64>(60, 5.0), OTHER_NOW)
+    assert !minutes_fit([], OTHER_NOW) && !minutes_fit(Vec.filled<f64>(61, 5.0), OTHER_NOW) && !minutes_fit([-1.0], OTHER_NOW) && !minutes_fit([std.f64.NAN], OTHER_NOW) && !minutes_fit([1.0], std.f64.INFINITY)
+    // Every other provider's report looks as before.
+    assert !std.json.encode(Snapshot { empty: true }).contains("tokensPerMinute")
+}
+
+priv fn one_limit(text: str) -> f64 { if model_limits("m=$text") is .Some(all) { if all.len() == 1 { all[0].tokens } else { -1.0 } } else { 0.0 } }
+test "OpenAI's limits can be written as on its page" {
+    for (text, tokens) in [("40000000", 40000000.0f64), ("40,000,000", 40000000.0), ("40M", 40000000.0), ("40m", 40000000.0), (" 40M ", 40000000.0), ("150k", 150000.0), ("1.5M", 1500000.0), ("1.001k", 1001.0), ("1.50K", 1500.0)] { assert one_limit(text) == tokens }
+    for text in ["", "0", "-1", "+1", "1.5", "1,,000", "1e3", "1.0001k", "NaN", "4B", "99999999999999999999", "1/0", "1/", "/1"] { assert model_limits("m=$text").is_none() }
+    let all = model_limits("gpt-5=500K/5k, gpt-4.1 = 2,000,000 ;gpt-5-mini=1M,")
+    let .Some(x) = all else { assert false; return }
+    assert x.len() == 3 && x[0].model == "gpt-5" && x[0].requests == 5000.0 && x[1].model == "gpt-4.1" && x[1].tokens == 2000000.0 && x[1].requests == 0.0 && x[2].tokens == 1000000.0
+    assert model_limits("gpt-5 500K").is_none() && model_limits("gpt-5=1M,,o3=1M").is_none()
+    if model_limits("a=1, a=2") is .Some(y) { assert y.len() == 1 && y[0].tokens == 2.0 } else { assert false }
+    // A dated version shares its family's limit; another model has its own.
+    let limits: Vec<ModelLimit> = []
+    for m in ["gpt-4", "gpt-4o", "gpt-4o-mini", "gpt-4o-mini-2024-07-18"] { limits.push(ModelLimit { model: m.clone(), tokens: 1.0 }) }
+    for (model, i) in [("gpt-4o-mini-2024-07-18", 3u64), ("gpt-4o-mini-2024-08-01", 2), ("gpt-4-0613", 0), ("gpt-4o", 1)] { assert limit_of(model, limits) == .Some(i) }
+    for model in ["gpt-4o-mini-next", "gpt-4-turbo", "gpt-4-turbo-2024-04-09", "gpt-3"] { assert limit_of(model, limits).is_none() }
+}
+
+test "OpenAI's busiest minute is compared with the organization's limits" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        // The two versions were busiest together in the first minute, though the second has the higher single figure.
+        let minutes: Vec<str> = [
+            ago(20.0, [openai_use("gpt-5", 60, 9, ""), openai_use("gpt-5-2025-08-07", 60, 1, ""), openai_use("gpt-5", 5000, 500, ",\"batch\":true"), openai_use("gpt-5-mini", 3000, 1, "")])
+            ago(12.0, [openai_use("gpt-5", 40, 1, ""), openai_use("gpt-5-2025-08-07", 70, 1, "")])
+            ago(5.0, [openai_use("o3", 1, 17, "")])
+            ago(0.0, [openai_use("gpt-5", 9000, 900, "")])
+        ]
+        let answers = openai_answers(minutes, [])
+        let set = "gpt-5=150, gpt-4.1=2M, o3=1M/20"
+        let u = openai_check(f, [("OPENAI_MODEL_LIMITS", set.clone())], answers)?
+        assert openai_rows(u, LIMITS_TITLE) == ["o3: 85% · 1 of 1M tokens · 17 of 20 requests", "gpt-5: 80% · 120 of 150 tokens", "gpt-4.1: 0% · 0 of 2M tokens"]
+        for d in u.details { if d.title == .Some(LIMITS_TITLE.clone()) { assert d.rows[0].severity == .Some("warning") && d.rows[1].progress == .Some(0.8) && d.rows[2].severity.is_none() } }
+        // More than the limit fills the bar and says so.
+        let over = openai_check(f, [("OPENAI_MODEL_LIMITS", "gpt-5=100")], answers)?
+        assert openai_rows(over, LIMITS_TITLE) == ["gpt-5: 120% · 120 of 100 tokens"]
+        for d in over.details { if d.title == .Some(LIMITS_TITLE.clone()) { assert d.rows[0].severity == .Some("critical") && d.rows[0].progress == .Some(1.0) } }
+        // The limits are the organization's, so one project's use says nothing about them.
+        assert openai_rows(openai_check(f, [("OPENAI_MODEL_LIMITS", set), ("OPENAI_PROJECT_ID", "proj_x")], answers)?, LIMITS_TITLE).is_empty()
+        assert openai_rows(openai_check(f, [], answers)?, LIMITS_TITLE).is_empty()
+    }
+}
+
+test "OpenAI's settings open its pages and refuse limits that nobody could read" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings { providers: ["openai"] })
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "openai", OTHER_NOW)
+            for title in ["Billing", "Projects", "Limits"] {
+                for l in all_lines(desk_page(d, OTHER_NOW)) { if l.control is .Buttons { list, .. } { for b in list { if b.title == title { let _ = perform(mut d, desk_need(wanted(b.key, false, ""))?, "") } } } }
+            }
+            let key = "value/openai/OPENAI_MODEL_LIMITS"
+            let _ = perform(mut d, desk_need(wanted(key, false, "gpt-5 is 500K"))?, "")
+            let line = desk_need(line_of(desk_page(d, OTHER_NOW), key))?
+            assert line.problem.contains("gpt-5=500K") && !d.settings.values.contains("openai/OPENAI_MODEL_LIMITS")
+            let _ = perform(mut d, desk_need(wanted(key, false, "gpt-5=500K"))?, "")
+            assert d.settings.values.lookup("openai/OPENAI_MODEL_LIMITS") == .Some("gpt-5=500K") && (desk_need(line_of(desk_page(d, OTHER_NOW), key))?).problem.is_empty()
+            assert wanted("go/openai/3", false, "").is_none() && wanted("go/codex/0", false, "").is_none()
+        }
+        assert file_text("$folder/hands.txt") == "open https://platform.openai.com/settings/organization/billing/overview\nopen https://platform.openai.com/settings/organization/projects\nopen https://platform.openai.com/settings/organization/limits\n"
+    }
+}

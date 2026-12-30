@@ -28,6 +28,10 @@ pub enum Change {
     Before { id: str, other: str }
     Shift { id: str, up: bool }
     First { id: str }
+    // The list in Settings by name, the order of a new install, and the order before the last change, see desk_list.blood.
+    ByName { on: bool }
+    UsualOrder
+    PutBack { before: Vec<str>, after: Vec<str>, by_name: bool }
     Mode { id: str, mode: str }
     Cookies { id: str, on: bool }
     Value { id: str, name: str, text: str }
@@ -63,6 +67,9 @@ pub enum Want {
     LoginItems
     Find
     Close
+    UndoOrder
+    // The page that was open before this one, or the one after it.
+    Turn { back: bool }
 }
 pub const OVERVIEW_MOST: u64 = 9
 
@@ -142,6 +149,9 @@ pub fn apply_change(mut s: Settings, c: Change) -> str {
             if at == groups.len() { return "" }
             if up { if at > 0 { put_before(mut s.providers, id, groups[at - 1]) } } else if at + 1 < groups.len() { put_before(mut s.providers, id, groups.get_cloned(at + 2) ?? "") }
         }
+        .ByName(on) => { s.listByName = on }
+        .UsualOrder => { s.providers = usual_order(s.providers); s.listByName = false }
+        .PutBack { before, after, by_name } => { if s.providers == after { s.providers = before.clone(); s.listByName = by_name } }
         .Mode { id, mode } => { if !set_mode(mut s, wiring(id) ?? return "Unknown provider.", mode) { return "This provider has no such source." } }
         .Cookies { id, on } => { s.cookies.insert(id.clone(), if on { "on" } else { "off" }) }
         .Value { id, name, text } => {
@@ -232,7 +242,7 @@ pub fn wanted(key: str, on: bool, text: str) -> Option<Want> {
         "login-items" => .LoginItems
         "find" => .Find
         "close" => .Close
-        _ => return .None
+        _ => return list_wanted(key)
     })
 }
 
@@ -250,6 +260,10 @@ pub struct Desk {
     // "general", "menu", "advanced", "about" or a provider's ID.
     pane: str = "general"
     search: str = ""
+    // The pages that Back and Forward open, the nearest one last, and how to take back a new order.
+    back: Vec<str> = []
+    ahead: Vec<str> = []
+    undo: Option<OrderUndo> = .None
     // Whether the list has the providers that are off, and the pane a field for a new account.
     more: bool = false
     adding: bool = false
@@ -430,6 +444,8 @@ pub struct SideRow { kind: SideKind, key: str = "", title: str, note: str = "", 
     opens: str = "", figure: str = "", late: bool = false
     // Whether its pane shows, so that it is highlighted.
     chosen: bool = false
+    // The level and the words of trouble that the service reports, and whether the row has no place of its own to drag it from.
+    outage: str = "", outage_words: str = "", still: bool = false
 }
 /// Red cannot be read on the highlight; the label colour turns white there.
 pub fn figure_ink(r: SideRow) -> Ink { if r.chosen { .Label } else if r.late { .Red } else { .Faint } }
@@ -474,7 +490,10 @@ priv fn side_row(d: Desk, w: Wiring, now: f64) -> SideRow {
         else if best.is_none() && row.figure.is_empty() { if r.usage is .Some(u) { if u.cost is .Some(c) { row.figure = spent_short(c.balance ?? c.used, true, c.currency) } } }
     }
     if best is .Some(q) { row.figure = percent_text(q.limit.usedPercent, d.settings.showUsed); row.late = q.late }
-    row.note = if !trouble.is_empty() { trouble } else if all.len() > 1 { "${all.len()} accounts" } else { "" }
+    let busy = !trouble.is_empty()
+    row.note = if busy { trouble } else if all.len() > 1 { "${all.len()} accounts" } else { "" }
+    row.still = d.settings.listByName
+    mark_outage(mut row, d, busy)
     row
 }
 priv fn found(d: Desk, w: Wiring) -> bool { search_hit(d.search, "${w.name} ${std.text.join(accounts_of(w.kind(), d.settings), " ")} ${look(w.kind()).short} add account sign in") }
@@ -483,10 +502,10 @@ pub fn side_rows(d: Desk, now: f64) -> Vec<SideRow> {
     let color = tone(d.settings).color
     for p in app_panes() { if search_hit(d.search, "${p.title} ${p.words}") { out.push(SideRow { kind: .Pane, key: p.key.clone(), title: p.title.clone(), icon: p.icon.clone(), color: if color { p.color } else { 0 }, opens: p.key.clone() }) } }
     let headed = false
-    for kind in provider_groups(d.settings.providers) {
+    for kind in listed_kinds(d.settings) {
         let w = wiring(kind) ?? continue
         if !found(d, w) { continue }
-        if !headed { headed = true; out.push(SideRow { kind: .Head, title: "Providers" }) }
+        if !headed { headed = true; out.push(SideRow { kind: .Head, title: "Providers · ${provider_groups(d.settings.providers).len()} on" }) }
         out.push(side_row(d, w, now))
     }
     let searching = !trim(d.search).is_empty()
@@ -699,7 +718,6 @@ priv fn usage_lines(d: Desk, w: Wiring, now: f64) -> Vec<DeskLine> {
         let title = c.period ?? "Spend"
         out.push(DeskLine { key: "figure", title: title.clone(), control: .Value { text: trim(line[title.len()..line.len()]) } })
     }
-    for s in u.details { for x in s.rows { if out.len() < 3 { out.push(DeskLine { key: "figure", title: x.label.clone(), control: .Value { text: x.value.clone() } }) } } }
     if u.identity is .Some(i) {
         let who = who_text(w.kind(), i)
         if !who.is_empty() { out.push(DeskLine { key: "figure", title: "Account", control: .Value { text: who } }) }
@@ -815,7 +833,7 @@ priv fn display_lines(d: Desk, id: str, kind: str) -> Vec<DeskLine> {
     [
         DeskLine { key: "first/$id", title: "Show in the menu bar", note: if s.separateIcons { "All enabled providers have their own icon. Choose the account from its menu." } else if first { "To change it, turn this on for another account." } else { "Its figure is the menu bar icon. It also moves to the top of the list." }, enabled: !s.separateIcons && !first, control: .Switch { on: first || s.separateIcons } }
         DeskLine { key: "has/$kind", title: "Show in the Overview", note: if s.separateIcons || !s.overview { "The Overview is off." } else if !has && chosen.len() >= OVERVIEW_MOST { "The Overview has room for $OVERVIEW_MOST providers." } else { "" }, enabled: !s.separateIcons && s.overview && (if has { chosen.len() > 1 } else { chosen.len() < OVERVIEW_MOST }), control: .Switch { on: has } }
-        DeskLine { title: "Place ${place + 1} of ${groups.len()}", note: "You can also drag it in the list.", control: .Buttons { list: [
+        DeskLine { title: "Place ${place + 1} of ${groups.len()}", note: if s.listByName { "In the menu. The list here is sorted by name." } else { "You can also drag it in the list." }, control: .Buttons { list: [
             Press { key: "up/$id", title: "Move Up", enabled: place > 0 }, Press { key: "down/$id", title: "Move Down", enabled: place + 1 < groups.len() }
         ], busy: false } }
     ]
@@ -829,6 +847,7 @@ priv fn provider_page(d: Desk, w: Wiring, now: f64) -> DeskPage {
     let top: Vec<DeskLine> = [DeskLine { key: "on/$id", lead: true, title: (wiring(kind) ?? w).name.clone(), icon: look(id).icon.clone(), ink: tone(d.settings).brand(kind).ink(), note: "${if on { "On" } else { "Off" }} · ${short_state(d, w, now)}", spoken: "Show ${w.name}", control: .Switch { on } }]
     if takes_accounts(kind) { for l in account_lines(d, w) { top.push(l.clone()) } }
     let usage = usage_lines(d, w, now)
+    for l in further_lines(d, report, now) { usage.push(l.clone()) }
     usage.push(DeskLine {
         title: if busy { "Checking…" } else if report is .Some(r) { if r.usage.is_some() || !r.error.is_empty() { "Checked ${age(now - r.at)}" } else { "No data yet" } } else { "No data yet" }
         control: .Buttons { list: [Press { key: "check/$id", title: "Check Now", enabled: d.asking.is_empty() }], busy }
@@ -865,6 +884,7 @@ priv fn provider_page(d: Desk, w: Wiring, now: f64) -> DeskPage {
     // A new account needs its sign-in before anything else.
     if w.added() && !known && sign_in.lines.len() > 0 { groups.push(sign_in.clone()) }
     groups.push(DeskGroup { title: "Usage", lines: usage })
+    for g in detail_groups(report) { groups.push(g.clone()) }
     if (!w.added() || known) && sign_in.lines.len() > 0 { groups.push(sign_in) }
     if report is .Some(r) { for x in switchers_of(r, d.settings) {
         let lines: Vec<DeskLine> = []

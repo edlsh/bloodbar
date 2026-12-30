@@ -1,0 +1,135 @@
+namespace bloodbar
+
+// Plans, spending and names of smaller providers, with invented answers.
+
+/// Facts in a file, so that a second check finds what the first one kept.
+priv fn plan_check(id: str, folder: str, now: f64, set: Vec<(str, str)>, cookies: Vec<str>, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let sessions: Vec<Session> = []
+    for c in cookies { sessions.push(Session { id: "s${sessions.len()}", header: c.clone() }) }
+    provide { Http.Kept(folder, replies), Tool.Fixed([], []), Memory.File(folder, "") } { try run_provider(id, now, "UTC", set_of(set), sessions) }
+}
+
+priv fn pass_answer(granted: str) -> CaseReply { reply_to("/v1/credits", "{\"balance\":\"95.50\",\"total_used\":\"4.50\",\"token_pass\":{$granted\"remaining\":\"80\",\"resets_at\":\"2027-01-05T12:00:00Z\"}}") }
+test "Vercel's Token Pass shows how much of the month is used" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let set: Vec<(str, str)> = [("AI_GATEWAY_API_KEY", "k")]
+        let u = other_run("vercel", t.path(), set, [], [], [pass_answer("\"granted\":\"200\",")])?
+        let w = desk_need(extra_of(u, "token-pass-monthly"))?
+        assert w.usedPercent == 60.0 && w.resetDescription == .Some("$$120.00 / $$200.00") && w.resetsAt == parse_date("2027-01-05T12:00:00Z", 0.0)
+        assert row_of(u, "Monthly usage") == "$$120.00 / $$200.00" && row_of(u, "Remaining credit") == "$$80.00"
+        // Vercel does not document the grant, so an odd one is no reason to lose the rest.
+        for odd in ["", "\"granted\":200,", "\"granted\":\"a lot\",", "\"granted\":\"0\",", "\"granted\":\"-5\","] {
+            let x = other_run("vercel", t.path(), set, [], [], [pass_answer(odd)])?
+            assert x.extraWindows.is_empty() && row_of(x, "Monthly usage").is_empty() && row_of(x, "Remaining credit") == "$$80.00"
+        }
+    }
+}
+
+test "Doubao's plans have names of their own" {
+    let quotas: Vec<DoubaoQuota> = []
+    for level in ["session", "weekly", "monthly", "agent_5h", "agent_weekly", "agent_monthly", "coding_team_5h", "agent_team_weekly"] { quotas.push(DoubaoQuota { level: level.clone(), window: DoubaoWindow { used: 10.0, reset: .None } }) }
+    let u = doubao_plans(quotas, .None)
+    let titles: Vec<str> = []
+    for e in u.extraWindows { titles.push(e.title.clone()) }
+    assert titles == ["Agent 5-hour", "Agent weekly", "Agent monthly", "Team 5-hour", "Agent team weekly"]
+    let all = std.text.join(lines_for(Report { provider: "doubao", at: OTHER_NOW, usage: .Some(u) }, desk_need(wiring("doubao"))?, OTHER_NOW, false).main, "\n")
+    assert all.split("Weekly  ").len() == 2 && all.contains("Agent weekly  ")
+}
+
+priv fn seat_answer() -> CaseReply { reply_to("/copilot_internal/user", "{\"copilot_plan\":\"individual_pro\",\"quota_reset_date\":\"2027-01-01\",\"quota_snapshots\":{\"premium_interactions\":{\"entitlement\":300,\"remaining\":30,\"percent_remaining\":10,\"unlimited\":false}}}") }
+priv fn github_user(id: str, name: str) -> CaseReply { reply_to("api.github.com/user", "{\"id\":$id,\"login\":\"$name\"}") }
+test "Copilot's month has a pace" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let u = plan_check("copilot", t.path(), OTHER_NOW, [("COPILOT_API_TOKEN", "t-one")], [], [seat_answer()])?
+        let w = desk_need(u.primary.clone())?
+        // December has 31 days.
+        assert w.usedPercent == 90.0 && w.windowMinutes == .Some(44640.0)
+        assert !(desk_need(pace_of("copilot", w, OTHER_NOW))?).early
+        let early = OTHER_NOW - 18.0 * DAY
+        assert (desk_need(pace_of("copilot", w, early))?).early
+        // It still counts for the notice that a quota is used up.
+        assert (desk_need(session_window("copilot", u))?).usedPercent == 90.0
+    }
+}
+test "a Copilot account is named after its GitHub user, who is asked for once" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let one: Vec<(str, str)> = [("COPILOT_API_TOKEN", "t-one")]
+        let u = plan_check("copilot", f, OTHER_NOW, one, [], [seat_answer(), github_user("7", "ada")])?
+        let who = desk_need(u.identity.clone())?
+        assert who.organization == .Some("ada") && who.accountID == .Some("7") && who.loginMethod == .Some("Individual_Pro")
+        assert other_sent(f).contains("https://api.github.com/user token t-one\n")
+        let again = plan_check("copilot", f, OTHER_NOW + 3600000.0, one, [], [seat_answer()])?
+        assert (desk_need(again.identity)?).organization == .Some("ada") && !other_sent(f).contains("api.github.com/user token")
+        // Another token is another question, also when GitHub does not answer it.
+        let two: Vec<(str, str)> = [("COPILOT_API_TOKEN", "t-two")]
+        let lost = plan_check("copilot", f, OTHER_NOW, two, [], [seat_answer()])?
+        assert (desk_need(lost.identity)?).organization.is_none() && lost.primary.is_some() && other_sent(f).contains("api.github.com/user token t-two")
+        let _ = plan_check("copilot", f, OTHER_NOW + 3600000.0, two, [], [seat_answer()])?
+        assert !other_sent(f).contains("api.github.com/user token")
+        let _ = plan_check("copilot", f, OTHER_NOW + 2.0 * DAY, two, [], [seat_answer()])?
+        assert other_sent(f).contains("api.github.com/user token t-two")
+        // The token itself is not kept, and a redacted report does not name the user.
+        assert !file_text("$f/state.json").contains("t-two")
+        let r = Report { provider: "copilot", at: OTHER_NOW, usage: .Some(u.clone()) }
+        assert std.json.encode(hide_report(r, .Full)).contains("ada")
+        for sight in [Sight.Hidden, .Redacted] { assert !std.json.encode(hide_report(r, sight)).contains("ada") }
+        // The same user twice is noticed.
+        assert twin_of(Report { provider: "copilot@Work", at: OTHER_NOW, usage: .Some(u) }, [r]) == "Copilot"
+    }
+}
+
+priv fn mistral_entry(day: str, model: str, value: str) -> str { "\"$model::api\":{\"input\":[{\"event_type\":\"t\",\"billing_metric\":\"m\",\"billing_group\":\"input\",\"timestamp\":\"${day}T08:00:00Z\",\"value\":$value,\"value_paid\":$value}]}" }
+priv fn mistral_answer(models: str) -> Vec<CaseReply> {
+    [reply_to("/v2/usage", "{\"completion\":{\"models\":{$models}},\"start_date\":\"2026-12-01T00:00:00Z\",\"end_date\":\"2026-12-31T00:00:00Z\",\"currency\":\"EUR\",\"currency_symbol\":\"€\",\"prices\":[{\"event_type\":\"t\",\"billing_metric\":\"m\",\"billing_group\":\"input\",\"price\":\"0.001\"}]}")]
+}
+priv fn section_of(u: Snapshot, title: str) -> Vec<str> { let out: Vec<str> = []; for d in u.details { if d.title == .Some(title.clone()) { for r in d.rows { out.push("${r.label}: ${r.value}") } } }; out }
+test "Mistral's spend is split by model, the most expensive first" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let web: Vec<str> = ["ory_session_x=1; csrftoken=c"]
+        let two = "${mistral_entry("2026-12-28", "small", "1000")},${mistral_entry("2026-12-27", "large", "4000")}"
+        let u = other_run("mistral", t.path(), [], web, [], mistral_answer(two))?
+        assert section_of(u, "Spend by model") == ["large: €4.0000", "small: €1.0000"] && row_of(u, "Top model") == "large"
+        // One model needs no list, and a sum that cannot be right says nothing about models.
+        let single = other_run("mistral", t.path(), [], web, [], mistral_answer(mistral_entry("2026-12-28", "small", "1000")))?
+        assert section_of(single, "Spend by model").is_empty() && row_of(single, "Top model") == "small"
+        let odd = other_run("mistral", t.path(), [], web, [], mistral_answer("$two,${mistral_entry("2026-12-28", "refund", "-500")}"))?
+        assert section_of(odd, "Spend by model").is_empty() && row_of(odd, "Top model").is_empty()
+    }
+}
+
+priv fn command_credits() -> CaseReply { reply_to("/billing/credits", "{\"credits\":{\"monthlyCredits\":10}}") }
+priv fn command_plan(id: str, end: str) -> CaseReply { reply_to("/billing/subscriptions", "{\"success\":true,\"data\":{\"planId\":\"$id\",\"currentPeriodEnd\":\"$end\"}}") }
+test "Command Code keeps the last plan while it cannot be read" {
+    provide { std.sys.Host } {
+        let t = other_folder()?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let key: Vec<(str, str)> = [("COMMANDCODE_API_KEY", "k-one")]
+        let down = CaseReply { matches: "/billing/subscriptions", status: 503, body: "" }
+        let plan = command_plan("individual-pro", "2027-01-20T00:00:00Z")
+        // Nothing is known yet.
+        assert (plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), down.clone()])?).tertiary.is_none()
+        let good = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), plan.clone()])?
+        let kept = plan_check("commandcode", f, OTHER_NOW + 3600000.0, key, [], [command_credits(), down.clone()])?
+        for u in [good, kept] { let w = desk_need(u.tertiary.clone())?; assert std.f64.abs(w.usedPercent - 200.0 / 3.0) < 0.001 && w.resetsAt == parse_date("2027-01-20T00:00:00Z", 0.0) }
+        // Not for another key, not for longer than a day, and not after the period.
+        assert (plan_check("commandcode", f, OTHER_NOW, [("COMMANDCODE_API_KEY", "k-two")], [], [command_credits(), down.clone()])?).tertiary.is_none()
+        assert (plan_check("commandcode", f, OTHER_NOW + 1.1 * DAY, key, [], [command_credits(), down.clone()])?).tertiary.is_none()
+        let _ = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), command_plan("individual-pro", "2026-12-28T15:00:00Z")])?
+        assert (plan_check("commandcode", f, OTHER_NOW + 3600000.0, key, [], [command_credits(), down.clone()])?).tertiary.is_none()
+        // An answer without a plan ends it.
+        let _ = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), plan])?
+        let _ = plan_check("commandcode", f, OTHER_NOW, key, [], [command_credits(), reply_to("/billing/subscriptions", "{\"success\":true,\"data\":null}")])?
+        assert (plan_check("commandcode", f, OTHER_NOW + 60000.0, key, [], [command_credits(), down])?).tertiary.is_none()
+        assert !file_text("$f/state.json").contains("k-one")
+    }
+}

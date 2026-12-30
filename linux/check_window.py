@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,12 +27,23 @@ Gdk, GLib, Gtk = desktop.Gdk, desktop.GLib, desktop.Gtk
 asked = scratch / "asked"
 asked.write_text("")
 standin = scratch / "bloodbar"
+signed = scratch / "signed"
 standin.write_text(f"""#!/bin/bash
+if [[ $1 = login || $1 = logout ]]; then printf '%s\\n' "$BLOODBAR_HOME" "$@" >'{signed}'; exit; fi
 if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; fi
 exec '{root}/bloodbar' "$@"
 """)
 standin.chmod(standin.stat().st_mode | stat.S_IXUSR)
 desktop.CLI = str(standin)
+
+# Stand-ins for a terminal and for Claude Code, which only has to be there. No sign-in starts.
+tools = scratch / "bin"
+tools.mkdir()
+for name, text in (("claude", "exit 9"), ("xdg-terminal-exec", 'exec "$@" </dev/null')):
+    (tools / name).write_text(f"#!/bin/sh\n{text}\n")
+    (tools / name).chmod(0o755)
+os.environ["PATH"] = f"{tools}:{os.environ['PATH']}"
+autostart = home / ".config/autostart/sh.edl.bloodbar.desktop"
 
 now = time.time() * 1000
 hour = 3600000
@@ -46,7 +58,8 @@ def window(used, minutes, rest):
     {"provider": "claude", "at": now, "usage": {
         "primary": window(50, 300, 4 * hour), "secondary": window(25, 10080, 84 * hour),
         "identity": {"email": "someone@example.com", "loginMethod": "Max"},
-        "details": [{"title": "Keys", "rows": [{"label": "ci", "value": "$4.00", "progress": 0.25}]}]}},
+        "details": [{"title": "Keys", "rows": [{"label": "ci", "value": "$4.00", "progress": 0.25}],
+                     "chart": {"kind": "line", "title": "Requests", "points": [{"label": "Mon", "value": 3}, {"label": "Tue", "value": 9}]}}]}},
     {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "balance": 7, "period": "Spend"}}},
 ]))
 
@@ -89,8 +102,28 @@ def shown(text):
     return any(text in x for x in texts(app.window))
 
 
-def folds():
-    return [x for x in under(app.usage) if isinstance(x, Gtk.Expander)]
+def folds(name="Details"):
+    return [x for x in under(app.usage) if isinstance(x, Gtk.Expander) and x.get_label() == name]
+
+
+def script(*args):
+    """What a script gets from the installed program while the window runs."""
+    child = subprocess.Popen([str(root / "bloodbar"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    until(f"an answer to {args}", lambda: child.poll() is not None)
+    return child.returncode, child.stdout.read(), child.stderr.read()
+
+
+def drawn(view):
+    """How many colours the chart has on the screen."""
+    spot = view.get_allocation()
+    x, y = view.translate_coordinates(app.window, 0, 0)
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        Gtk.main_iteration_do(False)
+    whole = Gdk.pixbuf_get_from_window(app.window.get_window(), 0, 0, app.window.get_allocated_width(), app.window.get_allocated_height())
+    part = whole.new_subpixbuf(max(0, x), max(0, y), min(spot.width, whole.get_width() - x), min(spot.height, whole.get_height() - y))
+    data, line, size = part.get_pixels(), part.get_rowstride(), part.get_n_channels()
+    return len({data[r * line + c * size:r * line + c * size + 3] for r in range(part.get_height()) for c in range(part.get_width())})
 
 
 def names():
@@ -100,6 +133,25 @@ def names():
 def checks():
     until("the first figures", lambda: settled() and app.frame)
     assert asked.read_text().split() == ["refresh"]
+
+    # Started as at login: running, but without a window. Scripts reach it, and opening the app shows it.
+    assert not app.window.get_visible()
+    code, out, _ = script("window", "figures")
+    figures = json.loads(out)
+    assert code == 0 and figures["version"] == 1 and not figures["busy"] and not figures["failed"], out
+    assert [x["id"] for x in figures["providers"]] == ["claude", "exa"]
+    first = figures["providers"][0]["quotas"][0]
+    assert (first["label"], first["used"], round(first["percent"])) == ("Session", 50, 50) and first["resetsAt"] > now
+    assert "someone" not in out and "example.com" not in out
+    assert not app.window.get_visible()
+    code, _, said = script("window", "everything")
+    assert code != 0 and "Use bloodbar window" in said
+    assert script("window", "refresh")[0] == 0
+    until("the check that a script asked for", settled)
+    assert asked.read_text().split() == ["refresh", "refresh"] and not app.window.get_visible()
+    asked.write_text("refresh\n")
+    assert script("menu")[0] == 0
+    until("the window", app.window.get_visible)
 
     # Forecast in words.
     assert re.search(r"Runs out in (59m|1h( 1m)?), (3h|2h 59m) early", " ".join(texts(app.usage))), texts(app.usage)
@@ -114,6 +166,22 @@ def checks():
     until("a refresh by hand", settled)
     assert asked.read_text().split() == ["refresh", "fresh"]
     assert [x.get_expanded() for x in folds()] == [True, False]
+
+    # Charts, drawn only when they are open.
+    [chart] = folds("Charts")
+    assert not [x for x in under(chart) if isinstance(x, desktop.Chart)]
+    app.window.resize(620, 900)
+    chart.set_expanded(True)
+    until("the charts", lambda: "Requests" in texts(chart))
+    [requests] = [x for x in under(chart) if isinstance(x, desktop.Chart) and x.chart["title"] == "Requests"]
+    requests.point_at(0.9)
+    assert requests.note.get_text() == "Tue · 9"
+    requests.point_at(None)
+    assert not requests.note.get_text()
+    until("a place for the chart", lambda: requests.area.get_allocated_width() > 100)
+    assert drawn(requests.area) > 3
+    assert desktop.spot([{"x": 0.1}, {"x": 0.5}, {"x": 0.6}], "window", 0.95) == 2
+    assert [desktop.spot([1, 2, 3], "bars", x) for x in (0, 0.5, 1)] == [0, 1, 2]
 
     # Copy a summary.
     press(app.window, "Copy Summary")
@@ -131,6 +199,34 @@ def checks():
     assert saved()["providers"] == ["exa", "claude"]
     app.present_usage()
     until("the new order", lambda: names() == ["Exa", "Claude"])
+
+    # Sign in and out, through a terminal and the provider's own tool.
+    app.settings("exa")
+    until("the page of Exa", lambda: shown("Place 1 of 2"))
+    assert not [x for x in under(app.prefs) if isinstance(x, Gtk.Button) and (x.get_label() or "").startswith("Sign")]
+    app.settings("claude")
+    until("the page of Claude", lambda: shown("Runs “claude auth login” in a terminal."))
+    asked.write_text("")
+    press(app.prefs, "Sign In…")
+    until("the sign-in", signed.exists)
+    until("its arguments", lambda: signed.read_text().split("\n") == [str(settings), "login", "--provider", "claude", ""])
+    until("a check after the sign-in", lambda: settled() and asked.read_text().split() == ["refresh"])
+    signed.unlink()
+    for answer, does in ((Gtk.ResponseType.CANCEL, False), (Gtk.ResponseType.OK, True)):
+        press(app.prefs, "Sign Out…")
+        [question] = [x for x in Gtk.Window.list_toplevels() if isinstance(x, Gtk.MessageDialog)]
+        question.response(answer)
+        if does:
+            until("the sign-out", lambda: signed.exists() and signed.read_text().split("\n")[1:2] == ["logout"])
+        else:
+            assert not signed.exists()
+    until("a check after the sign-out", lambda: settled() and len(asked.read_text().split()) == 2)
+    # Without any terminal the window says what to type.
+    known, desktop.TERMINALS = desktop.TERMINALS, [["no-such-terminal"]]
+    press(app.prefs, "Sign In…")
+    assert shown("Run this in one: bloodbar login --provider 'claude'")
+    desktop.TERMINALS = known
+    asked.write_text("refresh\nfresh\n")
 
     # General settings.
     app.settings()
@@ -157,6 +253,27 @@ def checks():
     assert asked.read_text().split() == ["refresh", "fresh", "refresh"]
     app.present_usage()
     until("used figures", lambda: shown("50% used") and shown("25% used"))
+
+    # Start at login is off until the user turns it on.
+    app.settings()
+    until("the page again", lambda: shown("Percentages show"))
+    assert not autostart.exists()
+    press(app.prefs, "Start at login", Gtk.CheckButton)
+    until("the file for the login", lambda: settled() and autostart.exists())
+    assert "window background" in autostart.read_text()
+    until("the page again", lambda: shown("Percentages show"))
+    press(app.prefs, "Start at login", Gtk.CheckButton)
+    until("no file for the login", lambda: settled() and not autostart.exists())
+    # A file of the user's own stays, and the window says why.
+    until("the page again", lambda: shown("Percentages show"))
+    own = "[Desktop Entry]\nType=Application\nName=Mine\nExec=/my/own/wrapper\n"
+    autostart.write_text(own)
+    press(app.prefs, "Start at login", Gtk.CheckButton)
+    until("the reason", lambda: settled() and shown("has a command that BloodBar did not write"))
+    assert autostart.read_text() == own
+    [switch] = [x for x in under(app.prefs) if isinstance(x, Gtk.CheckButton) and x.get_label() == "Start at login"]
+    assert not switch.get_active()
+    autostart.unlink()
 
     # A change that cannot be saved says so and shows what is still in the file.
     app.settings()
@@ -187,7 +304,7 @@ def run():
 
 app = desktop.Desktop()
 GLib.timeout_add(50, run)
-app.run(["bloodbar"])
+app.run(["bloodbar", "window", "background"])
 if failure:
     raise failure[0]
 print("Window checks passed")

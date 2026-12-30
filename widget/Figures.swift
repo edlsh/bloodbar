@@ -11,6 +11,12 @@ struct FigureWindow: Codable, Equatable {
     var minutes: Int?
     /// Milliseconds since 1970.
     var resetsAt: Double?
+    /// Where the present speed leads, as BloodBar decided it: "short", "lasts", or "start" when it is too early to say. Nothing for a quota
+    /// that BloodBar does not forecast.
+    var forecast: String?
+    /// The longer quota that blocks this one, which then counts as used up, and what this one itself has used.
+    var blockedBy: String?
+    var own: Int?
     /// Pairs: the thousandths of the window's time that had passed, and the percentage used.
     var points: [[Int]]?
     /// Pairs: the minute since 1970 when an earlier window ended, and its highest percentage.
@@ -22,9 +28,30 @@ struct FigureWindow: Codable, Equatable {
         func pairs(_ all: [[Int]]?, _ most: Int, _ first: ClosedRange<Int>) -> Bool {
             (all ?? []).count <= most && (all ?? []).allSatisfy { $0.count == 2 && first.contains($0[0]) && (0...100).contains($0[1]) }
         }
-        return (0...100).contains(used) && label.count <= 40 && figure.count <= 8 && (minutes ?? 1) > 0
+        return (0...100).contains(used) && (0...100).contains(own ?? 0) && (forecast ?? "").count <= 40 && (blockedBy ?? "").count <= 80 && label.count <= 40 && figure.count <= 8 && (minutes ?? 1) > 0
             && pairs(points, 60, 0...1000) && pairs(past, 30, 0...Int(Int32.max))
     }
+}
+
+/// Finished texts, such as "$12.50". One that is missing is not reported by the provider.
+struct FigureMoney: Codable, Equatable {
+    static let notKnown = "Not known"
+
+    var left: String?
+    var today: String?
+    /// The day of `today` by this Mac's clock, such as "2026-12-28".
+    var day: String?
+    /// Over the last `days`.
+    var sum: String?
+    var days: Int?
+    /// Added up from the session logs at list prices.
+    var listed: Bool?
+    /// Not all logs were read yet.
+    var partial: Bool?
+    /// When the logs were read, in milliseconds since 1970, if that is not the time of the account's figures.
+    var at: Double?
+
+    fileprivate var isSound: Bool { [left, today, day, sum].allSatisfy { ($0 ?? "").count <= 40 } && (1...366).contains(days ?? 1) }
 }
 
 struct FigureAccount: Codable, Equatable {
@@ -41,12 +68,13 @@ struct FigureAccount: Codable, Equatable {
     /// The window that matters most.
     var first: Int?
     var windows: [FigureWindow]
+    var money: FigureMoney?
 
     var title: String { account.map { "\(name) · \($0)" } ?? name }
 
     fileprivate var isSound: Bool {
         !id.isEmpty && id.count <= 80 && provider.count <= 40 && name.count <= 40 && (account ?? "").count <= 40 && (rank ?? 0) >= 0
-            && windows.count <= 8 && first.map(windows.indices.contains) != false && windows.allSatisfy(\.isSound)
+            && windows.count <= 8 && first.map(windows.indices.contains) != false && windows.allSatisfy(\.isSound) && money?.isSound != false
     }
 }
 
@@ -57,6 +85,8 @@ struct Figures: Codable, Equatable {
     var showUsed: Bool
     /// Accounts that had no room.
     var more: Int
+    /// Whether the user lets widgets show amounts of money.
+    var amounts: Bool?
     var accounts: [FigureAccount]
 
     init?(text: Data) {
@@ -67,11 +97,27 @@ struct Figures: Codable, Equatable {
         self = data
     }
 
-    /// Whether every widget would look the same with `other`. See WidgetData.looksLike.
+    /// Whether the Amount widget would look the same with `other`.
+    func costsLike(_ other: Figures) -> Bool {
+        guard amounts == true || other.amounts == true else { return true }
+        // Every account counts, because the widget also says when one is off or has no amount.
+        func timeless(_ d: Figures) -> [FigureAccount] {
+            d.accounts.map { a in
+                var a = a
+                (a.windows, a.rank, a.first, a.at) = ([], nil, nil, a.at.map { _ in 0 })
+                if a.money?.at != nil { a.money?.at = 0 }
+                return a
+            }
+        }
+        return amounts == other.amounts && (more > 0) == (other.more > 0) && timeless(self) == timeless(other)
+    }
+    /// Whether every other widget would look the same with `other`. See WidgetData.looksLike.
     func looksLike(_ other: Figures) -> Bool {
         func timeless(_ d: Figures) -> Figures {
             var d = d
+            d.amounts = nil
             for i in d.accounts.indices {
+                d.accounts[i].money = nil
                 d.accounts[i].at = d.accounts[i].at.map { _ in 0 }
                 for k in d.accounts[i].windows.indices { d.accounts[i].windows[k].points = nil }
             }
@@ -131,10 +177,18 @@ extension SharedCopy {
     func figures() -> Figures? { contents(of: figuresFile, most: Figures.mostBytes).flatMap(Figures.init(text:)) }
 
     func write(figures text: Data) throws -> Change {
-        guard let new = Figures(text: text) else { throw CocoaError(.coderInvalidValue) }
         let old = figures()
-        if old == new { return .none }
-        try replace(figuresFile, with: text)
-        return old.map(new.looksLike) == true ? .unseen : .visible
+        do {
+            guard let new = Figures(text: text) else { throw CocoaError(.coderInvalidValue) }
+            if old == new { return .none }
+            try replace(figuresFile, with: text)
+            return old.map(new.looksLike) == true ? .unseen : .visible
+        } catch {
+            // No figures are better than amounts that the user has turned off.
+            struct Switch: Decodable { var amounts: Bool? }
+            let isOn = (try? JSONDecoder().decode(Switch.self, from: text))?.amounts == true
+            if !isOn && (old == nil || old?.amounts == true) { try? FileManager.default.removeItem(at: figuresFile) }
+            throw error
+        }
     }
 }

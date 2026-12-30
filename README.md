@@ -96,12 +96,13 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 The chart icon shows it over time.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
-Cloudflare AI Gateway. Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes
-that for free only with a local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the
-price is not known.
+Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings.
+Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes that for free only with a
+local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
 activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+A sum says **so far** while a provider's figures for some of its days are missing.
 A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
@@ -111,7 +112,10 @@ looking at still shows up when it runs out early.
 company set for you.
 
 **Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
-percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**.
+percentages you choose, for sessions and weeks and for each provider. Other notices tell you when Codex or Claude won't last until
+the reset, when a quota has started again, when Codex's week or a saved limit reset is about to end unused, and when a sign-in has
+ended or worked. Warnings can also show as a large message on the screen. Turn on what you want in **Settings → General →
+Notifications**. **Send a test** in the same place shows whether notices reach you.
 
 **Outages.** An outage that a service reports shows in the menu, under its name, with the time of the service's last update. For
 Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trouble.
@@ -123,8 +127,8 @@ Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trou
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget, in notices, on the web page and under Usage in Settings. Accounts get numbers,
-and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, and
+organizations, in the menu, in the desktop widget, in the Linux window, in notices, on the web page and under Usage in Settings.
+Accounts get numbers, and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, and
 what you typed in Settings.
 It is off at first.
 
@@ -140,7 +144,11 @@ It is off at first.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. The icon can follow the page you opened last, the provider closest to its limit or the app in front, use the provider's own icon and mark service incidents. It can also show two providers above each other or up to four at once. With one icon per provider, each account can have its own. Until you change something, the menu bar stays as it is.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own, and a second quota next to the first. Size, height, two lines and a green or red mark for the pace are up to you. The icon can follow the page you opened last, the provider closest to its limit or the app in front, use the provider's own icon, mark service incidents and turn red for a minute when a quota runs low. It can also show two providers above each other or up to four at once. With one icon per provider, each account can have its own. Until you change something, the menu bar stays as it is.
+
+**No icon to click?** If you hid BloodBar's icon, open BloodBar again from Applications, and Settings opens. If BloodBar was not running, the first time only starts it, and the second time opens Settings.
+
+**Your keyboard.** While the menu is open, the left and right arrow keys go from provider to provider, and ⌘1 to ⌘9 open the tile at that place. **Settings → Keyboard** changes these keys. There you can also choose keys that work in any app: one shortcut opens and closes the menu, the other shows the next provider in the icon. Both have no keys until you choose some, and macOS asks for no permission. The icon shortcut works while the icon shows the first provider in the list or the one chosen in the menu; with several providers in one icon, or when the icon follows the closest limit or the app in front, it does nothing. While you record a shortcut, both pause, and recording stops when you click elsewhere, press Tab, or leave the window.
 
 **Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
@@ -183,10 +191,15 @@ Or download the [latest release](https://github.com/edlsh/bloodbar/releases/late
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
-3. Click the drop in the menu bar, then the gear. Choose **Add Provider…** and turn on yours.
+3. Click the drop in the menu bar, then the gear. Choose **Add Provider…** and turn on yours. A new install already has those of
+   Codex, Claude, Gemini and Antigravity that it finds on your Mac. **Settings → General → Find installed providers** looks again and
+   asks before it turns one on.
 
 If an item is locked, click **Allow Keychain Access…** in the menu, and macOS asks you. For the `bloodbar` command, open
 **Settings → Advanced** and link it.
+
+Sign-ins with a command line tool open in your Mac's default terminal, or in the one you choose in **Settings → General → Terminal**:
+Terminal, iTerm, Ghostty, Warp or Rex.
 
 <details>
 <summary><strong>Update</strong></summary>
@@ -287,8 +300,13 @@ icon means that the service reports trouble.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching
-identities, BloodBar flags the duplicate. Close the account’s sign-in windows before removing it. Removal deletes
+identities, BloodBar flags the duplicate. An added account can get another name at the end of its page. That changes only what is
+shown: its ID, keys, folder and history stay. Close the account’s sign-in windows before removing it. Removal deletes
 its BloodBar keys and private profile, not an existing profile or custom folder that you selected.
+
+The page of a provider that is on also says which source brought the current figures and, for Codex, Claude Code, Gemini CLI, Grok,
+Kimi, Kiro and Mistral Vibe, which version of the tool is installed. BloodBar runs the tool with `--version` for that, again only after
+an update of it. Claude Code is not started: its version comes from its files.
 
 </details>
 
@@ -422,6 +440,8 @@ figures. Both are off until you turn them on in **Settings → Claude → Option
   `~/.config/tcr.json` exists. It never opens that file, which holds sign-ins. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
   noncommercial use only.
 - When a limit has started again since the last figures, it shows as not known.
+- An added account can use one of claude-swap's folders as its **Sign-in folder**. BloodBar only reads there and never renews that sign-in.
+  Its checks use the same sign-in as claude-swap's own, so both can count toward Anthropic's limit on how often usage may be asked.
 - These are not BloodBar accounts: they have no history, no notifications and no place in the menu bar.
 - If a program isn't in a usual folder, enter its path in the same options.
 
@@ -481,21 +501,42 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   how they store their own sessions. Treat the whole folder as sensitive.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
   counts only with a key from the environment.
-- There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for
+- There is no telemetry. BloodBar talks to your providers, their status pages, other computers of yours if you turn that on, and [models.dev](https://models.dev) for
   prices once a day.
 
 </details>
+
+## Behind a proxy
+
+BloodBar's own requests can go through an `http://`, `https://` or `socks5://` proxy. That covers the providers, prices, status pages,
+updates and plugins. The first of these that names a proxy counts:
+
+1. **Settings → Advanced → Proxy**, for example `http://proxy.example:8080`. In `config.json` it is `proxy`. The word `direct` there
+   means no proxy at all, whatever your environment or macOS says.
+2. `https_proxy` or `all_proxy` in the environment, for example of a terminal.
+3. The HTTPS or SOCKS proxy in macOS's network settings.
+
+Private addresses and names ending in `.local`, `.localhost` or `.ts.net` are always asked directly. `no_proxy` adds exceptions to the
+last two, and macOS's own list adds more to the third. Neither changes a proxy that you entered in Settings.
+
+- **BloodBar never goes around the proxy.** When the proxy fails, or macOS does not say which one it uses, you see an error.
+- **Automatic configuration (a PAC file) is not read.** If macOS uses only that, BloodBar connects directly, and Settings tells you to
+  enter the address yourself.
+- A proxy that needs a name and password does not work. BloodBar does not accept them in the address.
+- Programs that BloodBar starts, such as `codex`, or a browser for a sign-in, follow their own settings.
 
 ## Command line
 
 ```sh
 bloodbar usage                                       # everything that is on; add --json for scripts
-bloodbar cost                                        # Codex and Claude, last 30 days
+bloodbar cost                                        # from the logs on this Mac, last 30 days
 bloodbar cost --period month-to-date --group-by project    # or --days 7, --group-by session, --breakdown
+bloodbar cost --provider codex --remote mini         # this computer and another one, through your SSH
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
+bloodbar account rename --provider factory@Work --name Office   # changes only the name that is shown
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
 bloodbar profiles                                    # available Mac browser profiles
@@ -518,6 +559,13 @@ come from the last check, and looking at them starts no new one. `bloodbar diagn
 or into a file with `--output FILE`. Neither has keys, cookies, email addresses, account names or answers in it. A folder that is not one of
 the usual ones shows only as "your own folder" or "a folder from your PATH", and a server of your own as "another server".
 
+**When it fails only now and then,** turn on the log on a Mac under Settings › Advanced. It is off by default. You choose whether it has only
+problems, every check, or every step. It is made from the same details, so it has no keys, account names or answers either. The file is
+`bloodbar.log` in the settings folder, only you can read it, and together with one older file it stays below 1 MB. Both stay when you turn the
+log off, until you click **Delete** there. No figure waits for the log, so an entry can be missing when several copies of BloodBar write at once.
+On the command line, `--verbose` (or `-v`) with `usage`, `guard` or `diagnose` says on standard error what BloodBar asks and what came of it,
+while the check runs.
+
 **Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
@@ -532,7 +580,7 @@ the usual ones shows only as "your own folder" or "a folder from your PATH", and
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names and keeping the Mac awake are optional | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names, keeping the Mac awake and agents on other computers over SSH are optional | Opening an agent on another computer |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

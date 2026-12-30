@@ -437,8 +437,8 @@ bloodbar plugins list                                # local JavaScript and Type
 bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. With `--timeout`, a slow service
-ends in exit code 69 after that many seconds; without it, a check can take minutes.
+`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. The same goes for Kimi’s
+monthly total. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
 **When a provider fails,** its page in Settings has **Details of this check**: the sources that BloodBar tried, the servers with their
 HTTP status, the browsers it searched, and which program it uses. You can copy them or save them as a file in the settings folder. They

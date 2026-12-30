@@ -148,6 +148,10 @@ extension ChartEntry {
         if let empty = course(w, checked)?.empty { return ("Runs out \(moment(empty))", resets) }
         return (w.forecast == "start" ? "Just started" : w.forecast == "lasts" ? "Lasts until reset" : "", resets)
     }
+    func spoken(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> String {
+        let (first, second) = outlook(w, checked)
+        return (isOver(w) ? [first, second] : ["\(w.figure) \(showUsed ? "used" : "left")", w.late ? "needs attention" : "", first, second]).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 
     struct Past: Equatable {
         /// The highest percentage of each window, the oldest first.
@@ -214,10 +218,6 @@ struct ChartView: View {
         }
         .lineLimit(1).fixedSize()
     }
-    private func spoken(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> String {
-        let (first, second) = entry.outlook(w, checked)
-        return [entry.isOver(w) ? "" : "\(w.figure) \(showUsed ? "used" : "left")", first, second].filter { !$0.isEmpty }.joined(separator: ", ")
-    }
 
     private func burn(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> some View {
         let (first, second) = entry.outlook(w, checked)
@@ -231,7 +231,7 @@ struct ChartView: View {
             .frame(width: 108, alignment: .leading)
             BurnChart(burn: entry.course(w, checked), late: w.late)
         }
-        .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(spoken(w, checked, showUsed))
+        .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(entry.spoken(w, checked, showUsed))
     }
     private func row(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> some View {
         let (first, second) = entry.outlook(w, checked)
@@ -247,7 +247,7 @@ struct ChartView: View {
             .frame(width: 136, alignment: .leading)
             BurnChart(burn: entry.course(w, checked), late: w.late)
         }
-        .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(spoken(w, checked, showUsed))
+        .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(entry.spoken(w, checked, showUsed))
     }
 
     private func past(_ w: FigureWindow) -> some View {

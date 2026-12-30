@@ -209,6 +209,12 @@ struct Tests {
         check("says how old a chart is and still which quota it shows", said(ended, later: 7199).age == nil && said(ended, later: 7199).corner == "Session"
             && said(ended, later: 7200).age == "From \(QuotaView.moment(checked, now: checked + 7200))" && said(ended, later: 7200).corner == "Session · From \(QuotaView.moment(checked, now: checked + 7200))")
 
+        var red = window(91, gone: 0.4, "lasts")
+        let calm = said(red).spoken(red, checked, false)
+        red.late = true
+        check("speaks the red sign like the other widgets, and only while it is there", calm.hasPrefix("9% left, Lasts until reset, Resets ") && said(red).spoken(red, checked, false).hasPrefix("9% left, needs attention, Lasts until reset, Resets ")
+            && said(red, later: 3600).spoken(red, checked, false) == "Reset, New figure not known yet")
+        check("has no course after the reset", said(red, later: 3599).course(red, checked) != nil && said(red, later: 3600).course(red, checked) == nil)
         let soon = window(80, gone: 0.4, "short")
         check("promises no moment that has passed", said(soon, later: 599).outlook(soon, checked).0.hasPrefix("Runs out") && said(soon, later: 599).course(soon, checked)?.ahead != nil
             && said(soon, later: 600).outlook(soon, checked).0.isEmpty && said(soon, later: 600).course(soon, checked)?.ahead == nil && said(soon, later: 600).course(soon, checked)?.line.count == 3 && said(soon, later: 599).moments.contains(checked + 600))

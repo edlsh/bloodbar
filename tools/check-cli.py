@@ -127,6 +127,18 @@ def check(cli, home):
         os.killpg(other.pid, 9)
         other.wait()
 
+    # Ctrl-C reaches only the command itself, also without a time limit.
+    for args in (["usage", *asking, "--no-cost"], ["guard", *asking]):
+        stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
+        command = subprocess.Popen([*box, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        until = time.monotonic() + 15
+        while len(pids()) < 2 and time.monotonic() < until:
+            time.sleep(.02)
+        os.killpg(command.pid, signal.SIGINT)
+        code = command.wait(timeout=10)
+        assert len(pids()) == 2 and not stay(15), (args, "programs outlived Ctrl-C")
+        assert code == 130, (args, code)
+
     # A server answers late questions from what goes on in the background. When it ends, so do its programs.
     run("enable", "--provider", "amp")
     run("disable", "--provider", "codex")

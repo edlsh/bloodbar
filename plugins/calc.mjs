@@ -2,18 +2,26 @@
 const DAY = 86400000;
 const LAST = 8.64e15;
 
-const zones = new Map();
+// Each formatter takes about 40 KB outside of what Node cleans up in time. So they are kept, and a plugin gets only a few.
+const MOST = 32;
+function few(make) {
+  const kept = new Map();
+  return name => {
+    if (!kept.has(name)) {
+      if (kept.size >= MOST) throw new RangeError(`more than ${MOST} different time zones or currencies`);
+      kept.set(name, make(name));
+    }
+    return kept.get(name);
+  };
+}
+const clock = few(zone => new Intl.DateTimeFormat("en-US", {
+  timeZone: zone, calendar: "gregory", hourCycle: "h23", era: "short",
+  year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+}));
+const money = few(code => new Intl.NumberFormat("en-US", {style: "currency", currency: code, roundingMode: "halfEven"}));
 function wallClock(zone) {
   if (typeof zone !== "string" || !zone) throw new RangeError("invalid time zone");
-  let format = zones.get(zone);
-  if (!format) {
-    format = new Intl.DateTimeFormat("en-US", {
-      timeZone: zone, calendar: "gregory", hourCycle: "h23", era: "short",
-      year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
-    });
-    zones.set(zone, format);
-  }
-  return format;
+  return clock(zone);
 }
 function utc(year, month, day, time = 0) {
   // Date.UTC takes the years 0 to 99 as 1900 to 1999.
@@ -60,5 +68,5 @@ export function addMonths(at, months, zone) {
 
 export function currency(value, code) {
   if (typeof code !== "string" || !/^[A-Za-z]{3}$/.test(code)) throw new RangeError("invalid currency code");
-  return new Intl.NumberFormat("en-US", {style: "currency", currency: code, roundingMode: "halfEven"}).format(value);
+  return money(code.toUpperCase()).format(value);
 }

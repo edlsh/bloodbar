@@ -32,7 +32,7 @@ bloodbar plugin secret unset acme-usage API_KEY
 bloodbar plugins disable acme-usage
 ```
 
-Approval pins the source, the declared permissions and the server addresses. Changing any of them invalidates the approval and access to the saved keys. Remove the keys before removing the plugin file. For temporary use you can set `BLOODBAR_PLUGIN_10_ACME_USAGE_API_KEY`. The number is the ID length; the setting name keeps its original case. For declared plain settings, create a sibling `acme-usage.json` with string values; the plugin sees only those settings via `ctx.settings.get`.
+Approval pins the source, the declared permissions and the server addresses. Changing any of them invalidates the approval and access to the saved keys. Remove the keys before removing the plugin file. Stored values stay after `disable`, and another plugin with the same ID can read them once you approve it. `bloodbar plugins forget ID` deletes them together with the approval, also when the plugin file is already gone. For temporary use you can set `BLOODBAR_PLUGIN_10_ACME_USAGE_API_KEY`. The number is the ID length; the setting name keeps its original case. For declared plain settings, create a sibling `acme-usage.json` with string values; the plugin sees only those settings via `ctx.settings.get`.
 
 If a plugin fails, `bloodbar plugins fetch acme-usage --log` also prints what it wrote with `ctx.log`, and its own error.
 
@@ -77,15 +77,15 @@ With plain HTTP, others in the same network can read the key.
 
 ## Several keys
 
-The key named in `auth` is attached by the host, and the plugin never sees it: `ctx.settings.getSecret` returns a placeholder for it. A plugin can read every other setting of type `secure` that it declares. `inspect` lists these under `readableKeys`. A plugin can send them only to its approved addresses, so approve it only if you trust what it does with them. It never gets a key of another plugin or provider.
+The key named in `auth` is attached by the host, and the plugin never sees it: `ctx.settings.getSecret` returns a placeholder for it. A plugin can read every other setting of type `secure` that it declares. `inspect` lists these under `readableKeys`. A plugin can send them only to its approved addresses, so approve it only if you trust what it does with them. It never gets a key of another plugin or provider. `approve` says which keys the plugin reads itself, and where the one in `auth` goes.
 
 ## What a plugin can use
 
-- **Requests:** `ctx.http.get`, `getJSON`, `post` and `postJSON` with a JSON body or `form`, `getWithOptional`, `checkStatus`, `timeoutSeconds`, `retryPolicy: "transientIdempotent"`. Several requests can run at the same time.
+- **Requests:** `ctx.http.get`, `getJSON`, `post` and `postJSON` with a JSON body or `form`, `getWithOptional`, `checkStatus`, `timeoutSeconds`, `retryPolicy: "transientIdempotent"`. Several requests can run at the same time. If a service answers with 408, 429, 500, 502, 503 or 504, BloodBar runs the plugin once more, so a POST can be sent a second time. With the capability `http-status` the plugin gets such answers and decides itself.
 - **Settings:** `ctx.settings.get`, `getSecret`.
 - **Dates and numbers:** `ctx.date` with `nextDailyReset` and `addMonths`, `ctx.format`, `ctx.pct`, `amountFromPercent`, `finiteNumber`, `isDetailLabel`, `ctx.env.timeZone`.
 - **Text:** `ctx.html`, `ctx.jwt.decode`, which doesn't verify the signature, and `ctx.log`.
-- **Memory:** `ctx.cache` lasts for one run. `ctx.storage` keeps values between runs and needs the capability `persistent-storage`: at most 64 values, 16 KiB each and 64 KiB together, in `plugin-storage/ID.json`. They are not encrypted, so no key can be stored there.
+- **Memory:** `ctx.cache` lasts for one run. `ctx.storage` keeps values between runs and needs the capability `persistent-storage`: at most 64 values, 16 KiB each and 64 KiB together, in `plugin-storage/ID.json`. They are not encrypted. BloodBar does not store a key of 8 or more characters as it is, but it cannot recognize a shorter one or one that the plugin rewrote.
 - **Failures:** `ctx.fail`. Its message is shown. For any other error you see only that the plugin stopped.
 
 The answer can have `primary` through `tertiary`, `extraWindows`, `cost`, `costUsage`, `identity`, `subscriptionRenewsAt`, `subscriptionExpiresAt`, `dataConfidence` and `details` with progress, severity and charts, as in [CodexBar's format](https://github.com/steipete/CodexBar/blob/v0.88.3/docs/plugins.md#snapshot-result). `iconProvider` and `menuBarItems` are ignored.
@@ -93,7 +93,8 @@ The answer can have `primary` through `tertiary`, `extraWindows`, `cost`, `costU
 ## Boundaries
 
 - Scripts run in a separate QuickJS WebAssembly context with no Node globals, imports, file access, browser cookies or shell. A separate, short-lived Node process hosts the engine; it receives no inherited user environment. A plugin can read and return data from its approved addresses. Only approve code and services you trust.
-- Addresses in the source are HTTPS origins, plus unauthenticated HTTP on `127.0.0.1`. No redirects. DNS is resolved once per request and pinned; only an address that you entered may be in a private network. A plugin with `auth` sends that key to every address it declares, so check all of them.
-- The host attaches `bearer`, `x-api-key`, `authorization-scheme` or a custom header. An answer that contains one of the keys is refused.
+- Addresses in the source are HTTPS origins, plus HTTP on `127.0.0.1` for plugins without `auth`. No redirects. DNS is resolved once per request and pinned; only an address that you entered may be in a private network. A plugin with `auth` sends that key to every address it declares, so check all of them.
+- The host attaches `bearer`, `x-api-key`, `authorization-scheme` or a custom header. If a service repeats that key in the headers or the body of its answer, the answer is refused. A key that the service encodes, for example as Base64, is not noticed. Keys that the plugin reads itself are not looked for in answers. BloodBar keeps them out of the plugin's figures, log and stored values only as they are and from 8 characters on. A plugin that rewrites a key can get it past that.
 - TypeScript must use erasable syntax. Browser sign-ins are not supported yet.
-- Maximum 1 MiB source, 16 MiB guest heap, 32 requests, 1 MiB per response and 20 seconds per run.
+- Maximum 1 MiB source, 32 MiB of memory for the script, 1 MiB per response, and 64 requests per run, including repeated and optional ones.
+- A run ends after 20 seconds. A script that is stuck inside one built-in function cannot be interrupted there; BloodBar then stops the whole process, after 27 seconds at most, or after 4 when it only inspects the plugin.

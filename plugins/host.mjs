@@ -8,7 +8,7 @@ import https from "node:https";
 import net from "node:net";
 import * as module from "node:module";
 import variant from "@jitl/quickjs-singlefile-mjs-release-sync";
-import {newQuickJSWASMModuleFromVariant} from "quickjs-emscripten-core";
+import {newQuickJSWASMModuleFromVariant, newVariant} from "quickjs-emscripten-core";
 import * as calculations from "./calc.mjs";
 import {usage} from "./answer.mjs";
 import {Refusal, checkedText, isNobody, isPrivate, parsed, requireThat, reserved, validate} from "./manifest.mjs";
@@ -16,6 +16,8 @@ import {Refusal, checkedText, isNobody, isPrivate, parsed, requireThat, reserved
 const guest = readFileSync(new URL("./guest.js", import.meta.url), "utf8");
 const size = 1024 * 1024;
 const TOTAL = 20000;
+// Every request that leaves in one run, with repeated and optional ones.
+const REQUESTS = 64;
 // What a script reads for the key that only the host attaches.
 const STAND_IN = "attached-by-bloodbar";
 
@@ -107,12 +109,15 @@ function delay(reply) {
   const after = Number(reply?.headers["retry-after"] || NaN);
   return Math.min(10, Number.isFinite(after) && after >= 0 ? after : 1) * 1000;
 }
+/** JSON can write the same text differently, such as "\/" for a slash. */
+const unescaped = text => text.replace(/\\(?:u([0-9a-f]{4})|(.))/gi, (_, code, sign) => code ? String.fromCharCode(parseInt(code, 16)) : sign);
 const rest = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** One plugin run: its approved addresses, its keys and the time it has left. */
 function network({manifest, entered}, secrets, until) {
   const stop = new AbortController();
   const secret = manifest.auth && secrets[manifest.auth.secret];
+  let sent = 0;
 
   function prepare(call) {
     const url = parsed(call.url);
@@ -122,6 +127,7 @@ function network({manifest, entered}, secrets, until) {
     return {url, method: call.method, headers, body: bodyFor(call, headers), limit: seconds(call.options?.timeoutSeconds, 1, 90, 15)};
   }
   async function send({url, method, headers, body, limit}) {
+    requireThat(++sent <= REQUESTS, `The plugin sent more than ${REQUESTS} requests`);
     const address = await destination(url, entered.has(url.origin));
     const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(Math.max(1, Math.min(limit, until - Date.now())))]);
     const family = net.isIP(address);
@@ -140,7 +146,7 @@ function network({manifest, entered}, secrets, until) {
         res.on("end", () => {
           if (!["", "identity"].includes(res.headers["content-encoding"] ?? "")) return reject(new Refusal("The service sent a compressed answer"));
           const bodyText = Buffer.concat(bytes).toString("utf8");
-          if (secret && bodyText.includes(secret)) return reject(new Refusal("The service sent the key back"));
+          if (secret && [bodyText, unescaped(bodyText), ...res.rawHeaders].some(text => text.includes(secret))) return reject(new Refusal("The service sent the key back"));
           const headers = Object.fromEntries(Object.entries(res.headers).filter(([k]) => !/^set-cookie/.test(k)).map(([k, v]) => [k, String(v)]));
           resolve({bodyText, status: res.statusCode, url: url.href, headers});
         });
@@ -181,7 +187,9 @@ function network({manifest, entered}, secrets, until) {
 
 /** The plugin's functions, called one at a time with a deadline each. */
 async function sandbox(js) {
-  const engine = await newQuickJSWASMModuleFromVariant(variant);
+  // QuickJS does not count everything in its own limit, such as the contents of typed arrays. 512 pages are 32 MiB.
+  const wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 512});
+  const engine = await newQuickJSWASMModuleFromVariant(newVariant(variant, {wasmMemory}));
   const c = engine.newContext();
   c.runtime.setMemoryLimit(16 * size);
   c.runtime.setMaxStackSize(256 * 1024);
@@ -241,14 +249,12 @@ function storable(values, known) {
 async function attempt(plugin, web, input, until) {
   plugin.call("start", 2000, JSON.stringify(input));
   const running = new Map();
-  let requests = 0;
   for (;;) {
     const left = () => Math.max(1, Math.min(2000, until - Date.now()));
     plugin.settle(left());
     const turn = plugin.call("next", left());
     if (!turn.calls) return turn;
     for (const {id, ...call} of turn.calls) {
-      requireThat(++requests <= 32, "The plugin sent more than 32 requests");
       running.set(id, web.answer(call).then(result => ({id, ...result}), stopped => ({id, stopped})));
     }
     requireThat(running.size && Date.now() < until, running.size ? "The plugin took longer than 20 seconds" : "The plugin never finished");

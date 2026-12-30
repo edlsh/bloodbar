@@ -8,36 +8,7 @@ pub extern service LocalAgents {
     @objc("activateWithOptions:") fn activate(app: Obj, options: u64) -> bool
 }
 
-@derive(std.Json)
-priv struct SessionInfo {
-    id: str, provider: str, pid: u32, dialect: Option<str> = .None
-    host: str = "local", source: str = "cli", state: str = "active"
-    cwd: Option<str> = .None, projectName: Option<str> = .None
-    startedAt: str, lastActivityAt: Option<str> = .None
-}
-priv struct LiveSession { info: SessionInfo, parents: Vec<str> }
-priv fn process_rows(text: str) -> Vec<LiveSession> {
-    let out: Vec<LiveSession> = []
-    for row in text.split("\n") {
-        let fields = row.split("\t")
-        if fields.len() != 5 { continue }
-        let pid = std.num.parse_u32(fields[0]) ?? continue
-        let start = std.num.parse_u64(fields[2]) ?? continue
-        let tool = fields[3].clone()
-        let pi = tool == "pi" || tool == "omp"
-        let id = "$tool:$pid:$start"
-        let info = SessionInfo { id, provider: if pi { "pi" } else { tool.clone() }, pid, startedAt: iso(start.to_f64() * 1000.0) }
-        if pi { info.dialect = .Some(tool.clone()) }
-        if fields[4].starts_with("/") {
-            info.cwd = .Some(fields[4].clone())
-            info.projectName = (try std.path.file_name(fields[4])).ok()
-        }
-        out.push(LiveSession { info, parents: fields[1].split(",") })
-    }
-    out
-}
-
-priv fn focus_host(row: LiveSession) -> bool needs { LocalAgents, Cocoa } {
+pub fn focus_host(row: Agent) -> bool needs { LocalAgents, Cocoa } {
     if std.os.target_os() != 1u8 { return false }
     let pool = Cocoa.pool()
     defer Cocoa.drain(pool)
@@ -49,35 +20,32 @@ priv fn focus_host(row: LiveSession) -> bool needs { LocalAgents, Cocoa } {
     }
     false
 }
-pub fn sessions_command(args: Vec<str>) -> u8 needs { LocalAgents, Cocoa, std.sys.Stdio } {
+pub fn sessions_command(args: Vec<str>, at: Place, s: Settings) -> u8 needs { LocalAgents, Cocoa, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let focus = args.get_cloned(1) == .Some("focus")
     if focus {
         if args.len() != 3 { std.sys.Stdio.eprintln("Expected sessions focus ID."); return 64 }
     } else {
         for i in 1..args.len() { if args[i] != "--json" && args[i] != "--json-v2" && args[i] != "--pretty" { std.sys.Stdio.eprintln("Expected sessions [--json|--json-v2] [--pretty]."); return 64 } }
     }
-    let bytes = Vec.filled<u8>(1048576, 0)
-    let n = LocalAgents.processes(mut bytes.items.slice_mut(0, 1048576), 1048576)
-    if n < 0 || n > 1048576 { std.sys.Stdio.eprintln("Could not enumerate local agent processes."); return 1 }
-    let rows = process_rows(std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? return 1)
+    let now = now_ms()
+    let .Some(rows) = running_agents(at, s, now) else { std.sys.Stdio.eprintln("Could not enumerate local agent processes."); return 1 }
+    if focus {
+        let .Some(a) = agent_with(rows, args[2]) else { std.sys.Stdio.eprintln("No such live session."); return 1 }
+        if focus_host(a) { return 0 }
+        std.sys.Stdio.eprintln("No Mac application could be activated for that session.")
+        return 2
+    }
     let result: Vec<SessionInfo> = []
     for row in rows {
-        if focus {
-            if row.info.id == args[2] {
-                if focus_host(row) { return 0 }
-                std.sys.Stdio.eprintln("No Mac application could be activated for that session.")
-                return 2
-            }
-        } else if !args.contains("--json") || args.contains("--json-v2") || row.info.provider != "pi" {
+        if !args.contains("--json") || args.contains("--json-v2") || row.info.provider != "pi" {
             result.push(row.info.clone())
         }
     }
-    if focus { std.sys.Stdio.eprintln("No such live session."); return 1 }
     if args.contains("--json") || args.contains("--json-v2") {
         say(if args.contains("--pretty") { std.json.encode_pretty(result) } else { std.json.encode(result) })
     } else {
-        if result.is_empty() { say("No live agent sessions.") } else { say("AGENT   PID      PROJECT   SESSION") }
-        for r in result { say("${r.dialect ?? r.provider}   ${r.pid}   ${r.projectName ?? "–"}   ${r.id}") }
+        if result.is_empty() { say("No live agent sessions.") } else { say("AGENT   STATE     WHERE     PID      PROJECT   SESSION") }
+        for r in rows { say("${r.info.dialect ?? r.info.provider}   ${r.doing()}   ${r.place()}   ${r.info.pid}   ${r.info.projectName ?? "–"}   ${r.info.id}") }
     }
     0
 }

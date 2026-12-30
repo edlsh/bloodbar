@@ -23,7 +23,8 @@ struct WidgetItem: Codable, Equatable {
 extension WidgetData {
     init(items: [WidgetItem]) { version = 1; showUsed = false; more = 0; self.items = items }
 
-    /// The widgets that look different now. macOS redraws each only a few dozen times a day, so a change that one does not show must not count.
+    /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
+    /// does not count here, so a change of one account also redraws the widgets of the others.
     static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, money: Bool = false, large: Bool) -> [String] {
         (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"] : []) + (money ? ["BloodBarAmount"] : [])
     }

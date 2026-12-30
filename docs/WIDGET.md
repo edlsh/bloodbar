@@ -18,10 +18,10 @@ A quota that is nearly used up, or that ends before its reset, is red and has a 
 ## How the figures get there
 
 1. After a refresh or a change of settings, the menu app starts `BloodBar widget-sync`, a short-lived copy of itself. There is never more than one.
-2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` and `figures.json` to the App Group folder, and asks macOS to redraw the widgets that show something else now. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
+2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` and `figures.json` to the App Group folder, and asks macOS for a redraw when something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
 3. `Contents/PlugIns/BloodBarWidget.appex` reads them. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
-macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
+macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. A change of the most urgent quotas redraws Quotas. A change of any account redraws every One Account, All Accounts and Switcher, also those that show another account. When a large Quotas is on the desktop, it redraws every Quotas too. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
 
 ## What is shared
 

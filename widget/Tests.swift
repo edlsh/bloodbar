@@ -78,7 +78,7 @@ struct Tests {
         let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("figures.json").path)[.posixPermissions] as? Int
         check("lets only this user read the figures", mode == 0o600)
 
-        check("redraws only the widgets that show a change", WidgetData.redrawn(quotas: .visible, figures: .none, large: false) == ["BloodBarQuotas"]
+        check("redraws only the kinds of widgets that can show a change", WidgetData.redrawn(quotas: .visible, figures: .none, large: false) == ["BloodBarQuotas"]
             && WidgetData.redrawn(quotas: .unseen, figures: .visible, large: false) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"]
             && WidgetData.redrawn(quotas: .unseen, figures: .visible, large: true).first == "BloodBarQuotas" && WidgetData.redrawn(quotas: .unseen, figures: .unseen, large: true).isEmpty)
 
@@ -129,6 +129,8 @@ struct Tests {
         check("goes back to the first account when the shown one is off", Pager(all, at: "gone")?.shown.id == "claude")
         copy.turn(to: String(repeating: "x", count: 400))
         check("does not remember what is no account", copy.page() == work.id)
+        let rights = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("page.txt").path)[.posixPermissions] as? Int
+        check("lets only this user read which account is shown", rights == 0o600)
         try charts(all, now)
         amounts(all)
         check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is off" && ProviderChoice.name("factory", in: all) == "Droid")

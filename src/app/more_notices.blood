@@ -33,31 +33,23 @@ pub fn more_notice_lines(s: Settings) -> Vec<DeskLine> {
 /// Something that can be told about a window: the kind of notice and the window's place, and when it ends (0 if nobody knows).
 priv struct Topic { name: str, end: f64 = 0.0, span: f64 = 0.0 }
 priv fn Told.on(t: Told, r: Report, x: Topic) -> bool { t.provider == r.provider && t.window == x.name && ends_alike(t.reset, x.end, x.span) }
-/// The lowest level at which it was told. As for the warnings, an account and figures without a name have notes of their own, and one
-/// keeps the other quiet while both can be the same.
-pub fn NoticeLog.told(log: NoticeLog, r: Report, account: str, x: Topic) -> Option<u64> {
-    let last = log.last.lookup(r.provider) ?? ""
-    let out: Option<u64> = .None
-    for t in log.more {
-        if !t.on(r, x) || !(t.account == account || (account.is_empty() && t.account == last) || (t.account.is_empty() && !t.apart.contains(account))) { continue }
-        out = .Some(std.num.min(t.level, out ?? t.level))
-    }
-    out
+/// Whether this was not told yet, or only at a higher level. The log then has it.
+pub fn NoticeLog.is_new(mut log: NoticeLog, r: Report, account: str, x: Topic, level: u64) -> bool {
+    let quiet = others_told(mut log.more, account, log.last.lookup(r.provider) ?? "", { t => t.on(r, x) }, { _ => false })
+    let own = Told { provider: r.provider.clone(), account: account.clone(), window: x.name.clone(), level: 100 }
+    for t in log.more { if t.on(r, x) && t.account == account { own = t.clone() } }
+    log.more.retain { t => !t.on(r, x) || t.account != account }
+    let news = level < own.level && level < quiet
+    // What was told about nobody in particular goes on under the name that comes later, not the other way round.
+    if news { own.level = level } else if !account.is_empty() { own.level = std.num.min(own.level, quiet) }
+    own.reset = x.end
+    if own.level < 100 { log.more.push(own) }
+    news
 }
 /// It is not so any more, so it can be told again. Figures without a name that still say it are then somebody else's.
 pub fn NoticeLog.forget(mut log: NoticeLog, r: Report, account: str, x: Topic) {
     log.more.retain { t => !t.on(r, x) || t.account != account }
-    if account.is_empty() { return }
-    for i in 0..log.more.len() { if log.more[i].on(r, x) && log.more[i].account.is_empty() && !log.more[i].apart.contains(account) { log.more[i].apart.push(account.clone()) } }
-}
-pub fn NoticeLog.note(mut log: NoticeLog, r: Report, account: str, x: Topic, level: u64) {
-    let own: Option<Told> = .None
-    for t in log.more { if t.on(r, x) && t.account == account { own = .Some(t.clone()) } }
-    // What was told about the account is not noted for nobody as well.
-    if account.is_empty() && own.is_none() { if log.told(r, account, x) is .Some(n) { if n <= level { return } } }
-    log.more.retain { t => !t.on(r, x) || t.account != account }
-    let apart: Vec<str> = if own is .Some(t) { t.apart.clone() } else { [] }
-    log.more.push(Told { provider: r.provider.clone(), account: account.clone(), window: x.name.clone(), level, reset: x.end, apart })
+    let _ = others_told(mut log.more, account, log.last.lookup(r.provider) ?? "", { t => t.on(r, x) }, { _ => true })
 }
 
 priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, mut out: Vec<Notice>) {
@@ -77,9 +69,7 @@ priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account
         // It lasts again, so running out is news the next time.
         if p.empty_in >= p.rest { log.forget(r, account, topic); continue }
         if !p.early { continue }
-        let known = log.told(r, account, topic).is_some()
-        log.note(r, account, topic, 0)
-        if !known { out.push(Notice { title: "${w.name}: ${title} will not last", words: "At this speed it runs out in ${span_text(p.empty_in)}, ${span_text(p.rest - p.empty_in)} before the reset.", large: true }) }
+        if log.is_new(r, account, topic, 0) { out.push(Notice { title: "${w.name}: ${title} will not last", words: "At this speed it runs out in ${span_text(p.empty_in)}, ${span_text(p.rest - p.empty_in)} before the reset.", large: true }) }
     }
 }
 /// Whether a window has started again between two checks. A smaller share alone can also be a correction by the service.
@@ -109,10 +99,8 @@ priv fn reset_news(mut log: NoticeLog, before: Vec<Report>, r: Report, u: Snapsh
             for y in warned_windows(b, old) {
                 if y.name != x.name || y.window.windowMinutes != x.window.windowMinutes || !started_again(y.window, x.window, span, r.at) { continue }
                 let topic = Topic { name: "$TELL_RESET/${x.name}", end: x.window.resetsAt ?? r.at + span, span }
-                let known = log.told(r, account, topic).is_some()
-                log.note(r, account, topic, 0)
                 // The limits of models start again together with the week.
-                if known || lanes.contains(x.lane) { continue }
+                if !log.is_new(r, account, topic, 0) || lanes.contains(x.lane) { continue }
                 lanes.push(x.lane.clone())
                 out.push(Notice { title: "${w.name}: ${x.title} has started again", words: "${percent_text(x.window.usedPercent, false)} left." })
             }
@@ -133,8 +121,7 @@ priv fn unused_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, accou
         let hours = stage_of(reset - now, [24, 1]) ?? continue
         if l.windowMinutes != .Some(10080.0) || l.usedPercent >= 100.0 { continue }
         let topic = Topic { name: TELL_UNUSED, end: reset, span: 604800000.0 }
-        if log.told(r, account, topic) is .Some(n) { if n <= hours { continue } }
-        log.note(r, account, topic, hours)
+        if !log.is_new(r, account, topic, hours) { continue }
         out.push(Notice { title: "${w.name}: part of the week is unused", words: "${percent_text(l.usedPercent, false)} left. It is lost when the week starts again in ${span_text(reset - now)}." })
     }
 }
@@ -148,10 +135,8 @@ priv fn saved_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, accoun
             let name = "$TELL_SAVED/${fixed(end, 0)}"
             // Several can end at the same moment.
             if !seen.contains(name) {
-                let topic = Topic { name: name.clone(), end }
-                if log.told(r, account, topic) is .Some(n) { if n <= hours { continue } }
+                if !log.is_new(r, account, Topic { name: name.clone(), end }, hours) { continue }
                 seen.push(name.clone())
-                log.note(r, account, topic, hours)
             }
             count += 1
             first = least(first, end)
@@ -179,15 +164,18 @@ pub fn signed_in_notice(d: Desk, id: str) -> Option<Notice> {
     if id.is_empty() || !d.waiting.is_empty() { return .None }
     let r = d.report(id) ?? return .None
     if !tells(d.settings, TELL_SIGN_IN) || r.usage.is_none() || !r.kind.is_empty() { return .None }
-    .Some(Notice { title: "${(notice_wiring(id, d.settings) ?? return .None).name}: sign-in worked", words: "BloodBar has its figures now.", sound: d.settings.noticeSound })
+    let n = Notice { title: "${(wiring(id) ?? return .None).name}: sign-in worked", words: "BloodBar has its figures now." }
+    n.finish(d.settings)
+    .Some(n)
 }
 /// What these kinds have to tell after a refresh. `log` then has it. `said` are the notices that this refresh already brings.
 priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, said: Vec<Notice>, s: Settings, now: f64) -> Vec<Notice> {
     let out: Vec<Notice> = []
+    for id in log.last.keys() { if !s.providers.contains(id) { let _ = log.last.remove(id) } }
     log.more.retain { t => s.providers.contains(t.provider) && tells(s, t.window.split("/")[0]) && (t.reset == 0.0 || t.reset > now) }
     for r in after {
         if !s.providers.contains(r.provider) || now - r.asked() > 900000.0 || r.asked() - now > AHEAD { continue }
-        let w = notice_wiring(r.provider, s) ?? continue
+        let w = wiring(r.provider) ?? continue
         if tells(s, TELL_SIGN_IN) { sign_in_news(mut log, before, r, w, mut out) }
         if !r.kind.is_empty() || !tells_of_now(r, now) { continue }
         let u = r.usage ?? continue

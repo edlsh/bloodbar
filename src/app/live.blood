@@ -99,16 +99,18 @@ priv fn hidden_file(folder: str, bytes: [u8]) -> str needs { Machine } fails { s
     path
 }
 // A request on its way.
-priv linear struct Call { child: std.sys.IoChild, out: std.bytes.Bytes, file: str, limit: u64, head: bool, place: u64 }
-priv fn start_call(a: Ask, folder: str, place: u64) -> Call needs { Machine } fails { Failure } {
+priv linear struct Call { child: std.sys.IoChild, out: std.bytes.Bytes, file: str, limit: u64, head: bool, place: u64, proxied: bool }
+priv fn start_call(a: Ask, folder: str, rules: ProxyRules, place: u64) -> Call needs { Machine } fails { Failure } {
     let gone = Failure { kind: "transport", message: "the request could not be started" }
+    let way = rules.way(a.url)
+    let through = proxy_lines(way)?
     let file = ""
     if a.binary {
         let bytes = std.enc.base64_decode_vec(a.body, .Standard) catch { _ => fail gone }
         file = hidden_file(folder, bytes) catch { _ => fail gone }
     }
     errdefer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
-    let config = curl_config(a, file)?
+    let config = "${curl_config(a, file)?}$through"
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.args = ["-q", "--silent", "--globoff", "--compressed", "--proto", "=http,https", "--max-redirs", "0", "--max-filesize", "${a.limit}", "--dump-header", "-", "--write-out", "\n%{http_code} %{url_effective}", "--config", "-"]
     cmd.env = .Some([])
@@ -116,7 +118,7 @@ priv fn start_call(a: Ask, folder: str, place: u64) -> Call needs { Machine } fa
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail gone }
     if (try child.write_all(config)).is_err() { std.sys.IoChild.abort(move child); fail gone }
     child.close_stdin()
-    Call { child: move child, out: std.bytes.Bytes.new(), file, limit: a.limit, head: a.method == "HEAD", place }
+    Call { child: move child, out: std.bytes.Bytes.new(), file, limit: a.limit, head: a.method == "HEAD", place, proxied: !through.is_empty() }
 }
 // Reads for at most this long. False when nothing more comes, or too much did.
 priv fn Call.read(mut c: Call, ns: u64) -> bool {
@@ -124,7 +126,7 @@ priv fn Call.read(mut c: Call, ns: u64) -> bool {
     match try c.child.read_stdout_within(mut c.out, ns) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
 }
 priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
-    let Call { child, out, file, limit, head, .. } = move c
+    let Call { child, out, file, limit, head, proxied, .. } = move c
     defer { if !file.is_empty() { let _ = try std.sys.Fs.remove(file) } }
     let much = Failure { kind: "transport", message: "$TOO_LARGE the ${limit / 1048576} MB limit" }
     if out.len() > limit + 262144 { std.sys.IoChild.abort(move child); fail much }
@@ -134,6 +136,7 @@ priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
     if code == 63 { fail much }
     if code != 0 {
         fail Failure { kind: "transport", message: match code {
+            5 | 7 | 56 | 97 if proxied => "the proxy did not pass the request on. BloodBar never goes around it"
             5 | 6 => "the server's address was not found"
             7 => "the server did not accept the connection"
             35 | 51 | 58 | 60 | 77 => "a secure connection was not possible"
@@ -145,10 +148,10 @@ priv fn finish_call(move c: Call) -> Reply needs { Machine } fails { Failure } {
     if head { r.body = ""; r.bytes = "" }
     r
 }
-/// macOS's own curl: the system's certificates, no redirects, no curlrc, no environment.
-pub layer Http.Curl(folder: str): Http needs { Machine } {
+/// macOS's own curl: the system's certificates, no redirects, no curlrc, no environment. `rules` say which proxy it takes.
+pub layer Http.Curl(folder: str, rules: ProxyRules): Http needs { Machine } {
     fn send(a: Ask) -> Reply fails { Failure } {
-        let c = start_call(a, folder, 0)?
+        let c = start_call(a, folder, rules, 0)?
         while c.read(1000000000) {}
         finish_call(move c)?
     }
@@ -157,7 +160,7 @@ pub layer Http.Curl(folder: str): Http needs { Machine } {
         let calls = Vec.new_linear<Call>()
         for i in 0..all.len() {
             out.push(.Err(Failure { kind: "transport", message: "the request could not be started" }))
-            match try start_call(all[i], folder, i) { .Ok(c) => calls.push_linear(move c), .Err(f) => { out[i] = .Err(f) } }
+            match try start_call(all[i], folder, rules, i) { .Ok(c) => calls.push_linear(move c), .Err(f) => { out[i] = .Err(f) } }
         }
         // In turns, so that a long answer never waits for a slow one.
         while calls.len() > 0 {

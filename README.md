@@ -447,6 +447,7 @@ bloodbar usage                                       # everything that is on; ad
 bloodbar cost                                        # Codex and Claude, last 30 days
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
+bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
@@ -463,6 +464,12 @@ bloodbar help                                        # or bloodbar usage --help 
 A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and
 `remainingPercent` stays what the service said. `--fail-open` only covers what isn’t known, so a used-up week still ends in exit code 1.
 Paid credits don’t count. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
+
+**When a provider fails,** its page in Settings has **Details of this check**: the sources that BloodBar tried, the servers with their
+HTTP status, the browsers it searched, and which program it uses. You can copy them or save them as a file in the settings folder. They
+come from the last check, and looking at them starts no new one. `bloodbar diagnose` checks now and prints the same, as JSON with `--json`
+or into a file with `--output FILE`. Neither has keys, cookies, email addresses, account names or answers in it. A folder that is not one of
+the usual ones shows only as "your own folder" or "a folder from your PATH", and a server of your own as "another server".
 
 **Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 

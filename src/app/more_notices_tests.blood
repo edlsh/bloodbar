@@ -226,6 +226,120 @@ test "a session that started again while the week held it is not told besides th
     assert notices_told(mut log, [], first, s).is_empty() && notices_told(mut log, [first], stopped_now, s).is_empty()
     assert notices_told(mut log, [stopped_now], free, s) == ["Claude: Weekly has started again"]
 }
+test "a month that is followed by a shorter or longer one has started again, too" {
+    let s = Settings { providers: ["cursor", "copilot", "grok"], notify: false, moreNotices: [TELL_RESET.clone()] }
+    for id in ["cursor", "copilot", "grok"] { for (days, next) in [(31.0f64, 31.0f64), (31.0, 28.0), (28.0, 31.0), (30.0, 31.0), (31.0, 30.0)] {
+        let old = notice_figures(id, AT - 300000.0, window_of(40.0, days * 1440.0, AT), window_of(40.0, days * 1440.0, AT))
+        let new = notice_figures(id, AT + 300000.0, window_of(100.0, next * 1440.0, AT + next * DAY_MS), window_of(100.0, next * 1440.0, AT + next * DAY_MS))
+        assert notices_told(mut NoticeLog {}, [old], new, s).len() == 1
+    } }
+    // A week in the place of a month is another quota.
+    let month = notice_figures("grok", AT - 300000.0, window_of(40.0, 43200.0, AT), window_of(40.0, 43200.0, AT))
+    let week = notice_figures("grok", AT + 300000.0, window_of(100.0, 10080.0, AT + 7.0 * DAY_MS), window_of(100.0, 10080.0, AT + 7.0 * DAY_MS))
+    assert notices_told(mut NoticeLog {}, [month], week, s).is_empty()
+}
+test "saved limit resets that end close together are told together, once at each stage" {
+    let s = telling(TELL_SAVED)
+    // One that is over does not keep the next one quiet.
+    assert notices_told(mut NoticeLog {}, [], with_saved("codex", [AT - 1000.0, AT + 300000.0]), s) == ["Codex: a saved limit reset expires"]
+    let sets: Vec<Vec<f64>> = [[0.0, 100.0, 200.0], [0.0, 90.0, 270.0], [0.0, 10.0, 125.0], [200.0, 100.0, 0.0], [0.0, 0.0, 590.0]]
+    for gaps in sets {
+        let log = NoticeLog {}
+        let end = AT + 73.0 * WARN_HOUR
+        let all: Vec<str> = []
+        // A check each minute around the stages and the ends, and the ends differ a little from one check to the next.
+        for start in [59.0f64, 49.0 * 60.0 - 1.0, 72.0 * 60.0 - 1.0, 73.0 * 60.0 - 1.0] { for i in 0..14 {
+            let at = AT + (start + i.to_f64()) * 60000.0
+            let r = with_saved("codex", gaps.map({ g => end + g * 1000.0 + (i % 3).to_f64() * 400.0 }).filter { e => e > at })
+            r.at = at
+            for n in more_news(mut log, [], [r], [], s, at) { all.push(n.title.clone()) }
+        } }
+        assert all == ["Codex: 3 saved limit resets expire", "Codex: 3 saved limit resets expire", "Codex: 3 saved limit resets expire"]
+    }
+}
+priv fn nameless(r: Report) -> Report { let u = r.usage.clone() ?? Snapshot {}; u.identity = .None; Report { usage: .Some(u), ..r.clone() } }
+// What the app tells about these checks in turn.
+priv fn news_of(folder: str, checks: Vec<Report>, s: Settings) -> Vec<str> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("$folder/notices.json")
+    let kept: Vec<Report> = []
+    let out: Vec<str> = []
+    for r in checks {
+        let before = kept.clone()
+        merge(mut kept, [r.clone()], r.at)
+        for n in news(folder, before, kept, s, r.at) { out.push(n.title.clone()) }
+    }
+    out
+}
+test "the return of a session is told once, whoever is named in between" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar notices")?
+        defer t.close_quiet()
+        let s = telling(TELL_RESET)
+        s.notify = true
+        for week in [false, true] { for len in 2..5u64 { let total: u64 = 1; for _i in 0..len { total *= 3 }
+            for code in 0..total { for cut in 1..len {
+                let kept: Vec<Report> = []
+                let c = code
+                let told: u64 = 0
+                let sure: Vec<bool> = [false, false, false, false]
+                for i in 0..len {
+                    // The account, figures without a name, or a failure. The quota is used up until its reset.
+                    let k = c % 3
+                    c /= 3
+                    let r = turn_check("claude", i, if k == 0 { "a" } else { "" }, if k == 2 { -1.0 } else if i >= cut { 99.0 } else { 0.0 }, i >= cut, week)
+                    if k < 2 { sure[k * 2 + (if i >= cut { 1 } else { 0 })] = true }
+                    let before = kept.clone()
+                    merge(mut kept, [r.clone()], r.at)
+                    for n in news(t.path(), before, kept, s, r.at) { if n.title.contains("is back") || n.title.contains("started again") { told += 1 } }
+                }
+                assert told <= 1 && (told == 1 || !((sure[0] && sure[1]) || (sure[2] && sure[3])))
+                let _ = try std.sys.Fs.remove("${t.path()}/notices.json")
+            } }
+        } }
+        // The same session used up and back once more before its end is news again, whether or not it was used up the first time.
+        for left in [0.0f64, 40.0] {
+            let list: Vec<(str, f64)> = [("", left), ("a", left), ("", 99.0), ("a", if left == 0.0 { 99.0 } else { 0.0 }), ("a", 0.0), ("a", 50.0)]
+            let all: Vec<Report> = []
+            for i in 0..list.len() { all.push(turn_check("claude", i, list[i].0, list[i].1, i > 1, false)) }
+            assert news_of(t.path(), all, s) == ["Claude: Session has started again", "Claude session used up", "Claude session is back"]
+        }
+        // A week that starts again without having stopped the session does not stand for the session's own return.
+        let start = held(AT, 0.0, AT + 2.0 * WARN_HOUR, 40.0, AT + WARN_HOUR)
+        let own: Vec<Report> = [nameless(start), Report { at: AT + 300000.0, ..start.clone() }, nameless(held(AT + WARN_HOUR + 60000.0, 0.0, AT + 2.0 * WARN_HOUR, 99.0, AT + 7.0 * DAY_MS)), held(AT + 2.1 * WARN_HOUR, 100.0, AT + 7.0 * WARN_HOUR, 98.0, AT + 7.0 * DAY_MS)]
+        assert news_of(t.path(), own, s) == ["Claude: Weekly has started again", "Claude session is back"]
+        // Nor does it while somebody else's week, which ends on another day, stops theirs.
+        let new_week = held(AT + WARN_HOUR + 60000.0, 0.0, AT + 2.0 * WARN_HOUR, 99.0, AT + 7.0 * DAY_MS)
+        let other = nameless(held(AT + 1.5 * WARN_HOUR, 80.0, AT + 4.0 * WARN_HOUR, 0.0, AT + 3.0 * DAY_MS))
+        assert news_of(t.path(), [start, new_week, other, held(AT + 2.1 * WARN_HOUR, 100.0, AT + 7.0 * WARN_HOUR, 98.0, AT + 7.0 * DAY_MS)], s) == ["Claude: Weekly has started again", "Claude session is back"]
+    }
+}
+test "a window that one answer leaves out is still compared with the check before" {
+    let s = telling(TELL_RESET)
+    let five = AT + 4.0 * WARN_HOUR
+    let log = NoticeLog {}
+    let first = held(AT, 80.0, five, 40.0, AT + WARN_HOUR)
+    let short = held(AT + 0.5 * WARN_HOUR, 80.0, five, 40.0, AT + WARN_HOUR)
+    let u = short.usage ?? Snapshot {}
+    u.secondary = .None
+    short.usage = .Some(u)
+    let last = held(AT + 1.5 * WARN_HOUR, 79.0, five, 99.0, AT + 7.0 * DAY_MS)
+    assert notices_told(mut log, [], first, s).is_empty() && notices_told(mut log, [first], short, s).is_empty()
+    assert notices_told(mut log, [short], last, s) == ["Claude: Weekly has started again"]
+}
+test "a used-up model that stopped nothing is told besides the session that is back" {
+    let week = AT + 90.0 * WARN_HOUR
+    let old = with_model(held(AT, 0.0, AT + WARN_HOUR, 60.0, week), 0.0, AT + WARN_HOUR)
+    let new = with_model(held(AT + 1.5 * WARN_HOUR, 100.0, AT + 6.0 * WARN_HOUR, 60.0, week), 100.0, AT + 7.0 * DAY_MS)
+    assert titles(more_news(mut NoticeLog {}, [old], [new.clone()], [Notice { title: back_title("Claude"), words: "" }], telling(TELL_RESET), new.at)) == ["Claude: Opus has started again"]
+}
+test "the noted windows go when their notice is turned off" {
+    let log = NoticeLog {}
+    let first = held(AT, 80.0, AT + 4.0 * WARN_HOUR, 40.0, AT + WARN_HOUR)
+    let _ = notices_told(mut log, [], first, telling(TELL_RESET))
+    assert log.seen.len() == 2
+    let _ = notices_told(mut log, [first], held(AT + 0.5 * WARN_HOUR, 80.0, AT + 4.0 * WARN_HOUR, 40.0, AT + WARN_HOUR), telling(TELL_PACE))
+    assert log.seen.is_empty()
+}
 test "every kind is told only when it is on" {
     let s = Settings { providers: ["codex", "grok"], notify: false, moreNotices: [] }
     // The week is new, runs out early and ends within a day, a saved reset expires, and another sign-in has ended.

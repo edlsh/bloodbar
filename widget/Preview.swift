@@ -18,11 +18,13 @@ struct Preview {
             ("old", QuotaEntry(date: now + 3 * 3600, state: .figures(data))),
             ("empty", QuotaEntry(date: now, state: .figures(WidgetData(text: Data(#"{"version":1,"showUsed":false,"more":0,"items":[]}"#.utf8))!))),
             ("waiting", QuotaEntry(date: now, state: .waiting)),
+            ("version", QuotaEntry(date: now, state: .otherVersion)),
             ("unsupported", QuotaEntry(date: now, state: .unsupported)),
         ]
         let all = Figures(text: try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3])))!
         for scheme in [ColorScheme.light, .dark] { try choices(all, now, scheme, out) }
         for scheme in [ColorScheme.light, .dark] { try charts(all, now, scheme, out) }
+        for scheme in [ColorScheme.light, .dark] { try days(all, now, scheme, out) }
         for scheme in [ColorScheme.light, .dark] { try amounts(all, now, scheme, out) }
         for scheme in [ColorScheme.light, .dark] {
             // The sizes macOS gives a widget, with its usual margins.
@@ -146,6 +148,31 @@ struct Preview {
         renderer.scale = 2
         guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
         try png.write(to: out.appendingPathComponent("widget-charts-\(scheme == .dark ? "dark" : "light").png"))
+    }
+
+    /// History with the use of each day.
+    @MainActor static func days(_ all: Figures, _ now: Date, _ scheme: ColorScheme, _ out: URL) throws {
+        var costs = all, scan = all, few = all
+        let use = [12, 30, 0, 0, 44, 51, 38, 27, 60, 0, 0, 35, 71, 80, 42, 39, 0, 0, 66, 58, 100, 47, 52, 0, 8, 61, 74, 69, 55, 23]
+        costs.accounts[2].days = FigureDays(end: "2026-12-28", bars: use, unit: "cost", peak: "$48.20", low: [13, 26], unknown: [16], listed: true)
+        let read = use.enumerated().map { $0.offset < 22 ? 0 : $0.element * 100 / 74 }
+        scan.accounts[2].days = FigureDays(end: "2026-12-28", bars: read, unit: "tokens", peak: "over 41M tokens", low: read.indices.filter { read[$0] > 0 }, unknown: read.indices.filter { read[$0] == 0 }, partial: true)
+        few.accounts[2].days = FigureDays(end: "2026-12-28", bars: use.map { $0 / 2 + ($0 == 100 ? 50 : 0) }, unit: "tokens", peak: "41M tokens")
+        func tile(_ all: Figures, _ size: QuotaSize = .medium, at date: Date? = nil, id: String = "codex") -> some View {
+            ChartView(entry: .past("\(id)|per day", in: all, date: date ?? now), size: size).padding(16).frame(width: 329, height: size == .large ? 345 : 155)
+                .background(scheme == .dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 20))
+        }
+        let sheet = HStack(alignment: .top, spacing: 16) {
+            VStack(spacing: 16) { tile(few); tile(costs) }
+            VStack(spacing: 16) { tile(scan); tile(few, at: now + 3 * 3600) }
+            tile(costs, .large)
+            VStack(spacing: 16) { tile(all); tile(all, id: "zai") }
+        }
+        .padding(16).background(Color(white: scheme == .dark ? 0.3 : 0.8)).environment(\.colorScheme, scheme)
+        let renderer = ImageRenderer(content: sheet)
+        renderer.scale = 2
+        guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
+        try png.write(to: out.appendingPathComponent("widget-days-\(scheme == .dark ? "dark" : "light").png"))
     }
 
     /// The widget with one amount.

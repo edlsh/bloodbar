@@ -179,7 +179,7 @@ brew install --cask edlsh/tap/bloodbar
 
 This installs the app and the `bloodbar` command. Then open BloodBar from Applications.
 
-Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball and follow the [Linux guide](docs/LINUX.md).
+Or download the [latest release](https://github.com/edlsh/bloodbar/releases/latest) for your machine. Starting with 0.10.0, BloodBar supports macOS 14.4 or later on Apple silicon and Intel. On Linux, choose the `arm64` or `x86_64` tarball, or the one with `linux-musl` in its name for Alpine, and follow the [Linux guide](docs/LINUX.md).
 
 1. On Mac, unzip the `macos-arm64` (Apple silicon) or `macos-x86_64` (Intel) ZIP.
 2. Drag **BloodBar.app** into Applications and open it. It is signed with Developer ID and notarized by Apple.
@@ -297,6 +297,25 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
 - When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
   check at most.
+
+</details>
+
+<details>
+<summary><strong>Claude: Claude Code or claude.ai</strong></summary>
+
+| Source | What it uses |
+| --- | --- |
+| Automatic | Claude Code's sign-in, else its status line. Never a browser. |
+| OAuth sign-in | Only Claude Code's sign-in |
+| Status line | Only what Claude Code last told its status line |
+| Browser session | Only claude.ai, with the sign-in of your browser |
+
+- **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
+  is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
+- **Organization** lists those of the browser's sign-in after the first check. If the chosen one is gone, BloodBar says so and never shows
+  another one instead. In a terminal: `bloodbar set --provider claude --name CLAUDE_ORGANIZATION --value "Name or ID"`.
+- BloodBar sends only the session key, only to claude.ai, and only reads there. It never signs you in or out.
+- When claude.ai asks for a check that only a browser can pass, BloodBar says so and doesn't try to get around it. Another network can help.
 
 </details>
 
@@ -447,6 +466,7 @@ bloodbar usage                                       # everything that is on; ad
 bloodbar cost                                        # Codex and Claude, last 30 days
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
+bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
@@ -463,6 +483,12 @@ bloodbar help                                        # or bloodbar usage --help 
 A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and
 `remainingPercent` stays what the service said. `--fail-open` only covers what isn’t known, so a used-up week still ends in exit code 1.
 Paid credits don’t count. With `--timeout`, a slow service ends in exit code 69 after that many seconds; without it, a check can take minutes.
+
+**When a provider fails,** its page in Settings has **Details of this check**: the sources that BloodBar tried, the servers with their
+HTTP status, the browsers it searched, and which program it uses. You can copy them or save them as a file in the settings folder. They
+come from the last check, and looking at them starts no new one. `bloodbar diagnose` checks now and prints the same, as JSON with `--json`
+or into a file with `--output FILE`. Neither has keys, cookies, email addresses, account names or answers in it. A folder that is not one of
+the usual ones shows only as "your own folder" or "a folder from your PATH", and a server of your own as "another server".
 
 **Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 

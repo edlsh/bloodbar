@@ -110,7 +110,7 @@ company set for you.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
 organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
-Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
+Not covered: notices, the command line, the web page (it has its own setting), the quota feed, and what
 you typed in Settings.
 It is off at first.
 

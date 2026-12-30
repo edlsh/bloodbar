@@ -332,6 +332,33 @@ def checks():
         press(app.prefs, "Move Down")
         until("the old order", lambda: settled() and saved()["providers"] == ["exa", "claude"])
 
+    # Hidden names, here with a name that the service gave, go from the window and from what scripts get.
+    reports = json.loads((settings / "reports.json").read_text())
+    [claude] = [x for x in reports if x["provider"] == "claude"]
+    claude["usage"]["primary"]["title"] = "Seat of someone@example.com"
+    (settings / "reports.json").write_text(json.dumps(reports))
+    for on in (True, False):
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("the choice", lambda: settled() and saved()["hidePersonal"] == on)
+        app.present_usage()
+        until("the figures again", lambda: shown("Seat of (hidden)" if on else "Seat of redacted@example.com"))
+        assert ("(hidden)" in script("window", "figures")[1]) == on
+        # The command to type has the account's name, so it goes as well.
+        before = (settings / "config.json").read_text()
+        (settings / "config.json").write_text(json.dumps({**json.loads(before), "accounts": ["claude@Work"]}))
+        known, desktop.TERMINALS = desktop.TERMINALS, [["no-such-terminal"]]
+        app.settings("claude@Work")
+        until("the page of the account", lambda: shown("for this account only"))
+        press(app.prefs, "Sign In…")
+        assert shown("Run this in one: bloodbar login --provider 'claude@Work'") != on and shown("turn off Hide personal information") == on
+        assert shown("Claude (Work)") != on and shown("Claude (Account 2)") == on
+        desktop.TERMINALS = known
+        (settings / "config.json").write_text(before)
+    del claude["usage"]["primary"]["title"]
+    (settings / "reports.json").write_text(json.dumps(reports))
+
     # The small window, from a script as from the tray. It follows a refresh, and closing it leaves BloodBar running.
     asked.write_text("")
     app.window.hide()

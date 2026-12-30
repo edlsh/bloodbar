@@ -21,7 +21,11 @@ sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common gir1
 bloodbar menu
 ```
 
-**Settings** opens with the general ones: how often to refresh, whether percentages show what is left or used, extra usage, service incidents and notifications. Pick a provider to turn it on or off, to save its keys, or to move it up or down. The first one is also the figure in the tray. For a terminal-only install:
+**Settings** opens with the general ones: how often to refresh, whether percentages show what is left or used, extra usage, service incidents and notifications. Pick a provider to turn it on or off, to save its keys, or to move it up or down. The first one is also the figure in the tray.
+
+**Hide personal information** leaves out emails, names and organizations in the window, the tray, notices and the summary, for example while you share your screen. Added accounts then have numbers, and errors are shortened. It does not cover the command line, which also means the terminal that a sign-in opens, nor what you type yourself. It is off until you turn it on.
+
+For a terminal-only install:
 
 ```sh
 bloodbar providers --json
@@ -67,7 +71,7 @@ While BloodBar runs, a script or a panel of the same user can ask it:
 
 The first three end with an error when BloodBar does not run. They go through your own D-Bus session, which other users of the computer cannot reach. No port is opened.
 
-`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `summary`, `note`, `at` (when it was checked), `seen` (when the figures were noted, or 0 if that was during the check) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. Ignore fields that you do not know.
+`figures` has `version` (now 1), `busy` during a check, `failed` when the last one did not work, `text` with the summary, `spending`, and `providers` in your order. Each provider has `id`, `name`, `icon` (the name of its file in the `icons` folder beside the program), `summary`, `note`, `at` (when it was checked), `seen` (when the figures were noted, or 0 if that was during the check) and `quotas` with `label`, `used` and `percent` (as the window shows it) from 0 to 100, `figure`, `reset`, `resetsAt`, `warn` and `forecast`. Times are milliseconds since 1970. The figures do not say who is signed in, but have the names that you gave added accounts. While personal information is hidden, only `id` still has them, because commands need it. Ignore fields that you do not know.
 
 ## Build
 

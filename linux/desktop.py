@@ -741,7 +741,7 @@ class Desktop(Gtk.Application):
             detail.add(line)
         if p.get("sign"):
             line = box()
-            for name, able, action in [("Sign In…", p["sign"]["ready"], lambda: self.sign("login", ident, message)),
+            for name, able, action in [("Sign In…", p["sign"]["ready"], lambda: self.sign("login", p, message)),
                                        ("Sign Out…", p["sign"]["leaves"], lambda: self.sign_out(p, message))]:
                 if able or name == "Sign In…":
                     act = button(name, action)
@@ -777,10 +777,10 @@ class Desktop(Gtk.Application):
             detail.add(name)
             detail.add(button("Add account", lambda: save(["account", "add", "--name", name.get_text()])))
 
-    def sign(self, command, ident, message):
+    def sign(self, command, p, message):
         """Runs the provider's own tool in a terminal, where it can ask its questions."""
         own = os.environ.get("BLOODBAR_HOME")
-        run = [*(["env", "BLOODBAR_HOME=" + own] if own else []), "/bin/sh", "-c", IN_TERMINAL, CLI, command, "--provider", ident]
+        run = [*(["env", "BLOODBAR_HOME=" + own] if own else []), "/bin/sh", "-c", IN_TERMINAL, CLI, command, "--provider", p["id"]]
         for terminal in TERMINALS:
             path = shutil.which(terminal[0])
             if not path:
@@ -791,7 +791,7 @@ class Desktop(Gtk.Application):
                 continue
             message.set_text("Go on in the terminal. BloodBar checks again when it is done.")
             return
-        message.set_text(f"No terminal program was found. Run this in one: bloodbar {command} --provider '{ident}'")
+        message.set_text(p["sign"]["manual"].replace("LOGIN", command))
 
     def sign_out(self, p, message):
         ask = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.QUESTION,
@@ -803,7 +803,7 @@ class Desktop(Gtk.Application):
         def answered(_, answer):
             ask.destroy()
             if answer == Gtk.ResponseType.OK:
-                self.sign("logout", p["id"], message)
+                self.sign("logout", p, message)
         ask.connect("response", answered)
         ask.show()
 

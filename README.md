@@ -96,7 +96,9 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 The chart icon shows it over time.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
-Cloudflare AI Gateway.
+Cloudflare AI Gateway. Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes
+that for free only with a local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the
+price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
 activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.

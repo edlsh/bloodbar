@@ -68,7 +68,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
     `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
-    `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
+    `quota` decides which one needs attention first and has the forecast (always give `quota_of` the time of the figure, `r.seen()`, and the time now), `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.

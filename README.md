@@ -94,7 +94,8 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 
 **Will it last?** A mark on each bar shows where even use would be. A line in red says when you will run out at this speed.
 The chart icon shows it over time. **Settings → Menu Bar & Menu → Forecast** can put it in words, such as "12% in reserve",
-count only your working days, or turn it off.
+count only your working days, or turn it off. While no check works, the forecast stays as it was at the last figure and only the
+time goes on.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
 Cloudflare AI Gateway. Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes

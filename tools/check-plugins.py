@@ -68,12 +68,12 @@ class Plugins:
         for name in ["SERVICE_KEY", "SECOND_KEY", "SPARE_KEY"]:
             self.key(name, "")
 
-    def run(self, *args, ok=True):
+    def run(self, *args, ok=True, log=True):
         # The log belongs to the run that failed. A second run could pass.
-        if ok and args[0] == "fetch" and "--log" not in args:
+        if ok and log and args[0] == "fetch" and "--log" not in args:
             args += ("--log",)
         result = subprocess.run([self.binary, "plugins", *args], text=True, capture_output=True,
-                                env=self.env, timeout=30, stdin=subprocess.DEVNULL)
+                                env=self.env, timeout=90, stdin=subprocess.DEVNULL)
         if (result.returncode == 0) != ok:
             raise AssertionError(f"{' '.join(args)} ended with {result.returncode}\n{result.stderr[-4000:]}{result.stdout[-1000:]}")
         return result
@@ -126,6 +126,10 @@ def verify_isolation(p):
     assert info["digest"] == hashlib.sha256(json.dumps(before, separators=(",", ":")).encode()).hexdigest()
     p.approve()
     assert p.usage()["primary"]["usedPercent"] == 17.5
+    # As people type it, without the log.
+    plain = p.run("fetch", "unit", log=False)
+    assert json.loads(plain.stdout)["usage"]["primary"]["usedPercent"] == 17.5 and not plain.stderr
+    del received[1:]
     p.make(f'await ctx.http.get("{p.origin}/redirect"); return {{primary:{{usedPercent:4}}}}')
     p.cli("fetch", "unit", ok=False)
     assert received == ["/usage"]
@@ -142,8 +146,11 @@ def verify_isolation(p):
     assert received == ["/usage", "/redirect"]
     p.cli("disable", "unit")
     assert not p.inspect()["approved"]
+    # A script that never ends, and one that is wrong, are different troubles.
     p.source.write_text("while(true) {}")
-    p.cli("inspect", "unit", ok=False)
+    assert "took too long" in p.refused("inspect", "unit")
+    p.source.write_text("damaged(")
+    assert "Invalid" in p.refused("inspect", "unit")
 
 
 HELPERS = """
@@ -459,6 +466,8 @@ net.Socket.prototype.connect = function (...given) {
   return connect.apply(this, given);
 };
 syncBuiltinESMExports();
+// As in an early Node.js 18.
+delete AbortSignal.any;
 """
 
 

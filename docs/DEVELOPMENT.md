@@ -112,7 +112,7 @@ loads these files; the short-lived copies do. `cost_book.blood` has the format, 
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 
-When a log is deleted, its sums stay for up to `COST_KEPT_DAYS` (`CostLog.kept`). The same requests in another log count once: Claude's are recognized by the hash
+When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days (`CostLog.kept`). The same requests in another log count once: Claude's are recognized by the hash
 of each answer, Codex' by session, where whichever has more tokens counts. When `CODEX_HOME` or `CLAUDE_CONFIG_DIR` names a folder other
 than the usual one, that folder has a file of its own, so `cost_open` only takes what `cost_source` returns.
 

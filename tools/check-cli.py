@@ -136,7 +136,8 @@ def check(cli, home):
         env["https_proxy"] = f"http://127.0.0.1:{port}"
         for report in ([], ["--days", "7"], ["--period", "month-to-date", "--json"]):
             # The list is asked for at most every 15 minutes.
-            (folder / "prices.tried").unlink(missing_ok=True)
+            # On Linux there is no sandbox, and the cost call above may have reached models.dev.
+            for kept in ("prices.txt", "prices.tried"): (folder / kept).unlink(missing_ok=True)
             asked.clear()
             run("cost", *report)
             assert asked == ["CONNECT models.dev:443 HTTP/1.1"], (report, asked)

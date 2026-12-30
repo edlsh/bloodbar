@@ -14,6 +14,14 @@ tests' own folders, for example, is forbidden but not tried. Programs that liste
 what they started. The script cannot run inside another sandbox, and tests cannot use `ps`, which macOS starts in no sandbox. When
 Blood's cache is empty, run `blood pkg fetch` first, because the tests cannot download packages.
 
+After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
+run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the
+script no chance to clean up, so it always leaves the running programs behind. A stand-in that waits for its test must still
+end by itself, soon after the test's folder is gone, because plain `blood test` has no such clean-up.
+
+On a busy computer a test can need more time than Blood allows. The script passes on `BLOOD_TEST_TIMEOUT_MS`, the limit for one test in
+milliseconds.
+
 Linux has no such sandbox here, so `tools/test.sh` refuses to run there, and plain `blood test` is unprotected. The Linux checks do not run
 these tests: `tools/ci/linux.sh` builds the program and tries it in home folders of its own.
 
@@ -36,6 +44,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
   - `logins`: account-specific sign-in actions. For an added account, never inherit the main account's provider keys.
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
+  - `safari_storage`: Droid's access token in Safari. It never looks there unless Safari's cookies can be opened.
+  - `key_pages`: the buttons to the page where a key is made and to a tool's sign-in file.
   - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
@@ -52,7 +62,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
-  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap.
+  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+- `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
+  line there. `wall` has the clock times.
 
 ## Tools
 
@@ -66,6 +78,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
+| `node --test tools/leftovers.test.mjs` | Leaves programs running on purpose, in a small project of its own, and fails when `tools/test.sh` does not stop and name them. |
+| `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
@@ -74,6 +88,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 
@@ -103,6 +118,13 @@ The Codex and Claude cards add up the session logs that both tools keep on this 
 <https://models.dev/api.json>, fetched at most once a day; without it, built-in prices apply. After the first scan only new
 lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens. An added account's costs come
 from the logs in its own sign-in folder.
+
+The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
+quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
+and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
+loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+`cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
+forgets everything; show `CLEAR_COSTS_NOTE` first.
 
 ## The quota feed
 

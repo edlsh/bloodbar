@@ -55,6 +55,25 @@ def check(cli, home):
     def pids():
         return [int(x) for x in started.read_text().split()] if started.exists() else []
 
+    def helpers(seconds):
+        """The processes of this very program that still run after this time, such as the one that cleans up."""
+        def running():
+            if sys.platform == "darwin":
+                rows = subprocess.run(["/usr/sbin/lsof", "-t", "-a", "-d", "txt", cli], capture_output=True, text=True).stdout.split()
+                return [int(p) for p in rows]
+            found = []
+            for p in Path("/proc").iterdir():
+                try:
+                    if p.name.isdigit() and os.readlink(p / "exe") == cli:
+                        found.append(int(p.name))
+                except OSError:
+                    pass
+            return found
+        until = time.monotonic() + seconds
+        while running() and time.monotonic() < until:
+            time.sleep(.05)
+        return running()
+
     def stay(seconds):
         """The stand-ins that still run after this time. They are stopped then."""
         until = time.monotonic() + seconds
@@ -105,13 +124,15 @@ def check(cli, home):
         assert spent < 8, (args, spent)
         # The command has ended, so what sees to the programs now is the process that it left behind for this.
         assert all(map(alive, pids())), (args, "a program was cut off without time to finish")
+        assert helpers(0), (args, "nobody cleans up")
         assert len(pids()) == 2 and not stay(15), (args, "programs stayed behind")
+        assert not helpers(3), (args, "the clean-up itself stays")
 
     # A program that is saving a file when the time is over may finish it, although the command has long ended.
     saved = home / "saved"
     stand_in(f"while kill -0 $PPID 2>/dev/null; do /bin/sleep .05; done\n/bin/sleep 1\necho whole > '{saved}'")
     run("guard", *asking, "--timeout", "2", expected=69)
-    assert not saved.exists() and not stay(15) and saved.read_text() == "whole\n"
+    assert not saved.exists() and not stay(15) and saved.read_text() == "whole\n" and not helpers(3)
 
     # One that ignores the request to end is stopped, and a program of the user with the same name is left alone.
     stand_in(f"trap '' TERM\nwhile :; do /bin/sleep 1; done")
@@ -121,7 +142,7 @@ def check(cli, home):
     started.unlink()
     try:
         run("guard", *asking, "--timeout", "2", expected=69)
-        assert len(pids()) == 1 and not stay(15)
+        assert len(pids()) == 1 and not stay(15) and not helpers(3)
         assert other.poll() is None, "stopped a program that BloodBar had not started"
     finally:
         os.killpg(other.pid, 9)
@@ -137,7 +158,18 @@ def check(cli, home):
         os.killpg(command.pid, signal.SIGINT)
         code = command.wait(timeout=10)
         assert len(pids()) == 2 and not stay(15), (args, "programs outlived Ctrl-C")
-        assert code == 130, (args, code)
+        assert code == -signal.SIGINT, (args, code)
+        assert not helpers(3), (args, "the clean-up itself stays")
+
+    # Without anything to clean up, nobody stays: after an answer in time, and when the program has ended before Ctrl-C.
+    stand_in("echo 'Amp Free: $4/$10 remaining (replenishes +$0.42/hour)'")
+    for more in ([], ["--timeout", "20"]):
+        run("guard", *asking, *more)
+        assert not helpers(0), (more, "a clean-up without work")
+    # One that starts itself again and again is stopped too, and the clean-up still ends.
+    stand_in(f"trap '' TERM\n[ $(/usr/bin/wc -l < '{started}') -gt 60 ] && exit\n/bin/sleep .3\n\"$0\" &\nwait")
+    run("guard", *asking, "--timeout", "2", expected=69)
+    assert not helpers(20) and not stay(1), "a program that starts itself again outlived the clean-up"
 
     # A server answers late questions from what goes on in the background. When it ends, so do its programs.
     run("enable", "--provider", "amp")
@@ -168,6 +200,7 @@ def check(cli, home):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", port))
         assert not stay(15), "programs outlived the server"
+        assert not helpers(3), "the clean-up outlived its work"
     finally:
         if server.poll() is None:
             server.kill()

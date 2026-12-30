@@ -16,9 +16,8 @@
 #include <libproc.h>
 #include <sys/proc.h>
 #else
-#include <dirent.h>
 #include <fcntl.h>
-#include <stdio.h>
+#include <sys/syscall.h>
 #endif
 
 enum { MOST_LISTED = 16384, MOST_MINE = 512, STEP_MS = 100, AFTER_TERM_MS = 2000 };
@@ -30,6 +29,8 @@ struct member {
 // Too large for the stack of a thread, and made before the fork, because nothing may be allocated after it.
 struct family {
     int n;
+    uint32_t patience_ms;
+    long files;
     struct member mine[MOST_MINE], all[MOST_LISTED];
     pid_t pids[MOST_LISTED];
 };
@@ -50,9 +51,12 @@ static int everyone(struct family *f) {
 }
 #else
 static bool look(pid_t pid, struct member *out) {
-    char path[32], buf[2048];
+    char path[32] = "/proc/", digits[12], buf[2048];
     struct stat st;
-    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    int k = 0, at = 6;
+    for (pid_t rest = pid; rest > 0; rest /= 10) digits[k++] = (char)('0' + rest % 10);
+    while (k > 0) path[at++] = digits[--k];
+    memcpy(path + at, "/stat", 6);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     ssize_t n = fstat(fd, &st) == 0 && st.st_uid == geteuid() ? read(fd, buf, sizeof buf - 1) : -1;
@@ -76,17 +80,25 @@ static bool look(pid_t pid, struct member *out) {
     return true;
 }
 
+struct entry {
+    uint64_t inode, next;
+    unsigned short size;
+    unsigned char kind;
+    char name[];
+};
 static int everyone(struct family *f) {
-    DIR *proc = opendir("/proc");
-    if (!proc) return 0;
-    int n = 0;
-    struct dirent *d;
-    while (n < MOST_LISTED && (d = readdir(proc))) {
-        char *end;
-        long pid = strtol(d->d_name, &end, 10);
-        if (!*end && pid > 1 && look((pid_t)pid, &f->all[n])) n++;
-    }
-    closedir(proc);
+    int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC), n = 0;
+    if (proc < 0) return 0;
+    _Alignas(struct entry) char buf[8192];
+    for (long got; n < MOST_LISTED && (got = syscall(SYS_getdents64, proc, buf, sizeof buf)) > 0;)
+        for (long at = 0; at < got && n < MOST_LISTED;) {
+            const struct entry *e = (const struct entry *)(buf + at);
+            char *end;
+            long pid = strtol(e->name, &end, 10);
+            if (!*end && pid > 1 && look((pid_t)pid, &f->all[n])) n++;
+            at += e->size;
+        }
+    close(proc);
     return n;
 }
 #endif
@@ -158,61 +170,108 @@ static void nap(int ms) {
     nanosleep(&t, NULL);
 }
 
-static void see_off(struct family *f, uint32_t patience_ms) {
+static int64_t clock_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void see_off(struct family *f) {
     const int signals[] = {0, SIGTERM, SIGKILL};
     for (int step = 0; step < 3; step++) {
         grow(f);
         if (!tell(f->mine, f->n, signals[step])) return;
-        int64_t left = step == 0 ? patience_ms : AFTER_TERM_MS;
-        for (; left > 0; left -= STEP_MS) {
-            nap(left < STEP_MS ? (int)left : STEP_MS);
+        int64_t end = clock_ms() + (step == 0 ? f->patience_ms : AFTER_TERM_MS);
+        while (clock_ms() < end) {
+            nap(STEP_MS);
             grow(f);
             if (!tell(f->mine, f->n, step == 2 ? SIGKILL : 0)) return;
         }
     }
 }
 
-// Halts these copies, which must be children of this process, and sees to it that everything they started ends: by itself within the
-// given time, or else when asked, or else by force. Returns at once with the number of programs. The caller then stops the copies.
-int32_t bb_end_family(const uint32_t *copies, uint64_t count, uint32_t patience_ms) {
+static struct family *new_family(uint32_t patience_ms) {
     struct family *f = calloc(1, sizeof *f);
+    if (!f) return NULL;
+    f->patience_ms = patience_ms;
+    f->files = sysconf(_SC_OPEN_MAX);
+    if (f->files <= 0 || f->files > 65536) f->files = 65536;
+    return f;
+}
+
+// Leaves the programs from this place in the list on to a process of its own, so that nobody waits for them. That process may only make
+// simple system calls, because it is a fork of a program with threads, or was started in the middle of anything by a signal.
+static void leave_behind(struct family *f, int from) {
+    pid_t first = fork();
+    if (first == 0) {
+        pid_t second = fork();
+        if (second < 0) tell(f->mine + from, f->n - from, SIGTERM);
+        if (second != 0) _exit(0);
+        setsid();
+        // Whatever happens, it ends.
+        sigset_t none;
+        sigemptyset(&none);
+        const int plain[] = {SIGALRM, SIGINT, SIGTERM, SIGHUP};
+        for (int i = 0; i < 4; i++) signal(plain[i], SIG_DFL);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        alarm((f->patience_ms + 2 * AFTER_TERM_MS) / 1000 + 6);
+        change_command();
+        // Whoever reads the caller's output waits until nobody holds it any more, and a server's port must be free again.
+        for (int fd = 0; fd < f->files; fd++) close(fd);
+        if (chdir("/") != 0) _exit(0);
+        see_off(f);
+        _exit(0);
+    }
+    if (first < 0) tell(f->mine + from, f->n - from, SIGTERM);
+    else while (waitpid(first, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+// Halts these copies, which must be children of this process, and sees to it that everything they started ends: by itself within the
+// given time, or else when asked, or else by force. Returns at once with the number of programs, and leaves no process behind when
+// there are none. The caller then stops the copies.
+int32_t bb_end_family(const uint32_t *copies, uint64_t count, uint32_t patience_ms) {
+    struct family *f = new_family(patience_ms);
     if (!f) return 0;
-    struct member *mine = f->mine;
     for (uint64_t i = 0; i < count && f->n < MOST_MINE / 2; i++) {
         struct member x;
-        if (copies[i] > 1 && look((pid_t)copies[i], &x) && x.parent == getpid() && kill(x.pid, SIGSTOP) == 0) mine[f->n++] = x;
+        if (copies[i] > 1 && look((pid_t)copies[i], &x) && x.parent == getpid() && kill(x.pid, SIGSTOP) == 0) f->mine[f->n++] = x;
     }
     int halted = f->n;
     // A copy that is just starting a program halts only after that.
     for (int i = 0; i < halted; i++)
         for (int turn = 0; turn < 40; turn++) {
             struct member x;
-            if (!look(mine[i].pid, &x) || x.halted) break;
+            if (!look(f->mine[i].pid, &x) || x.halted) break;
             nap(5);
         }
     grow(f);
     int programs = f->n - halted;
-    if (!programs) { free(f); return 0; }
-
-    // The waiting is done by a process of its own, so that nobody waits for it. After a fork of a program with threads it may only make
-    // simple system calls, so it never returns from here.
-    long most = sysconf(_SC_OPEN_MAX);
-    if (most <= 0 || most > 65536) most = 65536;
-    pid_t first = fork();
-    if (first == 0) {
-        pid_t second = fork();
-        if (second < 0) tell(mine + halted, programs, SIGTERM);
-        if (second != 0) _exit(0);
-        setsid();
-        change_command();
-        // Whoever reads the caller's output waits until nobody holds it any more, and a server's port must be free again.
-        for (int fd = 0; fd < most; fd++) close(fd);
-        if (chdir("/") != 0) _exit(0);
-        see_off(f, patience_ms);
-        _exit(0);
-    }
-    if (first < 0) tell(mine + halted, programs, SIGTERM);
-    else while (waitpid(first, NULL, 0) < 0 && errno == EINTR) {}
+    if (programs) leave_behind(f, halted);
     free(f);
     return programs;
+}
+
+static struct family *own;
+static void ended(int sig) {
+    if (look(getpid(), &own->mine[0])) {
+        own->n = 1;
+        grow(own);
+        if (own->n > 1) leave_behind(own, 1);
+    }
+    // The caller still sees that the signal ended this program.
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+// Does the same for everything that this process itself started, when Ctrl-C or another signal ends it. Not for the menu: the updater
+// that ends it is among its children, and so is claude-swap, which nobody may stop.
+void bb_end_on_signal(uint32_t patience_ms) {
+    if (own || !(own = new_family(patience_ms))) return;
+    struct sigaction act = {0}, old;
+    act.sa_handler = ended;
+    const int all[] = {SIGINT, SIGTERM, SIGHUP};
+    for (int i = 0; i < 3; i++) sigaddset(&act.sa_mask, all[i]);
+    // One that is ignored stays ignored, as with nohup.
+    for (int i = 0; i < 3; i++)
+        if (sigaction(all[i], NULL, &old) == 0 && old.sa_handler == SIG_DFL) sigaction(all[i], &act, NULL);
 }

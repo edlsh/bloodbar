@@ -20,13 +20,15 @@ struct Preview {
             ("waiting", QuotaEntry(date: now, state: .waiting)),
             ("unsupported", QuotaEntry(date: now, state: .unsupported)),
         ]
+        let all = Figures(text: try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3])))!
+        for scheme in [ColorScheme.light, .dark] { try choices(all, now, scheme, out) }
         for scheme in [ColorScheme.light, .dark] {
             // The sizes macOS gives a widget, with its usual margins.
             let sheet = Grid(horizontalSpacing: 16, verticalSpacing: 16) {
                 ForEach(states, id: \.0) { state in
                     GridRow {
                         ForEach([false, true], id: \.self) { wide in
-                            QuotaView(entry: state.1, wide: wide).padding(16).frame(width: wide ? 329 : 155, height: 155)
+                            QuotaView(entry: state.1, size: wide ? .medium : .small).padding(16).frame(width: wide ? 329 : 155, height: 155)
                                 .background(scheme == .dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 20))
                         }
                     }
@@ -42,5 +44,45 @@ struct Preview {
                 try sample?.write(to: out.appendingPathComponent("widget.png"))
             }
         }
+    }
+
+    /// The widgets with a choice, and the large size.
+    @MainActor static func choices(_ all: Figures, _ now: Date, _ scheme: ColorScheme, _ out: URL) throws {
+        var team = all
+        for (id, used) in [("claude@Lab", 38), ("claude@Home", 12)] {
+            var a = all.accounts[2]
+            (a.id, a.provider, a.name, a.account, a.rank, a.first) = (id, "claude", "Claude", String(id.dropFirst(7)), 4, 0)
+            a.windows[0].used = used
+            a.windows[0].figure = "\(100 - used)%"
+            team.accounts.append(a)
+        }
+        func tile(_ e: QuotaEntry, _ size: QuotaSize) -> some View {
+            QuotaView(entry: e, size: size).padding(16).frame(width: size == .small ? 155 : 329, height: size == .large ? 345 : 155)
+                .background(scheme == .dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 20))
+        }
+        let sheet = HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 16) {
+                    tile(.account(all.accounts[1].id, in: all, size: .small, date: now), .small)
+                    tile(.page("codex", in: all, size: .small, date: now), .small)
+                    tile(.account("gone", in: all, size: .small, date: now), .small)
+                }
+                HStack(spacing: 16) {
+                    tile(.provider("claude", in: team, size: .medium, date: now), .medium)
+                    tile(.account("openrouter", in: all, size: .small, date: now), .small)
+                }
+                HStack(spacing: 16) {
+                    tile(.page(all.accounts[1].id, in: all, size: .medium, date: now), .medium)
+                    tile(.account(all.accounts[1].id, in: all, size: .small, date: now + 3 * 3600), .small)
+                }
+            }
+            tile(QuotaEntry(date: now, state: .figures(all.urgent(room: 12))), .large)
+            tile(.provider("claude", in: team, size: .large, date: now), .large)
+        }
+        .padding(16).background(Color(white: scheme == .dark ? 0.3 : 0.8)).environment(\.colorScheme, scheme)
+        let renderer = ImageRenderer(content: sheet)
+        renderer.scale = 2
+        guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
+        try png.write(to: out.appendingPathComponent("widget-choices-\(scheme == .dark ? "dark" : "light").png"))
     }
 }

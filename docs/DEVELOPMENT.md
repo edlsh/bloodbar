@@ -9,10 +9,20 @@ tools/install.sh          # builds, replaces /Applications/BloodBar.app and star
 Code would start it with your real sign-in, and plain `blood test` does not prevent that. In the sandbox only the system's programs,
 the compiler and the tests' own files can start. Your home folder (except this project and Blood's cache), your Keychain, the apps,
 `/opt`, `/usr/local` and every other computer are out of reach. The script first tries the most important of these rules, with harmless
-commands and a stand-in for an installed program, and stops if one does not hold. It does not try every rule: writing outside of the
-tests' own folders, for example, is forbidden but not tried. Programs that listen on this Mac can be reached, but tests can stop only
+commands and a stand-in for an installed program, and stops if one does not hold. It does not try every rule: writing into your home
+folder, for example, is forbidden but not tried. Programs that listen on this Mac can be reached, but tests can stop only
 what they started. The script cannot run inside another sandbox, and tests cannot use `ps`, which macOS starts in no sandbox. When
 Blood's cache is empty, run `blood pkg fetch` first, because the tests cannot download packages.
+
+macOS saves some things for a program through services that run outside of its sandbox, whatever `HOME` says. A test that used
+`NSUserDefaults` or `setFrameAutosaveName:` once left a file in the real `~/Library/Preferences`. The script therefore refuses the services
+for preferences, recent documents, the list of known apps, notices, login items, windows to reopen, downloads in the background, the
+newer Keychain and messages to other programs, and tries this before each run. A preference that a test sets lasts only as long as its
+process. Nothing is saved, and the test can pass all the same. Tests also cannot read your preferences, but AppKit still tells them
+whether this Mac is light or dark.
+
+Two things stay within reach. Tests can write files in `/private/tmp` and other shared folders outside of your home folder. They can also
+use your clipboard, because macOS has one service for all clipboards, so a test must make its own with `pasteboardWithUniqueName`.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
 run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the

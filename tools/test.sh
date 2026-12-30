@@ -34,6 +34,11 @@ places() { for x in "$@"; do printf ' (subpath "%s")' "$x"; done; }
 # Reading a path takes a look at each folder above it.
 above() { for x in "$@"; do while x=$(dirname "$x"); [ "$x" != / ]; do printf ' (literal "%s")' "$x"; done; done; }
 ours=("$repo" "$cache")
+# Services of macOS that save or do something for a program, outside of its sandbox: preferences (also window positions), recent documents,
+# the list of known apps, notices, login items, windows to reopen, downloads in the background, the newer Keychain, and messages to other
+# programs. Each is the beginning of a name. The clipboard is not here: a test may use one of its own, and macOS has one service for all.
+services=(cfprefsd. coreservices.sharedfilelistd. lsd.modifydb usernotifications. usernoted. backgroundtaskmanagement xpc.smd
+    appkit.restoration_storage window_proxies nsurlsessiond securityd.xpc distributed_notifications)
 # The compiler can be in a folder with other programs, so only its own files count. $1 is that folder.
 rules() { cat <<END
 (version 1)
@@ -57,6 +62,9 @@ rules() { cat <<END
 ; Neither another computer nor a program that already runs and listens on a file.
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*") (subpath "$temp"))
+
+(deny user-preference-write)
+(deny mach-lookup$(printf ' (global-name-prefix "com.apple.%s")' "${services[@]}"))
 END
 }
 rules "$compiler" > "$temp/rules"
@@ -117,8 +125,25 @@ for address, wanted in (("192.0.2.1", errno.EPERM), ("127.0.0.1", errno.ECONNREF
     if s.connect_ex((address, 9)) != wanted:
         sys.exit(1)
 END
+# Only looks for the services. 1100 means that the sandbox refused, also when this macOS has no such service.
+inside /usr/bin/python3 -I - "${services[@]}" cfprefsd.daemon cfprefsd.agent <<'END' || leak "a service that saves something outside of the sandbox can be reached"
+import ctypes, sys
+system = ctypes.CDLL(None)
+port = ctypes.c_uint.in_dll(system, "bootstrap_port")
+for name in sys.argv[1:]:
+    if system.bootstrap_look_up(port, f"com.apple.{name}".encode(), ctypes.byref(ctypes.c_uint())) != 1100:
+        sys.exit(f"com.apple.{name}")
+END
+# The names could change with macOS, so this tries to save a preference. It would be in the real home folder, whatever HOME says.
+invented="invented.bloodbar-tests.$(basename "$temp")"
+inside /usr/bin/defaults write "$invented" probe invented >/dev/null 2>&1 || true
+if clean /usr/bin/defaults read "$invented" >/dev/null 2>&1; then
+    clean /usr/bin/defaults delete "$invented" || true
+    rm -f "$home/Library/Preferences/$invented.plist"
+    leak "a preference can be saved"
+fi
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
-echo "Installed programs, the home folder with its Keychain and other computers are out of the tests' reach."
+echo "Installed programs, the home folder with its Keychain and preferences, and other computers are out of the tests' reach."
 
 # Runs the tests and stops what they left running: a detached program would go on after its folder is gone. All of it is in this sandbox,
 # which lets no signal out, so whatever takes one from here was started by these tests.

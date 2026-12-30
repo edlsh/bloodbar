@@ -163,6 +163,10 @@ Pi, OMP and OpenCode Go report costs by day and model themselves, with the amoun
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.
 
+Use with tokens but a cost of 0 or none counts in `unpricedRequestCount`, unless the model is known to be free: see `free_model`,
+`pi_free` and `unpriced_requests`. This also holds for LiteLLM and Cloudflare. OpenRouter reports what it charged, so its 0 stays a 0.
+OpenCode writes cost and tokens together, so an answer without a cost is left out as unfinished.
+
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which

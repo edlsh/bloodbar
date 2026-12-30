@@ -20,7 +20,11 @@ def ask_window(args):
     client = Gio.Application(application_id=APP, flags=Gio.ApplicationFlags.IS_LAUNCHER | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
     try:
         client.register(None)
+        there = client.get_is_remote()
     except GLib.Error:
+        there = False
+    # Without a D-Bus session, as in a cron job, registering works although no window is there.
+    if not there:
         sys.exit("BloodBar's window is not running. Start it with bloodbar menu.")
     sys.exit(client.run(["bloodbar", *args]))
 
@@ -202,7 +206,7 @@ class Desktop(Gtk.Application):
             self.refresh()
         if command == "window":
             if what == "figures":
-                request.print_literal(json.dumps(self.figures(), ensure_ascii=False) + "\n")
+                request.print_literal(json.dumps(self.figures()) + "\n")
             elif what == "quit":
                 # The one who asked gets the answer first.
                 GLib.idle_add(self.quit)
@@ -297,7 +301,7 @@ class Desktop(Gtk.Application):
             try:
                 _, out, _ = process.communicate_utf8_finish(result)
                 ok = process.get_successful()
-                value = json.loads(out) if ok and out.strip() else None
+                value = json.loads(out) if out.strip() else None
             except (GLib.Error, ValueError):
                 ok, value = False, None
             finish(ok, value)
@@ -578,12 +582,13 @@ class Desktop(Gtk.Application):
         """Saves one setting, then shows what is in the file. `ask` also gets new figures from the providers."""
         detail.set_sensitive(False)
 
-        def done(ok, _):
-            self.problem = "" if ok else "Not saved. Check the configuration with bloodbar providers."
+        def done(ok, answer):
+            why = answer.get("error") if isinstance(answer, dict) else None
+            self.problem = "" if ok else "Not saved. " + (why or "Check the configuration with bloodbar providers.")
             self.settings(page)
             if ok:
                 self.load(ask)
-        self.run_cli(["desktop-change", "--name", key, "--value", text], done)
+        self.run_cli(["desktop-change", "--json", "--name", key, "--value", text], done)
 
     def general(self, detail, lines):
         for line in lines:

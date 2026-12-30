@@ -25,7 +25,7 @@ bloodbar enable --provider openrouter
 bloodbar usage --provider openrouter
 ```
 
-**Sign In…** on a provider's page runs the provider's own tool in a terminal, such as `claude auth login`. **Sign Out…** is there for Codex and Claude, and asks first. For an added account both use only that account's folder. BloodBar checks again when the tool is done. In a terminal, `bloodbar login --provider claude` and `bloodbar logout --provider claude` do the same.
+**Sign In…** on a provider's page runs the provider's own tool in a terminal, such as `claude auth login`. **Sign Out…** is there for Codex and Claude, and asks first. For an added account both use only that account's folder. Its tool can open your browser, but BloodBar does not tell it the way to your D-Bus session, where the keyring has the main account's sign-in. BloodBar checks again when the tool is done. In a terminal, `bloodbar login --provider claude` and `bloodbar logout --provider claude` do the same.
 
 You can also use a supported environment variable. To save a key, the desktop session needs a running Secret Service with an unlocked default collection (for example, GNOME Keyring). Use the Settings field or pipe a key to `bloodbar key set --provider openrouter --name OPENROUTER_API_KEY` on standard input. A background read won't unlock the collection. There is no fallback to plaintext files. Configuration and usage reports are in `~/.config/bloodbar` unless you set `BLOODBAR_HOME`.
 
@@ -33,7 +33,7 @@ The list of providers is shared; sign-in support differs. Linux does not read Ma
 
 ## Start at login
 
-This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. On a desktop without a tray, open BloodBar like any other app to see the window.
+This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. If the file has a command of your own, BloodBar leaves it alone and says so. After you moved BloodBar, turn the switch on again. On a desktop without a tray, open BloodBar like any other app to see the window.
 
 ## Control from scripts
 

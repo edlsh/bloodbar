@@ -1,0 +1,99 @@
+namespace bloodbar
+
+// `bloodbar cost --remote HOST`: the Codex costs of this and of another computer, each on its own. The other one is asked through the
+// user's own SSH and answers with the summary of `--summary-only`, which BloodBar and CodexBar both write. Nothing in its answer is trusted.
+
+/// What one computer said. `source` is "local" or "ssh", as in CodexBar.
+@derive(std.Json)
+pub struct CostHost { host: str, source: str, @std.Json(omit_empty) summary: Option<CostSummary> = .None, @std.Json(omit_empty) error: Option<str> = .None }
+
+priv const ONE_HOST: str = "--remote takes the name of one computer, as you would type it after ssh. Ports and other options belong in ~/.ssh/config."
+
+// Only a number gets in, never anything that the user typed.
+priv fn cost_question(days: u64) -> str { either_there("cost --provider codex --summary-only --days $days", "cost --provider codex --format json --summary-only --provider-native-only --days $days") }
+
+priv const COST_GAPS: [str; 4] = ["unfinished-scan", "missing-logs", "compressed-logs", "deleted-logs"]
+priv fn CostWindow.sound(w: CostWindow) -> bool {
+    let most_requests = MAX_SAFE.to_u64()
+    for n in [w.incompleteRequestCount, w.coverage.priced, w.coverage.unpriced, w.coverage.unmetered, w.coverage.estimated, w.totalTokens ?? 0] { if n > most_requests { return false } }
+    let cost = w.costUSD ?? 0.0
+    std.f64.is_finite(cost) && cost >= 0.0 && cost <= MAX_SAFE && ["listPriceEstimate", "vendorMetered", "mixed", "unknown"].any({ x => x == w.provenance })
+}
+/// The summary in the answer of another computer, or nothing when it is not exactly what was asked for.
+priv fn cost_summary_from(text: str, days: u64) -> Option<CostSummary> {
+    // The files that the shell there reads at its start and end may print something, too.
+    let found: Option<CostSummary> = .None
+    for x in text.split("\n") { if x.starts_with("[") { if cost_summary_in(x, days) is .Some(s) { found = .Some(s.clone()) } } }
+    found
+}
+priv fn cost_summary_in(line: str, days: u64) -> Option<CostSummary> {
+    let all = std.json.decode<Vec<CostSummary>>(line) ?? return .None
+    if all.len() != 1 { return .None }
+    let s = all[0].clone()
+    if s.schemaVersion != 1 || s.provider != "codex" || s.currencyCode != "USD" || s.historyDays != days { return .None }
+    if !has("^[A-Za-z0-9_+/-]{1,64}$", s.bucketTimeZone) || !s.today.sound() || !s.history.sound() { return .None }
+    // The same range as CodexBar: from 1970 to the end of 9999, in milliseconds.
+    let when = timestamp(s.updatedAt) ?? return .None
+    if !std.f64.is_finite(when) || when < 0.0 || when > 253402300799000.0 { return .None }
+    s.updatedAt = whole_second(when)
+    // Whoever names a reason has not got everything, also when the reason is a new one.
+    if !s.historyGaps.is_empty() { s.historyCoverageIsEstablished = false }
+    s.historyGaps.retain { x => COST_GAPS.any({ y => y == x }) }
+    .Some(s)
+}
+
+priv const OLD_THERE: str = "It gave no costs. Update BloodBar there."
+/// Asks one computer and waits at most `limit` nanoseconds. `ssh` is the program. Nothing when the user stopped this program.
+priv fn cost_ask_host(ssh: str, at: Place, host: str, days: u64, limit: u64) -> Option<CostHost> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let out = CostHost { host: host.clone(), source: "ssh" }
+    match far_answer(ssh, at, host, cost_question(days), limit) ?? return .None {
+        .Ok(text) => { out.summary = cost_summary_from(text, days); if out.summary.is_none() { out.error = .Some(OLD_THERE) } }
+        .Err(why) => { out.error = .Some(why) }
+    }
+    .Some(out)
+}
+/// What the other computer printed, or the problem in words of our own: what ssh or the other computer says is never shown.
+priv fn far_answer(ssh: str, at: Place, host: str, question: str, limit: u64) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let all = ask_over_ssh(ssh, at, program_folders(at.person(), at.var("PATH")), [host.clone()], question, limit) ?? return .None
+    let x = all.get_cloned(0) ?? return .Some(.Err(ONE_HOST))
+    if x.problem.is_empty() { return .Some(.Ok(x.out)) }
+    if x.code == .Some(127) { return .Some(.Err("Neither BloodBar nor CodexBar is installed there.")) }
+    if x.code is .Some(c) { if c != 255 { return .Some(.Err(OLD_THERE)) } }
+    if x.problem == HOST_REVOKED { return .Some(.Err("$HOST_REVOKED. Nothing was sent.")) }
+    // A full stop after a command would be copied with it.
+    .Some(.Err(if x.problem.ends_with(": ssh $host") { x.problem } else { "${x.problem}." }))
+}
+
+pub fn CostWindow.text(w: CostWindow) -> str {
+    let out: Vec<str> = [cost_words(w.costUSD, w.coverage.unpriced > 0, "USD")]
+    if w.totalTokens is .Some(n) { out.push("${compact(n.to_f64())} tokens") }
+    if w.coverage.unpriced > 0 { out.push(requests_text(w.coverage.unpriced.to_f64(), "without a price")) }
+    if w.incompleteRequestCount > 0 { out.push(requests_text(w.incompleteRequestCount.to_f64(), "unfinished")) }
+    std.text.join(out, "  ·  ")
+}
+priv fn gap_text(gap: str) -> str {
+    match gap {
+        "unfinished-scan" => "Not all logs were read yet. Run the command again to go on."
+        "missing-logs" => "Some sessions continue a log that is gone, and are not counted."
+        "compressed-logs" => "Codex compressed logs before they could be read."
+        _ => "Deleted logs can be missing."
+    }
+}
+pub fn CostHost.text(h: CostHost) -> str {
+    let out: Vec<str> = [if h.source == "local" { "This computer" } else { h.host.clone() }]
+    if h.error is .Some(why) { out.push("  $why") }
+    if h.summary is .Some(s) {
+        out.push("  Today: ${s.today.text()}")
+        let short = if s.historyCoverageIsEstablished { "" } else { "  ·  incomplete" }
+        if s.historyDays != 1 { out.push("  Last ${s.historyDays} days: ${s.history.text()}$short") } else if !short.is_empty() { out.push("  Today is incomplete.") }
+        for x in s.historyGaps { out.push("  ${gap_text(x)}") }
+        out.push("  As of ${s.updatedAt}, days in ${s.bucketTimeZone}")
+    }
+    std.text.join(out, "\n")
+}
+/// What to print about these computers, and the exit code.
+priv fn cost_hosts_text(all: Vec<CostHost>, f: CostFlags) -> (str, u8) {
+    let code: u8 = if all.any({ h => h.error.is_some() }) { 1 } else { 0 }
+    if f.json { return (cost_json(all, f.pretty), code) }
+    ("${std.text.join(all.map { h => h.text() }, "\n")}\nThe computers are not added up, because the same session can be on both.", code)
+}

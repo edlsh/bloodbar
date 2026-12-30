@@ -4,10 +4,10 @@ namespace bloodbar
 // has CodexBar's field names, so that what reads its answer can read this one. Folders and session IDs are in it only when asked for.
 
 /// The flags as typed.
-pub struct CostFlags { days: Option<str> = .None, period: Option<str> = .None, group: Option<str> = .None, breakdown: bool = false, summary: bool = false, json: bool = false, pretty: bool = false }
+pub struct CostFlags { days: Option<str> = .None, period: Option<str> = .None, group: Option<str> = .None, remote: Option<str> = .None, breakdown: bool = false, summary: bool = false, json: bool = false, pretty: bool = false }
 /// Flags that no other command has.
-pub const COST_FLAGS: [str; 5] = ["days", "period", "group-by", "breakdown", "summary-only"]
-pub fn CostFlags.any(f: CostFlags) -> bool { f.days.is_some() || f.period.is_some() || f.group.is_some() || f.breakdown || f.summary }
+pub const COST_FLAGS: [str; 6] = ["days", "period", "group-by", "remote", "breakdown", "summary-only"]
+pub fn CostFlags.any(f: CostFlags) -> bool { f.days.is_some() || f.period.is_some() || f.group.is_some() || f.remote.is_some() || f.breakdown || f.summary }
 
 /// The days that count, up to today. Without a limit `first` is "" and `days` is 0.
 priv struct CostPeriod { name: str, label: str, first: str = "", days: u64 = 0 }
@@ -29,10 +29,15 @@ priv fn cost_flags_problem(ids: Vec<str>, f: CostFlags) -> str {
     if cost_period(f, "2026-01-01") is .Err(why) { return why.clone() }
     if ids.is_empty() && !f.json && !f.summary { return "Codex and Claude are both off. Name one with --provider." }
     if f.group is .Some(name) { if name != "project" && name != "session" { return "--group-by takes project or session." } }
-    if f.summary {
-        if ids != ["codex"] { return "--summary-only is for Codex. Add --provider codex." }
-        if f.group.is_some() || f.breakdown { return "--summary-only has no details. Leave out --group-by and --breakdown." }
-        if f.period == .Some("all") { return "--summary-only covers 1 to 365 days. Use --days." }
+    if f.remote is .Some(host) {
+        if !is_host(host) { return ONE_HOST }
+        if f.summary { return "Use either --remote or --summary-only." }
+    }
+    if f.summary || f.remote.is_some() {
+        let flag = if f.summary { "--summary-only" } else { "--remote" }
+        if ids != ["codex"] { return "$flag is for Codex. Add --provider codex." }
+        if f.group.is_some() || f.breakdown { return "$flag has no details. Leave out --group-by and --breakdown." }
+        if f.period == .Some("all") { return "$flag covers 1 to 365 days. Use --days." }
     }
     if f.group.is_some() && f.breakdown { return "Use either --group-by or --breakdown." }
     ""
@@ -306,7 +311,8 @@ pub struct CostWindow { totalTokens: Option<u64>, costUSD: Option<f64>, incomple
 /// CodexBar's summary for other programs, version 1. Nothing in it names an account, a folder, a model or a session.
 @derive(std.Json)
 pub struct CostSummary {
-    schemaVersion: u64 = 1, provider: str = "codex", updatedAt: str, bucketTimeZone: str, currencyCode: str = "USD"
+    // Without defaults, so that an answer of another computer has to say them.
+    schemaVersion: u64, provider: str, updatedAt: str, bucketTimeZone: str, currencyCode: str
     historyDays: u64, historyCoverageIsEstablished: bool, today: CostWindow, history: CostWindow
     // BloodBar's own, see CostJson.
     @std.Json(omit_empty) historyGaps: Vec<str> = []
@@ -336,7 +342,7 @@ priv fn whole_second(t: f64) -> str { "${iso(t)[0..19]}Z" }
 priv fn count_if(x: f64) -> Option<u64> { some_count(x.to_u64()) }
 priv fn CostLine.coverage(l: CostLine) -> CostCoverage { CostCoverage { priced: (l.requests - l.unpriced).to_u64(), unpriced: l.unpriced.to_u64(), unmetered: l.left_out.to_u64() } }
 priv fn CostLine.provenance(l: CostLine) -> str { if l.cost.is_some() { "listPriceEstimate" } else { "unknown" } }
-priv fn CostLine.window(l: CostLine, whole: bool) -> CostWindow { CostWindow { totalTokens: l.tokens(whole), costUSD: l.dollars(whole), incompleteRequestCount: l.left_out.to_u64(), coverage: l.coverage(), provenance: l.provenance() } }
+pub fn CostLine.window(l: CostLine, whole: bool) -> CostWindow { CostWindow { totalTokens: l.tokens(whole), costUSD: l.dollars(whole), incompleteRequestCount: l.left_out.to_u64(), coverage: l.coverage(), provenance: l.provenance() } }
 priv fn models_json(all: Vec<CostLine>) -> Vec<CostModelJson> {
     all.map { l => CostModelJson { modelName: l.model.clone(), cost: l.cost, totalTokens: l.tokens(true), requestCount: l.requests.to_u64(), incompleteRequestCount: count_if(l.left_out), unpricedRequestCount: count_if(l.unpriced) } }
 }
@@ -390,6 +396,7 @@ priv fn CostView.json(v: CostView, f: CostFlags) -> CostJson {
 priv fn CostView.summary(v: CostView) -> CostSummary {
     let first = v.period.first.clone()
     CostSummary {
+        schemaVersion: 1, provider: "codex", currencyCode: "USD"
         updatedAt: whole_second(v.now), bucketTimeZone: v.zone_name.clone(), historyDays: v.period.days, historyCoverageIsEstablished: v.whole(first)
         today: v.sum(v.today).window(v.whole(v.today)), history: v.sum(first).window(v.whole(first)), historyGaps: v.gaps(first)
     }
@@ -397,14 +404,36 @@ priv fn CostView.summary(v: CostView) -> CostSummary {
 
 // Whoever asks over SSH waits a minute at most, and the price list and the last scan take their time, too.
 priv const COST_PATIENCE: u64 = 40000000000
-/// What to print for these accounts, or why the flags cannot be used.
-pub fn cost_details(ids: Vec<str>, s: Settings, at: Place, f: CostFlags) -> Result<str, str> needs { Http, std.sys.Fs, std.sys.Clock } {
+// So another computer gets that minute, and some seconds to connect.
+priv const HOST_PATIENCE: u64 = 75000000000
+/// What to print for these accounts and the exit code, or why the flags cannot be used.
+pub fn cost_details(ids: Vec<str>, s: Settings, at: Place, f: CostFlags) -> Result<(str, u8), str> needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     let until = std.sys.Clock.now() + COST_PATIENCE
     let problem = cost_flags_problem(ids, f)
     if !problem.is_empty() { return .Err(problem) }
     let zone = zone_name()
     refresh_prices(at.folder)
-    cost_answer(ids, s, at, f, std.sys.Clock.wall().ns.to_f64() / 1000000.0, zone, until)
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+    if f.remote is .Some(host) {
+        let .Some(ssh) = ssh_tool(program_folders(at.person(), at.var("PATH"))) else { return .Err("ssh was not found.") }
+        return .Ok(cost_with_host(ssh, host, s, at, f, now, zone, until, HOST_PATIENCE))
+    }
+    match cost_answer(ids, s, at, f, now, zone, until) { .Ok(text) => .Ok((text, 0)), .Err(why) => .Err(why) }
+}
+/// This computer first. When one of the two fails, the other still shows. Without a text the user stopped it.
+priv fn cost_with_host(ssh: str, host: str, s: Settings, at: Place, f: CostFlags, now: f64, zone: str, until: u64, limit: u64) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let here = CostHost { host: "local", source: "local" }
+    let days: u64 = 30
+    match cost_period(f, cost_day_name(now, zone)) {
+        .Err(why) => { here.error = .Some(why) }
+        .Ok(period) => {
+            days = period.days
+            let owners = log_owners("codex", at, s)
+            let share = log_shared_note("codex", "codex", at, s, owners)
+            match cost_view("codex", at, period, now, zone, until, owners, share) { .Ok(v) => { here.summary = .Some(v.summary()) }, .Err(why) => { here.error = .Some(why) } }
+        }
+    }
+    cost_hosts_text([here, cost_ask_host(ssh, at, host, days, limit) ?? return ("", 130)], f)
 }
 priv fn cost_answer(ids: Vec<str>, s: Settings, at: Place, f: CostFlags, now: f64, zone: str, until: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
     let problem = cost_flags_problem(ids, f)

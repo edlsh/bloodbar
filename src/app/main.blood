@@ -40,6 +40,7 @@ bloodbar allow --provider ID --name ITEM            approve one locked item list
 bloodbar settings [PANE|PROVIDER]                  opens the settings window
 bloodbar cost [--provider codex|claude|both] [--json] [--pretty]   what the session logs on this Mac add up to
                [--days N|--period month-to-date|all] [--group-by project|session|--breakdown] [--summary-only]
+               [--remote HOST]                     also the Codex costs of another computer, through your SSH
 bloodbar feed set|off                              quotas for T3 Code at http://127.0.0.1:59744/limits, while the menu
                                                    bar app runs; set reads the token from standard input
 bloodbar claude-statusline | antigravity-statusline [--provider ID]   save a status line for one account
@@ -73,9 +74,11 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         let name = a[2..a.len()].clone()
         match name {
             "json" | "pretty" | "fresh" | "verbose" | "fail-open" | "lines" | "no-cost" | "brief" | "no-color" | "all-accounts" | "allow-plain-http" | "breakdown" | "summary-only" => o.flags.insert(name, "1")
-            "provider" | "min-remaining" | "window" | "set" | "name" | "value" | "with" | "identity" | "timeout" | "output" | "host" | "port" | "refresh-interval" | "request-timeout" | "account" | "account-index" | "source" | "days" | "period" | "group-by" => {
+            "provider" | "min-remaining" | "window" | "set" | "name" | "value" | "with" | "identity" | "timeout" | "output" | "host" | "port" | "refresh-interval" | "request-timeout" | "account" | "account-index" | "source" | "days" | "period" | "group-by" | "remote" => {
                 if i >= args.len() { return .None }
-                o.flags.insert(name, args[i].clone())
+                // Two of them must not look like one.
+                let value = if name == "remote" && o.on(name) { "${o.flag(name)},${args[i]}" } else { args[i].clone() }
+                o.flags.insert(name, value)
                 i += 1
             }
             _ => return .None
@@ -227,7 +230,7 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
 priv fn cost_today_line(h: History, today: f64, short_today: bool) -> str {
     if h.historyLabel == COSTS_SO_FAR { "  Today: not known  ·  not all logs were read yet" } else { "  Today: ${cost_words(.Some(today), short_today, h.currency)}" }
 }
-priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     let named = o.flag("provider")
     let ids: Vec<str> = []
     if named.is_empty() { ids = s.providers.filter { x => kind_of(x) == "codex" || kind_of(x) == "claude" } } else {
@@ -238,8 +241,8 @@ priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.S
     }
     let all: Vec<Report> = []
     let rules = proxy_rules(s.proxy, at)
-    let f = CostFlags { days: o.flags.lookup("days"), period: o.flags.lookup("period"), group: o.flags.lookup("group-by"), breakdown: o.on("breakdown"), summary: o.on("summary-only"), json: o.on("json"), pretty: o.on("pretty") }
-    if f.any() { return match provide { Http.Curl(at.folder, rules) } { cost_details(ids, s, at, f) } { .Ok(text) => { say(text); 0 }, .Err(why) => refuse(o, why) } }
+    let f = CostFlags { days: o.flags.lookup("days"), period: o.flags.lookup("period"), group: o.flags.lookup("group-by"), remote: o.flags.lookup("remote"), breakdown: o.on("breakdown"), summary: o.on("summary-only"), json: o.on("json"), pretty: o.on("pretty") }
+    if f.any() { return match provide { Http.Curl(at.folder, rules) } { cost_details(ids, s, at, f) } { .Ok((text, code)) => { if !text.is_empty() { say(text) }; code }, .Err(why) => refuse(o, why) } }
     for x in ids {
         let r = Report { provider: x.clone(), at: std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
         provide { Http.Curl(at.folder, rules) } { scan_costs(mut r, account_place(at, x, s), at, s) }
@@ -249,7 +252,11 @@ priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.S
     if o.on("json") { say(cost_json(all, o.on("pretty"))); return 0 }
     for r in all {
         say(shown_names(s).name(r.provider))
-        let .Some(h) = shown_costs(r) else { say(if r.hint.is_empty() { "  No sessions in the last 30 days" } else { "  ${r.hint}" }); continue }
+        // The entries that are shown leave these out.
+        let unfinished: u64 = 0
+        if r.costs is .Some(all) { for e in all.entries { unfinished += e.incompleteRequestCount ?? 0 } }
+        let rest = if unfinished > 0 { "  ·  ${requests_text(unfinished.to_f64(), "unfinished")}" } else { "" }
+        let .Some(h) = shown_costs(r) else { say(if unfinished > 0 { "  Last 30 days: cost not known$rest" } else if r.hint.is_empty() { "  No sessions in the last 30 days" } else { "  ${r.hint}" }); continue }
         let today = 0.0
         let tokens = 0.0
         let total = 0.0
@@ -269,7 +276,7 @@ priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.S
         }
         names.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
         say(cost_today_line(h, today, short_today))
-        say("  ${h.historyLabel}: ${cost_words(.Some(total), short, h.currency)}  ·  ${compact(tokens)} tokens")
+        say("  ${h.historyLabel}: ${cost_words(.Some(total), short, h.currency)}  ·  ${compact(tokens)} tokens$rest")
         for (name, cost, unpriced) in names { say("    ${plain_line(name)}: ${cost_words(.Some(cost), unpriced, h.currency)}") }
     }
     0

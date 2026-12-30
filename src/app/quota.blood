@@ -11,20 +11,34 @@ pub struct Pace {
     rest: f64
     // Runs out clearly before the reset. The first moments of a window say little.
     early: bool
+    // How many times faster the rest could be used up, just before the reset.
+    room: f64 = 0.0
 }
 // Providers whose short window is worth a forecast, as in CodexBar.
 priv fn session_pace(id: str) -> bool { id == "claude" || id == "codex" || id == "antigravity" || id == "zai" || id == "kimi" || id == "ollama" || id == "notion" }
-pub fn pace_of(id: str, w: Limit, now: f64) -> Option<Pace> {
+/// `habit` is how the user works. Without it, or without a choice in it, all hours count the same.
+pub fn pace_of(id: str, w: Limit, now: f64, habit: Habit = Habit {}) -> Option<Pace> {
+    if habit.silent() { return .None }
     let reset = w.resetsAt ?? return .None
     let span = (w.windowMinutes ?? 0.0) * 60000.0
     let rest = reset - now
     if span <= 0.0 || rest <= 0.0 || rest > span || (span < 86400000.0 && !session_pace(id)) { return .None }
     let used = clamp(w.usedPercent, 0.0, 100.0)
     let gone = span - rest
-    let expected = gone / span * 100.0
+    // What is still to come, in the same measure as `gone`.
+    let ahead = rest
+    if habit.counts(w.windowMinutes ?? 0.0) {
+        let past = habit.work(reset - span, now)
+        let next = habit.work(now, reset)
+        if past + next > 0.0 { gone = past; ahead = next }
+    }
+    let expected = gone / (gone + ahead) * 100.0
     if used >= 100.0 || expected < 3.0 { return .None }
     let empty_in = if used > 0.0 { (100.0 - used) / (used / gone) } else { std.f64.INFINITY }
-    .Some(Pace { expected, empty_in, rest, early: empty_in < rest && used - expected > 2.0 && (expected >= 10.0 || used >= 25.0) })
+    let room = if ahead > 0.0 { empty_in / ahead } else { std.f64.INFINITY }
+    // Back to the clock: a weekend lies between, or the quota outlasts the last working day.
+    if habit.counts(w.windowMinutes ?? 0.0) { empty_in = if empty_in < ahead { habit.after(empty_in, now, reset) ?? std.f64.INFINITY } else { std.f64.INFINITY } }
+    .Some(Pace { expected, empty_in, rest, room, early: empty_in < rest && used - expected > 2.0 && (expected >= 10.0 || used >= 25.0) })
 }
 /// Nearly used up, and not about to start again.
 pub fn nearly_empty(w: Limit, now: f64) -> bool { w.usedPercent >= 90.0 && (w.resetsAt ?? std.f64.INFINITY) > now }
@@ -70,20 +84,20 @@ pub struct Need { label: str, limit: Limit, pace: Option<Pace>, late: bool, bloc
     // Which window it is, see choose.blood.
     slot: str = ""
 }
-pub fn quota_of(id: str, l: Limit, label: str, now: f64) -> Need {
+pub fn quota_of(id: str, l: Limit, label: str, now: f64, habit: Habit = Habit {}) -> Need {
     // One that refills in steps never starts again as a whole.
-    let pace: Option<Pace> = if (l.nextRegenPercent ?? 0.0) > 0.0 { .None } else { pace_of(id, l, now) }
+    let pace: Option<Pace> = if (l.nextRegenPercent ?? 0.0) > 0.0 { .None } else { pace_of(id, l, now, habit) }
     Need { label: window_title(l, label), limit: l.clone(), late: nearly_empty(l, now) || (if pace is .Some(p) { p.early } else { false }), pace }
 }
 /// The account's windows in the provider's order. A spending limit stands in when there are none.
-pub fn quotas(w: Wiring, u: Snapshot, now: f64) -> Vec<Need> {
+pub fn quotas(w: Wiring, u: Snapshot, now: f64, habit: Habit = Habit {}) -> Vec<Need> {
     let out: Vec<Need> = []
     let names = window_labels(w, u, now)
     let slots = main_windows(w.kind(), u, now)
-    for i in 0..3 { if slots[i] is .Some(l) { let q = quota_of(w.kind(), with_refill(l, u), names[i], now); q.slot = SLOTS[i].clone(); out.push(q) } }
+    for i in 0..3 { if slots[i] is .Some(l) { let q = quota_of(w.kind(), with_refill(l, u), names[i], now, habit); q.slot = SLOTS[i].clone(); out.push(q) } }
     if blocked_window(w.kind(), u, now).is_some() { out[0].blocked = true }
-    if out.is_empty() { for e in u.extraWindows { if e.usageKnown { out.push(extra_need(w.kind(), e, now)) } } }
-    if out.is_empty() { if u.cost is .Some(c) { if c.limit > 0.0 { out.push(quota_of(w.kind(), Limit { usedPercent: pct(c.used, c.limit), resetsAt: c.resetsAt }, c.period ?? "Spend", now)) } } }
+    if out.is_empty() { for e in u.extraWindows { if e.usageKnown { out.push(extra_need(w.kind(), e, now, habit)) } } }
+    if out.is_empty() { if u.cost is .Some(c) { if c.limit > 0.0 { out.push(quota_of(w.kind(), Limit { usedPercent: pct(c.used, c.limit), resetsAt: c.resetsAt }, c.period ?? "Spend", now, habit)) } } }
     out
 }
 /// Time until a late quota is empty. One that is nearly used up comes first.
@@ -111,10 +125,10 @@ pub fn Need.figure(q: Need, show_used: bool) -> str { "${percent_text(q.limit.us
 pub fn Need.rest(q: Need, now: f64) -> str { if q.limit.resetsAt is .Some(t) { if t > now { span_text(t - now) } else { "due" } } else { "" } }
 /// "Runs out in 1d 4h, 3d 5h early", or nothing when the quota lasts.
 pub fn Need.forecast(q: Need) -> str { if q.pace is .Some(p) { if p.early { "Runs out in ${span_text(p.empty_in)}, ${span_text(p.rest - p.empty_in)} early" } else { "" } } else { "" } }
-pub fn report_quota(r: Option<Report>, now: f64) -> Option<Need> {
+pub fn report_quota(r: Option<Report>, now: f64, habit: Habit = Habit {}) -> Option<Need> {
     let .Some(x) = r else { return .None }
     let w = wiring(x.provider) ?? return .None
-    first_quota(quotas(w, x.usage ?? return .None, now), now)
+    first_quota(quotas(w, x.usage ?? return .None, now, habit), now)
 }
 /// "3d 17h"
 pub fn span_text(ms: f64) -> str { countdown(ms).replace("in ", "") }

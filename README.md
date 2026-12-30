@@ -443,6 +443,11 @@ come from the last check, and looking at them starts no new one. `bloodbar diagn
 or into a file with `--output FILE`. Neither has keys, cookies, email addresses, account names or answers in it. A folder that is not one of
 the usual ones shows only as "your own folder" or "a folder from your PATH", and a server of your own as "another server".
 
+**When it fails only now and then,** turn on the log in Settings, Advanced. It is off by default. You choose whether it has only problems, every
+check, or every step. It is made from the same details, so it has no keys, account names or answers either. The file is `bloodbar.log` in the
+settings folder, only you can read it, and together with one older file it stays below about 1 MB. On the command line, `--verbose` (or
+`-v`) with `usage`, `guard` or `diagnose` says on standard error what BloodBar asks and what came of it, while the check runs.
+
 **Web dashboard.** Set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)

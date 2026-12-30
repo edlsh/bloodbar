@@ -56,7 +56,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `check_steps`, `check_notes`, `check_text`, `check_page`: what a check tried. A step is `Copy`, so Blood refuses text in it. A new
+  - `check_steps`, `check_notes`, `check_text`, `check_page`, `check_log`: what a check tried, and the log made from it. A step is `Copy`, so Blood refuses text in it. A new
     provider needs nothing, but a new source, browser, program or server shows as "another" until it is in `check_names`.
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
     window, which runs in its own process.
@@ -90,7 +90,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
-| `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON or the file. `--show` prints the output. |
+| `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON, the file, `--verbose` or the log. It also starts many copies at once and looks for damaged lines in the log. `--show` prints the output. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |

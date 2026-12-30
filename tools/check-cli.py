@@ -1,6 +1,7 @@
 """The flags of usage, guard, cards and dashboard through the built program.
 
-Invented accounts, and a stand-in for one provider's program. A sandbox keeps installed programs and other computers out of reach."""
+Invented accounts, and a stand-in for one provider's program. On a Mac, a sandbox keeps installed programs and
+other computers out of reach. Linux has none here, so run it there only where no such program is installed, as on GitHub."""
 import json
 import os
 from pathlib import Path
@@ -34,13 +35,14 @@ def check(cli, home):
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*"))
 """)
+    box = ["/usr/bin/sandbox-exec", "-f", str(rules), cli] if sys.platform == "darwin" else [cli]
     env = {"HOME": str(home / "home"), "BLOODBAR_HOME": str(folder), "SHELL": "/nothing", "PATH": f"{tools}:/usr/bin:/bin", "COLUMNS": "80",
            "BLOODBAR_DASHBOARD_TOKEN": TOKEN}
     started = home / "started"
     program = tools / "amp"
 
     def run(*args, expected=0, data=None):
-        result = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(rules), cli, *args], env=env, input=data,
+        result = subprocess.run([*box, *args], env=env, input=data,
                                 timeout=30, capture_output=True, text=True)
         assert result.returncode == expected, (args, result.returncode, result.stdout[:300], result.stderr[:300])
         return result.stdout + result.stderr if expected else result.stdout
@@ -132,7 +134,7 @@ def check(cli, home):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = subprocess.Popen(["/usr/bin/sandbox-exec", "-f", str(rules), cli, "serve", "--port", str(port), "--request-timeout", "1", "--no-cost"],
+    server = subprocess.Popen([*box, "serve", "--port", str(port), "--request-timeout", "1", "--no-cost"],
                               env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         ask = urllib.request.Request(f"http://127.0.0.1:{port}/usage", headers={"Authorization": f"Bearer {TOKEN}"})

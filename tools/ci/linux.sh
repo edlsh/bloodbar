@@ -13,6 +13,7 @@ app="$out/BloodBar"
 export BLOOD_CPU=generic
 blood build -o "$app/bloodbar"
 python3 -I tools/check-agents.py "$app/bloodbar"
+python3 -I tools/check-cli.py "$app/bloodbar"
 cp linux/{desktop.py,install.sh} assets/icon.png THIRD_PARTY.md "$app/"
 cp -R assets/icons "$app/"
 bash tools/plugins.sh "$app/plugins"

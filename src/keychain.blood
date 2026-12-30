@@ -29,6 +29,21 @@ pub shareable extern service Security {
     fn status(keychain: Option<Ref>, mut out: u32) -> i32 = "SecKeychainGetStatus"
 }
 
+/// Whether BloodBar may use the Keychain at all. Everything that reaches an item asks right before it, because the setting can change
+/// while a menu or a helper runs. A function without this service cannot reach an item.
+pub shareable service KeychainGate { fn open() -> bool }
+pub layer KeychainGate.Fixed(on: bool): KeychainGate { fn open() -> bool { on } }
+/// What the settings say now. Settings that cannot be read may have said no.
+pub layer KeychainGate.Mine(folder: str): KeychainGate needs { std.sys.Fs } {
+    fn open() -> bool {
+        // The desktop keyring of Linux has no such switch.
+        if std.os.target_os() == 0u8 { return true }
+        let s = load_settings(folder) ?? return false
+        !s.keychainOff
+    }
+}
+pub bundle KeychainItems = { Security, KeychainGate }
+
 pub const KEYCHAIN_SERVICE: str = "BloodBar"
 priv const NOT_FOUND: i32 = -25300
 priv const UTF8: u32 = 0x08000100
@@ -44,6 +59,8 @@ pub enum Secret {
     // The single BloodBar item, not a specific legacy key or external login.
     SavedLocked
     Failed { status: i32 }
+    // The user turned all access off, so nobody looked.
+    Off
 }
 
 priv fn word(at: Ref) -> u64 needs { Security } {
@@ -117,7 +134,8 @@ priv fn data_text(data: Ref) -> Secret needs { Security } {
 /// Whether this build can save keys at all. The static one for Alpine and other musl systems cannot. Asks no keyring.
 pub fn has_keyring() -> bool needs { Security } { std.os.target_os() != 0u8 || Security.linux_keyring() }
 /// A generic password. Without an account, the first one of the service.
-pub fn keychain_get(service: str, account: str, prompt: bool) -> Secret needs { Security } {
+pub fn keychain_get(service: str, account: str, prompt: bool) -> Secret needs { KeychainItems } {
+    if !KeychainGate.open() { return .Off }
     if std.os.target_os() == 0u8 {
         // Only BloodBar's own item. Never look for another application's secrets on Linux.
         if service != KEYCHAIN_SERVICE || account != BOOK_NAME { return .Missing }
@@ -141,7 +159,8 @@ pub fn keychain_get(service: str, account: str, prompt: bool) -> Secret needs { 
 }
 
 /// The internet password of a server, as "account password".
-pub fn keychain_internet(server: str, prompt: bool) -> Secret needs { Security } {
+pub fn keychain_internet(server: str, prompt: bool) -> Secret needs { KeychainItems } {
+    if !KeychainGate.open() { return .Off }
     if std.os.target_os() == 0u8 { return .Missing }
     let mode = Security.interaction(prompt)
     if mode != 0 { return .Failed { status: mode } }
@@ -167,7 +186,8 @@ priv fn internet_text(item: Ref) -> Secret needs { Security } {
 
 // Never replace by delete/add. An update preserves the access list and a failed update preserves the old value.
 // On creation a duplicate is a concurrent change, not permission to overwrite.
-priv fn keychain_write(service: str, account: str, value: str, create: bool) -> bool needs { Security } {
+priv fn keychain_write(service: str, account: str, value: str, create: bool) -> bool needs { KeychainItems } {
+    if !KeychainGate.open() { return false }
     if std.os.target_os() == 0u8 {
         return service == KEYCHAIN_SERVICE && account == BOOK_NAME && Security.linux_store(std.bytes.of_str(value).view_of(), value.len(), create)
     }
@@ -186,7 +206,8 @@ priv fn keychain_write(service: str, account: str, value: str, create: bool) -> 
 }
 
 /// True when the item is gone, including when it never existed.
-pub fn keychain_delete(service: str, account: str) -> bool needs { Security } {
+pub fn keychain_delete(service: str, account: str) -> bool needs { KeychainItems } {
+    if !KeychainGate.open() { return false }
     // Linux has no legacy items. Removing one key updates the book, never deletes it.
     if std.os.target_os() == 0u8 { return service == KEYCHAIN_SERVICE && account != BOOK_NAME }
     if Security.interaction(false) != 0 { return false }
@@ -204,7 +225,8 @@ pub fn keychain_delete(service: str, account: str) -> bool needs { Security } {
 
 /// Ask `Keys.password` for this service to learn whether the login Keychain is unlocked: found, without a value, or locked.
 pub const KEYCHAIN_OPEN: str = "Keychain is open"
-priv fn keychain_open() -> Secret needs { Security } {
+priv fn keychain_open() -> Secret needs { KeychainItems } {
+    if !KeychainGate.open() { return .Off }
     if std.os.target_os() == 0u8 { return .Missing }
     let state: u32 = 0
     let code = Security.status(.None, mut state)
@@ -219,7 +241,7 @@ pub shareable service Keys {
     /// The internet password of a server, as "account password".
     fn internet(server: str, prompt: bool) -> Secret
 }
-pub layer Keys.Login(home: str): Keys needs { Security, std.sys.Fs } {
+pub layer Keys.Login(home: str): Keys needs { KeychainItems, std.sys.Fs } {
     fn password(service: str, account: str, prompt: bool) -> Secret {
         if service == KEYCHAIN_SERVICE {
             if account == BOOK_NAME { return book_status(service, prompt) }

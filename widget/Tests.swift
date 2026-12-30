@@ -197,7 +197,7 @@ struct Tests {
         ended.past = [[1000, 100], [1100, 35]]
         check("does not show the old figure after the reset", said(ended, later: 3599).figure(ended) == "6%" && said(ended, later: 3600).figure(ended) == "–" && said(ended, later: 3600).outlook(ended, checked).0 == "Reset")
         check("says how old a chart is and still which quota it shows", said(ended, later: 7199).age == nil && said(ended, later: 7199).corner == "Session"
-            && said(ended, later: 7200).age == "Checked \(QuotaView.moment(checked, now: checked + 7200))" && said(ended, later: 7200).corner == "Session · Checked \(QuotaView.moment(checked, now: checked + 7200))")
+            && said(ended, later: 7200).age == "From \(QuotaView.moment(checked, now: checked + 7200))" && said(ended, later: 7200).corner == "Session · From \(QuotaView.moment(checked, now: checked + 7200))")
 
         // The points of the example window reach 99, which counts as its highest use.
         ended.points = [[200, 10], [380, 80]]
@@ -247,7 +247,7 @@ struct Tests {
             && text(.amount("codex", .sum, in: rich, date: midnight, calendar: days)).hasPrefix("$80.00"))
         check("redraws an amount at midnight", AmountEntry.moments(from: midnight - 60, checked: nil, calendar: days) == [midnight - 60, midnight])
         check("says how old an amount is", AmountEntry.amount("openrouter", .left, in: rich, date: checked + 7199, calendar: days).age == nil
-            && AmountEntry.amount("openrouter", .left, in: rich, date: checked + 7200, calendar: days).age == "Checked \(QuotaView.moment(checked, now: checked + 7200))")
+            && AmountEntry.amount("openrouter", .left, in: rich, date: checked + 7200, calendar: days).age == "From \(QuotaView.moment(checked, now: checked + 7200))")
         // Signed out, but the logs of this Mac still say what was spent.
         var alone = rich
         alone.accounts[2].at = nil

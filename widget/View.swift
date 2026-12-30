@@ -137,8 +137,9 @@ struct QuotaView: View {
         return far < 6 * 86400 ? t.formatted(.dateTime.weekday(.abbreviated).hour().minute()) : t.formatted(.dateTime.day().month(.abbreviated))
     }
 
-    /// "Checked 9:30 AM", once figures are too old to pass for current. They are pale then, too.
-    static func age(_ checked: Date, now: Date) -> String? { now >= checked + WidgetData.stale ? "Checked \(moment(checked, now: now))" : nil }
+    /// "From 9:30 AM", once figures are too old to pass for current. They are pale then, too, and can be older than the check that
+    /// brought them.
+    static func age(_ seen: Date, now: Date) -> String? { now >= seen + WidgetData.stale ? "From \(moment(seen, now: now))" : nil }
 
     static func message(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {

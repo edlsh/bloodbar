@@ -5,9 +5,10 @@ Usage: python3 -I tools/check-details.py PATH_TO_BINARY
 A sandbox keeps the network and all installed programs out of reach, so nothing is asked and no real sign-in is used. The home folder and
 the programs in it are made up here.
 """
+import concurrent.futures
 import json
-import os
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -83,11 +84,41 @@ def main():
         # `usage --json` is for programs, which should not have to know the details.
         if '"details":{' in run("usage", "--json", "--no-cost", "--provider", "codex").stdout:
             bad.append("usage --json has the record of the check")
+        # The log is off, so nothing above has written one.
+        log = data / "bloodbar.log"
+        if log.exists():
+            bad.append("there is a log although it is off")
+        loud = run("usage", "--json", "--no-cost", "--verbose", "--provider", "codex,claude")
+        clean("--verbose", loud.stderr)
+        json.loads(loud.stdout)
+        for words in ("codex: asking codex…", "codex: program codex: ", "claude: request api.anthropic.com: ", "claude: source claude: "):
+            if words not in loud.stderr:
+                bad.append(f"--verbose lacks {words!r}: {loud.stderr[:400]}")
+        if run("cost", "--verbose").returncode != 1:
+            bad.append("cost takes --verbose")
+        # Many copies at once, as the menu starts them. Every line must be whole.
+        settings = json.loads((data / "config.json").read_text())
+        (data / "config.json").write_text(json.dumps({**settings, "logLevel": "steps"}))
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            for done in [pool.submit(run, "usage", "--lines", "--no-cost", "--provider", "claude,codex,grok") for _ in range(24)]:
+                done.result()
+        text = log.read_text()
+        clean("the log", text)
+        lines = text.splitlines()
+        for line in lines:
+            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (claude|codex|grok)(: [a-z ]+|  (source|request|browser|program|folder) .+)", line):
+                bad.append(f"the log has a damaged line: {line[:200]!r}")
+        checks = sum(1 for line in lines if re.search(r"Z (claude|codex|grok): ", line))
+        if not text.endswith("\n") or checks != 72:
+            bad.append(f"the log has {checks} checks instead of 72")
+        if stat.S_IMODE(log.stat().st_mode) != 0o600:
+            bad.append("others may read the log")
         if "--show" in sys.argv:
+            print(loud.stderr)
             print(said.stdout)
         if bad:
             sys.exit("\n".join(bad))
-        print("bloodbar diagnose says what was tried, without the invented secrets, in the output, the JSON and the file.")
+        print("bloodbar diagnose says what was tried, without the invented secrets, in the output, the JSON and the file. So do --verbose and the log.")
 
 
 main()

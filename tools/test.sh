@@ -104,6 +104,9 @@ done
 # The Keychain test gets a Keychain of its own, which is the only one with this home folder.
 if clean security default-keychain >/dev/null 2>&1; then leak "the stand-in home folder already has a Keychain"; fi
 clean security create-keychain -p invented "$temp/home/Library/Keychains/login.keychain-db"
+# macOS would lock it after five minutes without use, in the middle of a long run. Always with its full path: without one this would change
+# the default Keychain.
+clean security set-keychain-settings "$temp/home/Library/Keychains/login.keychain-db"
 [[ "$(clean security default-keychain)" == *"$temp/home/Library/Keychains/login.keychain-db"* ]] || leak "the tests would use another Keychain"
 # 192.0.2.1 is nobody's address. The sandbox refuses at once, and a network that lets it through would only time out.
 inside /usr/bin/python3 -I - <<'END' || leak "another computer can be reached"

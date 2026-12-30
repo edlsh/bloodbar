@@ -438,8 +438,6 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide
   how they store their own sessions. Treat the whole folder as sensitive.
-- A new install uses `$XDG_CONFIG_HOME/bloodbar` instead of `~/.config/bloodbar` when that variable is set. Settings that are already
-  in the usual folder stay in use.
 - A key goes only to its provider's address, or to the server that you entered. An address from an environment variable
   counts only with a key from the environment.
 - There is no telemetry. BloodBar talks to your providers, their status pages, and [models.dev](https://models.dev) for

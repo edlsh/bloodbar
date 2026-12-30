@@ -1,26 +1,26 @@
 namespace bloodbar
 
-// What a new install begins with, where the settings are, and which terminal opens for a sign-in.
+// What a new install begins with, and which terminal opens for a sign-in.
 
-// ---- Where the settings are ----
-
-/// Whether nobody used a folder yet. Not only config.json counts: someone who never changed a setting has none.
+// What BloodBar writes by itself, before anybody chose or saw anything: remembered answers, sums of the session logs, the state of
+// updates, questions under way, and locks. The lock of config.json comes before the file. That of the saved keys is not here, so a saved key counts as use.
+priv fn by_itself(name: str) -> bool {
+    let of = if name.starts_with(".") && name.ends_with(".lock") && name.len() > 6 { name[1..name.len() - 5].clone() } else { name.clone() }
+    match of {
+        "state.json" | "shell.path" | "prices.txt" | "prices.tried" | "automatic-update.json" | "automatic-update.lock" | "widget-sync" => true
+        "config.json" => of != name
+        _ => (of.starts_with("costs2-") && of.ends_with(".bin")) || of.starts_with("request-")
+    }
+}
+/// Whether nobody used a folder yet. Someone who never changed a setting has no config.json, but figures and history. A first start that
+/// was cut off, or a command that ran before it, leaves only what BloodBar writes by itself. Anything unknown counts as use.
 pub fn never_used(folder: str) -> bool needs { std.sys.Fs } {
     if folder.is_empty() { return false }
     match try std.sys.Fs.list(folder) {
-        .Ok(all) => all.is_empty()
+        .Ok(all) => all.all { x => by_itself(x.name) }
         // Not there, or it cannot be read. Only the first one means that nobody used it.
         .Err(_) => !(std.sys.Fs.exists(folder) ?? true)
     }
-}
-/// The settings folder for this environment. XDG_CONFIG_HOME counts only while the usual folder has no settings, so that they never
-/// seem to disappear for someone who has that variable already.
-pub fn settings_place(home: str, custom: str, config: str) -> str needs { std.sys.Fs } {
-    let usual = settings_folder(home, custom)
-    if custom.starts_with("/") || !config.starts_with("/") { return usual }
-    let other = "${if config.len() > 1 && config.ends_with("/") { config[0..config.len() - 1].clone() } else { config.clone() }}/bloodbar"
-    if usual.is_empty() || never_used(usual) { return other }
-    if !(std.sys.Fs.exists("$usual/config.json") ?? true) && (std.sys.Fs.exists("$other/config.json") ?? false) { other } else { usual }
 }
 
 // ---- The providers of a new install ----
@@ -51,8 +51,28 @@ pub fn begin_with(folder: str, found: Vec<str>) -> Option<Settings> needs { std.
     if !found.is_empty() { s.providers = found.clone() }
     if save_settings(folder, s) { .Some(s) } else { .None }
 }
-/// Call this before the menu app writes anything. After an update nothing happens here, because the folder is in use by then.
+/// `BloodBar first-start`. After an update nothing happens here, because the folder is in use by then.
 pub fn first_start(at: Place) -> Option<Settings> needs { Machine } { if never_used(at.folder) { begin_with(at.folder, installed_here(at, .Daily)) } else { .None } }
+/// The search of a new install, as the loop of the menu sees it. It runs in a copy, because the login shell can take seconds.
+pub linear struct FirstSearch { due: bool, since: f64 = 0.0, child: Vec<std.sys.IoChild> }
+pub fn first_search(folder: str) -> FirstSearch needs { std.sys.Fs } { FirstSearch { due: never_used(folder), child: Vec.new_linear<std.sys.IoChild>() } }
+/// Whether the providers are not known yet. No refresh may run then: its figures would make the folder count as used.
+pub fn FirstSearch.open(w: FirstSearch) -> bool { w.due || w.child.len() > 0 }
+/// Call this when the icon shows. Only the first call does something.
+pub fn FirstSearch.shown(mut w: FirstSearch, program: str, at: Place, now: f64) needs { std.sys.Process } {
+    if !w.due { return }
+    w.due = false
+    w.since = now
+    if start_copy(program, at, ["first-start"]) is .Some(c) { w.child.push_linear(move c) }
+}
+/// Whether the search ended just now, or took too long.
+pub fn FirstSearch.ended(mut w: FirstSearch, now: f64) -> bool needs { std.sys.Process } {
+    let .Ok(c) = try w.child.pop_linear() else { return false }
+    let over = match try c.try_wait() { .Ok(.None) => now - w.since > 15000.0, _ => true }
+    if over { std.sys.IoChild.abort(move c) } else { w.child.push_linear(move c) }
+    over
+}
+pub fn FirstSearch.leave(move w: FirstSearch) needs { std.sys.Process } { let FirstSearch { child, .. } = move w; child.drain_with { move c => std.sys.IoChild.abort(move c) } }
 /// Looks again because the user asked for it.
 pub fn look_again(mut d: Desk) -> Step needs { DeskWork } { offer_found(mut d, installed_here(d.at, .ByHand)) }
 /// What to ask about, or a note that there is nothing new.
@@ -106,9 +126,19 @@ pub fn choose_terminal(mut s: Settings, name: str) -> str {
     s.terminal = name.clone()
     ""
 }
-/// Opens the script of a sign-in in the chosen app. When that is gone or refuses, macOS opens its own choice, as without one.
-pub fn open_script(chosen: str, apps: Vec<(str, str)>, provider: str, script: str) -> bool needs { Hands } {
-    for a in apps { if a.0 == chosen { if Hands.open_in(a.0, a.1, "BloodBar: $provider sign-in", script) { return true } } }
+/// Opens the script of a sign-in in the chosen app. When that is gone or refuses, macOS opens its own choice, as without one. The script
+/// must never run twice, and an app that refused can still be slow. So it gets another name first: whoever comes late finds no file.
+pub fn open_script(chosen: str, apps: Vec<(str, str)>, provider: str, script: str) -> bool needs { Hands, std.sys.Fs } {
+    for a in apps {
+        if a.0 != chosen { continue }
+        if Hands.open_in(a.0, a.1, "BloodBar: $provider sign-in", script) { return true }
+        let other = "${script.replace(".command", "")}-again.command"
+        // A script removes itself when it begins.
+        if (try std.sys.Fs.rename(script, other)) is .Err(e) { return e.kind is .NotFound }
+        if Hands.open(other) { return true }
+        let _ = try std.sys.Fs.rename(other, script)
+        return false
+    }
     Hands.open(script)
 }
 /// The programs to run for that, one after the other.
@@ -116,14 +146,15 @@ pub fn open_steps(terminal: str, how: str, title: str, script: str) -> Vec<Vec<s
     if terminal != REX { return [["/usr/bin/open", "-a", how.clone(), script.clone()]] }
     [[how.clone(), "new", title.clone(), "--keep-open", "--shell=none", "--", "/bin/sh", script.clone()], ["/usr/bin/open", "-b", "com.superlogical.rex"]]
 }
-/// Whether all of them ended well. It stops at the first one that does not.
+/// Whether the script was opened. Only the first program opens it. The next one brings the app to the front, so nothing depends on it.
+/// One that took too long may still open the script.
 pub fn run_steps(all: Vec<Vec<str>>) -> bool needs { std.sys.Process } {
-    for step in all {
-        let cmd = std.sys.command(step[0])
-        cmd.args = step.slice(1, step.len())
+    for i in 0..all.len() {
+        let cmd = std.sys.command(all[i][0])
+        cmd.args = all[i].slice(1, all[i].len())
         cmd.timeout_ns = 10000000000
-        let good = match try std.sys.Process.run_status(cmd) { .Ok(out) => out.status is .Code(0), .Err(_) => false }
-        if !good { return false }
+        let opened = match try std.sys.Process.run_status(cmd) { .Ok(out) => out.status is .Code(0), .Err(e) => e.kind is .TimedOut }
+        if i == 0 && !opened { return false }
     }
     true
 }

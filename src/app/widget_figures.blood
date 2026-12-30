@@ -1,0 +1,169 @@
+namespace bloodbar
+
+// The second file for the desktop widgets: every account that is on, with all its quotas and how they were used. widget.json next to it
+// stays small and as it was, so a widget of an older version still finds its four lines. See docs/WIDGET.md.
+//
+// A widget ignores keys it does not know, and new keys must be optional. Then each version can read the other's file.
+
+@derive(std.Json)
+pub struct FigureWindow {
+    label: str
+    figure: str
+    used: u64
+    late: bool
+    @std.Json(omit_empty) minutes: Option<u64> = .None
+    // Milliseconds
+    @std.Json(omit_empty) resetsAt: Option<u64> = .None
+    // How it was used so far. Each point has the thousandths of its time that had passed, and the percentage.
+    @std.Json(omit_empty) points: Vec<Vec<u64>> = []
+    // Those before it. Each has the minute since 1970 when it ended, and the highest percentage.
+    @std.Json(omit_empty) past: Vec<Vec<u64>> = []
+}
+@derive(std.Json)
+pub struct FigureAccount {
+    // BloodBar's own, such as "claude@Work". A widget remembers it.
+    id: str
+    provider: str
+    name: str
+    // The name that the user gave an added account.
+    @std.Json(omit_empty) account: str = ""
+    // Milliseconds. Nothing before the first figures.
+    @std.Json(omit_empty) at: Option<u64> = .None
+    // Its place when the most urgent account goes first, and which of its windows matters most.
+    @std.Json(omit_empty) rank: Option<u64> = .None
+    @std.Json(omit_empty) first: Option<u64> = .None
+    windows: Vec<FigureWindow> = []
+}
+@derive(std.Json)
+pub struct Figures { version: u64 = 1, showUsed: bool, more: u64 = 0, accounts: Vec<FigureAccount> = [] }
+
+/// A widget refuses a longer file. See `mostBytes` in widget/Figures.swift.
+pub const FIGURES_ROOM: u64 = 262144
+priv const FIGURE_WINDOWS: u64 = 8
+priv const FIGURE_POINTS: u64 = 60
+priv const FIGURE_PAST: u64 = 30
+
+// Titles that BloodBar itself gives to further windows. Any other can be a service's or a person's words, so that title is not shared.
+priv fn own_title(t: str) -> bool {
+    match t {
+        "Codex Spark 5-hour" | "Codex Spark Weekly" | "Daily Routines" | "Droid Computers" | "Your usage limit" | "Core 5h" | "Core 7-day" | "Core Monthly" => true
+        "Gemini 5-hour" | "Gemini weekly" | "Claude/GPT 5-hour" | "Claude/GPT weekly" | "Claude 5-hour" | "Claude weekly" | "GPT 5-hour" | "GPT weekly" => true
+        "Total usage" | "Code 7-day" | "Grok Bot" | "Monthly Plan" | "Amp Free" | "Overage" | "MCP" | "Monthly" | "Weekly" | "5-hour" => true
+        _ => false
+    }
+}
+// Doubao gives the windows of all its plans the same titles. The IDs are BloodBar's own and name the plan.
+priv fn full_title(kind: str, e: Extra) -> str {
+    if kind == "doubao" { for (mark, plan) in [("doubao-agent-team-", "Agent team"), ("doubao-coding-team-", "Coding team"), ("doubao-agent-", "Agent")] { if e.id.starts_with(mark) { return "$plan ${e.title}" } } }
+    e.title.clone()
+}
+priv fn same_limit(a: Limit, b: Limit) -> bool { a.usedPercent == b.usedPercent && a.resetsAt == b.resetsAt && a.windowMinutes == b.windowMinutes }
+// Histories are filed by title and length, so two windows that share both are mixed up in one.
+priv fn shares_history(w: Wiring, u: Snapshot, now: f64, title: str, minutes: Option<f64>) -> bool {
+    let names = window_labels(w, u, now)
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    let n: u64 = 0
+    for i in 0..3 { if slots[i] is .Some(l) { if window_title(l, names[i]) == title && l.windowMinutes == minutes { n += 1 } } }
+    for e in u.extraWindows { if e.usageKnown && e.title == title && e.window.windowMinutes == minutes { n += 1 } }
+    n > 1
+}
+priv fn percent_of(used: f64) -> u64 { round(clamp(used, 0.0, 100.0)).to_u64() }
+// Fewer points, with the first and the last.
+priv fn thinned(all: Vec<Sample>, most_points: u64) -> Vec<Sample> {
+    let n = all.len()
+    if n <= most_points { return all.clone() }
+    let out: Vec<Sample> = []
+    for i in 0..most_points { out.push(all[i * (n - 1) / (most_points - 1)].clone()) }
+    out
+}
+priv fn add_history(mut x: FigureWindow, l: Limit, tracks: Vec<Track>, title: str, at: f64) {
+    let minutes = l.windowMinutes ?? return
+    for t in tracks {
+        if t.label != title || t.minutes != minutes || t.minutes <= 0.0 { continue }
+        let span = t.minutes * 60000.0
+        let past = t.past.clone()
+        // Some services name no end for a session that nobody has begun. Then the last one is over too.
+        let over = t.reset <= at
+        if over && !t.samples.is_empty() { past.push(Sample { at: t.reset, used: peak(t.samples) }) }
+        for p in past.slice(if past.len() > FIGURE_PAST { past.len() - FIGURE_PAST } else { 0 }, past.len()) { x.past.push([round(clamp(p.at / 60000.0, 0.0, 2000000000.0)).to_u64(), percent_of(p.used)]) }
+        // While a longer limit blocks this window it ends with that one, and its own course says nothing about that time.
+        if over || std.f64.abs((l.resetsAt ?? 0.0) - t.reset) > span / 4.0 { return }
+        for p in thinned(t.samples, FIGURE_POINTS) { x.points.push([round(clamp((p.at - t.reset + span) / span, 0.0, 1.0) * 1000.0).to_u64(), percent_of(p.used)]) }
+        return
+    }
+}
+priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Vec<Track>, now: f64) -> FigureAccount {
+    let out = FigureAccount { id: w.id.clone(), provider: w.kind(), name: short_name(w.kind()), account: account_of(w.id) }
+    for r in reports {
+        if r.provider != w.id { continue }
+        let u = r.usage ?? continue
+        out.at = .Some(r.at.to_u64())
+        let all = widget_quotas(w, u, now)
+        let best = first_quota(all.map { x => x.0.clone() }, now)
+        let main = u.primary.is_some() || u.secondary.is_some() || u.tertiary.is_some()
+        let named = extra_windows(w.kind(), u, now).filter { e => e.usageKnown && own_title(e.title) }
+        if main {
+            // Antigravity's main windows are the fullest of its named ones. One whose name is not known stays, or nobody would see it.
+            if w.kind() == "antigravity" { all.retain { x => !named.any({ e => same_limit(e.window, x.0.limit) }) } }
+            for e in named { all.push((quota_of(w.kind(), plain(e.window), full_title(w.kind(), e), now), e.title.clone())) }
+        } else {
+            // Without main windows these are the further ones, in the same order.
+            let i: u64 = 0
+            for e in u.extraWindows { if e.usageKnown { if own_title(e.title) { all[i].0.label = full_title(w.kind(), e) }; i += 1 } }
+        }
+        // Those without their own title can look the same, such as three budgets for a month.
+        let labels: Vec<str> = []
+        for i in 0..all.len() {
+            let label = all[i].0.label.clone()
+            let n: u64 = 2
+            while labels.contains(all[i].0.label) { all[i].0.label = "$label $n"; n += 1 }
+            labels.push(all[i].0.label.clone())
+        }
+        let tracks = charted(history, r, now)
+        for (q, title) in all {
+            let leads = if best is .Some(b) { out.first.is_none() && same_limit(b.limit, q.limit) } else { false }
+            // The one that matters most always has room.
+            if out.windows.len() == FIGURE_WINDOWS { if !leads { continue }; let _ = try out.windows.pop() }
+            if leads { out.first = .Some(out.windows.len()) }
+            let x = FigureWindow {
+                label: q.label.clone(), figure: percent_text(q.limit.usedPercent, s.showUsed), used: percent_of(q.limit.usedPercent), late: q.late
+                resetsAt: whole_minute(q.limit.resetsAt)
+            }
+            if q.limit.windowMinutes is .Some(m) { if m > 0.0 { x.minutes = .Some(m.to_u64()) } }
+            if !shares_history(w, u, now, title, q.limit.windowMinutes) { add_history(mut x, q.limit, tracks, title, r.at) }
+            out.windows.push(x)
+        }
+        break
+    }
+    out
+}
+/// Every account that is on, in menu order, also one without figures yet. What does not fit is left out: histories first, those of the
+/// last accounts before the others, and then whole accounts, which `more` counts.
+pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64) -> Figures {
+    let order = ranked(s, reports, now)
+    let whole: Vec<FigureAccount> = []
+    for id in s.providers {
+        let a = figure_account(s, wiring(id) ?? continue, reports, history, now)
+        for i in 0..order.len() { if order[i].1.provider == id { a.rank = .Some(i) } }
+        whole.push(a)
+    }
+    let out = Figures { showUsed: s.showUsed }
+    // `more` can become longer by a few digits.
+    let size = std.json.encode(out).len() + 8
+    for a in whole {
+        let bare = a.clone()
+        for i in 0..bare.windows.len() { bare.windows[i].points = []; bare.windows[i].past = [] }
+        let n = std.json.encode(bare).len() + 1
+        if size + n > FIGURES_ROOM { break }
+        size += n
+        out.accounts.push(bare)
+    }
+    out.more = whole.len() - out.accounts.len()
+    for i in 0..out.accounts.len() {
+        let n = std.json.encode(whole[i]).len() - std.json.encode(out.accounts[i]).len()
+        if size + n > FIGURES_ROOM { break }
+        size += n
+        out.accounts[i] = whole[i].clone()
+    }
+    out
+}

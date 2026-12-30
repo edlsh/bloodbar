@@ -105,8 +105,10 @@ looking at still shows up when it runs out early.
 company set for you.
 
 **Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
-percentages you choose, for sessions and weeks and for each provider. Turn that on in **Settings → General → Notifications**. An
-outage that a service reports shows in the menu, under its name.
+percentages you choose, for sessions and weeks and for each provider. Other notices tell you when Codex or Claude won't last until
+the reset, when a quota has started again, when Codex's week or a saved limit reset is about to end unused, and when a sign-in has
+ended or worked. Warnings can also show as a large message on the screen. Turn on what you want in **Settings → General →
+Notifications**. An outage that a service reports shows in the menu, under its name.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 

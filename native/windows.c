@@ -3,15 +3,25 @@
 #include <stdint.h>
 #include <string.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
-bool bb_may_raise(bool ask) {
-    const void *keys[] = {kAXTrustedCheckOptionPrompt}, *values[] = {ask ? kCFBooleanTrue : kCFBooleanFalse};
+static bool trusted(CFStringRef key, CFTypeRef value) {
+    const void *keys[] = {key}, *values[] = {value};
     CFDictionaryRef options = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     bool may = AXIsProcessTrustedWithOptions(options);
     CFRelease(options);
     return may;
+}
+
+// 0: no app, 1: only apps that the user chose, 2: every app.
+int32_t bb_may_raise(bool ask) {
+    if (!trusted(kAXTrustedCheckOptionPrompt, ask ? kCFBooleanTrue : kCFBooleanFalse)) return 0;
+    // Since macOS 27.3 that answer is yes as soon as one app is allowed. Older systems and SDKs lack these two names.
+    CFStringRef *target = dlsym(RTLD_DEFAULT, "kAXTrustedCheckOptionTargetBundleIdentifier");
+    CFStringRef *every = dlsym(RTLD_DEFAULT, "kAXTrustedCheckTargetAllApplications");
+    return !target || !every || trusted(*target, *every) ? 2 : 1;
 }
 
 static CFArrayRef windows_of(int32_t pid) {
@@ -86,7 +96,7 @@ bool bb_keep_awake(bool on) {
     return awake != kIOPMNullAssertionID;
 }
 #else
-bool bb_may_raise(bool ask) { (void)ask; return false; }
+int32_t bb_may_raise(bool ask) { (void)ask; return 0; }
 int64_t bb_window_titles(int32_t pid, char *out, uint64_t cap) { (void)pid; (void)out; (void)cap; return -1; }
 bool bb_raise_window(int32_t pid, const char *wanted) { (void)pid; (void)wanted; return false; }
 bool bb_keep_awake(bool on) { (void)on; return false; }

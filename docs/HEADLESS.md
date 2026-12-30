@@ -21,6 +21,7 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 | `--account NAME`, `--account-index N` | Ask only this account of the provider. Number 1 is the main account. |
 | `--all-accounts` | Ask every account of these providers, also those that are off. |
 | `--source SOURCE` | Use another source for this call only. |
+| `--timeout SECONDS` | Limit for all providers together. None by default. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
 
@@ -80,7 +81,7 @@ Prints one dashboard-v1 snapshot as JSON and exits. It starts no server and need
 | --- | --- |
 | `--provider ID[,ID]`, `--no-cost` | As above. |
 | `--pretty` | Indent the JSON. |
-| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it end with it. |
+| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it get up to 7 seconds more to end; the command does not wait for them. |
 | `--identity full\|redacted\|none` | `full` by default, `none` with `--all-accounts`. |
 | `--all-accounts` | One row per provider, with its accounts in `accounts`. |
 | `--output FILE` | Replace this file in one step, readable only by you. |

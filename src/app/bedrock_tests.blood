@@ -164,7 +164,7 @@ test "AWS is asked again when it did not answer, and when the sign-in is another
         }
     }
 }
-/// Cost Explorer that takes `slow` seconds for each of its `pages`. It notes whether the request was remembered before it went out.
+/// Cost Explorer that takes `slow` seconds for each of its `pages`, or to refuse when it has none. It notes whether the request was remembered before it went out.
 layer Http.Slow(folder: str, slow: u64, pages: u64): Http needs { std.sys.Fs, std.sys.Clock } {
     fn send(a: Ask) -> Reply fails { Failure } {
         if !a.url.contains("://ce.") { fail offline("no answer") }
@@ -172,12 +172,13 @@ layer Http.Slow(folder: str, slow: u64, pages: u64): Http needs { std.sys.Fs, st
         let _ = try std.sys.write_text("$folder/paid", "$old${if (std.sys.Fs.read_text("$folder/state.json") ?? "").contains(BEDROCK_ASKED) { "+" } else { "-" }}")
         std.sys.Clock.sleep(std.time.seconds((if a.seconds < slow { a.seconds } else { slow }).to_i64()))
         if a.seconds < slow { fail offline("the request timed out") }
+        if pages == 0 { return Reply { status: 400, body: "{\"__type\":\"AccessDeniedException\"}" } }
         Reply { status: 200, body: paid_page("42.5", if pages > 1 && !a.body.contains("NextPageToken") { ",\"NextPageToken\":\"p2\"" } else { "" }) }
     }
     fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { _ => Result<Reply, Failure>.Err(offline("no answer")) } }
 }
 // Calls a minute apart, each with this limit in seconds, where 0 means none. A "+" or "-" for each request, and a word for each call.
-priv fn slow_calls(slow: u64, pages: u64, limits: Vec<u64>, by_hand: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn slow_calls(slow: u64, pages: u64, limits: Vec<u64>, by_hand: bool, from: f64 = PAID_NOW) -> str needs { std.sys.Fs, std.sys.Clock } {
     let _ = try std.sys.Fs.remove("/desk/state.json")
     let _ = try std.sys.Fs.remove("/desk/paid")
     let set: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", "AKIA-invented-token"), ("AWS_SECRET_ACCESS_KEY", "s")]
@@ -185,8 +186,8 @@ priv fn slow_calls(slow: u64, pages: u64, limits: Vec<u64>, by_hand: bool) -> st
     let said = ""
     for i in 0..limits.len() {
         let until = if limits[i] == 0 { 0 } else { std.sys.Clock.now() + limits[i] * 1000000000 }
-        let r = provide { Http.Slow("/desk", slow, pages), Tool.Fixed([], []), Memory.File("/desk", "") } { provide { Http.Until(until), Memory.Until(until) } { try run_provider("bedrock", PAID_NOW + i.to_f64() * 60000.0, "UTC", set_of(set), []) } }
-        said.push(match r { .Ok(_) => " spend", .Err(f) if f.message.contains("time limit of an earlier call") => " earlier", .Err(_) => " late" })
+        let r = provide { Http.Slow("/desk", slow, pages), Tool.Fixed([], []), Memory.File("/desk", "") } { provide { Http.Until(until), Memory.Until(until) } { try run_provider("bedrock", from + i.to_f64() * 60000.0, "UTC", set_of(set), []) } }
+        said.push(match r { .Ok(_) => " spend", .Err(f) if f.message.contains("time limit of an earlier call") => " earlier", .Err(f) if f.message.contains("ce:GetCostAndUsage") => " refused", .Err(_) => " late" })
     }
     "${std.sys.Fs.read_text("/desk/paid") ?? ""}$said"
 }
@@ -204,6 +205,10 @@ test "a paid AWS request that a time limit cuts off is not paid again by the nex
         // The limit ends between two pages. That says nothing about AWS, so the app does not take it for its last answer.
         assert slow_calls(2, 2, [3, 3, 0, 3], false) == "++++ late earlier spend spend"
         assert slow_calls(2, 2, [9, 3], false) == "++ spend spend"
+        // What AWS did say just at the limit counts for everybody.
+        assert slow_calls(3, 0, [3, 0, 3], false) == "+ refused refused refused"
+        // A mark from before the last answer no longer counts, also when that answer is of last month.
+        assert slow_calls(5, 1, [3, 0, 9], false, utc(2027, 1, 1) - 120000.0) == "+++ late spend spend"
     }
 }
 test "the mark of the AWS account stays out of what others may see" {
@@ -247,7 +252,7 @@ test "spending that was not asked for just now says from when it is" {
     }
 }
 test "only a check that the user starts pays again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Family } {
         let t = std.r#test.TempDir.with_prefix("bloodbar aws")?
         defer t.close_quiet()
         let f = t.path().clone()

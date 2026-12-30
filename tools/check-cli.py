@@ -181,7 +181,7 @@ def check(cli, home):
         other.wait()
 
     # Ctrl-C reaches only the command itself, also without a time limit.
-    for args in (["usage", *asking, "--no-cost"], ["guard", *asking]):
+    for args in (["usage", *asking, "--no-cost"], ["guard", *asking], ["diagnose", *asking]):
         stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
         command = subprocess.Popen([*box, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         until = time.monotonic() + 15

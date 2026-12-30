@@ -23,6 +23,7 @@ for arch in arm64 x86_64; do
     tools/widget.sh verify "$app" "${APPLE_TEAM_ID:?}"
     [[ $("$app/Contents/MacOS/BloodBar" --version) == "BloodBar $RELEASE_VERSION" ]]
     check_archive "BloodBar-$RELEASE_VERSION-linux-$arch.tar.gz" "build/linux/bloodbar-linux-$arch"
+    check_archive "BloodBar-$RELEASE_VERSION-linux-musl-$arch.tar.gz" "build/linux/bloodbar-linux-$arch"
 done
 [[ $(gh api "$repo/commits/main" --jq .sha) == "$GITHUB_SHA" ]] || { echo "main moved. Refusing a stale deployment."; exit 1; }
 

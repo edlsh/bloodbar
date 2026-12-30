@@ -39,7 +39,7 @@ struct AmountEntry: TimelineEntry {
         guard let at = kind == .left ? a.at ?? a.money?.at : a.money?.at ?? a.at else { return AmountEntry(date: date, state: .other(.noAmount), title: a.title) }
         let checked = Date(timeIntervalSince1970: at / 1000)
         // After midnight the last check says nothing about the new day.
-        let isPast = kind == .today && (a.money?.day.map { $0 != day(date, calendar) } ?? !calendar.isDate(checked, inSameDayAs: date))
+        let isPast = kind == .today && (a.money?.day.map { $0 != Day.name(date, calendar) } ?? !calendar.isDate(checked, inSameDayAs: date))
         let note = a.money?.listed == true && kind != .left ? " · list prices, not billed" : ""
         let about = switch kind {
         case .left: "Balance"
@@ -48,13 +48,6 @@ struct AmountEntry: TimelineEntry {
         }
         let text = a.money?.text(kind)
         return AmountEntry(date: date, state: .amount(text: text == nil ? nil : isPast ? WidgetItem.unknown : text, about: about, checked: checked), title: a.title)
-    }
-    /// As BloodBar writes it, whatever calendar the user prefers.
-    private static func day(_ date: Date, _ calendar: Calendar) -> String {
-        var days = Calendar(identifier: .gregorian)
-        days.timeZone = calendar.timeZone
-        let d = days.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", d.year!, d.month!, d.day!)
     }
     /// How old the amount is, once it is too old to pass for current.
     var age: String? { if case .amount(_, _, let checked) = state { QuotaView.age(checked, now: date) } else { nil } }

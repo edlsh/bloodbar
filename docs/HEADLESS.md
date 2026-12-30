@@ -38,6 +38,7 @@ text and JSON stay as they were.
 | `--group-by project\|session` | A line per project, or per session. Only this shows names of folders or session IDs. |
 | `--json`, `--pretty` | JSON, and with line breaks. |
 | `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
+| `--remote HOST` | Also the Codex costs of another computer. Needs `--provider codex` and at most 365 days. |
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
@@ -51,7 +52,14 @@ BloodBar counted without their folder. `--summary-only` prints CodexBar's summar
   `compressed-logs` (Codex compressed them before BloodBar could read them; `unreadLogCount` says how many) and `deleted-logs` (always
   with `--period all`, and for Claude in periods over 30 days without an older day, because Claude Code deletes old logs).
 
-Exit code: 0, 1 for a wrong value, 64 for an unknown flag.
+**Another computer.** `bloodbar cost --provider codex --remote mini` shows this computer and `mini`, each on its own. They are not added
+up, because the same session can be on both. BloodBar asks through your own SSH setup, so `HOST` is what you would type after `ssh`; ports
+and other options belong in `~/.ssh/config`. It never asks for a password, and refuses a computer that SSH does not know yet or whose key
+has changed. A program that keeps your SSH keys may still ask you to allow their use. BloodBar or CodexBar has to be installed there, in a
+version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
+names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
+
+Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag.
 
 ## `bloodbar dashboard`
 

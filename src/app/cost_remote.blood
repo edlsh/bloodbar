@@ -1,0 +1,130 @@
+namespace bloodbar
+
+// `bloodbar cost --remote HOST`: the Codex costs of this and of another computer, each on its own. The other one is asked through the
+// user's own SSH and answers with the summary of `--summary-only`, which BloodBar and CodexBar both write. Nothing in its answer is trusted.
+
+/// What one computer said. `source` is "local" or "ssh", as in CodexBar.
+@derive(std.Json)
+pub struct CostHost { host: str, source: str, @std.Json(omit_empty) summary: Option<CostSummary> = .None, @std.Json(omit_empty) error: Option<str> = .None }
+
+/// Whether this can only be the name of a computer for ssh, never one of its options or a command.
+priv fn cost_host_name(name: str) -> bool { name.len() <= 255 && has(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(@[A-Za-z0-9_\[][A-Za-z0-9._:%\]-]*)?$", name) }
+priv const ONE_HOST: str = "--remote takes the name of one computer, as you would type it after ssh. Ports and other options belong in ~/.ssh/config."
+
+/// Never asks, never trusts a new or changed computer, opens nothing that the user's settings may open, and leaves no connection behind.
+priv fn cost_ssh_words(host: str, days: u64) -> Vec<str> {
+    let out: Vec<str> = ["-T"]
+    for x in ["BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ConnectTimeout=5", "ConnectionAttempts=1", "ControlMaster=no", "ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RemoteCommand=none", "LogLevel=ERROR"] { out.push("-o"); out.push(x.clone()) }
+    out.push("--")
+    out.push(host.clone())
+    out.push(REMOTE_COSTS.replace("DAYS", "$days"))
+    out
+}
+// Only the number of days is put in. The login shell there can be any, so sh reads it. The first program that is there answers: a
+// second one would read all logs again.
+priv const REMOTE_COSTS: str = "exec sh -c 'for p in bloodbar \"$$HOME/.local/bin/bloodbar\" /opt/homebrew/bin/bloodbar /usr/local/bin/bloodbar /Applications/BloodBar.app/Contents/MacOS/BloodBar; do command -v \"$$p\" >/dev/null 2>&1 && exec \"$$p\" cost --provider codex --summary-only --days DAYS; done; for p in codexbar \"$$HOME/.local/bin/codexbar\" /opt/homebrew/bin/codexbar /usr/local/bin/codexbar /Applications/CodexBar.app/Contents/Helpers/CodexBarCLI; do command -v \"$$p\" >/dev/null 2>&1 && exec \"$$p\" cost --provider codex --format json --summary-only --provider-native-only --days DAYS; done; exit 127'"
+
+/// What went wrong, in words of our own: what ssh or the other computer says is never shown.
+priv fn cost_ssh_trouble(host: str, code: u8, said: str) -> str {
+    if code == 127 { return "Neither BloodBar nor CodexBar is installed there." }
+    if code != 255 { return "It gave no costs. Update BloodBar there." }
+    let low = said.lower()
+    if low.contains("identification has changed") { return "Its host key has changed, so SSH refused to connect." }
+    if low.contains("host key") { return "SSH does not know this computer yet. Run once: ssh $host" }
+    if low.contains("permission denied") || low.contains("authentication failures") { return "It did not accept your SSH key." }
+    if low.contains("could not resolve") { return "SSH found no computer with this name." }
+    for x in ["timed out", "no route", "refused", "unreachable", "is down"] { if low.contains(x) { return "It cannot be reached." } }
+    "SSH did not connect."
+}
+
+priv const COST_GAPS: [str; 4] = ["unfinished-scan", "missing-logs", "compressed-logs", "deleted-logs"]
+priv fn CostWindow.sound(w: CostWindow) -> bool {
+    let most_requests = MAX_SAFE.to_u64()
+    for n in [w.incompleteRequestCount, w.coverage.priced, w.coverage.unpriced, w.coverage.unmetered, w.coverage.estimated, w.totalTokens ?? 0] { if n > most_requests { return false } }
+    let cost = w.costUSD ?? 0.0
+    std.f64.is_finite(cost) && cost >= 0.0 && ["listPriceEstimate", "vendorMetered", "mixed", "unknown"].any({ x => x == w.provenance })
+}
+/// The summary in the answer of another computer, or nothing when it is not exactly what was asked for.
+priv fn cost_summary_from(text: str, days: u64) -> Option<CostSummary> {
+    // Start-up files may print something first.
+    let line = ""
+    for x in text.split("\n") { if x.starts_with("[") { line = x.clone() } }
+    let all = std.json.decode<Vec<CostSummary>>(line) ?? return .None
+    if all.len() != 1 { return .None }
+    let s = all[0].clone()
+    if s.schemaVersion != 1 || s.provider != "codex" || s.currencyCode != "USD" || s.historyDays != days { return .None }
+    if !has("^[A-Za-z0-9_+/-]{1,64}$", s.bucketTimeZone) || !s.today.sound() || !s.history.sound() { return .None }
+    s.updatedAt = whole_second(timestamp(s.updatedAt) ?? return .None)
+    s.historyGaps.retain { x => COST_GAPS.any({ y => y == x }) }
+    .Some(s)
+}
+
+priv const COST_ANSWER_ROOM: u64 = 65536
+/// Asks one computer and waits at most `limit` nanoseconds. `ssh` is the program.
+priv fn cost_ask_host(ssh: str, at: Place, host: str, days: u64, limit: u64) -> CostHost needs { std.sys.Process, std.sys.Clock } {
+    let out = CostHost { host: host.clone(), source: "ssh" }
+    let cmd = std.sys.command(ssh)
+    cmd.args = cost_ssh_words(host, days)
+    let env: Vec<str> = []
+    for e in at.env { if !e.starts_with("SSH_ASKPASS") { env.push(e.clone()) } }
+    // Without these, ssh could still open a window with a question.
+    env.push("SSH_ASKPASS=")
+    env.push("SSH_ASKPASS_REQUIRE=never")
+    cmd.env = .Some(env)
+    // In the group of this program, so that Ctrl-C ends both.
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }) else { out.error = .Some("SSH could not be started."); return out }
+    let until = std.sys.Clock.now() + limit
+    let said = std.bytes.Bytes.new()
+    let wrong = std.bytes.Bytes.new()
+    let open = true
+    let more = true
+    let much = false
+    while (open || more) && !much && std.sys.Clock.now() < until {
+        if open { open = match try child.read_stdout_within(mut said, 20000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut } }
+        if more { more = match try child.read_stderr_within(mut wrong, 5000000) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut } }
+        much = said.len() > COST_ANSWER_ROOM || wrong.len() > COST_ANSWER_ROOM
+    }
+    if open || more || much {
+        std.sys.IoChild.abort(move child)
+        out.error = .Some(if much { "It gave no costs. Update BloodBar there." } else { "No answer in time." })
+        return out
+    }
+    let code: u8 = match try std.sys.IoChild.close_exit(move child) { .Ok(.Code(x)) => x, _ => 255 }
+    if code == 0 { out.summary = cost_summary_from(said.to_str() ?? "", days) }
+    if out.summary.is_none() { out.error = .Some(cost_ssh_trouble(host, if code == 0 { 1 } else { code }, wrong.to_str() ?? "")) }
+    out
+}
+
+pub fn CostWindow.text(w: CostWindow) -> str {
+    let out: Vec<str> = [if w.costUSD is .Some(x) { money_in(x, "USD") } else if w.coverage.unpriced > 0 { "no known price" } else { "cost not known" }]
+    if w.totalTokens is .Some(n) { out.push("${compact(n.to_f64())} tokens") }
+    if w.coverage.unpriced > 0 { out.push(requests_text(w.coverage.unpriced.to_f64(), "without a price")) }
+    if w.incompleteRequestCount > 0 { out.push(requests_text(w.incompleteRequestCount.to_f64(), "unfinished")) }
+    std.text.join(out, "  ·  ")
+}
+priv fn gap_text(gap: str) -> str {
+    match gap {
+        "unfinished-scan" => "Not all logs were read yet. Run the command again to go on."
+        "missing-logs" => "Some sessions continue a log that is gone, and are not counted."
+        "compressed-logs" => "Codex compressed logs before they could be read."
+        _ => "Deleted logs can be missing."
+    }
+}
+pub fn CostHost.text(h: CostHost) -> str {
+    let out: Vec<str> = [if h.source == "local" { "This computer" } else { h.host.clone() }]
+    if h.error is .Some(why) { out.push("  $why") }
+    if h.summary is .Some(s) {
+        out.push("  Today: ${s.today.text()}")
+        let short = if s.historyCoverageIsEstablished { "" } else { "  ·  incomplete" }
+        if s.historyDays != 1 { out.push("  Last ${s.historyDays} days: ${s.history.text()}$short") } else if !short.is_empty() { out.push("  Today is incomplete.") }
+        for x in s.historyGaps { out.push("  ${gap_text(x)}") }
+        out.push("  As of ${s.updatedAt}, days in ${s.bucketTimeZone}")
+    }
+    std.text.join(out, "\n")
+}
+/// What to print about these computers, and the exit code.
+priv fn cost_hosts_text(all: Vec<CostHost>, f: CostFlags) -> (str, u8) {
+    let code: u8 = if all.any({ h => h.error.is_some() }) { 1 } else { 0 }
+    if f.json { return (if f.pretty { std.json.encode_pretty(all) } else { std.json.encode(all) }, code) }
+    ("${std.text.join(all.map { h => h.text() }, "\n")}\nThe computers are not added up, because the same session can be on both.", code)
+}

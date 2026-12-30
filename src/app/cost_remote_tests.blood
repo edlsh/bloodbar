@@ -1,0 +1,134 @@
+namespace bloodbar
+
+// `bloodbar cost --remote` with an invented stand-in for ssh. No test here connects to another computer or reads the user's SSH settings.
+// The invented logs of this computer are in cost_details_tests.blood: 200000 tokens in the last 7 days, $1.
+
+priv fn far_program(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, "#!/bin/sh\n$text\n")?
+    costly_mode("700", path)
+}
+priv fn far_window(tokens: str, cost: str, more: str) -> str { "{\"totalTokens\":$tokens,\"costUSD\":$cost,\"incompleteRequestCount\":0,\"coverage\":{\"priced\":2,\"unpriced\":0,\"unmetered\":0,\"estimated\":0},\"provenance\":\"listPriceEstimate\"$more}" }
+priv fn far_summary() -> str { "[{\"schemaVersion\":1,\"provider\":\"codex\",\"updatedAt\":\"2026-11-10T15:59:00Z\",\"bucketTimeZone\":\"Europe/Berlin\",\"currencyCode\":\"USD\",\"historyDays\":7,\"historyCoverageIsEstablished\":true,\"today\":${far_window("0", "0", "")},\"history\":${far_window("5000000", "12.5", "")}}]" }
+/// Asks "$h/ssh" as the command does, with the logs of `h` for this computer.
+priv fn far_ask(h: str, f: CostFlags, seconds: u64) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let at = costly_place(h)
+    at.env = ["SSH_ASKPASS=/x/ask", "SSH_ASKPASS_REQUIRE=force", "PATH=/usr/bin:/bin"]
+    cost_with_host("$h/ssh", f.remote ?? "", at, f, NOV10, NY, 0, seconds * 1000000000)
+}
+priv fn far_flags(host: str) -> CostFlags { CostFlags { remote: .Some(host.clone()), days: .Some("7") } }
+
+test "cost --remote: only the name of one computer gets into ssh, and the call never asks or trusts anything new" {
+    for good in ["mini", "me@build-box", "10.0.0.7", "a.b.ts.net", "me@fe80::1", "me@[fe80::1%en0]"] { assert cost_flags_problem(["codex"], far_flags(good)).is_empty() }
+    for bad in ["", "-oProxyCommand=x", "a b", "a;b", "$$(x)", "me@-x", "a/b", "a\nb", "me@", "@x", "`x`", "mini,box", "x\"y", "x'y", "x".repeat(300)] { assert cost_flags_problem(["codex"], far_flags(bad)).starts_with("--remote takes") }
+    let words = cost_ssh_words("me@mini", 7)
+    for x in ["BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ForwardAgent=no", "ClearAllForwardings=yes", "PermitLocalCommand=no", "ConnectTimeout=5"] { assert words.contains(x) }
+    assert words[words.len() - 3] == "--" && words[words.len() - 2] == "me@mini" && !words[words.len() - 1].contains("mini") && !words[words.len() - 1].contains("DAYS")
+    // Two of them are not one.
+    let twice = options(["cost", "--provider", "codex", "--remote", "mini", "--remote", "box"]) ?? Options {}
+    assert cost_flags_problem(["codex"], CostFlags { remote: twice.flags.lookup("remote") }).starts_with("--remote takes")
+    assert cost_flags_problem(["claude"], far_flags("mini")).contains("--provider codex")
+    assert cost_flags_problem(["codex"], CostFlags { summary: true, ..far_flags("mini") }).starts_with("Use either")
+    assert cost_flags_problem(["codex"], CostFlags { group: .Some("project"), ..far_flags("mini") }).contains("no details")
+    assert cost_flags_problem(["codex"], CostFlags { remote: .Some("mini"), period: .Some("all") }).contains("--days")
+    assert options(["usage", "--remote", "mini"]).is_none()
+}
+
+test "cost --remote: each computer on its own, as text and as JSON" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar far")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = t.path().clone()
+        costly_home(h)?
+        std.sys.write_text("$h/answer", far_summary())?
+        far_program("$h/ssh", "echo \"$$SSH_ASKPASS_REQUIRE|$$SSH_ASKPASS\" >> '$h/asked'\necho Welcome\ncat '$h/answer'")?
+        let (text, code) = far_ask(h, far_flags("me@mini"), 20)
+        assert code == 0 && text.split("\n") == [
+            "This computer", "  Today: $$0.00  ·  0 tokens", "  Last 7 days: $$1.00  ·  200K tokens", "  As of 2026-11-10T16:00:00Z, days in America/New_York"
+            "me@mini", "  Today: $$0.00  ·  0 tokens", "  Last 7 days: $$12.50  ·  5M tokens", "  As of 2026-11-10T15:59:00Z, days in Europe/Berlin"
+            "The computers are not added up, because the same session can be on both."
+        ]
+        assert std.sys.Fs.read_text("$h/asked")? == "never|\n"
+        let (json, ok) = far_ask(h, CostFlags { json: true, ..far_flags("me@mini") }, 20)
+        let all = J.of(std.json.Doc.parse(json)?).list()
+        assert ok == 0 && all.len() == 2 && all[0].get("host").str() == .Some("local") && all[0].get("source").str() == .Some("local") && all[1].get("host").str() == .Some("me@mini") && all[1].get("source").str() == .Some("ssh")
+        assert all[0].get("summary").get("history").get("totalTokens").num() == .Some(200000.0) && all[1].get("summary").get("history").get("costUSD").num() == .Some(12.5)
+        // Nothing here names a folder or a session.
+        assert !json.contains("secret") && !json.contains("aaaa") && !text.contains("secret")
+    }
+}
+
+test "cost --remote: an answer that is not exactly a summary is refused, and none of its text is shown" {
+    let good = far_summary()
+    assert cost_summary_from(good, 7).is_some() && cost_summary_from("Welcome\n[odd]\n$good\n", 7).is_some()
+    // An unknown field, as a later version may have, is no reason to refuse. A cost that is missing is not known.
+    assert cost_summary_from(good.replace("\"currencyCode\"", "\"later\":[1],\"currencyCode\""), 7).is_some()
+    let unknown = cost_summary_from(good.replace("\"costUSD\":12.5,", ""), 7) ?? cost_nobody()
+    assert unknown.history.costUSD.is_none() && unknown.history.text().starts_with("cost not known")
+    for (old, new) in [
+        ("\"schemaVersion\":1", "\"schemaVersion\":2"), ("\"schemaVersion\":1,", ""), ("\"codex\"", "\"claude\""), ("\"USD\"", "\"EUR\""), ("\"historyDays\":7", "\"historyDays\":30")
+        ("5000000", "-1"), ("12.5", "-0.5"), ("12.5", "1e999"), ("5000000", "9007199254740993"), ("Europe/Berlin", "\\u001b[31mBerlin"), ("2026-11-10T15:59:00Z", "yesterday"), ("listPriceEstimate", "\\u001b]0;x")
+    ] { assert good.contains(old) && cost_summary_from(good.replace(old, new), 7).is_none() }
+    let one = good[1..good.len() - 1].clone()
+    for bad in ["", "[]", "[$one,$one]", "{}", good[0..good.len() - 2].clone(), "bloodbar: Unknown argument."] { assert cost_summary_from(bad, 7).is_none() }
+    // Only reasons that are known, and in words of our own.
+    let gaps = cost_summary_from(good.replace("\"historyCoverageIsEstablished\":true", "\"historyCoverageIsEstablished\":false,\"historyGaps\":[\"compressed-logs\",\"\\u001b[31mred\"]"), 7) ?? cost_nobody()
+    let text = CostHost { host: "mini", source: "ssh", summary: .Some(gaps.clone()) }.text()
+    assert gaps.historyGaps == ["compressed-logs"] && text.contains("  ·  incomplete\n  Codex compressed logs before they could be read.\n") && !text.contains("\x1b")
+}
+priv fn cost_nobody() -> CostSummary {
+    let none = CostLine {}.window(true)
+    CostSummary { schemaVersion: 0, provider: "", currencyCode: "", updatedAt: "", bucketTimeZone: "", historyDays: 0, historyCoverageIsEstablished: true, today: none.clone(), history: none }
+}
+
+test "cost --remote: each trouble has its own words, a slow or endless answer ends, and this computer still shows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar far")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = t.path().clone()
+        costly_home(h)?
+        far_program("$h/ssh", "for x; do case $$x in\nnew) echo 'No ED25519 host key is known for new and you have requested strict checking. HIDDEN' >&2; exit 255;;\nchanged) echo 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! HIDDEN' >&2; exit 255;;\nkey) echo 'me@key: Permission denied (publickey). HIDDEN' >&2; exit 255;;\nnone) exit 127;;\ngone) echo 'ssh: connect to host gone port 22: Connection refused HIDDEN' >&2; exit 255;;\nold) echo 'Unknown argument. HIDDEN' >&2; exit 64;;\nodd) echo HIDDEN; exit 0;;\nslow) exec /bin/sleep 30;;\nendless) exec /usr/bin/yes HIDDEN;;\nesac; done")?
+        for (host, why) in [
+            ("new", "SSH does not know this computer yet. Run once: ssh new"), ("changed", "Its host key has changed, so SSH refused to connect."), ("key", "It did not accept your SSH key.")
+            ("none", "Neither BloodBar nor CodexBar is installed there."), ("gone", "It cannot be reached."), ("old", "It gave no costs. Update BloodBar there."), ("odd", "It gave no costs. Update BloodBar there.")
+            ("endless", "It gave no costs. Update BloodBar there."), ("slow", "No answer in time.")
+        ] {
+            let from = std.sys.Clock.now()
+            let (text, code) = far_ask(h, far_flags(host), if host == "slow" { 2 } else { 20 })
+            assert std.sys.Clock.now() - from < 20000000000
+            assert code == 1 && text.contains("  Last 7 days: $$1.00  ·  200K tokens\n") && text.contains("\n$host\n  $why\n") && !text.contains("HIDDEN")
+        }
+        let (json, code) = far_ask(h, CostFlags { json: true, ..far_flags("key") }, 20)
+        let all = J.of(std.json.Doc.parse(json)?).list()
+        assert code == 1 && all[0].get("summary").get("historyDays").num() == .Some(7.0) && all[1].get("summary").absent() && all[1].get("error").str() == .Some("It did not accept your SSH key.")
+    }
+}
+
+test "cost --remote: the question works in every usual login shell, and asks one program only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar shells")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = "${t.path()}/a b"
+        std.sys.Fs.make_dir_all("$h/.local/bin")?
+        std.sys.write_text("$h/answer", far_summary())?
+        let asked = "$h/asked"
+        far_program("$h/.local/bin/codexbar", "echo \"codexbar $$*\" >> '$asked'\ncat '$h/answer'")?
+        for shell in ["sh", "bash", "zsh", "csh", "tcsh"] {
+            // Does with the last word what the other computer's SSH server does.
+            far_program("$h/ssh", "for last; do :; done\nexec /usr/bin/env -i HOME='$h' PATH=/usr/bin:/bin /bin/$shell -c \"$$last\"")?
+            assert cost_ask_host("$h/ssh", costly_place(h), "mini", 7, 20000000000).summary.is_some()
+        }
+        let line = "codexbar cost --provider codex --format json --summary-only --provider-native-only --days 7\n"
+        assert std.sys.Fs.read_text(asked)? == line.repeat(5)
+        // BloodBar goes first, and when it fails nobody else is asked.
+        std.sys.Fs.remove(asked)?
+        far_program("$h/.local/bin/bloodbar", "echo \"bloodbar $$*\" >> '$asked'\nexit 1")?
+        assert cost_ask_host("$h/ssh", costly_place(h), "mini", 7, 20000000000).error == .Some("It gave no costs. Update BloodBar there.")
+        assert std.sys.Fs.read_text(asked)? == "bloodbar cost --provider codex --summary-only --days 7\n"
+        // What BloodBar itself prints is accepted.
+        costly_home(h)?
+        std.sys.write_text("$h/own", costly_ask(h, "codex", CostFlags { summary: true, days: .Some("7") }))?
+        far_program("$h/.local/bin/bloodbar", "cat '$h/own'")?
+        let own = cost_ask_host("$h/ssh", costly_place(h), "mini", 7, 20000000000).summary ?? cost_nobody()
+        assert own.history.totalTokens == .Some(200000) && own.bucketTimeZone == NY
+    }
+}

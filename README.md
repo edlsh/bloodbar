@@ -368,6 +368,7 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 bloodbar usage                                       # everything that is on; add --json for scripts
 bloodbar cost                                        # Codex and Claude, last 30 days
 bloodbar cost --period month-to-date --group-by project    # or --days 7, --group-by session, --breakdown
+bloodbar cost --provider codex --remote mini         # this computer and another one, through your SSH
 bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings

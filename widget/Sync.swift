@@ -13,13 +13,15 @@ final class WidgetSync: NSObject {
         let before = copy.figures()
         let whole = try? copy.write(figures: Data((figures as String).utf8))
         guard let change = try? copy.write(Data((text as String).utf8)) else { return 1 }
-        // Only the large size of the first widget reads the figures.
-        let large = whole == .visible && placed().contains { $0.kind == "BloodBarQuotas" && $0.family == .systemLarge }
-        let kinds = WidgetData.redrawn(quotas: change, figures: whole ?? .none, money: copy.figures().map { now in before.map(now.costsLike) != true } ?? false, large: large)
-        if !kinds.isEmpty {
+        let now = copy.figures()
+        let possible = WidgetData.redrawn(quotas: change, figures: whole ?? .none, money: now.map { n in before.map(n.costsLike) != true } ?? false, large: true)
+        if !possible.isEmpty {
+            // Without an answer, all of them. An empty one may be no answer either.
+            let all = placed().map(Placed.init)
+            let kinds = all.isEmpty ? possible : Placed.redrawn(all, possible: possible, quotas: change == .visible, from: before, to: now, page: copy.page(), date: Date())
             for kind in kinds { WidgetCenter.shared.reloadTimelines(ofKind: kind) }
             // The request leaves on a connection of its own. An answer to a second one means that the first is out.
-            _ = placed()
+            if !kinds.isEmpty { _ = placed() }
         }
         return whole == nil ? 1 : 0
     }

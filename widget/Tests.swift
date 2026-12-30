@@ -133,7 +133,8 @@ struct Tests {
         check("lets only this user read which account is shown", rights == 0o600)
         try charts(all, now)
         amounts(all)
-        check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is off" && ProviderChoice.name("factory", in: all) == "Droid")
+        placed(all)
+        check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is not in the list" && ProviderChoice.name("factory", in: all) == "Droid")
     }
 
     static func charts(_ all: Figures, _ now: Date) throws {
@@ -155,7 +156,7 @@ struct Tests {
         check("draws no course for a window that a longer one blocks", Burn(window(100, gone: -3), checked: checked) == nil && Burn(window(50, gone: 1.1), checked: checked) == nil)
 
         check("offers every quota with a length for a chart", all.timed == ["\(work.id)|Session", "\(work.id)|Weekly", "\(work.id)|Daily Routines", "codex|Session", "codex|Weekly", "factory|Weekly"])
-        check("names a quota with its account", QuotaChoice.name("\(work.id)|Weekly", in: all) == "Claude · Work: Weekly" && QuotaChoice.name("gone|Weekly", in: all) == "Quota that is off")
+        check("names a quota with its account", QuotaChoice.name("\(work.id)|Weekly", in: all) == "Claude · Work: Weekly" && QuotaChoice.name("gone|Weekly", in: all) == "Quota that is not in the list")
         let chosen = ChartEntry.quota("codex|Weekly", .burn, in: all, date: now)
         check("draws the chosen quota", chosen.title == "Codex" && labels(chosen) == ["Weekly"])
         check("draws the most important quota of the first account without a choice", labels(.quota(nil, .burn, in: all, date: now)) == ["Session"] && ChartEntry.quota(nil, .burn, in: all, date: now).title == "Claude · Work")
@@ -186,5 +187,55 @@ struct Tests {
             && text(.amount("codex", .sum, in: rich, date: midnight, calendar: days)).hasPrefix("$80.00"))
         check("redraws an amount at midnight", AmountEntry.moments(from: midnight - 60, checked: nil, calendar: days) == [midnight - 60, midnight])
         check("redraws only the Amount widget when an amount changes", rich.looksLike(all) && !rich.costsLike(all) && WidgetData.redrawn(quotas: .none, figures: .unseen, money: true, large: true) == ["BloodBarAmount"])
+    }
+
+    /// Which widgets on the desktop a change redraws.
+    static func placed(_ old: Figures) {
+        let date = Date(timeIntervalSince1970: old.accounts[1].at! / 1000 + 60)
+        let work = old.accounts[1].id
+        let kinds = WidgetData.redrawn(quotas: .visible, figures: .visible, money: true, large: true)
+        func redrawn(_ all: [Placed], _ new: Figures, quotas: Bool = false, from: Figures?, page: String? = nil) -> [String] {
+            Placed.redrawn(all, possible: kinds, quotas: quotas, from: from, to: new, page: page, date: date)
+        }
+        func each(_ id: String, _ provider: String, _ quota: String) -> [Placed] {
+            [Placed(kind: "BloodBarAccount", size: .small, choice: .account(id)), Placed(kind: "BloodBarAccounts", size: .medium, choice: .provider(provider)), Placed(kind: "BloodBarSwitch", size: .small, choice: .none),
+             Placed(kind: "BloodBarBurnDown", size: .medium, choice: .quota("\(id)|\(quota)")), Placed(kind: "BloodBarTwoBurnDowns", size: .medium, choice: .account(id)), Placed(kind: "BloodBarHistory", size: .medium, choice: .quota("\(id)|\(quota)"))]
+        }
+        let claude = each(work, "claude", "Weekly"), codex = each("codex", "codex", "Weekly")
+        var new = old
+        new.accounts[2].windows[1].used = 32
+        new.accounts[2].windows[1].figure = "68%"
+        check("does not redraw the widgets of other accounts", redrawn(claude, new, from: old, page: work).isEmpty)
+        check("redraws every widget of the account that changed", redrawn(codex, new, from: old, page: "codex") == ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"])
+        check("redraws a kind once when one of its widgets changed", redrawn(claude + codex, new, from: old, page: work) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarBurnDown", "BloodBarTwoBurnDowns", "BloodBarHistory"])
+        check("redraws only the chart of the quota that changed", redrawn(each("codex", "codex", "Session"), new, from: old, page: work) == ["BloodBarAccount", "BloodBarAccounts", "BloodBarTwoBurnDowns"])
+        check("redraws a widget whose choice macOS does not tell", redrawn([Placed(kind: "BloodBarAccount", size: .small, choice: .unknown)], new, from: old) == ["BloodBarAccount"])
+        check("redraws everything after the first figures", redrawn(claude, old, from: nil).count == 6)
+        let sizes = [Placed(kind: "BloodBarQuotas", size: .small, choice: .none)], large = [Placed(kind: "BloodBarQuotas", size: .large, choice: .none)]
+        check("redraws the first widget by the file that it reads", redrawn(sizes, new, from: old).isEmpty && redrawn(sizes, old, quotas: true, from: old) == ["BloodBarQuotas"] && redrawn(large, new, from: old) == ["BloodBarQuotas"])
+        var later = old
+        for i in later.accounts.indices { later.accounts[i].at = later.accounts[i].at.map { $0 + 300000 } }
+        later.accounts[1].windows[0].points = [[1, 1]]
+        check("redraws nothing for a newer time or a new point", redrawn(claude + codex + large, later, from: old, page: work).isEmpty)
+        var used = old
+        used.showUsed = true
+        check("redraws every widget when it should show what is used", redrawn(claude + large, used, from: old, page: work).count == 7)
+        var fewer = old
+        fewer.accounts.removeLast()
+        check("redraws only the Switcher when an account goes that no other widget shows", redrawn(claude, fewer, from: old, page: work) == ["BloodBarSwitch"])
+        var rich = old
+        rich.amounts = true
+        rich.accounts[3].money = FigureMoney(left: "$42.18")
+        var richer = rich
+        richer.accounts[3].money = FigureMoney(left: "$41.00")
+        func amount(_ id: String, _ kind: AmountKind) -> [Placed] { [Placed(kind: "BloodBarAmount", size: .small, choice: .amount(id, kind))] }
+        check("redraws an amount only when it is the one that changed", redrawn(amount("openrouter", .left), richer, from: rich) == ["BloodBarAmount"]
+            && redrawn(amount("openrouter", .today), richer, from: rich).isEmpty && redrawn(amount("codex", .left), richer, from: rich).isEmpty && redrawn(claude, richer, from: rich, page: work).isEmpty)
+
+        func says(_ e: QuotaEntry) -> String { switch e.state { case .off: "off"; case .unlisted: "unlisted"; default: "figures" } }
+        var full = old
+        full.more = 3
+        check("does not say that an account is off when it may only have no room", says(.account("gone", in: old, size: .small, date: date)) == "off" && says(.account("gone", in: full, size: .small, date: date)) == "unlisted"
+            && says(.provider("gone", in: full, size: .medium, date: date)) == "unlisted" && says(.account("codex", in: full, size: .small, date: date)) == "figures")
     }
 }

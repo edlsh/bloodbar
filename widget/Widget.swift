@@ -2,10 +2,6 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
-extension QuotaSize {
-    init(_ family: WidgetFamily) { self = family == .systemSmall ? .small : family == .systemMedium ? .medium : .large }
-}
-
 /// Reads the shared folder for one widget. `pick` makes its lines from the figures.
 private func entry(_ date: Date, _ pick: (SharedCopy, Figures) -> QuotaEntry) -> QuotaEntry {
     guard let copy = SharedCopy() else { return QuotaEntry(date: date, state: .unsupported) }

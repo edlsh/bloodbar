@@ -13,7 +13,7 @@ Add them from the widget gallery of macOS under BloodBar.
 | History | The highest use in each of up to 30 windows that are over, and in the present one | Medium, large |
 | Amount | One balance or cost as a number, only while you allow it | Small |
 
-A quota that is nearly used up, or that ends before its reset, is red and has a sign. To choose an account, a provider or a quota, right-click the widget and select the edit command. Until then it shows the first one in the menu. An account that you turn off is not replaced by another one: the widget says that it is off.
+A quota that is nearly used up, or that ends before its reset, is red and has a sign. To choose an account, a provider or a quota, right-click the widget and select the edit command. Until then it shows the first one in the menu. An account that you turn off is not replaced by another one: the widget says that it is off. When BloodBar has so many accounts that some have no room in the shared file, it says "Not in the list" instead.
 
 ## How the figures get there
 
@@ -21,7 +21,7 @@ A quota that is nearly used up, or that ends before its reset, is red and has a 
 2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` and `figures.json` to the App Group folder, and asks macOS for a redraw when something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
 3. `Contents/PlugIns/BloodBarWidget.appex` reads them. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
-macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. A change of the most urgent quotas redraws Quotas. A change of any account redraws every One Account, All Accounts and Switcher, also those that show another account. When a large Quotas is on the desktop, it redraws every Quotas too. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
+macOS limits how often a widget is redrawn, so a new time of checking alone does not ask for it. The copy asks macOS which widgets are on the desktop and what each is set to, and redraws only the kinds that have one that would look different now. macOS redraws all widgets of a kind together. When macOS does not say what a widget is set to, or nothing is chosen yet, that kind is redrawn after every visible change, and when it lists no widgets, all kinds are. The widget reads the file again every 30 minutes by itself. It also redraws when a quota resets (the old figure becomes "–") and when the figures are two hours old (they turn pale, with the time of the check).
 
 ## What is shared
 
@@ -79,4 +79,5 @@ These need a Developer ID and a real desktop, so no test covers them:
 5. Edit One Account, All Accounts and Burn-Down. Their lists have exactly the accounts, providers and quotas that are on. Turn the chosen one off: the widget says so.
 6. Add Amount. It says that amounts are off. Turn them on: the balance shows. Turn them off: it is gone.
 7. Click both arrows of the Switcher.
-8. Do steps 1, 5, 6 and 7 on macOS 14.4 and on an Intel Mac.
+8. Set a One Account to Claude and a Burn-Down to a quota of another provider, then use only Claude for a while. The log of `chronod` in Console shows no reload of `BloodBarBurnDown`. If it does, macOS does not tell the copy what the widgets are set to.
+9. Do steps 1, 5, 6 and 7 on macOS 14.4 and on an Intel Mac.

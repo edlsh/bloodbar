@@ -30,7 +30,7 @@ struct AmountEntry: TimelineEntry {
     /// Without a choice it is the first account in the menu that has this amount.
     static func amount(_ id: String?, _ kind: AmountKind, in all: Figures, date: Date, calendar: Calendar = .current) -> AmountEntry {
         guard all.amounts == true else { return AmountEntry(date: date, state: .switchedOff) }
-        if let id, all.account(id) == nil { return AmountEntry(date: date, state: .other(.off)) }
+        if let id, all.account(id) == nil { return AmountEntry(date: date, state: .other(all.missing)) }
         guard let a = id.flatMap(all.account) ?? all.accounts.first(where: { $0.money?.text(kind) != nil }) ?? all.accounts.first else {
             return AmountEntry(date: date, state: .other(.figures(WidgetData(items: []))))
         }

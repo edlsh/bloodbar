@@ -141,7 +141,7 @@ build:4)
         -Xfrontend -const-gather-protocols-file -Xfrontend "$temp/intents.json" "$source"/{Data,Figures,Choices,View,Charts,Amount,Widget}.swift
     choices "$app/$appex" "$arch"
     compile "$app/$sync/Contents/MacOS/BloodBarWidgetSync" "$arch" -parse-as-library -emit-library -module-name BloodBarWidgetSync \
-        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Figures,Sync}.swift
+        -Xlinker -bundle -Xlinker -dead_strip "$source"/{Data,Figures,Choices,View,Charts,Amount,Placed,Sync}.swift
     strip -x "$app/$appex/Contents/MacOS/BloodBarWidget" "$app/$sync/Contents/MacOS/BloodBarWidgetSync" 2>/dev/null
     plist "$app/$appex/Contents/Info.plist" "$id.widget" BloodBarWidget 'XPC!' "$version" "$build" \
         '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict>'
@@ -169,7 +169,7 @@ sign:3)
 verify:2) verify "$@" ;;
 choices:1) offers "$1/$appex" ;;
 test:0)
-    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Amount,Tests}.swift
+    compile "$temp/tests" "$(uname -m)" -parse-as-library "$source"/{Data,Figures,Choices,View,Charts,Amount,Placed,Tests}.swift
     "$temp/tests" "$source/sample.json" "$source/figures.json"
     ;;
 preview:1)

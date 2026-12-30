@@ -12,7 +12,7 @@ struct QuotaChoice: AppEntity {
     var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(Self.name(id, in: .shared()))") }
 
     static func name(_ id: String, in all: Figures?) -> String {
-        guard let (a, label) = all?.parts(of: id) else { return "Quota that is off" }
+        guard let (a, label) = all?.parts(of: id) else { return "Quota that is not in the list" }
         return "\(a.title): \(label)"
     }
 }
@@ -81,7 +81,7 @@ struct ChartEntry: TimelineEntry {
     /// The chosen quota. Without a choice it is the first one in the menu, and there the one that matters most.
     static func quota(_ id: String?, _ kind: Kind, in all: Figures, date: Date) -> ChartEntry {
         if let id {
-            guard let (a, label) = all.parts(of: id) else { return ChartEntry(date: date, kind: kind, state: .other(.off)) }
+            guard let (a, label) = all.parts(of: id) else { return ChartEntry(date: date, kind: kind, state: .other(all.missing)) }
             return one(a, a.windows.first { $0.label == label && $0.minutes != nil }, kind, all, date)
         }
         guard let a = all.accounts.first(where: { $0.windows.contains { $0.minutes != nil } }) else { return one(all.accounts.first, nil, kind, all, date) }
@@ -90,7 +90,7 @@ struct ChartEntry: TimelineEntry {
     }
     /// The first two quotas of an account that have a length, which are the short and the long one.
     static func two(_ id: String?, in all: Figures, date: Date) -> ChartEntry {
-        if let id, all.account(id) == nil { return ChartEntry(date: date, kind: .two, state: .other(.off)) }
+        if let id, all.account(id) == nil { return ChartEntry(date: date, kind: .two, state: .other(all.missing)) }
         let a = id.flatMap(all.account) ?? all.accounts.first { $0.windows.filter { $0.minutes != nil }.count > 1 } ?? all.accounts.first
         return made(a, Array((a?.windows ?? []).filter { $0.minutes != nil }.prefix(2)), .two, all, date)
     }

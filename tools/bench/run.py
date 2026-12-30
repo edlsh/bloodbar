@@ -123,7 +123,7 @@ try:
             cold, warm = [], []
             for _ in range(5):
                 for d in ["Library/Application Support/CodexBar/cost-usage", "Library/Caches/CodexBar/cost-usage"]: shutil.rmtree(f"{env['HOME']}/{d}", ignore_errors=True)
-                for f in ["costs-codex.bin", "costs-claude.bin"]:
+                for f in ["costs-codex.bin", "costs-claude.bin", "costs2-codex.bin", "costs2-claude.bin"]:
                     if os.path.exists(f"{env['BLOODBAR_HOME']}/{f}"): os.remove(f"{env['BLOODBAR_HOME']}/{f}")
                 cold.append(once(args, env)); warm.append(once(args, env))
             first[name], again[name] = middle(cold), middle(warm)

@@ -1,0 +1,67 @@
+namespace bloodbar
+
+priv fn period_words(name: str, today: str) -> str {
+    let p = period_of(name, day_number(today) ?? 0)
+    "${p.name} ${p.label}: ${day_text(p.first)} to ${day_text(p.last)}, ${p.days()}"
+}
+test "a period has the chosen days, today included" {
+    assert period_words("rolling:1", "2026-12-30") == "rolling:1 Today: 2026-12-30 to 2026-12-30, 1"
+    assert period_words("rolling:90", "2026-12-30") == "rolling:90 Last 90 days: 2026-10-02 to 2026-12-30, 90"
+    assert period_words("rolling:365", "2026-12-30") == "rolling:365 Last 365 days: 2025-12-31 to 2026-12-30, 365"
+    // The first and the last day of a month, and a leap year.
+    assert period_words(MONTH_SO_FAR, "2027-01-01") == "month-to-date Month to date: 2027-01-01 to 2027-01-01, 1"
+    assert period_words(MONTH_SO_FAR, "2028-02-29") == "month-to-date Month to date: 2028-02-01 to 2028-02-29, 29"
+    assert period_words(ALL_DAYS, "2026-12-30").starts_with("all All: 1970-01-01 to 2026-12-30, ")
+    // Near the first day there is nothing before it.
+    assert period_of("rolling:90", 3).first == 0 && period_of("rolling:4", 3).first == 0 && period_of("rolling:3", 3).first == 1
+}
+test "an unknown period counts as the last 30 days" {
+    for name in ["", "rolling:", "rolling:0", "rolling:366", "rolling:1000", "rolling:9x", "rolling:-3", "Rolling:9", "week"] {
+        assert !valid_period(name)
+        assert period_words(name, "2026-12-30") == "rolling:30 Last 30 days: 2026-12-01 to 2026-12-30, 30"
+    }
+    for name in ["rolling:1", "rolling:45", "rolling:365", MONTH_SO_FAR, ALL_DAYS] { assert valid_period(name) }
+}
+
+priv fn period_day(day: str, model: str, input: f64, cost: Option<f64>) -> CostDay { CostDay { day: day.clone(), model: model.clone(), input, cached: 10.0, written: 0.0, output: 1.0, reasoning: 0.0, requests: 2.0, cost, unpriced: if cost.is_none() { 2.0 } else { 0.0 } } }
+priv fn period_scan() -> CostReport { CostReport { days: [period_day("2026-03-05", "old", 100.0, .Some(4.0)), period_day("2026-11-30", "new", 5.0, .Some(1.0)), period_day("2026-12-01", "new", 7.0, .Some(2.0)), period_day("2026-12-30", "odd", 9.0, .None)] } }
+test "the chosen period has a figure for each day and one line for each model" {
+    let last = day_number("2026-12-30") ?? 0
+    let month = period_costs(period_scan(), period_of(MONTH_SO_FAR, last)) ?? PeriodCosts { name: "", label: "", first: "", last: "" }
+    assert month.first == "2026-12-01" && month.last == "2026-12-30" && month.costs.len() == 30 && month.costs[0] == 2.0 && month.costs[29] == 0.0 && month.tokens[29] == 20.0
+    assert month.models.map({ m => "${m.name} ${show_num(m.cost)} ${show_num(m.input)} ${show_num(m.requests)} ${show_num(m.unpriced)}" }) == ["new 2 17 2 0", "odd 0 19 2 2"]
+    let all = period_costs(period_scan(), period_of(ALL_DAYS, last)) ?? month
+    assert all.first == "2026-03-05" && all.costs.len() == 301 && all.costs[0] == 4.0 && all.models.len() == 3 && all.models[1].cost == 3.0
+    // A long period begins where it was asked for, also without use there.
+    assert (period_costs(period_scan(), period_of("rolling:90", last)) ?? all).first == "2026-10-02"
+    assert period_costs(CostReport { days: [period_day("2026-03-05", "old", 1.0, .Some(1.0))] }, period_of("rolling:7", last)).is_none()
+}
+test "without a choice a report is as before, and the last 30 days stay beside any choice" {
+    let usual = Report { provider: "codex", at: 0.0 }
+    usual.take_costs(period_scan(), "2026-12-30")
+    assert usual.period.is_none() && usual.activity.len() == ACTIVITY_DAYS && !std.json.encode(usual).contains("\"period\"")
+    for name in ["rolling:30", "nonsense"] { let r = Report { provider: "codex", at: 0.0 }; r.take_costs(period_scan(), "2026-12-30", name); assert std.json.encode(r) == std.json.encode(usual) }
+    let year = Report { provider: "codex", at: 0.0 }
+    year.take_costs(period_scan(), "2026-12-30", "rolling:365")
+    assert std.json.encode(year.costs) == std.json.encode(usual.costs)
+    // The map grows along, up to 53 weeks.
+    assert year.activity.len() == 365 && year.activity[364 - 300] == 4.0 && map_days(period_of(ALL_DAYS, 20000)) == 371 && map_days(period_of("rolling:7", 20000)) == ACTIVITY_DAYS
+    let back = std.json.decode<Report>(std.json.encode(year)) ?? usual
+    assert (back.period ?? PeriodCosts { name: "", label: "", first: "", last: "" }).costs.len() == 365
+    assert !std.json.encode(Settings {}).contains("costPeriod") && !std.json.encode(Settings {}).contains("costZone")
+}
+test "use only outside of the last 30 days still arrives after a brief trouble" {
+    let old: Vec<Report> = [Report { provider: "codex", at: 1.0, usage: .Some(Snapshot {}) }]
+    let late = Report { provider: "codex", at: 2.0, kind: "transport", error: "x" }
+    late.take_costs(CostReport { days: [period_day("2026-03-05", "old", 1.0, .Some(4.0))] }, "2026-12-30", ALL_DAYS)
+    assert late.costs.is_none() && late.period.is_some()
+    merge(mut old, [late], 3.0)
+    assert old[0].kind == "transport" && old[0].period.is_some()
+}
+test "an unknown time zone falls back to this computer's" {
+    provide { std.sys.Host } {
+        assert known_zone("America/New_York") && known_zone("Asia/Kolkata") && known_zone("UTC")
+        for name in ["", "America", "Nowhere/City", "../../etc/hosts", "/etc/hosts"] { assert !known_zone(name) && cost_zone_name(Settings { costZone: name.clone() }) == zone_name() }
+        assert cost_zone_name(Settings { costZone: "Asia/Kolkata" }) == "Asia/Kolkata"
+    }
+}

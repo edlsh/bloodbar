@@ -110,6 +110,10 @@ the reset, when a quota has started again, when Codex's week or a saved limit re
 ended or worked. Warnings can also show as a large message on the screen. Turn on what you want in **Settings → General →
 Notifications**. An outage that a service reports shows in the menu, under its name.
 
+**Fresh when it matters.** BloodBar asks more often while you use the menu, once more right after a quota starts again, and soon
+again when the network was missing at the start. **Refresh** on an open provider asks only that one. If you want no automatic
+checks, choose **Settings → General → Refresh → Only by hand**. A single failed check stays quiet; the second one in a row shows.
+
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Made for scripts.** Everything as JSON, and `bloodbar guard` stops a job before a quota runs dry.

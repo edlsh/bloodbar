@@ -43,14 +43,15 @@ text and JSON stay as they were.
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
 `totalTokens` counts each token once. `lastActivity` is exact to the quarter hour. The project "Not known" has costs that an older
-BloodBar counted without their folder. `--summary-only` prints CodexBar's summary, version 1.
+BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` and `sources[]`. `--summary-only` prints CodexBar's summary, version 1.
 
 - **A cost that is not known is `null`,** never 0. `unpricedRequestCount` has the requests without a known price; their tokens count.
   `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
 - **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
   `historyGaps`: `unfinished-scan` (run it again), `missing-logs` (a session continues one that is gone, or an account's folder is a link),
-  `compressed-logs` (Codex compressed them before BloodBar could read them; `unreadLogCount` says how many) and `deleted-logs` (always
-  with `--period all`, and for Claude in periods over 30 days without an older day, because Claude Code deletes old logs).
+  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many) and `deleted-logs`
+  (always with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log that BloodBar is not
+  allowed to read is left out without a word.
 
 **Another computer.** `bloodbar cost --provider codex --remote mini` shows this computer and `mini`, each on its own. They are not added
 up, because the same session can be on both. BloodBar asks through your own SSH setup, so `HOST` is what you would type after `ssh`; ports

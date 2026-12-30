@@ -45,11 +45,12 @@ priv fn cost_flags_problem(ids: Vec<str>, f: CostFlags) -> str {
 
 // ---- Reading.
 
-/// The sums of one account. `oldest`: the first day with a request. `unread`: when compressed Codex logs that nobody ever counted were last
-/// written to. `note`: why other logs are missing. `partial`: the time ran out before all logs were read.
+/// The sums of one account. `oldest`: the first day with a request. `unread`: when compressed Codex logs were last written to, if BloodBar
+/// has not counted them or not to their end. `lost`: the same for sessions that continue one whose log is gone. `note`: why nothing could
+/// be read. `partial`: the time ran out before all logs were read.
 priv struct CostView {
     id: str, home: str, books: Vec<CostBook> = [], prices: CostPrices, zone: CostZone, zone_name: str, now: f64, today: str, period: CostPeriod
-    oldest: str = "", unread: Vec<f64> = [], partial: bool = false, note: str = ""
+    oldest: str = "", unread: Vec<f64> = [], lost: Vec<f64> = [], partial: bool = false, note: str = ""
 }
 /// `until`: when no further scan begins. A period that BloodBar never read before can need several.
 priv fn cost_view(id: str, at: Place, period: CostPeriod, now: f64, zone: str, until: u64) -> Result<CostView, str> needs { std.sys.Fs, std.sys.Clock } {
@@ -64,29 +65,38 @@ priv fn cost_view(id: str, at: Place, period: CostPeriod, now: f64, zone: str, u
     for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { env.push(header(name, value)) } }
     let days = if period.days == 0 { cost_day_number(v.today, 0).to_u64() + 1 } else if period.days > ACTIVITY_DAYS { period.days } else { ACTIVITY_DAYS }
     // Scans of the usual length, so that the menu bar app doesn't wait long for its turn.
-    let c = cost_scan(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET)
-    while c.partial && std.sys.Clock.now() < until { c = cost_scan(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET) }
-    v.partial = c.partial
-    v.note = c.note.clone()
-    if cost_open(at.folder, id) is .Some(book) {
-        if kind_of(id) == "codex" { v.unread = unread_logs(codex_roots(at.home, env), book) }
-        // The file is an older one when another scan was at work or this one could not save.
-        let zone = v.zone.clone()
-        if !book.whole || book.from > zone.start(cost_day_number(v.today, 0) - days.to_i64() + 1) { v.partial = true }
-        v.books.push(book)
-    } else if !v.partial { return .Err("BloodBar could not save what it counted in ${at.folder}.") }
+    let c = cost_scan_book(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET)
+    while c.partial && std.sys.Clock.now() < until { c = cost_scan_book(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET) }
+    // Not from the file, which stays an older one when it cannot be written.
+    let CostScan { book, partial, note, .. } = move c
+    v.partial = partial
+    v.note = note
+    if kind_of(id) == "codex" { v.unread = unread_logs(codex_roots(at.home, env), book); v.lost = lost_logs(book) }
+    book.flatten()
+    v.books.push(book)
     for l in v.table("", [.Day]) { if l.requests > 0.0 { v.oldest = l.day.clone(); break } }
     .Ok(v)
 }
-// Codex compresses a log a week after its last use and keeps the date of that. BloodBar has the sums of one that it read before then.
+priv fn lost_logs(book: CostBook) -> Vec<f64> {
+    let counted: Set<str> = Set.new()
+    for f in book.logs { if !f.rows.is_empty() { let _ = counted.insert(codex_key(f)) } }
+    let out: Vec<f64> = []
+    for f in book.logs { if !f.wait.is_empty() && !counted.contains(codex_key(f)) { out.push(f.time.to_f64() / 1000000.0) } }
+    out
+}
+// Codex compresses a log a week after its last use and keeps the date of that. BloodBar has its sums if it read the log at that date.
 priv fn unread_logs(roots: Vec<str>, book: CostBook) -> Vec<f64> needs { std.sys.Fs } {
-    let known: Set<str> = Set.new()
-    for s in book.sessions { let _ = known.insert(s.log.clone()); let _ = known.insert(s.id.clone()) }
+    let known: Map<str, i64> = Map.new()
+    for f in book.logs {
+        let names: Vec<str> = [f.name.clone(), f.session.clone()]
+        for s in f.sessions { names.push(s.id.clone()) }
+        for n in names { if !n.is_empty() && f.time > (known.lookup(n) ?? -1) { known.insert(n.clone(), f.time) } }
+    }
     let out: Vec<f64> = []
     for r in roots { packed_logs(r, 8, known, mut out) }
     out
 }
-priv fn packed_logs(dir: str, deep: u64, known: Set<str>, mut out: Vec<f64>) needs { std.sys.Fs } {
+priv fn packed_logs(dir: str, deep: u64, known: Map<str, i64>, mut out: Vec<f64>) needs { std.sys.Fs } {
     for e in std.sys.Fs.list(dir) ?? [] {
         if e.name.starts_with(".") { continue }
         if e.kind == .Dir { if deep > 0 { packed_logs("$dir/${e.name}", deep - 1, known, mut out) }; continue }
@@ -95,8 +105,10 @@ priv fn packed_logs(dir: str, deep: u64, known: Set<str>, mut out: Vec<f64>) nee
         let name = cost_log_name(plain)
         // The name ends with the session's ID, and the session may have moved to another folder.
         let id = if name.len() > 36 && name.is_char_boundary(name.len() - 36) { name[name.len() - 36..name.len()].clone() } else { name }
-        if known.contains(plain) || known.contains(id) || cost_stat(plain).is_some() { continue }
-        if cost_stat("$plain.zst") is .Some(s) { out.push(s.time.to_f64() / 1000000.0) }
+        if cost_stat(plain).is_some() { continue }
+        let s = cost_stat("$plain.zst") ?? continue
+        let read = known.lookup(plain) ?? known.lookup(id) ?? -1
+        if s.time > read { out.push(s.time.to_f64() / 1000000.0) }
     }
 }
 priv fn CostView.table(v: CostView, from: str, by: Vec<CostBy>) -> Vec<CostLine> { cost_table(v.books, v.prices, CostAsk { from: from.clone(), to: v.today.clone(), zone: v.zone.clone(), by: by.clone(), served: [kind_of(v.id)] }) }
@@ -128,21 +140,22 @@ priv fn CostView.projects(v: CostView, models: bool) -> Vec<CostLine> {
     by_cost(mut out)
     out
 }
-priv fn CostView.unread_since(v: CostView, first: str) -> u64 {
-    if first.is_empty() { return v.unread.len() }
+/// How many of these logs were used on this day or later. Before that they had nothing to add.
+priv fn CostView.since(v: CostView, times: Vec<f64>, first: str) -> u64 {
+    if first.is_empty() { return times.len() }
     let zone = v.zone.clone()
     let start = zone.start(cost_day_number(first, 0))
-    v.unread.filter({ t => t >= start }).len()
+    times.filter({ t => t >= start }).len()
 }
-/// Why the sums from this day on can be too low. Empty = every request counts.
+/// Why the sums from this day on can be too low. Empty = nothing is known to be missing.
 priv fn CostView.gaps(v: CostView, first: str) -> Vec<str> {
     let out: Vec<str> = []
     if v.partial { out.push("unfinished-scan") }
-    if !v.note.is_empty() { out.push("missing-logs") }
-    if v.unread_since(first) > 0 { out.push("compressed-logs") }
-    // Claude Code deletes a log 30 days after its last use, unless its settings say otherwise. Nobody knows what was deleted before.
-    let old = first.is_empty() || (kind_of(v.id) == "claude" && first < days_before(v.today, 29) && (v.oldest.is_empty() || v.oldest > first))
-    if old { out.push("deleted-logs") }
+    if !v.note.is_empty() || v.since(v.lost, first) > 0 { out.push("missing-logs") }
+    if v.since(v.unread, first) > 0 { out.push("compressed-logs") }
+    // Claude Code deletes a log 30 days after its last use, unless its settings say otherwise. A log that is still there proves nothing about
+    // the others, and nobody knows since when BloodBar has been reading.
+    if first.is_empty() || (kind_of(v.id) == "claude" && first < days_before(v.today, 29)) { out.push("deleted-logs") }
     out
 }
 priv fn CostView.whole(v: CostView, first: str) -> bool { v.gaps(first).is_empty() }
@@ -224,9 +237,11 @@ priv fn CostView.text(v: CostView, f: CostFlags) -> str {
     if all.left_out > 0.0 { out.push("  Unfinished requests are missing in tokens and costs.") }
     if v.partial { out.push("  Not all logs were read yet. Run the command again to go on.") }
     if !v.note.is_empty() { out.push("  ${v.note}") }
-    let n = v.unread_since(v.period.first)
+    let gone = v.since(v.lost, v.period.first)
+    if gone > 0 { out.push("  $gone continued Codex ${if gone == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if gone == 1 { "it continues" } else { "they continue" }} is missing.") }
+    let n = v.since(v.unread, v.period.first)
     if n > 0 { out.push("  $n ${if n == 1 { "log is" } else { "logs are" }} missing, because Codex compressed ${if n == 1 { "it" } else { "them" }} before BloodBar could read ${if n == 1 { "it" } else { "them" }}.") }
-    if gaps.contains("deleted-logs") { out.push("  Deleted logs can be missing.${if v.oldest.is_empty() { "" } else { " The oldest day found is ${v.oldest}." }}") }
+    if gaps.contains("deleted-logs") { out.push("  Deleted logs can be missing. BloodBar keeps the costs of those that it read, for up to $COST_KEPT_DAYS days.${if v.oldest.is_empty() { "" } else { " The oldest day found is ${v.oldest}." }}") }
     std.text.join(out, "\n")
 }
 
@@ -296,6 +311,26 @@ pub struct CostSummary {
     @std.Json(omit_empty) historyGaps: Vec<str> = []
 }
 
+/// Characters that can steer a terminal, or turn the direction of what follows, are written as \u009b and the like. Only texts can have
+/// them, so for a program nothing changes.
+pub fn cost_json<T: std.Json>(value: T, pretty: bool) -> str { calm_json(if pretty { std.json.encode_pretty(value) } else { std.json.encode(value) }) }
+priv fn calm_json(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if (c >= 0x7F && c < 0xA0) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) {
+            out.push(text[from..at])
+            out.push("\\u")
+            for shift in [12u32, 8, 4, 0] { let d = ((c >> shift) & 15).to_u64(); out.push("0123456789abcdef"[d..d + 1]) }
+            from = at + n
+        }
+        at += n
+    }
+    out.push(text[from..at])
+    out
+}
 priv fn whole_second(t: f64) -> str { "${iso(t)[0..19]}Z" }
 priv fn count_if(x: f64) -> Option<u64> { some_count(x.to_u64()) }
 priv fn CostLine.coverage(l: CostLine) -> CostCoverage { CostCoverage { priced: (l.requests - l.unpriced).to_u64(), unpriced: l.unpriced.to_u64(), unmetered: l.left_out.to_u64() } }
@@ -334,7 +369,7 @@ priv fn CostView.json(v: CostView, f: CostFlags) -> CostJson {
     let out = CostJson {
         provider: v.id.clone(), updatedAt: whole_second(v.now), sessionTokens: today.tokens(v.whole(v.today)), sessionCostUSD: today.dollars(v.whole(v.today))
         historyDays: known, reportingPeriod: v.period.name.clone(), historyLabel: v.period.label.clone(), historyCoverageIsEstablished: whole
-        historyGaps: v.gaps(first), unreadLogCount: some_count(v.unread_since(first))
+        historyGaps: v.gaps(first), unreadLogCount: some_count(v.since(v.unread, first))
         last30DaysTokens: month.tokens(v.whole(recent)), last30DaysCostUSD: month.dollars(v.whole(recent)), daily: days
         totals: CostTokensJson { provenance: .Some(all.provenance()), coverage: .Some(all.coverage()), ..v.tokens_json(all, whole) }
         provenance: all.provenance(), coverage: all.coverage(), incompleteRequestCount: count_if(all.left_out)
@@ -397,7 +432,7 @@ priv fn cost_answer(ids: Vec<str>, s: Settings, at: Place, f: CostFlags, now: f6
     let period = match cost_period(f, cost_day_name(now, zone)) { .Ok(x) => x, .Err(why) => return .Err(why) }
     let views: Vec<CostView> = []
     for id in ids { match cost_view(id, account_place(at, id, s), period, now, zone, until) { .Ok(v) => views.push(v), .Err(why) => return .Err(why) } }
-    if f.summary { let all = views.map { v => v.summary() }; return .Ok(if f.pretty { std.json.encode_pretty(all) } else { std.json.encode(all) }) }
-    if f.json { let all = views.map { v => v.json(f) }; return .Ok(if f.pretty { std.json.encode_pretty(all) } else { std.json.encode(all) }) }
+    if f.summary { let all = views.map { v => v.summary() }; return .Ok(cost_json(all, f.pretty)) }
+    if f.json { let all = views.map { v => v.json(f) }; return .Ok(cost_json(all, f.pretty)) }
     .Ok(std.text.join(views.map { v => v.text(f) }, "\n"))
 }

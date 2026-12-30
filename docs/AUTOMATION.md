@@ -7,7 +7,7 @@ bloodbar sessions --json-v2 --pretty
 bloodbar sessions focus ID
 ```
 
-Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app, not a specific terminal tab. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
+Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop apps and editors. Legacy JSON lists Codex and Claude; v2 adds Pi and OMP (provider `pi`, dialect `pi` or `omp`). IDs include the PID and start time. Focus looks up the ID again and activates an enclosing Mac app. It opens the agent's own window only if you turn that on, and never picks a tab inside a window. Projects come from working directories. JSON can contain full paths: keep it private. No process environments are read. This is local discovery, not a remote SSH scanner. Launchers that disguise their executable may not be recognised.
 
 `source` is `cli`, `desktopApp` or `ide`. Codex runs the sessions of its app and of editors in one process, so BloodBar lists the logs that this process has open and that changed in the last 30 minutes. `pid` is then the shared process.
 
@@ -17,9 +17,15 @@ Lists your live Codex, Claude Code, Pi and OMP agents, in terminals, desktop app
 - Otherwise an agent works if its log changed in the last two minutes. A long command without output can look like waiting.
 - With several agents of one kind in one folder, BloodBar does not guess whose log is whose. An agent that does not say itself what it does then has `state` `active` and no `lastActivityAt`, and the menu and the table say `running`. The same goes for Codex terminals that let one shared process do the work; its sessions in that folder are then not listed apart from the terminals.
 
-BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It does not read what was said, and it stores nothing from these files.
+BloodBar reads the times of the logs, Claude Code's status files, and the opening line of a Codex log for its folder and origin. It stores nothing from these files, and it does not read what was said unless you turn on names, as described below.
 
 To see the agents in the menu, turn on **Settings › Menu Bar & Menu › Show running agents**. It starts switched off, and BloodBar then never looks for agents by itself. While it is on, BloodBar looks every 30 seconds. A click on an agent brings its app to the front.
+
+Three more switches are next to it. All start switched off:
+
+- **Show names of their sessions** adds the name that you or the agent gave a session, also as `sessionName` in the JSON of `bloodbar sessions`. Names are inside the logs, so BloodBar then reads up to the first 64 KB and the last 256 KB of a running agent's log, and for Codex the end of its list of names, `session_index.jsonl`. While the menu runs, it then reads what a log gained, up to 4 MB at a time, and a name that it knows stays while the log only grows. After a restart, and in `bloodbar sessions`, a name between the first and the last part is not found. It looks only for lines that hold a name, keeps the names in memory and never saves them. A Codex session without a name shows only its folder, because Codex's own title for it would be your first message. While **Hide personal information** is on, the menu shows neither names nor folders and calls each agent by its tool, such as Claude Code, also in what VoiceOver reads. A click still finds the agent's own window. `bloodbar sessions` is not covered, like the rest of the command line.
+- **Open the agent's own window** brings the window to the front whose title has the session's name or, if none has it, the folder. If none or several fit, or the app does not answer within half a second, only the app comes to the front. This needs a macOS permission that also lets an app control other apps; BloodBar uses it only to read window titles and raise one window. Up to macOS 26 it is called Accessibility, in macOS 27.0 to 27.2 Device Control and Data Access, and macOS asks for it when you turn this on. In macOS 27.3 it is **Privacy & Security › System & App Protection Override**, and macOS may not ask: click **+**, choose BloodBar, then **Choose Apps**, and add only the apps that your agents run in. Next to each app you choose **Ask First** or **At Any Time**. With Ask First, macOS itself may ask you when you click an agent; At Any Time avoids that. A click on an agent in any other app still opens that app.
+- **Keep the Mac awake** stops the Mac from going to sleep by itself while an agent runs, also one that waits. If BloodBar cannot read the list of processes once, the Mac stays awake until the next look. It works without the list and then looks for agents every 30 seconds, too. The display can still turn off, and closing the lid still puts the Mac to sleep.
 
 ## Hooks
 
@@ -52,7 +58,7 @@ bloodbar hooks watch --interval 300 --provider claude@Work --json
 bloodbar hooks disable
 ```
 
-**Test runs the program** with sample data. The Mac menu runs approved rules during refresh. On a headless or Linux host run `watch` continuously instead. Don't run both for the same account: each keeps its own history. Watch asks enabled accounts every five minutes by default, minimum one minute. Repeat `--provider` to select accounts; `both` means Codex and Claude, `all` means all built-in providers.
+**Test runs the program** with sample data. The Mac menu runs approved rules during refresh. On a headless or Linux host run `watch` continuously instead. Don't run both for the same account: each keeps its own history. Watch asks enabled accounts every five minutes by default, minimum one minute. Repeat `--provider` to select accounts; `both` means Codex and Claude, `all` means all built-in providers. CodexBar's names work too, such as `z.ai`, and so does `droid`.
 
 | Event | When |
 | --- | --- |

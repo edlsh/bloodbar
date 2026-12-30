@@ -1,0 +1,508 @@
+namespace bloodbar
+
+priv const WARN_HOUR: f64 = 3600000.0
+priv fn window_of(left: f64, minutes: f64, reset: f64) -> Limit { Limit { usedPercent: 100.0 - left, windowMinutes: .Some(minutes), resetsAt: .Some(reset) } }
+// A provider with this much left of its session and its week.
+priv fn with_left(id: str, at: f64, session: f64, week: f64) -> Report {
+    Report { provider: id.clone(), at, usage: .Some(Snapshot { primary: .Some(window_of(session, 300.0, AT + 4.0 * WARN_HOUR)), secondary: .Some(window_of(week, 10080.0, AT + 90.0 * WARN_HOUR)) }) }
+}
+priv fn warning_settings() -> Settings { Settings { providers: ["codex", "claude"], warn: true } }
+priv fn titles(list: Vec<Notice>) -> Vec<str> { let out: Vec<str> = []; for n in list { out.push(n.title.clone()) }; out }
+priv fn low_titles(mut log: NoticeLog, r: Report, s: Settings) -> Vec<str> { titles(low_news(mut log, [r.clone()], [], s, r.at)) }
+
+test "a quota that falls to a percentage is told once for each" {
+    let s = warning_settings()
+    let log = NoticeLog {}
+    let low = "Codex: Session is running low"
+    for (left, told) in [(80.0f64, false), (51.0, false), (50.0, true), (49.0, false), (21.0, false), (12.0, true), (11.0, false)] {
+        assert low_titles(mut log, with_left("codex", AT, left, 90.0), s) == (if told { [low.clone()] } else { [] })
+    }
+    // Both percentages at once are one notice, for the lower one.
+    let words = low_news(mut NoticeLog {}, [with_left("codex", AT, 12.0, 90.0)], [], s, AT)
+    assert words.len() == 1 && words[0].words == "12% left. You wanted a warning at 20%. Resets in 4h."
+    // Back above a percentage, it counts again.
+    assert low_titles(mut log, with_left("codex", AT, 30.0, 90.0), s).is_empty()
+    assert low_titles(mut log, with_left("codex", AT, 20.0, 90.0), s) == [low]
+}
+test "warnings are off until they are turned on" {
+    let s = Settings { providers: ["codex"] }
+    let log = NoticeLog {}
+    assert !s.warn && low_titles(mut log, with_left("codex", AT, 1.0, 1.0), s).is_empty()
+    // What was told is forgotten, so turning them on again tells what is low then.
+    s.warn = true
+    assert low_titles(mut log, with_left("codex", AT, 1.0, 90.0), s).len() == 1
+    s.warn = false
+    assert low_titles(mut log, with_left("codex", AT, 1.0, 90.0), s).is_empty() && log.low.is_empty()
+}
+test "the user chooses the percentages" {
+    let s = warning_settings()
+    assert set_levels(mut s, "", SESSION, " 10%, 75 10") == "" && s.warnSessionAt == [75, 10] && s.warnWeekAt == [50, 20]
+    let log = NoticeLog {}
+    assert low_titles(mut log, with_left("codex", AT, 74.0, 90.0), s).len() == 1
+    assert low_titles(mut log, with_left("codex", AT, 20.0, 90.0), s).is_empty()
+    assert low_titles(mut log, with_left("codex", AT, 9.0, 90.0), s).len() == 1
+    for bad in ["0", "100", "a few", "-5", "20.5", "1 2 3 4 5 6"] { assert set_levels(mut s, "", SESSION, bad) == LEVELS_RULE && s.warnSessionAt == [75, 10] }
+    // An empty field brings the usual ones back.
+    assert set_levels(mut s, "", SESSION, "") == "" && s.warnSessionAt == usual_levels()
+    // Nonsense in the file is left out.
+    s.warnWeekAt = [0, 20, 400, 20, 60]
+    assert warn_levels(s, "codex", WEEK) == [60, 20]
+}
+test "session and week warn separately" {
+    for (session, week) in [(true, true), (true, false), (false, true), (false, false)] {
+        let s = warning_settings()
+        s.warnSession = session
+        s.warnWeek = week
+        let told = low_titles(mut NoticeLog {}, with_left("codex", AT, 15.0, 15.0), s)
+        assert told.contains("Codex: Session is running low") == session && told.contains("Codex: Weekly is running low") == week
+        assert told.len() == (if session { 1 } else { 0 }) + (if week { 1 } else { 0 })
+    }
+    // A month counts as a week, and a window without a length by its place.
+    assert lane_of(window_of(1.0, 43200.0, AT), true, AT) == WEEK && lane_of(window_of(1.0, 360.0, AT), false, AT) == SESSION
+    assert lane_of(Limit { usedPercent: 1.0 }, true, AT) == SESSION && lane_of(Limit { usedPercent: 1.0 }, false, AT) == WEEK
+}
+priv const WARN_DAY: f64 = 86400000.0
+// How many warnings these reports bring, one after the other.
+priv fn warned(all: Vec<Report>, s: Settings) -> u64 {
+    let log = NoticeLog {}
+    let n: u64 = 0
+    for r in all { n += low_titles(mut log, r, s).len() }
+    n
+}
+priv fn one_window(id: str, at: f64, who: str, w: Limit) -> Report {
+    let u = Snapshot { primary: .Some(w.clone()) }
+    if !who.is_empty() { u.identity = .Some(Identity { accountID: .Some(who.clone()) }) }
+    Report { provider: id.clone(), at, usage: .Some(u) }
+}
+priv fn warn_for(id: str) -> Settings { Settings { providers: [id.clone()], warn: true } }
+test "a month without a length is not a session" {
+    for id in ["litellm", "copilot", "factory", "grok"] {
+        let month = one_window(id, AT, "", Limit { usedPercent: 95.0, resetsAt: .Some(AT + 20.0 * WARN_DAY) })
+        let s = warn_for(id)
+        s.warnSession = false
+        assert warned([month.clone()], s) == 1
+        s.warnSession = true
+        s.warnWeek = false
+        assert warned([month], s) == 0
+        // One that ends soon can be a session.
+        assert warned([one_window(id, AT, "", Limit { usedPercent: 95.0, resetsAt: .Some(AT + 3.0 * WARN_HOUR) })], s) == 1
+    }
+}
+test "a quota that comes back in small steps warns once" {
+    let steps: Vec<Report> = []
+    // Every 15 minutes 5% come back and are used again. The time is that of the next step.
+    for i in 0..13 {
+        let tick = AT + (std.f64.floor(i.to_f64() / 3.0) + 1.0) * 900000.0 - 1000.0
+        steps.push(one_window("synthetic", AT + i.to_f64() * 300000.0, "", Limit { usedPercent: 85.0, windowMinutes: .Some(300.0), resetsAt: .Some(tick), nextRegenPercent: .Some(5.0) }))
+    }
+    assert warned(steps, warn_for("synthetic")) == 1
+    // Its answer does not always say how large a step is.
+    let bare: Vec<Report> = []
+    for i in 0..6 { bare.push(one_window("synthetic", AT + i.to_f64() * 900000.0, "", window_of(15.0, 300.0, AT + (i.to_f64() + 1.0) * 5400000.0))) }
+    assert warned(bare, warn_for("synthetic")) == 1
+    // Amp's free quota is full later with each use.
+    let free: Vec<Report> = []
+    for (used, hours) in [(82.0f64, 10.0f64), (86.0, 17.0), (90.0, 24.0)] { free.push(one_window("amp", AT, "", Limit { usedPercent: used, windowMinutes: .Some(1440.0), resetsAt: .Some(AT + hours * WARN_HOUR) })) }
+    assert warned(free, warn_for("amp")) == 1
+    // It has come back for the most part, so falling again is news.
+    steps.push(one_window("synthetic", AT + 4200000.0, "", Limit { usedPercent: 30.0, windowMinutes: .Some(300.0), resetsAt: .Some(AT + 4500000.0) }))
+    steps.push(steps[0].clone())
+    assert warned(steps, warn_for("synthetic")) == 2
+}
+priv fn moves(lefts: Vec<f64>) -> u64 {
+    let all: Vec<Report> = []
+    for left in lefts { all.push(one_window("codex", AT, "a", window_of(left, 10080.0, AT + 90.0 * WARN_HOUR))) }
+    warned(all, warn_for("codex"))
+}
+test "a figure that moves around a percentage warns once" {
+    let s = warn_for("codex")
+    assert moves([50.0, 51.0, 50.0, 51.0, 50.0]) == 1 && moves([50.0, 59.0, 50.0]) == 1
+    // Ten points above it, such as after bought credits.
+    assert moves([50.0, 60.0, 50.0]) == 2
+    // Only the lower percentage counts again: 20, then 20, then neither.
+    assert moves([12.0, 35.0, 18.0]) == 2 && moves([12.0, 35.0, 34.0]) == 1
+    // The end that moves a little is the same window, a much later one is not.
+    for (later, count) in [(60000.0f64, 1u64), (WARN_DAY, 1), (2.0 * WARN_DAY, 2), (7.0 * WARN_DAY, 2)] {
+        assert warned([one_window("codex", AT, "a", window_of(15.0, 10080.0, AT + 90.0 * WARN_HOUR)), one_window("codex", AT, "a", window_of(15.0, 10080.0, AT + 90.0 * WARN_HOUR + later))], s) == count
+    }
+}
+// Who, how much is left and when it ends. Nobody is Claude's status line.
+priv fn warning_told(all: Vec<(str, f64, f64)>) -> u64 {
+    let out: Vec<Report> = []
+    for (who, left, end) in all { out.push(one_window("claude", AT, who, window_of(left, 10080.0, end))) }
+    warned(out, warn_for("claude"))
+}
+test "an end that is known only later still tells the next window apart" {
+    let bare = one_window("codex", AT, "a", Limit { usedPercent: 85.0, windowMinutes: .Some(10080.0) })
+    let first = one_window("codex", AT, "a", window_of(15.0, 10080.0, AT + 90.0 * WARN_HOUR))
+    let next = one_window("codex", AT, "a", window_of(15.0, 10080.0, AT + 90.0 * WARN_HOUR + 7.0 * WARN_DAY))
+    assert warned([bare.clone(), first.clone()], warn_for("codex")) == 1 && warned([bare, first, next], warn_for("codex")) == 2
+}
+test "figures without a name neither repeat nor swallow a warning" {
+    let end = AT + 90.0 * WARN_HOUR
+    // Older figures in between.
+    assert warning_told([("a", 15.0, end), ("", 25.0, end), ("a", 14.0, end)]) == 1
+    assert warning_told([("a", 15.0, end), ("", 80.0, end), ("a", 15.0, end)]) == 1
+    // Two accounts are two warnings, and the last one goes on without a name.
+    assert warning_told([("a", 15.0, end), ("b", 12.0, end), ("", 12.0, end), ("b", 12.0, end), ("a", 15.0, end)]) == 2
+    // Another account that shows up without a name first, told by its other end.
+    let other = end - 3.0 * WARN_DAY
+    assert warning_told([("a", 15.0, end), ("", 12.0, other)]) == 2
+    assert warning_told([("a", 15.0, end), ("", 12.0, other), ("b", 12.0, other), ("a", 15.0, end)]) == 2
+    // The name comes later, or never.
+    assert warning_told([("", 15.0, end), ("", 14.0, end), ("a", 14.0, end)]) == 1
+    // The status line is the first to see the new week.
+    let next = end + 7.0 * WARN_DAY
+    assert warning_told([("a", 15.0, end), ("", 15.0, next), ("a", 15.0, next)]) == 2
+}
+// These figures again and again, ten minutes apart, and then some more. Their weeks end ten hours apart, which can be the same one.
+priv fn warned_in_turn(rounds: u64, one: Vec<(str, f64)>, then: Vec<(str, f64)>) -> u64 {
+    let all: Vec<(str, f64)> = []
+    for _i in 0..rounds { for (who, left) in one { all.push((who.clone(), left)) } }
+    for (who, left) in then { all.push((who.clone(), left)) }
+    let out: Vec<Report> = []
+    for i in 0..all.len() { out.push(one_window("claude", AT + i.to_f64() * 600000.0, all[i].0, window_of(all[i].1, 10080.0, AT + (if all[i].0.is_empty() { 80.0 } else { 90.0 }) * WARN_HOUR))) }
+    warned(out, warn_for("claude"))
+}
+test "an account and figures without a name that take turns warn once each" {
+    // The status line shows another sign-in, which has less left.
+    assert warned_in_turn(4, [("a", 80.0), ("", 12.0)], []) == 1 && warned_in_turn(4, [("", 12.0), ("a", 80.0)], []) == 1
+    // 50% of the account and 20% of the other one.
+    assert warned_in_turn(5, [("a", 45.0), ("", 12.0)], []) == 2
+    // The account itself falls later. That is not what was told about the other one.
+    assert warned_in_turn(4, [("a", 80.0), ("", 12.0)], [("a", 15.0), ("", 12.0), ("a", 14.0)]) == 2
+    assert warned_in_turn(4, [("a", 45.0), ("", 12.0)], [("a", 15.0), ("", 12.0), ("a", 14.0)]) == 3
+    // Then the other one falls further, too. Its own warning is due.
+    assert warned_in_turn(1, [("a", 80.0), ("", 45.0), ("a", 80.0)], [("a", 15.0), ("", 12.0), ("a", 14.0), ("", 11.0)]) == 3
+    // Figures without a name are one account's, not two.
+    assert warned_in_turn(1, [("", 12.0), ("a", 15.0), ("b", 15.0)], [("b", 10.0), ("a", 1.0), ("b", 1.0)]) == 2
+    // They seemed to be a's until a had much more left, such as after bought credits. So they can be b's.
+    assert warned_in_turn(1, [("", 12.0), ("a", 15.0), ("a", 80.0), ("b", 15.0)], []) == 1
+    // They were a's, so what is told about b does not count for them.
+    assert warned_in_turn(1, [("", 45.0), ("a", 45.0), ("b", 80.0), ("b", 15.0)], [("", 15.0)]) == 3
+    // The other one is known, too.
+    assert warned_in_turn(5, [("a", 80.0), ("", 12.0), ("b", 15.0), ("", 12.0)], []) == 1
+    // Only the account that was named last can be the one without a name.
+    assert warned_in_turn(1, [("a", 15.0), ("b", 80.0), ("", 12.0)], []) == 2
+    // Another end is another week.
+    assert warning_told([("", 12.0, AT + 18.0 * WARN_HOUR), ("a", 15.0, AT + 90.0 * WARN_HOUR)]) == 2
+    // One sign-in, whose status line is a little ahead.
+    assert warned_in_turn(3, [("a", 51.0), ("", 49.0)], [("a", 48.0), ("", 47.0)]) == 1
+    // The name comes later and goes on with what was told.
+    assert warned_in_turn(1, [("", 12.0), ("a", 25.0), ("a", 35.0)], []) == 1 && warned_in_turn(1, [("", 12.0), ("a", 25.0), ("a", 35.0), ("a", 18.0)], []) == 2
+}
+test "a session that a used up week blocks brings no warning, as the menu shows nothing left of it" {
+    for (id, blocks) in [("claude", true), ("codex", true), ("kiro", false)] {
+        let s = warn_for(id)
+        let log = NoticeLog {}
+        let both = with_left(id, AT, 20.0, 0.0)
+        let first = low_titles(mut log, both, s)
+        let shown = (quotas(desk_need(wiring(id))?, both.usage ?? Snapshot {}, AT))[0].figure(false)
+        assert first.len() == (if blocks { 1 } else { 2 }) && shown == (if blocks { "0% left" } else { "20% left" })
+        if !blocks { continue }
+        assert first[0].ends_with("Weekly is used up") && low_titles(mut log, both, s).is_empty()
+        // It counts again once the week has started again.
+        assert low_titles(mut log, with_left(id, AT, 20.0, 100.0), s).len() == 1
+    }
+}
+test "once Kimi's month is used up, only the month is told" {
+    let name = (desk_need(wiring("kimi"))?).name
+    // What is left of the session and the week, of the month if the service says it, and what is told.
+    let cases: Vec<(f64, Option<f64>, Vec<str>)> = [
+        (15.0, .Some(0.0), ["Total usage is used up"])
+        (90.0, .Some(15.0), ["Total usage is running low"])
+        (15.0, .Some(90.0), ["7-day usage is running low", "5-hour usage is running low"])
+        (15.0, .None, ["7-day usage is running low", "5-hour usage is running low"])
+    ]
+    for (left, month, expected) in cases {
+        // Kimi's week comes first.
+        let r = Report { provider: "kimi", at: AT }
+        let u = Snapshot { primary: .Some(window_of(left, 10080.0, AT + 90.0 * WARN_HOUR)), secondary: .Some(window_of(left, 300.0, AT + 4.0 * WARN_HOUR)) }
+        // A limit that blocks nothing brings no warning, as before.
+        u.extraWindows = [Extra { id: "kimi-code-7d", title: "Code", window: window_of(5.0, 10080.0, AT + 90.0 * WARN_HOUR) }]
+        if month is .Some(x) { u.extraWindows.push(Extra { id: "kimi-monthly", title: "Total usage", window: window_of(x, 43200.0, AT + 20.0 * WARN_DAY) }) }
+        r.usage = .Some(u)
+        let log = NoticeLog {}
+        assert low_titles(mut log, r, warn_for("kimi")) == expected.map { x => "$name: $x" }
+        assert low_titles(mut log, r, warn_for("kimi")).is_empty()
+        // The month goes by the percentages for a week and longer.
+        let s = warn_for("kimi")
+        s.warnWeek = false
+        assert low_titles(mut NoticeLog {}, r, s) == expected.filter({ x => x.starts_with("5-hour") }).map { x => "$name: $x" }
+    }
+}
+// What is left of two accounts and of figures without a name, the lowest of each, and what was told.
+priv struct Tally { log: NoticeLog = NoticeLog {}, low: Vec<f64> = [100.0, 100.0, 100.0], nobody: f64 = 100.0, rises: u64 = 0, at50: u64 = 0, at20: u64 = 0, path: str = "" }
+priv fn Tally.wrong(c: Tally) -> bool {
+    for (level, told, told_low) in [(20.0f64, c.at20, c.at20), (50.0, c.at50, c.at50 + c.at20)] {
+        let named = c.low.slice(1, 3).filter({ x => x <= level }).len()
+        let other: u64 = if c.low[0] <= level { 1 } else { 0 }
+        // Figures without a name can be those of an account that is low, or of one more. After a rise it can be told again.
+        if told_low < (if named == 0 { other } else { named }) || told > named + other + c.rises { return true }
+    }
+    false
+}
+priv fn wrong_orders(before: Tally, s: Settings, deep: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..3 { for left in [80.0f64, 45.0, 15.0] {
+        // What is left of an account only falls within a week. The status line can show older figures.
+        if i > 0 && left > before.low[i] { continue }
+        let c = before.clone()
+        if i == 0 { if left > c.nobody { c.rises += 1 }; c.nobody = left }
+        c.low[i] = least(c.low[i], left)
+        let who = ["", "a", "b"][i].clone()
+        c.path = "${c.path} ${if i == 0 { "-" } else { who }}${fixed(left, 0)}"
+        for n in low_news(mut c.log, [one_window("claude", AT, who, window_of(left, 10080.0, AT + 90.0 * WARN_HOUR))], [], s, AT) { if n.words.contains("at 20%") { c.at20 += 1 } else { c.at50 += 1 } }
+        if c.wrong() { out.push(c.path.clone()) }
+        if deep > 1 { for x in wrong_orders(c, s, deep - 1) { out.push(x.clone()) } }
+    } }
+    out
+}
+test "in every order of five checks each account is warned, and nobody too often" {
+    let none: Vec<str> = []
+    assert wrong_orders(Tally {}, warn_for("claude"), 5) == none
+}
+test "a file from before still counts" {
+    let old = std.json.decode<NoticeLog>("{\"low\":[{\"provider\":\"claude\",\"account\":\"\",\"window\":\"1\",\"length\":\"week\",\"level\":20,\"reset\":${fixed(AT + 90.0 * WARN_HOUR, 0)}}],\"last\":{}}")?
+    assert old.low.len() == 1 && low_titles(mut old, one_window("claude", AT, "a", window_of(12.0, 10080.0, AT + 90.0 * WARN_HOUR)), warn_for("claude")).is_empty()
+    assert low_titles(mut old, one_window("claude", AT, "b", window_of(12.0, 10080.0, AT + 90.0 * WARN_HOUR)), warn_for("claude")).len() == 1
+}
+test "a step size alone means small steps" {
+    for (step, count) in [(Option.Some(5.0f64), 1u64), (.None, 3)] {
+        let all: Vec<Report> = []
+        for i in 0..3 { all.push(one_window("codex", AT + i.to_f64() * 5.0 * WARN_HOUR, "", Limit { usedPercent: 85.0, windowMinutes: .Some(300.0), resetsAt: .Some(AT + (i.to_f64() * 5.0 + 1.0) * WARN_HOUR), nextRegenPercent: step })) }
+        assert warned(all, warn_for("codex")) == count
+    }
+}
+test "two quotas that take the same place are told apart by their length" {
+    // The second row has an answer without a length in between.
+    let cases: Vec<(Vec<Option<f64>>, u64)> = [([.Some(300.0), .Some(10080.0)], 2), ([.Some(300.0), .None, .Some(10080.0)], 2), ([.Some(300.0), .None, .Some(300.0)], 1)]
+    for (lengths, count) in cases {
+        let all: Vec<Report> = []
+        for x in lengths { all.push(one_window("codex", AT, "a", Limit { usedPercent: 85.0, windowMinutes: x })) }
+        assert warned(all, warn_for("codex")) == count
+    }
+}
+test "the note about a warning stays the same, and goes a day after the reset" {
+    let s = warn_for("codex")
+    let end = AT + 90.0 * WARN_HOUR
+    let log = NoticeLog {}
+    assert low_titles(mut log, one_window("codex", AT, "a", window_of(15.0, 10080.0, end)), s).len() == 1
+    // Services move the end by some seconds at each check. The file would be written each time, and the end would creep along.
+    let noted = std.json.encode(log)
+    for i in 0..9 { let _ = low_titles(mut log, one_window("codex", AT, "a", window_of(15.0, 10080.0, end + (i.to_f64() - 1.0) * 7000.0)), s) }
+    assert std.json.encode(log) == noted
+    for (hours, count) in [(23.0f64, 1u64), (25.0, 0)] {
+        assert low_news(mut log, [], [], s, end + hours * WARN_HOUR).is_empty() && log.low.len() == count
+    }
+}
+test "nothing is remembered about a provider that was removed" {
+    let s = warning_settings()
+    let log = NoticeLog {}
+    for id in s.providers { let _ = low_titles(mut log, one_window(id, AT, "a", window_of(15.0, 10080.0, AT + 90.0 * WARN_HOUR)), s) }
+    assert log.last.len() == 2 && log.low.len() == 2
+    let _ = low_news(mut log, [], [], warn_for("codex"), AT)
+    assert log.last.keys() == ["codex"] && log.low.len() == 1 && log.low[0].provider == "codex"
+}
+test "a changing title does not repeat a warning" {
+    let month: Vec<Report> = []
+    // Grok's title is Monthly first and Weekly in the last days.
+    for d in 0..24 { month.push(one_window("grok", AT + d.to_f64() * WARN_DAY, "", Limit { usedPercent: 85.0, resetsAt: .Some(AT + 25.0 * WARN_DAY) })) }
+    assert warned(month, warn_for("grok")) == 1
+    // Nor does a length that only some answers have.
+    month.push(one_window("grok", AT + 24.0 * WARN_DAY, "", window_of(15.0, 43200.0, AT + 25.0 * WARN_DAY)))
+    assert warned(month, warn_for("grok")) == 1
+    // The next month is news.
+    month.push(one_window("grok", AT + 27.0 * WARN_DAY, "", Limit { usedPercent: 85.0, resetsAt: .Some(AT + 55.0 * WARN_DAY) }))
+    assert warned(month, warn_for("grok")) == 2
+}
+test "what is not a quota does not warn" {
+    // Zed's second window is the part of the month that is over.
+    let zed = Report { provider: "zed", at: AT, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 10.0 }), secondary: .Some(Limit { usedPercent: 85.0, resetsAt: .Some(AT + 4.0 * WARN_DAY) }) }) }
+    assert warned([zed], warn_for("zed")) == 0
+    provide { std.sys.Host } {
+        let ends = "\"balance_cents\":4500,\"renewal_date_ts\":${fixed((AT + 20.0 * WARN_DAY) / 1000.0, 0)},\"current_period_purchased_cents\":0"
+        // Somebody who never had other credits, who used up bought ones, and who has none at all.
+        for (used, grants, count) in [(500u64, "", 0u64), (6000, ",{\"type\":\"purchased\",\"amount_cents\":1000}", 2), (0, "none", 0)] {
+            let list = if grants == "none" { "" } else { "{\"type\":\"recurring\",\"amount_cents\":5000}$grants" }
+            let d = std.json.Doc.parse("{$ends,\"total_usage_cents\":$used,\"credit_grants\":[$list]}")?
+            let r = Report { provider: "perplexity", at: AT, usage: .Some(perplexity_snapshot(Ctx { id: "perplexity", now: AT }, J.of(d))?) }
+            assert warned([r], warn_for("perplexity")) == count
+        }
+    }
+}
+test "an account can have its own percentages or none" {
+    let s = Settings { providers: ["codex", "claude", "claude@Work"], accounts: ["claude@Work"], warn: true }
+    assert set_own(mut s, "claude", SESSION, "own") == "" && warn_levels(s, "claude", SESSION) == [50, 20]
+    assert set_levels(mut s, "claude", SESSION, "5") == ""
+    assert set_own(mut s, "claude@Work", WEEK, "off") == ""
+    let log = NoticeLog {}
+    let news_of = low_news(mut log, [with_left("codex", AT, 15.0, 15.0), with_left("claude", AT, 15.0, 15.0), with_left("claude@Work", AT, 15.0, 15.0)], [], s, AT)
+    assert titles(news_of) == ["Codex: Session is running low", "Codex: Weekly is running low", "Claude: Weekly is running low", "Claude (Work): Session is running low"]
+    // Its own ones also count while the general ones are off.
+    s.warnSession = false
+    assert warn_levels(s, "claude", SESSION) == [5] && warn_levels(s, "codex", SESSION).is_empty()
+    assert set_own(mut s, "claude", SESSION, "general") == "" && warn_levels(s, "claude", SESSION).is_empty()
+    // They go with the account, or a new one with the same name would get them.
+    remove_account(mut s, "claude@Work")
+    assert s.warnOwn.len() == 0
+    assert !set_own(mut s, "claude@Work", WEEK, "off").is_empty() && !set_own(mut s, "claude", "month", "off").is_empty() && !set_own(mut s, "claude", WEEK, "often").is_empty()
+}
+test "the limits of single models warn too" {
+    let s = Settings { providers: ["claude", "antigravity", "copilot"], warn: true }
+    let r = with_left("claude", AT, 90.0, 90.0)
+    let u = r.usage ?? Snapshot {}
+    let fable = window_of(8.0, 10080.0, AT + 90.0 * WARN_HOUR)
+    u.extraWindows = [Extra { id: "claude-weekly-scoped-fable", title: "Fable only", window: fable.clone() }, Extra { id: "claude-routines", title: "Daily Routines", window: window_of(8.0, 10080.0, AT + 90.0 * WARN_HOUR), usageKnown: false }]
+    r.usage = .Some(u.clone())
+    assert low_titles(mut NoticeLog {}, r, s) == ["Claude: Fable only is running low"]
+    // The service can say the same limit in two places.
+    u.tertiary = .Some(fable)
+    r.usage = .Some(u)
+    assert low_titles(mut NoticeLog {}, r, s).len() == 1
+    // Antigravity's main windows repeat its families.
+    let gemini = window_of(8.0, 300.0, AT + WARN_HOUR)
+    let family = Report { provider: "antigravity", at: AT, usage: .Some(Snapshot { primary: .Some(gemini.clone()), extraWindows: [Extra { id: "antigravity-quota-summary-gemini-5h", title: "Gemini 5-hour", window: gemini }] }) }
+    assert low_titles(mut NoticeLog {}, family, s) == ["Antigravity: Gemini 5-hour is running low"]
+    // Other extra windows can be budgets that are meant to be used up.
+    let other = Report { provider: "copilot", at: AT, usage: .Some(Snapshot { extraWindows: [Extra { id: "budget", title: "Budget", window: Limit { usedPercent: 99.0 } }] }) }
+    assert low_titles(mut NoticeLog {}, other, s).is_empty()
+}
+test "a new window and another account warn anew, figures without a name do not" {
+    let s = warning_settings()
+    let named = with_left("codex", AT, 15.0, 90.0)
+    let u = named.usage ?? Snapshot {}
+    u.identity = .Some(Identity { accountID: .Some("space-1"), email: .Some("ada@example.com") })
+    named.usage = .Some(u.clone())
+    let log = NoticeLog {}
+    assert low_titles(mut log, named, s).len() == 1
+    assert low_titles(mut log, with_left("codex", AT, 14.0, 90.0), s).is_empty() && low_titles(mut log, named, s).is_empty()
+    u.identity = .Some(Identity { accountID: .Some("space-2"), email: .Some("ada@example.com") })
+    assert low_titles(mut log, Report { provider: "codex", at: AT, usage: .Some(u) }, s).len() == 1
+    // After the reset the same share is news again.
+    let later = AT + 5.0 * WARN_HOUR
+    let next = Report { provider: "codex", at: later, usage: .Some(Snapshot { primary: .Some(window_of(15.0, 300.0, later + 4.0 * WARN_HOUR)) }) }
+    let early = NoticeLog {}
+    assert low_titles(mut early, with_left("codex", AT, 15.0, 90.0), s).len() == 1 && low_titles(mut early, next, s).len() == 1
+}
+test "failed checks, old figures, a wrong clock and a window that is over do not warn" {
+    let s = warning_settings()
+    let good = with_left("codex", AT, 5.0, 90.0)
+    let failed = good.clone()
+    failed.kind = "transport"
+    for (r, now) in [(failed, AT), (good.clone(), AT + 1000000.0), (good.clone(), AT - 120000.0), (with_left("codex", AT + 4.0 * WARN_HOUR, 5.0, 90.0), AT + 4.0 * WARN_HOUR), (with_left("zai", AT, 5.0, 5.0), AT)] {
+        assert low_news(mut NoticeLog {}, [r.clone()], [], s, now).is_empty()
+    }
+    assert low_news(mut NoticeLog {}, [good], [], s, AT).len() == 1
+}
+test "figures that were already old when they were read do not warn" {
+    // Antigravity can note them for BloodBar hours before.
+    let r = with_left("antigravity", AT, 15.0, 15.0)
+    let u = r.usage ?? Snapshot {}
+    for (age, count) in [(600000.0f64, 2u64), (1200000.0, 0)] {
+        u.seenAt = .Some(AT - age)
+        r.usage = .Some(u.clone())
+        assert low_titles(mut NoticeLog {}, r, warn_for("antigravity")).len() == count
+    }
+}
+test "a restart does not repeat a warning, and one empty session is one notice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar warnings")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let s = warning_settings()
+        let before: Vec<Report> = [with_left("codex", AT - 300000.0, 60.0, 90.0)]
+        let after: Vec<Report> = [with_left("codex", AT, 15.0, 90.0)]
+        assert titles(news(folder, before, after, s, AT)) == ["Codex: Session is running low"]
+        assert news(folder, before, after, s, AT).is_empty()
+        // The file has no name or address in it.
+        assert !file_text("$folder/notices.json").contains("@")
+        let empty: Vec<Report> = [with_left("codex", AT + 300000.0, 0.0, 90.0)]
+        assert titles(news(folder, after, empty, s, AT + 300000.0)) == ["Codex session used up"]
+        // A week that runs out is one notice too, whether or not the percentages are on, and never a second one about the session.
+        let week: Vec<Report> = [with_left("claude", AT, 79.0, 0.0)]
+        for warn in [true, false] {
+            std.sys.Fs.make_dir_all("$folder/week")?
+            let own = Settings { providers: ["claude"], warn }
+            let all = news("$folder/week", [with_left("claude", AT - 300000.0, 79.0, 25.0)], week, own, AT)
+            assert titles(all) == ["Claude: Weekly is used up"] && all[0].words.contains("Sessions work again")
+            assert news("$folder/week", week, week, own, AT).is_empty()
+        }
+        s.notify = false
+        let other = Settings { providers: ["claude"], warn: true, notify: false }
+        assert titles(news(folder, [], [with_left("claude", AT, 0.0, 90.0)], other, AT)) == ["Claude: Session is used up"]
+        // Without a place to note what was told, the same warning would come at every refresh.
+        assert news("$folder/gone/away", before, after, s, AT).is_empty()
+        // A file that cannot be read does not end the warnings.
+        std.sys.write_text("$folder/notices.json", "{ broken")?
+        assert news(folder, before, after, s, AT).len() == 1
+    }
+}
+test "a notice hides the name of an account when personal information is hidden" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = []
+        for hide in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("bloodbar warnings")?
+            defer t.close_quiet()
+            let ids: Vec<str> = ["claude@Work", "codex@Side"]
+            let s = Settings { providers: ids.clone(), accounts: ids.clone(), warn: true, hidePersonal: hide }
+            // One warning, and a session that is used up.
+            let all = news(t.path(), [with_left("codex@Side", AT - 300000.0, 60.0, 90.0)], [with_left("claude@Work", AT, 15.0, 90.0), with_left("codex@Side", AT, 0.0, 90.0)], s, AT)
+            assert titles(all) == (if hide { ["Codex (Account 2) session used up", "Claude (Account 2): Session is running low"] } else { ["Codex (Side) session used up", "Claude (Work): Session is running low"] })
+            for n in all { assert !hide || (!n.words.contains("Work") && !n.words.contains("Side")) }
+            files.push(file_text("${t.path()}/notices.json"))
+        }
+        // What was told stays known when the user turns this on or off.
+        assert files[0] == files[1] && files[0].contains("claude@Work")
+    }
+}
+test "the sound of every notice can be turned off" {
+    assert Settings {}.noticeSound
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar warnings")?
+        defer t.close_quiet()
+        for sound in [true, false] {
+            let s = warning_settings()
+            s.noticeSound = sound
+            // One warning, and the notice that was there before.
+            let all = news("${t.path()}", [with_left("codex", AT - 300000.0, 60.0, 90.0), with_left("claude", AT - 300000.0, 60.0, 90.0)], [with_left("codex", AT, 0.0, 90.0), with_left("claude", AT, 15.0, 90.0)], s, AT)
+            assert all.len() == 2
+            for n in all { assert is_notice(n.args()) && notice_sound(n.args()) == sound }
+            std.sys.Fs.remove("${t.path()}/notices.json")?
+        }
+    }
+    assert !is_notice(["notify", "one"]) && !is_notice(["notify", "one", "two", "three"]) && !is_notice(["usage", "one", "two"])
+}
+test "Settings has a control for every part of a warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar warnings")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        provide { Hands.Noted(folder, true), Keys.Fixed(Map.new()) } {
+            assert save_settings(folder, Settings { providers: ["codex", "claude"] })
+            let d = first_desk(Place { home: folder.clone(), folder: folder.clone() }, "/x/BloodBar", "general", DESK_NOW)
+            // The percentages show only once warnings are on.
+            assert line_of(desk_page(d, DESK_NOW), "warn-at/session").is_none()
+            for (key, on, text) in [("warn", true, ""), ("sound", false, ""), ("warn-on/week", false, ""), ("warn-at/session", false, "40 10"), ("warn-own/week/claude", false, "own"), ("warn-at/week/claude", false, "7"), ("warn-own/session/claude", false, "off")] {
+                d.pane = if key.contains("claude") { "claude" } else { "general" }
+                let line = desk_need(line_of(desk_page(d, DESK_NOW), key))?
+                assert line.enabled && !(carries(key) is .Nothing)
+                let _ = perform(mut d, desk_need(wanted(key, on, text))?, "")
+                assert d.note.is_empty() && d.refused.len() == 0
+            }
+            let s = desk_need(load_settings(folder))?
+            assert s.warn && !s.noticeSound && s.warnSession && !s.warnWeek && s.warnSessionAt == [40, 10]
+            assert warn_levels(s, "claude", WEEK) == [7] && warn_levels(s, "claude", SESSION).is_empty() && warn_levels(s, "codex", SESSION) == [40, 10]
+            // A text that is no percentage stays in its field, with the reason, and out of the file.
+            for (pane, key) in [("general", "warn-at/session"), ("claude", "warn-at/week/claude")] {
+                d.pane = pane.clone()
+                let _ = perform(mut d, desk_need(wanted(key, false, "half"))?, "")
+                let line = desk_need(line_of(desk_page(d, DESK_NOW), key))?
+                assert line.problem == LEVELS_RULE && (if line.control is .Entry { text, .. } { text == "half" } else { false })
+                let _ = perform(mut d, desk_need(wanted(key, false, "30"))?, "")
+                assert (desk_need(line_of(desk_page(d, DESK_NOW), key))?).problem.is_empty()
+            }
+            assert (desk_need(load_settings(folder))?).warnSessionAt == [30]
+        }
+    }
+}

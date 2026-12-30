@@ -185,8 +185,13 @@ except Stopped:
     if tests:
         tests.kill()
         tests.wait()
-# What is just about to end is not left behind.
-if left := stop(0, 2):
+# What is just about to end is not left behind. But whoever interrupts the tests may send a KILL soon, so nothing waits then.
+if left := running() if interrupted else stop(0, 2):
+    for pid in left if interrupted else ():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
     print("Still running after the tests, and stopped now:", file=sys.stderr)
     for pid, name in left.items():
         print(f"  {pid} {name}", file=sys.stderr)

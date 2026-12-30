@@ -15,7 +15,8 @@ what they started. The script cannot run inside another sandbox, and tests canno
 Blood's cache is empty, run `blood pkg fetch` first, because the tests cannot download packages.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
-run whose tests passed fails then. It never touches a program of another run or of yours. A stand-in that waits for its test must still
+run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the
+script no chance to clean up, so it always leaves the running programs behind. A stand-in that waits for its test must still
 end by itself, soon after the test's folder is gone, because plain `blood test` has no such clean-up.
 
 On a busy computer a test can need more time than Blood allows. The script passes on `BLOOD_TEST_TIMEOUT_MS`, the limit for one test in

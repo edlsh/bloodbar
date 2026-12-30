@@ -34,6 +34,7 @@ const joined = new Set(["factory", "mistral", "notion"]);
 // What "when" and "then" of the routes in wiring.json mean.
 const routeRules = {
   sakana: { needs: "SAKANA_COOKIE" },
+  mimo: { needs: "MIMO_API_KEY" },
   "vercel-budget": { needs: "VERCEL_ACCESS_TOKEN" },
   "qwencloud-team": { next: true },
 };
@@ -102,7 +103,7 @@ for (const c of catalog) {
   arms.push("        " + text(c.id) + " => .Some(" + make("Wiring", {
     id: text(c.id), name: text(c.name), labels: list(c.labels), dashboard: some(w.dashboard || c.dashboard),
     links: list_of((w.dashboards ?? []).map((d) => link(c.id, d, fields)).filter(Boolean)), sign_in: some(w.sign_in),
-    key_pages: list_of((w.key_pages ?? []).map((d, i) => link(c.id, d, fields, i === 0))), key_guide: w.key_guide, charges: some(w.charges),
+    key_pages: list_of((w.key_pages ?? []).map((d, i) => link(c.id, d, fields, i === 0))), key_label: some(w.key_label), charges: some(w.charges),
     fields: lines.length ? "[\n            " + lines.join("\n            ") + "\n        ]" : undefined,
     site: cookies && site(c.id, cookies), modes: modes.length > 1 ? list(modes) : undefined, routes: rules.length ? "[" + rules.join(", ") + "]" : undefined,
   }) + ")");

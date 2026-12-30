@@ -145,7 +145,8 @@ def main():
         for words in ("codex: asking codex…", "claude: asking api.anthropic.com…"):
             if words not in late.stderr:
                 bad.append(f"with --timeout, --verbose lacks {words!r}: {late.stderr[:300]}")
-        for words in ("Codex: ", "Claude: no connection"):
+        # The record of the check that ran out of time is kept, so it says which program took so long.
+        for words in ("Codex: ", "  codex: gave no answer", "Claude: no connection"):
             if words not in late.stdout:
                 bad.append(f"with --timeout the output lacks {words!r}: {late.stdout[:300]}")
         if late.returncode != 3:

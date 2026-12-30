@@ -6,6 +6,7 @@ A sandbox keeps the network and all installed programs out of reach, so nothing 
 the programs in it are made up here.
 """
 import concurrent.futures
+import fcntl
 import json
 import pathlib
 import re
@@ -126,6 +127,16 @@ def main():
             bad.append(f"the log has {checks} checks instead of 72")
         if stat.S_IMODE(log.stat().st_mode) != 0o600:
             bad.append("others may read the log")
+        # Another copy has the log for longer than usual, as in a queue on a busy Mac. The entry waits for its turn.
+        before = log.read_text().count("Z grok: ")
+        with open(data / ".bloodbar.log.lock") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
+            waiting = subprocess.Popen(["/usr/bin/sandbox-exec", "-f", str(rules), program, "usage", "--no-cost", "--provider", "grok"], env=env, cwd=temp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(2.5)
+            early = waiting.poll() is not None or log.read_text().count("Z grok: ") != before
+        waiting.communicate(timeout=120)
+        if early or log.read_text().count("Z grok: ") != before + 1:
+            bad.append("a check did not wait for its turn in the log")
         # With a time limit each provider has a copy of its own. A program that hangs must not make its provider disappear.
         usual = (tools / "codex").read_text()
         (tools / "codex").write_text("#!/bin/sh\nexec /bin/sleep 30\n")

@@ -9,11 +9,17 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf
 GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1], 18, 18, True)
 PY
+if bash "$app/install.sh" --omarchy 2>"$HOME/said"; then echo "Installed the panel without Omarchy" >&2; exit 1; fi
+grep -q "Omarchy is not set up" "$HOME/said"
 bash "$app/install.sh"
+test ! -e "$HOME/.config/omarchy"
 cli="$HOME/.local/bin/bloodbar"
 # Fails when a desktop would refuse the launcher.
 python3 -I -c 'import sys; from gi.repository import Gio; Gio.DesktopAppInfo.new_from_filename(sys.argv[1])' \
     "$HOME/.local/share/applications/sh.edl.bloodbar.desktop"
+# Opening Settings must not start or wait for the keyring only to know whether there is one.
+"$cli" desktop-setup | jq -e 'any(.providers[]; .id == "openrouter" and .keys != [] and .keyless == null)'
+gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets | grep -qx '(false,)'
 "$cli" providers --json | jq -e 'any(.[]; .provider == "codex" and .enabled)'
 "$cli" disable --provider codex
 "$cli" desktop-data --set refresh | jq -e '.rows == []'
@@ -71,6 +77,15 @@ if env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY "$cli" window f
 grep -qx "BloodBar's window is not running. Start it with bloodbar menu." "$HOME/said"
 test "$(wc -l <"$HOME/said")" = 1
 if grep -E 'Traceback|CRITICAL|ERROR' "$HOME/desktop.log"; then exit 1; fi
+# The panel is only there on request, and the user turns it on. Omarchy refuses a plugin with links or missing files.
+plugin="$HOME/.config/omarchy/plugins/edlsh.bloodbar"
+mkdir -p "$HOME/.config/omarchy"
+echo '{"invented": true}' >"$HOME/.config/omarchy/shell.json"
+bash "$app/install.sh" --omarchy | grep -q "omarchy plugin enable edlsh.bloodbar"
+jq -e '.id == "edlsh.bloodbar" and .kinds == ["bar-widget"]' "$plugin/manifest.json"
+test -f "$plugin/$(jq -r .entryPoints.barWidget "$plugin/manifest.json")"
+test -f "$plugin/Figures.js" -a -f "$plugin/icons/codex.svg" -a -z "$(find "$plugin" -type l)"
+test "$(cat "$HOME/.config/omarchy/shell.json")" = '{"invented": true}'
 # The desktop reads this file after a login, so its command has to work from there, whatever the folder's name.
 "$cli" desktop-change --name login --value on
 gio launch "$HOME/.config/autostart/sh.edl.bloodbar.desktop" >"$HOME/login.log" 2>&1 &

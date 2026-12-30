@@ -59,8 +59,8 @@ Programs receive JSON on stdin and `BLOODBAR_EVENT`, `BLOODBAR_PROVIDER`, `BLOOD
 
 Some values are there only when the service reports them, never as a guess or as 0:
 
-- `USED`, `LIMIT` and `UNIT` (`used`, `limit`, `unit`): the amount behind the percentage, such as 41.3 of 250 credits. For `usage_updated` of a provider without windows, what was spent and its budget, with the currency as the unit.
-- `PLAN`, `PLAN_SOURCE` and `PLAN_OBSERVED_AT` (`plan`, `planSource`, `planObservedAt`): the plan as the service names it, such as `pro`. Only Codex reports it. The source is `usage_response`, `oauth_claims`, `pat_whoami` or `local_rpc`.
+- `USED`, `LIMIT` and `UNIT` (`used`, `limit`, `unit`): the amounts of the quota that `USAGE_PERCENT` and `WINDOW` are about, such as 41.3 of 250. `UNIT` is what the service counts in, for example `credits`. `USED` can be more than `LIMIT`. A provider without quota windows but with a budget sends what was spent, the budget and its currency, such as `USD`, with `usage_updated` only. This is BloodBar's own addition: CodexBar names `CODEXBAR_USED` and `CODEXBAR_LIMIT` but sends no values, and has no unit.
+- `PLAN`, `PLAN_SOURCE` and `PLAN_OBSERVED_AT` (`plan`, `planSource`, `planObservedAt`): the plan as the service names it, such as `pro`, never its title, with `usage_updated` only. Only Codex reports it. The source is `usage_response`, `oauth_claims`, `pat_whoami` or `local_rpc`.
 
 Of BloodBar's own environment a program gets `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `TMPDIR`, as far as they are set. Nothing else is passed on, because it could be a key. macOS starts the app with a short `PATH`, so use whole paths in a script. No account names or provider credentials are passed. No shell expansion. stdout and stderr are discarded.
 

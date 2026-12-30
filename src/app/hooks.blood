@@ -57,7 +57,7 @@ pub fn hook_file(folder: str, mine: bool, approved_by_me: bool) -> Option<(HookL
 priv struct Event {
     name: str, provider: str, at: f64, lane: str = "", status: str = ""
     first: Option<Limit> = .None, second: Option<Limit> = .None
-    // What was spent, for a provider that has an amount and no window.
+    // What was spent of a budget, for a provider without windows.
     spent: Option<Cost> = .None
     plan: Option<PlanSeen> = .None
 }
@@ -74,7 +74,7 @@ pub fn hook_env(all: Vec<str>) -> Vec<str> {
     if !out.any({ e => e.starts_with("PATH=") }) { out.push("PATH=/usr/bin:/bin:/usr/sbin:/sbin") }
     out
 }
-// Without the traces of a percentage that was worked out from this amount.
+// Without the traces of adding up fractions.
 priv fn hook_amount(x: f64) -> str { show_num(round(x * 1000000.0) / 1000000.0) }
 priv fn Message.field(mut m: Message, key: str, variable: str, value: str, number: bool) {
     if value.is_empty() { return }
@@ -94,7 +94,7 @@ priv fn Event.message(e: Event) -> Message {
         if a.windowMinutes is .Some(n) { m.field("windowMinutes", "WINDOW_MINUTES", std.json.encode(n), true) }
         if a.resetsAt is .Some(t) { m.field("resetAt", "RESET_AT", iso(t), false) }
         if a.quotaLimit is .Some(top) {
-            m.field("used", "USED", hook_amount(top * a.usedPercent / 100.0), true)
+            if a.quotaUsed is .Some(n) { m.field("used", "USED", hook_amount(n), true) }
             m.field("limit", "LIMIT", hook_amount(top), true)
             m.field("unit", "UNIT", a.quotaUnit ?? "", false)
         }
@@ -106,7 +106,7 @@ priv fn Event.message(e: Event) -> Message {
     }
     if e.spent is .Some(c) {
         m.field("used", "USED", hook_amount(c.used), true)
-        if c.limit > 0.0 { m.field("limit", "LIMIT", hook_amount(c.limit), true) }
+        m.field("limit", "LIMIT", hook_amount(c.limit), true)
         m.field("unit", "UNIT", c.currency, false)
     }
     // A service's own text, so nothing but a short plain name gets through.
@@ -154,8 +154,14 @@ priv fn candidates(rule: HookRule, old: Option<Report>, r: Report) -> Vec<Event>
     }
     if !r.kind.is_empty() { return [] }
     let u = r.usage.clone() ?? return []
-    e.plan = u.planSeen.clone()
-    if e.name == "usage_updated" { e.first = u.primary; e.second = u.secondary; if e.first.is_none() && e.second.is_none() { e.spent = u.cost.clone() }; return [e] }
+    if e.name == "usage_updated" {
+        e.first = u.primary
+        e.second = u.secondary
+        e.plan = u.planSeen.clone()
+        // Without a limit the amount can be what is left of a prepaid balance.
+        if e.first.is_none() && e.second.is_none() { if u.cost is .Some(c) { if c.limit > 0.0 { e.spent = .Some(c.clone()) } } }
+        return [e]
+    }
     let b = old.clone() ?? return []
     if changed_hands(b, r) { return [] }
     let a = b.usage ?? return []
@@ -520,21 +526,40 @@ priv fn updated(u: Snapshot) -> Message {
     let all = candidates(rule, .None, Report { provider: "codex@Client", at: HOOK_NOW, usage: .Some(u.clone()) })
     if all.len() == 1 { all[0].message() } else { Message {} }
 }
+priv fn told_by(e: Event) -> Vec<str> { e.message().env }
 priv fn told(m: Message, name: str) -> str { for e in m.env { if e.starts_with("BLOODBAR_$name=") { return e[name.len() + 10..e.len()].clone() } }; "" }
 
 test "a hook gets the amount, the limit and their unit, when the service has them" {
-    // 41.3 of 250 credits: a percentage does not give the amount back exactly.
-    let m = updated(Snapshot { primary: .Some(Limit { usedPercent: 41.3 / 250.0 * 100.0, quotaLimit: .Some(250.0), quotaUnit: .Some("credits") }), cost: .Some(Cost { used: 9.0 }) })
+    let m = updated(Snapshot { primary: .Some(Limit { usedPercent: 16.52, quotaLimit: .Some(250.0), quotaUsed: .Some(41.2 + 0.1), quotaUnit: .Some("credits") }), cost: .Some(Cost { used: 9.0, limit: 10.0 }) })
     assert told(m, "USED") == "41.3" && told(m, "LIMIT") == "250" && told(m, "UNIT") == "credits"
     let text = std.text.join(m.fields, ",")
     assert text.contains("\"used\":41.3,\"limit\":250,\"unit\":\"credits\"") && m.env.contains("CODEXBAR_USED=41.3") && m.env.contains("CODEXBAR_LIMIT=250")
+    // More than the limit is the service's own amount, although the percentage stops at 100.
+    let over = updated(Snapshot { primary: .Some(Limit { usedPercent: 100.0, quotaLimit: .Some(250.0), quotaUsed: .Some(300.0), quotaUnit: .Some("credits") }) })
+    assert told(over, "USED") == "300" && told(over, "LIMIT") == "250" && told(over, "USAGE_PERCENT") == "1.0"
+    // With a limit alone the amount is not worked out.
+    let half = updated(Snapshot { primary: .Some(Limit { usedPercent: 50.0, quotaLimit: .Some(250.0) }) })
+    assert told(half, "USED").is_empty() && told(half, "LIMIT") == "250" && told(half, "UNIT").is_empty()
     // A percentage alone is no amount, and what an account spent besides is not the window's.
     let bare = updated(Snapshot { primary: .Some(Limit { usedPercent: 12.0 }), cost: .Some(Cost { used: 9.0 }) })
     assert told(bare, "USAGE_PERCENT") == "0.12" && told(bare, "USED").is_empty() && told(bare, "LIMIT").is_empty()
-    // A provider without windows has only its amount. Without a limit there is none, not 0.
-    let spent = updated(Snapshot { cost: .Some(Cost { used: 7.5, currency: "EUR" }) })
-    assert told(spent, "USED") == "7.5" && told(spent, "LIMIT").is_empty() && told(spent, "UNIT") == "EUR"
-    assert told(updated(Snapshot { cost: .Some(Cost { used: 7.5, limit: 20.0 }) }), "LIMIT") == "20"
+    // A provider without windows has what was spent of its budget. Without a limit the amount can be a balance that is left.
+    let spent = updated(Snapshot { cost: .Some(Cost { used: 7.5, limit: 20.0, currency: "EUR" }) })
+    assert told(spent, "USED") == "7.5" && told(spent, "LIMIT") == "20" && told(spent, "UNIT") == "EUR"
+    let left = updated(Snapshot { cost: .Some(Cost { used: 7.5, balance: .Some(7.5), period: .Some("Prepaid credits") }) })
+    assert told(left, "EVENT") == "usage_updated" && told(left, "USED").is_empty() && told(left, "LIMIT").is_empty() && told(left, "UNIT").is_empty()
+    // An event about one quota tells that quota's amount.
+    let rule = HookRule { id: "a", enabled: true, event: "quota_low", threshold: 0.5, executable: "/usr/bin/true" }
+    let week = Limit { usedPercent: 40.0, quotaLimit: .Some(500.0), quotaUsed: .Some(200.0), quotaUnit: .Some("credits") }
+    let day = Limit { usedPercent: 10.0, quotaLimit: .Some(80.0), quotaUsed: .Some(8.0), quotaUnit: .Some("credits") }
+    let seen: Option<PlanSeen> = .Some(PlanSeen { raw: "pro", source: "usage_response" })
+    let was = Report { provider: "codex", at: HOOK_NOW, usage: .Some(Snapshot { primary: .Some(day.clone()), secondary: .Some(week.clone()), planSeen: seen.clone() }) }
+    week.usedPercent = 60.0
+    week.quotaUsed = .Some(300.0)
+    let found = candidates(rule, .Some(was), Report { provider: "codex", at: HOOK_NOW + 1.0, usage: .Some(Snapshot { primary: .Some(day), secondary: .Some(week), planSeen: seen }) })
+    assert found.len() == 1 && told(found[0].message(), "WINDOW") == "weekly" && told(found[0].message(), "USED") == "300" && told(found[0].message(), "LIMIT") == "500"
+    // The plan goes only with new figures.
+    assert told(found[0].message(), "PLAN").is_empty() && !std.json.encode(found[0]).contains("\"pro\"")
 }
 test "a hook gets the plan as the service names it, and nothing that could be a person" {
     let m = updated(Snapshot { primary: .Some(Limit { usedPercent: 1.0 }), planSeen: .Some(PlanSeen { raw: "pro_lite", source: "usage_response" }), identity: .Some(Identity { email: .Some("ada@example.com"), loginMethod: .Some("Pro Lite") }) })

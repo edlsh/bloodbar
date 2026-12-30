@@ -29,7 +29,7 @@ pub struct Report {
     @std.Json(omit_empty) tried: Option<f64> = .None
     // Whose figures could not be read, where that can change from one check to the next. See same_owner.
     @std.Json(omit_empty) owner: str = ""
-    // The key's turn when the check began, see turn_key, and after a "|" the mark of a key from the environment.
+    // The key's turn when the check began, see turn_key, and after a "|" the mark of a key from the environment, or of Copilot's token.
     @std.Json(omit_empty) turn: str = ""
     // The session at an earlier check, while these figures do not say it or name nobody. See kept_session.
     @std.Json(omit_empty) session: Option<LastSession> = .None
@@ -51,6 +51,8 @@ pub fn Report.asked(r: Report) -> f64 { r.tried ?? r.at }
 pub fn Report.seen(r: Report) -> f64 { if r.usage is .Some(u) { u.seenAt ?? r.at } else { r.at } }
 /// Figures older than this must not look like new ones.
 pub const OLD_AFTER: f64 = 1800000.0
+/// Only their age counts, so that one failed check does not take away a figure from a minute ago.
+pub fn Report.aged(r: Report, now: f64) -> bool { r.usage.is_some() && now - r.seen() > OLD_AFTER }
 /// A kept time further ahead of now than this comes from a clock that was wrong.
 pub const AHEAD: f64 = 60000.0
 /// Whether this kept report is from a later check than `r`, which then arrives late. A kept time that is still to come does not
@@ -70,7 +72,8 @@ pub fn Report.next_to(r: Report, old: Report, now: f64) -> Report {
     let u = r.usage ?? return r.clone()
     let why = u.setback ?? return r.clone()
     if old.usage.is_none() || r.seen() >= old.seen() || old.seen() > now + AHEAD { return r.clone() }
-    Report { usage: .None, kind: why.kind.clone(), error: why.message.clone(), ..r.clone() }
+    let details: Option<CheckRecord> = if r.details is .Some(d) { .Some(d.fell_back(r.source, step_end(why.kind))) } else { .None }
+    Report { usage: .None, kind: why.kind.clone(), error: why.message.clone(), details, ..r.clone() }
 }
 
 // The last part of a zone file's path, such as America/New_York.
@@ -104,7 +107,21 @@ pub fn chosen_routes(w: Wiring, mode: str, r: Resolved) -> Vec<Route> {
     }
     out
 }
-priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str) -> str {
+// What helps when an account with a chosen folder needs a sign-in of that folder, or "" for all others. BloodBar signs nobody in there.
+priv fn folder_advice(f: Failure, w: Wiring, s: Settings, typed: bool) -> str {
+    // A source that is explicitly the browser or an API key does not use the folder's sign-in.
+    let mode = s.modes.lookup(w.id) ?? "auto"
+    if mode == "web" || mode == "api" { return "" }
+    if !w.added() || clean(s.values.lookup(secret_name(w.id, FOLDER)) ?? "").is_empty() { return "" }
+    if f.kind == "missing-credential" {
+        if f.way == .Other { return "" }
+        return "The sign-in of this account's folder is missing. Sign in with the program that uses that folder."
+    }
+    // A tool renews only its own sign-in, so then it was not the key.
+    if typed && f.way != .Use { return "The service refused the key or session saved for ${w.name}. Change it in BloodBar's Settings." }
+    "The sign-in of this account's folder has ended. Renew it in the program that uses that folder."
+}
+priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str, folder: str = "") -> str {
     match f.kind {
         "transport" => "Could not reach ${w.name}: ${f.message}."
         "invalid-snapshot" => "${w.name} returned an answer BloodBar does not understand."
@@ -114,8 +131,12 @@ priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str) -> str {
         "missing-credential" if !hint.is_empty() => hint.clone()
         // A new sign-in would not help here, but another source does.
         "missing-credential" if f.message.contains("as the source") && !(w.kind() == "claude" && w.added()) => f.message.clone()
+        // This account's sign-in belongs to its own folder, and BloodBar signs nobody in there.
+        "missing-credential" if !folder.is_empty() => folder.clone()
         "missing-credential" if !w.sign_in.is_empty() => w.sign_in.clone()
         "rate-limited" if w.kind() == "claude" && !f.message.contains("claude.ai") => "Anthropic limits how often a sign-in may ask for its usage, and other apps with the same sign-in count too. BloodBar asks again by itself."
+        // The advice to open the tool would renew the main account.
+        "authentication-expired" if !folder.is_empty() && (f.way == .Use || f.message.contains("`")) => folder.clone()
         // The services' advice names commands, which would sign in the main account.
         "authentication-expired" | "missing-credential" if w.added() && f.message.contains("`") => "${if f.kind == "missing-credential" { "Not signed in." } else { "The sign-in has ended." }} Open ${w.name} in BloodBar's Settings and choose Sign In."
         // In a terminal the command would say something about the main account.
@@ -143,10 +164,12 @@ pub const COSTS_SO_FAR: str = "Last 30 days so far"
 /// The last 30 days of a scan as the cards show them. Input counts cached and written tokens too, as CodexBar does.
 pub fn cost_history(c: CostReport, today: str) -> Option<History> {
     let shown = day_run("2000-01-01", today, 30)
-    let out = History { historyDays: 30.0, historyLabel: if c.partial { COSTS_SO_FAR.clone() } else { "Last 30 days" }, windowEnd: today.clone() }
+    let out = History { historyDays: 30.0, historyLabel: if c.partial { COSTS_SO_FAR.clone() } else { "Last 30 days" }, windowEnd: today.clone(), folders: c.folders.clone(), short: if c.short { .Some(true) } else { .None }, note: if c.missing.is_empty() { .None } else { .Some(c.missing.clone()) } }
     for d in c.days { if shown.contains(d.day) { out.entries.push(Entry { date: d.day.clone(), model: .Some(d.model.clone()), inputTokens: d.input + d.cached + d.written, outputTokens: d.output, requests: d.requests, cost: d.cost ?? 0.0, incompleteRequestCount: some_count(d.left_out.to_u64()), unpricedRequestCount: some_count(d.unpriced.to_u64()) }) } }
-    if out.entries.len() == 0 { .None } else { .Some(out) }
+    if out.entries.is_empty() && out.note.is_none() { .None } else { .Some(out) }
 }
+/// What people should know about the sums of the logs, also when there are none, or "".
+pub fn costs_note(r: Report) -> str { if r.costs is .Some(h) { h.note.clone() ?? "" } else { "" } }
 /// What the logs add up to, for people to read. An entry that only counts requests which never finished has no day or model to show: it
 /// would stretch a chart to an old day and add lines of $0.00. The snapshot and the JSON keep it.
 pub fn shown_costs(r: Report) -> Option<History> {
@@ -168,20 +191,37 @@ priv fn refresh_prices(folder: str) needs { Http, std.sys.Fs, std.sys.Clock } {
     let old = match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
     if cost_prices_from(r.body, old) is .Some(text) { let _ = try std.sys.Fs.write_atomic("$folder/prices.txt", text) }
 }
+/// The folders for a scan that the environment or the settings name.
+pub fn cost_env(id: str, s: Settings, at: Place) -> Vec<Header> {
+    let out = if more_costs(kind_of(id)) { more_env(id, s, at) } else { [] }
+    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { out.push(Header { name: name.clone(), value }) } }
+    out
+}
 priv const COST_BUDGET: f64 = 8000.0
-/// Adds up the logs that Codex and Claude Code keep on this Mac. Only what is new since the last time is read.
-pub fn scan_costs(mut r: Report, at: Place) needs { Http, std.sys.Fs, std.sys.Clock } {
+/// Adds up the logs that Codex, Claude Code and what the user turned on keep on this Mac. Only what is new since the last time is read.
+pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let id = kind_of(r.provider)
-    if (id != "codex" && id != "claude") || at.folder.is_empty() { return }
+    if !counts_logs(r.provider, s) || at.folder.is_empty() { return }
     // The logs of an added account are in its own sign-in folder.
     let mark = account_of(r.provider)
     if !mark.is_empty() && (!direct_home(at.folder, r.provider) || !(std.sys.Fs.exists(at.home) ?? false)) { return }
+    let owners = log_owners(id.clone(), base.clone(), s.clone())
+    let share = log_shared_note(id.clone(), r.provider.clone(), base.clone(), s.clone(), owners.clone())
+    if !share.is_empty() {
+        // Another account owns every folder of this one, so its costs cannot be told apart.
+        r.costs = .None
+        r.activity = []
+        r.activityTokens = []
+        r.activityUnpriced = []
+        r.activityUnfinished = []
+        if r.hint.is_empty() { r.hint = share } else if !r.hint.contains(share) { r.hint = "${r.hint} $share" }
+        return
+    }
     refresh_prices(at.folder)
     let zone = zone_name()
-    let env: Vec<Header> = []
-    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { env.push(Header { name: name.clone(), value }) } }
+    let env = cost_env(id, s, at)
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
-    let c = cost_scan(id, mark, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, room(at.until, (COST_BUDGET * 1000000.0).to_u64()).to_f64() / 1000000.0)
+    let c = cost_scan(id, mark, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, room(at.until, (COST_BUDGET * 1000000.0).to_u64()).to_f64() / 1000000.0, owners)
     let today = cost_day_name(now, zone)
     r.take_costs(c, today)
 }
@@ -206,6 +246,7 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
     if w.added() && !direct_home(at.folder, id) { out.kind = "missing-credential"; out.error = "The account folder is a link. Choose a private folder."; return out }
     let r = resolve(w, s, at, approval)
     if w.kind() == "claudeapi" && r.shell.contains(ADMIN_KEY) { out.turn.push("|${key_mark(r.get(ADMIN_KEY))}") }
+    if w.kind() == "copilot" { out.turn = "|${key_mark("${r.get("COPILOT_ENTERPRISE_HOST")} ${r.get("COPILOT_API_TOKEN")}")}" }
     if by_hand { r.put("BY_HAND", "1") }
     // Neither another program nor another source takes the place of the one that the user chose.
     let mode = r.get("SOURCE_MODE")
@@ -243,6 +284,7 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
                 if better { worst = .Some(f.clone()) }
                 if i + 1 < routes.len() && browser_after(w.kind(), route.id, f, r) {
                     found = find_sessions(w, s, mut r, at, mut keys)
+                    note_browsers(found.browsers)
                     out.approvals = r.items.clone()
                     for item in r.older { out.approvals.push(item.clone()) }
                 }
@@ -252,9 +294,12 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
     let f = worst ?? missing("")
     out.kind = f.kind.clone()
     out.owner = f.owner.clone()
-    out.remedy = match f.way { .SignIn => if r.typed { "settings" } else { "" }, .Use => "use", .Other => "other" }
+    let advice = folder_advice(f, w, s, r.typed)
+    // A sign-in in the folder is renewed in its program, not by a button of BloodBar's.
+    let in_folder = !advice.is_empty() && !(r.typed && f.way != .Use && f.kind != "missing-credential")
+    out.remedy = if in_folder { "other" } else { match f.way { .SignIn => if r.typed { "settings" } else { "" }, .Use => "use", .Other => "other" } }
     if f.retry is .Some(seconds) { out.retry = .Some(out.at + seconds * 1000.0) }
-    out.error = explain(f, w, r.locked, if found.hint.is_empty() { key_hint(w.kind(), r.get("SOURCE_MODE")) } else { found.hint })
+    out.error = explain(f, w, r.locked, if found.hint.is_empty() { key_hint(w.kind(), r.get("SOURCE_MODE")) } else { found.hint }, advice)
     if w.kind() == "antigravity" && (mode == "auto" || mode.is_empty()) { out.error.push(talks_words(at)) }
     out
 }
@@ -269,7 +314,7 @@ pub fn window_title(w: Limit, label: str) -> str {
     if w.title is .Some(t) { return t.clone() }
     if !label.is_empty() { return label.clone() }
     let m = w.windowMinutes ?? 0.0
-    if m == 300.0 { "Session" } else if m == 1440.0 { "Daily" } else if m == 10080.0 { "Weekly" } else if m == 43200.0 { "Monthly" } else { "Usage" }
+    if m == 300.0 { "Session" } else if m == 1440.0 { "Daily" } else if m == 10080.0 { "Weekly" } else if month_long(m) { "Monthly" } else { "Usage" }
 }
 pub fn window_line(w: Limit, label: str, now: f64, show_used: bool) -> str {
     let parts: Vec<str> = ["${window_title(w, label)}  ${percent_text(w.usedPercent, show_used)} ${if show_used { "used" } else { "left" }}"]
@@ -278,22 +323,29 @@ pub fn window_line(w: Limit, label: str, now: f64, show_used: bool) -> str {
     std.text.join(parts, "  ·  ")
 }
 pub fn money_in(x: f64, code: str) -> str { if code == "Credits" { "${number_in(x, 0, 2)} credits" } else { currency(x, code) } }
+/// Whether this is less than a cent. When a sum leaves use out as well, it says nothing: "over $0.00" would look like free use.
+pub fn under_cent(sum: f64) -> bool { sum * 100.0 + 0.000001 < 1.0 }
 /// A sum in which requests without a known price are missing: "over $5.00", or "no known price" when it has nothing else.
 pub fn short_cost(sum: f64, code: str) -> str {
-    if sum == 0.0 { return "no known price" }
+    if under_cent(sum) { return NO_PRICE.clone() }
     // Rounded up, it could be more than what was spent. A sum in binary can be a little below the cent that it stands for.
     "over ${money_in(std.f64.floor(sum * 100.0 + 0.000001) / 100.0, code)}"
 }
 /// What these days cost, in words.
 pub fn history_cost(h: History) -> str {
     let sum = 0.0
-    let unpriced = false
+    let unpriced = h.short == .Some(true)
     for e in h.entries { sum += e.cost; if e.unpriced() { unpriced = true } }
     if unpriced { short_cost(sum, h.currency) } else { money_in(sum, h.currency) }
 }
+/// The same without cents from `whole` on, for a narrow place.
+pub fn over_money(sum: f64, code: str, whole: f64) -> str { if sum >= whole { "over ${money_in(std.f64.floor(sum + 0.000001), code).replace(".00", "")}" } else { short_cost(sum, code) } }
+pub fn Cost.is_short(c: Cost) -> bool { c.short == .Some(true) }
+/// What was used, and that it was more when some of it has no known price.
+pub fn Cost.amount(c: Cost) -> str { if c.is_short() { short_cost(c.used, c.currency) } else { money_in(c.used, c.currency) } }
 priv fn cost_line(c: Cost) -> str {
     let parts: Vec<str> = []
-    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(money_in(c.used, c.currency)) }
+    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(c.amount()) }
     if c.balance is .Some(b) { parts.push("${money_in(b, c.currency)} left") }
     if c.note is .Some(t) { parts.push(t.clone()) }
     "${c.period ?? "Spend"}  ${std.text.join(parts, "  ·  ")}"
@@ -304,7 +356,11 @@ pub fn age(ms: f64) -> str { if ms < 60000.0 { "just now" } else { "${countdown(
 pub struct Lines { main: Vec<str>, more: Vec<Section> = [] }
 /// The lines under a provider's name, and the sections for its details.
 pub fn lines_for(r: Report, w: Wiring, now: f64, show_used: bool) -> Lines {
-    let .Some(u) = r.usage else { return Lines { main: [if r.error.is_empty() { "No data yet" } else { r.error.clone() }], more: switcher_sections(r, now, show_used) } }
+    let .Some(u) = r.usage else {
+        let first: Vec<str> = [if r.error.is_empty() { "No data yet" } else { r.error.clone() }]
+        if !r.hint.is_empty() { first.push(r.hint.clone()) }
+        return Lines { main: first, more: switcher_sections(r, now, show_used) }
+    }
     let out = Lines { main: [] }
     let names = window_labels(w, u, now)
     let slots = main_windows(w.kind(), u, now)
@@ -331,7 +387,7 @@ pub fn lines_for(r: Report, w: Wiring, now: f64, show_used: bool) -> Lines {
 }
 
 /// The menu bar text: the main figure, unless it is old.
-pub fn headline(r: Report, now: f64, show_used: bool) -> str { if r.usage.is_some() && now - r.seen() > OLD_AFTER { "–" } else { main_figure(r, now, show_used) } }
+pub fn headline(r: Report, now: f64, show_used: bool) -> str { if r.aged(now) { "–" } else { main_figure(r, now, show_used) } }
 /// The tightest of the main windows, or the first amount of money, however old.
 pub fn main_figure(r: Report, now: f64, show_used: bool) -> str {
     let .Some(u) = r.usage else { return "!" }
@@ -341,7 +397,7 @@ pub fn main_figure(r: Report, now: f64, show_used: bool) -> str {
         if (w.resetsAt ?? std.f64.INFINITY) <= now { continue }
         return percent_text(w.usedPercent, show_used)
     }
-    if u.cost is .Some(c) { return money_in(c.balance ?? c.used, c.currency) }
+    if u.cost is .Some(c) { return if c.balance is .Some(b) { money_in(b, c.currency) } else { c.amount() } }
     for d in u.details { for x in d.rows { return first_chars(x.value, 16) } }
     "–"
 }

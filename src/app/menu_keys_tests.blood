@@ -115,7 +115,9 @@ test "while Settings records a shortcut, the menu gives both back and takes them
             let w = KeyWatch { folder: folder.clone() }
             w.settle(s, 1)
             assert hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
-            mark_recording(folder)
+            // A missing mark is new; one that is still fresh is not announced again.
+            assert mark_recording(folder)
+            assert !mark_recording(folder)
             w.settle(s, 1)
             assert w.recording && w.set.is_empty() && hot_noted(folder) == "open -;icon -;"
             w.settle(s, 1)
@@ -123,14 +125,59 @@ test "while Settings records a shortcut, the menu gives both back and takes them
             unmark_recording(folder)
             w.settle(s, 1)
             assert !w.recording && hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
-            // A file left behind by a process that is gone does not hold the keys.
+            // A file left behind by a process that is gone does not hold the keys, and is removed.
             std.sys.write_text("$folder/keys.recording", "999999999")?
-            mark_recording(folder)
+            assert !is_recording(folder) && !(std.sys.Fs.exists("$folder/keys.recording") ?? true)
+            // A live PID whose file stopped being refreshed is a recycled number or a dead recorder, and is removed too.
+            std.sys.write_text("$folder/keys.recording", "${std.sys.Process.pid()}\n1")?
+            assert !is_recording(folder) && !(std.sys.Fs.exists("$folder/keys.recording") ?? true)
+            assert mark_recording(folder)
+            assert is_recording(folder)
             w.settle(s, 1)
             assert w.recording && hot_noted(folder) == "open -;icon -;"
             unmark_recording(folder)
             w.settle(s, 1)
             assert !w.recording && hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
+            // A mark that vanished while Settings still listens is new again, so the loop tells the menu to pause again.
+            assert mark_recording(folder) && mark_recording(folder) == false
+            w.settle(s, 1)
+            assert w.recording && hot_noted(folder) == "open -;icon -;"
+            // A stale mark counts as missing too.
+            std.sys.write_text("$folder/keys.recording", "${std.sys.Process.pid()}\n1")?
+            assert mark_recording(folder)
+        }
+    }
+}
+test "a recording that dies without a word lets the menu take its shortcuts again" {
+    provide { std.sys.Host, Cocoa, Canvas, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let t = std.r#test.TempDir.with_prefix("bloodbar dead recording")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let cls = canvas_class() ?? return assert false
+        let s = keyed(keyed(Settings { providers: ["codex", "claude"] }, OPEN_KEYS, 11, PAIR, "B"), ICON_KEYS, 45, PAIR, "N")
+        let menu = preview_menu(cls, key_deck(s, ["codex", "claude"]), 1, s)
+        defer Cocoa.release(menu)
+        let card = menu_card(menu) ?? return assert false
+        let one = Cocoa.new_obj(Cocoa.item())
+        let bars: Vec<Bar> = [Bar { status: one, name: "bloodbar", group: "", card: .Some(card) }]
+        let state = State { settings: s.clone() }
+        provide { HotKeys.Noted(folder) } {
+            let at = start_keys(mut state, folder)
+            defer std.hot.box_drop<KeyWatch>(at)
+            let _ = follow_keys(at, mut state, bars, folder) { _status => () }
+            assert hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
+            mark_recording(folder)
+            // As the notification does.
+            let _ = with_watch(at) { mut w => w.reread = true }
+            let _ = follow_keys(at, mut state, bars, folder) { _status => () }
+            assert hot_noted(folder) == "open -;icon -;"
+            // Settings is gone and its file was removed, with no notification. The next look takes them back.
+            unmark_recording(folder)
+            let _ = follow_keys(at, mut state, bars, folder) { _status => () }
+            assert hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
         }
     }
 }
@@ -230,8 +277,11 @@ test "the shortcut turns the icon only for the first or the chosen provider, in 
     }
     assert !turns_icon(Settings { providers: [] })
     let chosen = s.clone(); chosen.barSource = "chosen"
-    let with_keys = keyed(chosen.clone(), ICON_KEYS, 45, PAIR, "N")
-    assert icon_turned(with_keys, "claude") && !icon_turned(with_keys, "gemini") && !icon_turned(chosen, "claude") && !icon_turned(s.clone(), "claude")
+    let with_keys = keyed(chosen, ICON_KEYS, 45, PAIR, "N")
+    // The turned row and its overlay belong to "the first provider" mode only.
+    assert !icon_turned(with_keys, "claude")
+    let first_keys = keyed(s.clone(), ICON_KEYS, 45, PAIR, "N")
+    assert icon_turned(first_keys, "claude") && !icon_turned(first_keys, "gemini") && !icon_turned(s.clone(), "claude")
 }
 test "Settings says which provider the shortcut turned to, and offers a way back" {
     provide { std.sys.Host, Keys.Fixed(Map.new()) } {
@@ -253,6 +303,13 @@ test "Settings says which provider the shortcut turned to, and offers a way back
                 }
             }
             assert !source.is_empty() && button == "Show Codex"
+            // In "the one chosen in the menu" the page is the icon, so the shortcut-turned row is not shown.
+            let chosen = d.settings.clone()
+            chosen.barSource = "chosen"
+            assert turned_shown(folder, chosen) == ""
+            let no_row = true
+            for g in desk_page(Desk { settings: chosen.clone(), at: Place { home: folder.clone(), folder: folder.clone() }, pane: "menu" }, KEYS_NOW).groups { for l in g.lines { if l.key == "bar-unturn" { no_row = false } } }
+            assert no_row
             let want = wanted("bar-unturn", false, "") ?? return assert false
             let _ = perform(mut d, want, "")
             assert d.turned == "" && (provide { Memory.File(folder, "") } { Memory.recall(ICON_SHOWS) }) == ""
@@ -260,6 +317,110 @@ test "Settings says which provider the shortcut turned to, and offers a way back
             let state = State { settings: d.settings.clone(), turned: "claude" }
             turn_back(mut state, d.settings, folder)
             assert state.turned == ""
+            // In first mode the cleared turned provider no longer overrides the icon; bar_pick goes back to the first.
+            assert !icon_turned(d.settings, "") && bar_pick(d.settings, [], "claude", "", KEYS_NOW).id == "codex"
+        }
+    }
+}
+test "the chosen icon remembers the page opened last across a restart, and has no shortcut-turned row" {
+    provide { std.sys.Host, Cocoa, Canvas, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let t = std.r#test.TempDir.with_prefix("bloodbar chosen icon")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let cls = canvas_class() ?? return assert false
+        let s = keyed(keyed(Settings { providers: ["codex", "claude", "gemini"], barSource: "chosen", overview: false }, OPEN_KEYS, 11, PAIR, "B"), ICON_KEYS, 45, PAIR, "N")
+        let deck = key_deck(s, ["codex", "claude", "gemini"])
+        let menu = preview_menu(cls, deck, 3, s)
+        defer Cocoa.release(menu)
+        let card = menu_card(menu) ?? return assert false
+        provide { HotKeys.Noted(folder) } {
+            let state = State { settings: s.clone() }
+            let at = start_keys(mut state, folder)
+            defer std.hot.box_drop<KeyWatch>(at)
+            let one = Cocoa.new_obj(Cocoa.item())
+            let bars: Vec<Bar> = [Bar { status: one, name: "bloodbar", group: "", card: .Some(card) }]
+            // The menu was open and showed Gemini's page.
+            let _ = with_watch(at) { mut w => w.open = true }
+            let _ = follow_keys(at, mut state, bars, folder) { _status => () }
+            assert state.chosen == "gemini" && (provide { Memory.File(folder, "") } { Memory.recall(ICON_CHOSEN) }) == "gemini"
+            // A new start opens on Gemini and shows it in the icon.
+            let again = State { settings: s.clone() }
+            let other = start_keys(mut again, folder)
+            std.hot.box_drop<KeyWatch>(other)
+            assert again.chosen == "gemini" && chosen_page(deck.pages, again.chosen) == 3 && bar_pick(s, [], deck.pages[2], "", KEYS_NOW).id == "gemini" && chosen_account(s, "gemini") == "gemini" && chosen_account(s, "gone") == ""
+            // With the shortcut-turned memory present, Settings shows no turned row in chosen mode, only in first mode.
+            provide { Memory.File(folder, "") } { Memory.keep(ICON_SHOWS, "claude") }
+            assert turned_shown(folder, s) == ""
+            let first = s.clone()
+            first.barSource = "first"
+            assert turned_shown(folder, first) == "claude"
+        }
+    }
+}
+test "a menu opened by the shortcut remembers the chosen page" {
+    provide { std.sys.Host, Cocoa, Canvas, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let t = std.r#test.TempDir.with_prefix("bloodbar shortcut chosen")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let cls = canvas_class() ?? return assert false
+        let s = keyed(keyed(Settings { providers: ["codex", "claude", "gemini"], barSource: "chosen", overview: false }, OPEN_KEYS, 11, PAIR, "B"), ICON_KEYS, 45, PAIR, "N")
+        let deck = key_deck(s, ["codex", "claude", "gemini"])
+        let menu = preview_menu(cls, deck, 1, s)
+        defer Cocoa.release(menu)
+        let card = menu_card(menu) ?? return assert false
+        let one = Cocoa.new_obj(Cocoa.item())
+        let bars: Vec<Bar> = [Bar { status: one, name: "bloodbar", group: "", card: .Some(card) }]
+        provide { HotKeys.Noted(folder) } {
+            let state = State { settings: s.clone() }
+            let at = start_keys(mut state, folder)
+            defer std.hot.box_drop<KeyWatch>(at)
+            let _ = with_watch(at) { mut w => w.asked = OPEN_KEYS.clone() }
+            // The click opens the menu, the user opens Gemini's page, and the menu closes before follow_keys returns.
+            let _ = follow_keys(at, mut state, bars, folder) { _status => open_page(card, deck, 3) }
+            assert state.chosen == "gemini" && (provide { Memory.File(folder, "") } { Memory.recall(ICON_CHOSEN) }) == "gemini"
+        }
+    }
+}
+test "the chosen default is the first Overview provider, and an off provider clears the memory" {
+    provide { std.sys.Host, Cocoa, Canvas, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let t = std.r#test.TempDir.with_prefix("bloodbar chosen default")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let cls = canvas_class() ?? return assert false
+        let s = keyed(Settings { providers: ["codex", "claude", "gemini"], barSource: "chosen", overview: true, overviewProviders: ["claude"] }, ICON_KEYS, 45, PAIR, "N")
+        assert default_chosen(s) == "claude" && kept_chosen(s, "codex") == "codex" && kept_chosen(s, "claude") == "" && kept_chosen(s, "gone") == ""
+        let deck = key_deck(s, ["codex", "claude", "gemini"])
+        let page = chosen_page(deck.pages, "codex")
+        assert page > 1
+        let menu = preview_menu(cls, deck, page, s)
+        defer Cocoa.release(menu)
+        let card = menu_card(menu) ?? return assert false
+        let one = Cocoa.new_obj(Cocoa.item())
+        let bars: Vec<Bar> = [Bar { status: one, name: "bloodbar", group: "", card: .Some(card) }]
+        provide { HotKeys.Noted(folder) } {
+            let state = State { settings: s.clone() }
+            let at = start_keys(mut state, folder)
+            defer std.hot.box_drop<KeyWatch>(at)
+            let _ = with_watch(at) { mut w => w.open = true }
+            let _ = follow_keys(at, mut state, bars, folder) { _status => () }
+            assert state.chosen == "codex" && (provide { Memory.File(folder, "") } { Memory.recall(ICON_CHOSEN) }) == "codex"
+            let again = State { settings: s.clone() }
+            let other = start_keys(mut again, folder)
+            std.hot.box_drop<KeyWatch>(other)
+            assert again.chosen == "codex" && bar_pick(s, [], deck.pages[chosen_page(deck.pages, again.chosen) - 1], "", KEYS_NOW).id == "codex"
+            // Turning the remembered provider off clears it, so the default icon shows again.
+            state.settings.providers = ["claude", "gemini"]
+            let _ = follow_keys(at, mut state, bars, folder) { _status => () }
+            assert state.chosen == "" && (provide { Memory.File(folder, "") } { Memory.recall(ICON_CHOSEN) }) == ""
         }
     }
 }

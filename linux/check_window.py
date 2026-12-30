@@ -2,6 +2,7 @@
 
 The window talks to the real program, except that a live refresh is only noted: no provider is asked.
 """
+import errno
 import importlib.util
 import json
 import os
@@ -29,8 +30,10 @@ asked = scratch / "asked"
 asked.write_text("")
 standin = scratch / "bloodbar"
 signed = scratch / "signed"
-# While this file exists, every check fails.
+# While this file exists, every check fails, and with "all" in it also reading what is known.
 broken = scratch / "broken"
+# While this one exists, a check does not end. With "late" in it, the check has its figures already and only its answer is late.
+slow = scratch / "slow"
 # While this one exists, this build cannot save keys.
 keyless = scratch / "keyless"
 standin.write_text(f"""#!/bin/bash
@@ -38,7 +41,16 @@ if [[ $1 = login || $1 = logout ]]; then printf '%s\\n' "$BLOODBAR_HOME" "$@" >'
 if [[ $1 = desktop-setup && -e '{keyless}' ]]; then
     '{root}/bloodbar' desktop-setup | jq '.providers |= map(.keys = [] | .keyless = "No keys in this build.")'; exit
 fi
-if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1; fi
+[[ $1 != desktop-data || $(cat '{broken}' 2>/dev/null) != all ]] || exit 1
+if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then
+    echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1
+    if [[ $(cat '{slow}' 2>/dev/null) = late ]]; then
+        answer=$('{root}/bloodbar' "$@"); touch '{slow}.has'
+        while [[ -e '{slow}' ]]; do sleep .02; done
+        printf '%s\\n' "$answer" | jq -c '.notices += [["Claude (Work) session is low", "5% left. ada@example.com"]]'; exit
+    fi
+    while [[ -e '{slow}' ]]; do sleep .02; done
+fi
 exec '{root}/bloodbar' "$@"
 """)
 standin.chmod(standin.stat().st_mode | stat.S_IXUSR)
@@ -276,6 +288,29 @@ def checks():
     until("the page again", lambda: shown("Percentages show"))
     press(app.prefs, "Notify when a session is used up or back", Gtk.CheckButton)
     until("no notices", lambda: settled() and not saved()["notify"])
+    # Warnings are off until the user turns them on. Then their percentages show, here and for each provider.
+    until("the page again", lambda: shown("Percentages show"))
+    assert not saved()["warn"] and not shown("warn at")
+    press(app.prefs, "Notify when a quota is running low", Gtk.CheckButton)
+    until("the percentages", lambda: settled() and saved()["warn"] and shown("Session: warn at"))
+    for typed, kept in (("70, 101", [50, 20]), ("70, 10", [70, 10])):
+        field = [x for x in under(app.prefs) if isinstance(x, Gtk.Entry) and x.get_placeholder_text() == "50, 20"][0]
+        field.set_text(typed)
+        field.activate()
+        until("an answer", lambda: settled() and shown("Session: warn at") and shown("whole numbers from 1 to 99") == (kept == [50, 20]))
+        assert saved()["warnSessionAt"] == kept, saved()["warnSessionAt"]
+    # The Save button beside a field saves the same as Return.
+    field = [x for x in under(app.prefs) if isinstance(x, Gtk.Entry) and x.get_placeholder_text() == "50, 20"][0]
+    field.set_text("35, 15")
+    [save] = [x for x in field.get_parent().get_children() if isinstance(x, Gtk.Button) and x.get_label() == "Save"]
+    save.clicked()
+    until("a saved list", lambda: settled() and shown("Session: warn at") and saved()["warnSessionAt"] == [35, 15])
+    app.settings("claude")
+    until("the warnings of Claude", lambda: shown("As in General") or any(
+        isinstance(x, Gtk.ComboBoxText) and x.get_active_text() == "As in General (35, 15)" for x in under(app.prefs)))
+    [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText) and x.get_active_id() == "general"][0].set_active_id("off")
+    until("no warnings for Claude's session", lambda: settled() and saved()["warnOwn"] == {"claude/session": []})
+    app.settings()
     # None of these needs new figures.
     assert asked.read_text().split() == ["refresh", "fresh"]
     until("the page again", lambda: shown("Percentages show"))
@@ -321,6 +356,8 @@ def checks():
         assert app.tray.get_icon_desc() == "Exa: Spend 30% used", app.tray.get_icon_desc()
         first = app.tray.get_icon()
         assert stat.S_IMODE(os.stat(os.path.dirname(first)).st_mode) == 0o700
+        # An earlier run could not clean up.
+        assert os.listdir(os.path.dirname(first)) == [os.path.basename(first)]
         # One bar: 30 percent of its 56 points are filled.
         assert [bar_at(first, x) for x in (6, 18, 24, 58)] == [True, True, False, False]
         # Claude first: two bars, and the first one warns.
@@ -340,14 +377,32 @@ def checks():
         until("a failed check", lambda: settled() and app.failed)
         grey = app.tray.get_icon()
         assert grey != second and not bar_at(grey, 10, 18) and not os.path.exists(first) and os.path.exists(second), grey
-        assert app.tray.get_label() == "–" and re.search(r"25% used. Figures from \d\d:\d\d$", app.tray.get_icon_desc()), app.tray.get_icon_desc()
+        assert app.tray.get_label() == "50% used" and re.search(r"25% used. Figures from \d\d:\d\d$", app.tray.get_icon_desc()), app.tray.get_icon_desc()
+        app.load(False)
+        until("another drawing", settled)
+        assert app.failed and app.tray.get_icon() == grey
+        # Even if BloodBar never works again, the figure is gone from the tray after 30 minutes.
+        broken.write_text("all")
+        app.frame["rows"][0]["oldAt"] = time.time() * 1000 - 1
+        app.tick()
+        until("no figure", lambda: settled() and app.tray.get_label() == "–")
+        assert app.failed and app.tray.get_icon() == grey
         broken.unlink()
         app.refresh()
         until("a check that works again", lambda: settled() and not app.failed)
         assert app.tray.get_icon() == second and bar_at(second, 10, 18) and app.tray.get_label() == "50% used"
-        # The provider can't be reached, although BloodBar itself works.
+        # The provider can't be reached, although BloodBar itself works. The figure from before stays, until it is old.
         good = (settings / "reports.json").read_text()
         reports = json.loads(good)
+        reports[0].update(at=time.time() * 1000 - 120000, tried=now, kind="network-failure", error="No answer.")
+        (settings / "reports.json").write_text(json.dumps(reports))
+        app.refresh()
+        until("kept figures", lambda: settled() and app.frame["rows"][0]["kept"])
+        assert not app.failed and app.tray.get_icon() == grey and app.tray.get_label() == "50% used"
+        assert "Not reachable · Figures from" in app.tray.get_icon_desc(), app.tray.get_icon_desc()
+        assert app.tray.get_menu().get_children()[2].get_label() == "Claude   50% used"
+        [claude, _] = json.loads(script("window", "figures")[1])["providers"]
+        assert (claude["old"], claude["kept"], claude["summary"]) == (False, True, "50% used")
         reports[0].update(at=now - 5 * hour, tried=now, kind="network-failure", error="No answer.")
         (settings / "reports.json").write_text(json.dumps(reports))
         app.refresh()
@@ -361,7 +416,7 @@ def checks():
         assert any(re.fullmatch(r"Not reachable · Figures from (\d\d \w+ )?\d\d:\d\d", x) for x in texts(app.small)), texts(app.small)
         app.small.close()
         [claude, _] = json.loads(script("window", "figures")[1])["providers"]
-        assert (claude["old"], claude["summary"], claude["figure"]) == (True, "–", "50% used")
+        assert (claude["old"], claude["kept"], claude["summary"], claude["figure"]) == (True, True, "–", "50% used")
         (settings / "reports.json").write_text(good)
         # Without a folder for the pictures, or without room in it, BloodBar goes on and shows its own icon.
         folder = os.path.dirname(first)
@@ -375,8 +430,19 @@ def checks():
         until("no picture", lambda: settled() and app.tray.get_icon() == own)
         assert app.timer and app.tray.get_icon_desc() == "BloodBar"
         os.unlink(folder)
+        # The disk is full in the middle of a picture.
+        write = Path.write_bytes
+
+        def half(path, data):
+            write(path, data[:len(data) // 2])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        Path.write_bytes = half
+        app.refresh()
+        until("no half picture", lambda: settled() and app.tray.get_icon() == own)
+        Path.write_bytes = write
         app.refresh()
         until("a picture again", lambda: settled() and app.tray.get_icon() == second)
+        assert bar_at(second, 10, 18) and bar_at(second, 14, 42)
         app.settings()
         until("the page again", lambda: shown("Percentages show"))
         press(app.prefs, "Show quotas in the tray icon", Gtk.CheckButton)
@@ -386,6 +452,128 @@ def checks():
         press(app.prefs, "Move Down")
         until("the old order", lambda: settled() and saved()["providers"] == ["exa", "claude"])
 
+    # Hidden names, here with a name that the service gave, go from the window and from what scripts get.
+    reports = json.loads((settings / "reports.json").read_text())
+    [claude] = [x for x in reports if x["provider"] == "claude"]
+    claude["usage"]["primary"]["title"] = "Seat of someone@example.com"
+    (settings / "reports.json").write_text(json.dumps(reports))
+    for on in (True, False):
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("the choice", lambda: settled() and saved()["hidePersonal"] == on)
+        app.present_usage()
+        until("the figures again", lambda: shown("Seat of (hidden)" if on else "Seat of redacted@example.com"))
+        assert ("(hidden)" in script("window", "figures")[1]) == on
+        # The command to type has the account's name, so it goes as well.
+        before = (settings / "config.json").read_text()
+        (settings / "config.json").write_text(json.dumps({**json.loads(before), "accounts": ["claude@Work"]}))
+        known, desktop.TERMINALS = desktop.TERMINALS, [["no-such-terminal"]]
+        app.settings("claude@Work")
+        until("the page of the account", lambda: shown("for this account only"))
+        press(app.prefs, "Sign In…")
+        assert shown("Run this in one: bloodbar login --provider 'claude@Work'") != on and shown("turn off Hide personal information") == on
+        assert shown("Claude (Work)") != on and shown("Claude (Account 2)") == on
+        desktop.TERMINALS = known
+        (settings / "config.json").write_text(before)
+    # Names go at once, also while a check is running, and an answer from before that does not bring them back.
+    for late in (True, False):
+        slow.write_text("late" if late else "")
+        asked.write_text("")
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        app.refresh()
+        until("a check that does not end", lambda: asked.read_text().split() == ["refresh"] and (not late or Path(f"{slow}.has").exists()))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("hidden names beside the check", lambda: "(hidden)" in json.dumps(app.frame) and shown("Leaves out emails"))
+        assert app.loading and "redacted@" not in json.dumps(app.frame)
+        app.present_usage()
+        until("the window without names", lambda: shown("Seat of (hidden)"))
+        assert shown("Refreshing…") and not shown("redacted@")
+        busy = json.loads(script("window", "figures")[1])
+        assert busy["busy"] and "(hidden)" in json.dumps(busy) and "redacted@" not in json.dumps(busy)
+        frames, draw = [], app.draw_frame
+
+        def note():
+            frames.append(json.dumps(app.frame))
+            draw()
+        app.draw_frame = note
+        slow.unlink()
+        until("the end of the check", settled)
+        del app.draw_frame
+        assert frames and not [x for x in frames if "redacted@" in x] and not shown("Refreshing…")
+        assert asked.read_text().split() == ["refresh"] and app.timer
+        Path(f"{slow}.has").unlink(missing_ok=True)
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("names again", lambda: settled() and not saved()["hidePersonal"] and "redacted@" in json.dumps(app.frame))
+    # A notice from a check whose answer arrives after the switch was saved does not go out; one from an uninterrupted check does.
+    notices = []
+    send, Gio = app.send_notification, desktop.Gio
+
+    class Posted:
+        def __init__(self, title):
+            self.title = title
+
+        @staticmethod
+        def new(title):
+            return Posted(title)
+
+        def set_body(self, body):
+            self.body = body
+
+    class Quiet:
+        Notification = Posted
+
+        def __getattr__(self, name):
+            return getattr(Gio, name)
+
+    desktop.Gio = Quiet()
+    app.send_notification = lambda _, notice: notices.append((notice.title, notice.body))
+    try:
+        slow.write_text("late")
+        asked.write_text("")
+        app.refresh()
+        until("a check that does not end", lambda: asked.read_text().split() == ["refresh"] and Path(f"{slow}.has").exists())
+        slow.unlink()
+        until("its notice", lambda: settled() and notices)
+        assert ("Claude (Work) session is low", "5% left. ada@example.com") in notices, notices
+        Path(f"{slow}.has").unlink(missing_ok=True)
+        notices.clear()
+        slow.write_text("late")
+        asked.write_text("")
+        app.refresh()
+        until("another check that does not end", lambda: asked.read_text().split() == ["refresh"] and Path(f"{slow}.has").exists())
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("hidden names beside the check", lambda: saved()["hidePersonal"] and "(hidden)" in json.dumps(app.frame))
+        slow.unlink()
+        until("the end of the check", settled)
+        assert not [x for x in notices if "Claude (Work)" in x[0] or "ada@example.com" in x[1]], notices
+        Path(f"{slow}.has").unlink(missing_ok=True)
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("names again", lambda: settled() and not saved()["hidePersonal"])
+    finally:
+        desktop.Gio = Gio
+        app.send_notification = send
+
+    # Another check that was asked for meanwhile still comes, once.
+    slow.touch()
+    asked.write_text("")
+    app.refresh()
+    app.refresh()
+    app.load(False)
+    until("a drawing beside the check", lambda: app.loading and not app.reading)
+    app.refresh()
+    slow.unlink()
+    until("both checks", lambda: settled() and len(asked.read_text().split()) == 2)
+    del claude["usage"]["primary"]["title"]
+    (settings / "reports.json").write_text(json.dumps(reports))
+
     # A mistake while drawing neither ends the checks nor loses a notice.
     told, draw = [], app.draw_frame
 
@@ -393,7 +581,7 @@ def checks():
         raise RuntimeError("drawing failed on purpose")
     app.draw_frame, app.send_notification = fail, lambda _, notice: told.append(notice)
     app.run_cli = lambda args, finish, data=None: finish(True, {**app.frame, "notices": [["Title", "Words"]]})
-    app.timer = None
+    app.unplan()
     try:
         app.refresh()
     except RuntimeError:
@@ -408,13 +596,20 @@ def checks():
     GLib.source_remove(app.timer)
     app.frame["rows"][0].update(old=False, oldAt=time.time() * 1000 - 1)
     app.tick()
-    assert app.loading
+    assert app.reading and not app.loading
     until("another drawing", lambda: settled() and app.frame["rows"][0]["oldAt"] > time.time() * 1000)
     assert not asked.read_text()
     GLib.source_remove(app.timer)
     app.due = desktop.clock()
     app.tick()
     until("the next check", lambda: settled() and asked.read_text().split() == ["refresh"])
+    # An hour asleep: only this clock goes on.
+    awake = time.clock_gettime
+    time.clock_gettime = lambda which: awake(which) + (3600 if which == time.CLOCK_BOOTTIME else 0)
+    GLib.source_remove(app.timer)
+    app.tick()
+    until("the check after an hour asleep", lambda: settled() and asked.read_text().split() == ["refresh", "refresh"])
+    time.clock_gettime = awake
 
     # The small window, from a script as from the tray. It follows a refresh, and closing it leaves BloodBar running.
     asked.write_text("")
@@ -497,9 +692,13 @@ def run():
     return False
 
 
+left = Path(os.environ["XDG_RUNTIME_DIR"], "bloodbar-tray")
+left.mkdir()
+(left / "left.png").touch()
 app = desktop.Desktop()
 GLib.timeout_add(50, run)
 app.run(["bloodbar", "window", "background"])
 if failure:
     raise failure[0]
+assert not app.tray or not left.exists(), "The pictures of the tray are still there"
 print("Window checks passed")

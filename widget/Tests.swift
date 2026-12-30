@@ -54,13 +54,13 @@ struct Tests {
         }
         let all = Figures(text: text)!
         let work = all.accounts[1]
-        check("reads every account that is on", all.accounts.map(\.id) == ["claude", "claude@Work", "codex", "openrouter", "factory", "kimi", "zai"] && work.title == "Claude · Work" && all.accounts[0].title == "Claude")
+        check("reads every account that is on", all.accounts.map(\.id) == ["claude", "claude@30d071d20d62", "codex", "openrouter", "factory", "kimi", "zai"] && work.title == "Claude · Work" && all.accounts[0].title == "Claude")
         check("reads all quotas of an account and their history", work.windows.map(\.label) == ["Session", "Weekly", "Daily Routines"] && work.windows[0].points?.last == [701, 94] && work.windows[0].past?.count == 2 && all.accounts[4].windows[0].points == nil)
         check("reads a newer file with more in it", Figures(text: changed("\"provider\":", "\"later\":{\"x\":1},\"provider\":"))?.accounts.count == 7)
         check("refuses figures of another version", Figures(text: changed("\"version\":1", "\"version\":2")) == nil)
         check("refuses a point outside its chart", Figures(text: changed("[701,94]", "[1001,94]")) == nil && Figures(text: changed("[701,94]", "[701,101]")) == nil && Figures(text: changed("[701,94]", "[701]")) == nil)
         check("refuses a first quota that is not there", Figures(text: changed("\"first\":0", "\"first\":3")) == nil)
-        check("refuses one account twice", Figures(text: changed("\"id\":\"claude@Work\"", "\"id\":\"claude\"")) == nil)
+        check("refuses one account twice", Figures(text: changed("\"id\":\"claude@30d071d20d62\"", "\"id\":\"claude\"")) == nil)
         check("refuses figures that are too long", Figures(text: text + Data(repeating: 32, count: Figures.mostBytes)) == nil)
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bloodbar-figures-\(UUID().uuidString)")

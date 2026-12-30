@@ -20,8 +20,11 @@ cli="$HOME/.local/bin/bloodbar"
 "$cli" disable --provider factory
 # The dedicated test collection never belongs to a desktop user.
 printf fixture | gnome-keyring-daemon --unlock --components=secrets
-printf example | "$cli" key set --provider openrouter --name OPENROUTER_API_KEY
-printf replaced | "$cli" key set --provider openrouter --name OPENROUTER_API_KEY
+# Only the first one turns the provider on. The desktop reads standard output as JSON, so the sentence is not there.
+test -z "$(printf example | "$cli" key set --provider openrouter --name OPENROUTER_API_KEY 2>"$HOME/said")"
+grep -qx 'The key is saved, and OpenRouter is now on.' "$HOME/said"
+printf replaced | "$cli" key set --provider openrouter --name OPENROUTER_API_KEY 2>"$HOME/said"
+test ! -s "$HOME/said"
 secret-tool lookup application BloodBar | jq -e 'any(..; .=="replaced")'
 if env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR "$cli" key delete --provider openrouter --name OPENROUTER_API_KEY; then
     echo "Reported deletion with no keyring" >&2; exit 1

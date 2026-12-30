@@ -269,7 +269,8 @@ Before that, no check uses its key or sends it anywhere. Settings only looks whe
 
 1. An admin of the organization creates an [Admin API key](https://platform.claude.com/keys/admin-keys). Such a key can also
    manage the organization, so give BloodBar one of its own that expires. BloodBar only reads with it.
-2. In **Settings → Add Provider…**, turn on **Claude API** and save the key.
+2. In **Settings → Add Provider…**, turn on **Claude API** and save the key. In a terminal, `bloodbar key set --provider claudeapi`
+   reads the key from standard input, saves it and turns Claude API on.
 
 <details>
 <summary><strong>What the amounts mean</strong></summary>

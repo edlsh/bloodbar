@@ -126,8 +126,8 @@ Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trou
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
 **Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
-organizations, in the menu, in the desktop widget, in notices, on the web page and under Usage in Settings. Accounts get numbers,
-and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, the Linux window, and
+organizations, in the menu, in the desktop widget, in the Linux window, in notices, on the web page and under Usage in Settings.
+Accounts get numbers, and errors are shortened. Not covered: the command line, scripts that use the web dashboard's access key, and
 what you typed in Settings.
 It is off at first.
 

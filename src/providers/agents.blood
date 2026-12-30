@@ -1061,15 +1061,18 @@ priv fn quota_summary(groups_in: Vec<BucketGroup>) -> Snapshot fails { Failure }
         for g in groups_in {
             let own: u64 = if g.title == "Gemini" { 0 } else if g.title == "Claude/GPT" || g.title == "Claude" || g.title == "GPT" { 1 } else { 2 }
             if own != rank { continue }
+            let week_over = false
+            for b in g.buckets { if cadence(b).rank == 1 && !b.off && b.left == .Some(0.0) { week_over = true } }
             for r in [0u64, 1, 2] {
                 for b in g.buckets {
                     let c = cadence(b)
                     if c.rank != r { continue }
+                    let blocked = week_over && r == 0 && b.off && (b.left ?? -1.0) >= 0.0 && (b.left ?? 2.0) <= 1.0
                     let usable = !b.off && b.left.is_some()
                     if usable { known = true }
                     out.extraWindows.push(Extra {
                         id: "antigravity-quota-summary-${b.id}", title: "${g.title} ${c.title}", usageKnown: usable
-                        window: Limit { usedPercent: if b.left is .Some(x) { 100.0 - clamp(x * 100.0, 0.0, 100.0) } else { 0.0 }, windowMinutes: c.minutes, resetsAt: b.reset }
+                        window: Limit { usedPercent: if b.left is .Some(x) { 100.0 - clamp(x * 100.0, 0.0, 100.0) } else { 0.0 }, windowMinutes: c.minutes, resetsAt: b.reset, resetDescription: if blocked { .Some("Weekly limit reached") } else { .None } }
                     })
                 }
             }
@@ -1085,10 +1088,26 @@ priv fn quota_date(j: J) -> Option<f64> {
     let t = timestamp(s) ?? to_number(if s.is_empty() { "x" } else { s }) * 1000.0
     if valid_date(t) && t > 0.0 { .Some(t) } else { .None }
 }
+/// Why agy failed. Its own words never show, because they can hold addresses of the account, details of a proxy, or paths.
+pub fn agy_trouble(run: Ran) -> Failure {
+    if run.late { return offline("agy did not answer in time.") }
+    if run.code == 126 || run.code == 127 { return api("agy could not be started.") }
+    let text = run.err.lower()
+    // agy also says "not signed in" for a moment before it renews a sign-in by itself, so that alone means nothing.
+    if has(r"select\s+login\s+method|you\s+are\s+not\s+logged\s+into\s+antigravity|keyring\s*auth\s*:\s*timed\s+out\b|not logged in|unauthenticated|authentication required|login required|please log in|please sign in|no credential is configured|invalid_grant|token has been expired or revoked", text) { return expired("agy is signed out. Run `agy login` in a terminal, then refresh.") }
+    let network = has(r#"\beof\b|\btimed out\b|\btimeout\b|\bdeadline exceeded\b|\bno such host\b|\bdns\b|\bconnection refused\b|\bconnection reset\b|\bunreachable\b|\bproxy\b|\bcertificate\b|\btls\b|\bssl\b|(?:get|post) "http"#, text)
+    if has("eligibility check failed|not eligible|does not support google tos|unsupported country|unsupported region", text) {
+        return if network { offline("agy could not check whether this account may use Antigravity, because a network request failed. Check your network or proxy settings.") } else { denied("This account is not eligible for Antigravity.") }
+    }
+    if network { return offline("agy could not reach Google. Check your network or proxy settings.") }
+    api("agy stopped ${if run.code == 255 { "before it was done" } else { "with exit code ${run.code}" }}. Run `agy usage` in a terminal to see why.")
+}
 priv fn antigravity_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
-    let run = Tool.run("agy", ["usage", "--json"], 15, 1048576)
+    // agy can use a check to download its next version. It takes "true" here and ignores "1".
+    let run = Tool.run("/usr/bin/env", ["AGY_CLI_DISABLE_AUTO_UPDATE=true", "agy", "usage", "--json"], 90, 1048576)
     if !run.found { fail missing("Antigravity CLI not found. Install agy v1.5.22 or later and sign in with agy in a terminal.") }
-    let d = read(trim(run.out), if run.code == 0 { garbled("Update agy to v1.5.22 or later to read Antigravity quota.") } else { expired("Antigravity CLI is signed out. Run agy login in a terminal, then refresh.") })?
+    if run.late || run.code != 0 { fail agy_trouble(run) }
+    let d = read(trim(run.out), garbled("Update agy to v1.5.22 or later to read Antigravity quota."))?
     let root = J.of(d)
     let place = root
     if root.get("command").is_obj() {
@@ -1116,6 +1135,18 @@ priv fn antigravity_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     }
     if list.len() == 0 { fail garbled("Could not parse Antigravity quota: Missing quota groups") }
     quota_summary(list)?
+}
+/// Whether an event for the status line has a quota. agy also sends some without one, for example while it signs in.
+pub fn agy_quota_event(text: str) -> bool {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return false }
+    let quota = J.of(d).get("quota")
+    for id in quota.keys() {
+        let b = quota.get(id)
+        if id.is_empty() || id.len() > 100 || b.get("disabled").is_true() { continue }
+        let left = b.either("remaining_fraction", "remainingFraction").num() ?? -1.0
+        if (left >= 0.0 && left <= 1.0) || b.either("remaining_amount", "remainingAmount").amount().is_some() { return true }
+    }
+    false
 }
 /// What agy last told BloodBar through its status line.
 pub fn antigravity_line(text: str, seen_at: f64) -> Snapshot fails { Failure } {
@@ -1152,12 +1183,17 @@ pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
     let seen_at = to_number(ctx.setting("STATUSLINE_AT"))
-    if mode == "statusline" { return antigravity_line(line, seen_at)? }
+    // A file from the future comes from a clock that was wrong.
+    let seen: Option<f64> = if seen_at > 0.0 && seen_at < ctx.now { .Some(seen_at) } else { .None }
+    if mode == "statusline" { return Snapshot { seenAt: seen, ..antigravity_line(line, seen_at)? } }
     match try antigravity_cli(ctx) {
         .Ok(s) => s
         .Err(f) => {
             if mode == "cli" || line.is_empty() { fail f }
-            match try antigravity_line(line, seen_at) { .Ok(s) => s, .Err(_) => fail f }
+            let s = match try antigravity_line(line, seen_at) { .Ok(s) => s, .Err(_) => fail f }
+            // Nothing else would say that the figures stay as they are until then.
+            if f.kind == "authentication-expired" { s.details.push(section("agy", [row("Signed out", "Sign in again")])) }
+            Snapshot { seenAt: seen, ..s }
         }
     }
 }

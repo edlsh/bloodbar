@@ -30,7 +30,7 @@ test "more costs: only what the user turned on is read, and only for the main ac
         for (value, found) in [("", false), ("off", false), ("on", true)] {
             if !value.is_empty() { set.values.insert(secret_name("muse", LOCAL_COSTS), value.clone()) }
             let r = Report { provider: "muse", at: 0.0 }
-            provide { Http.Script([], "") } { scan_costs(mut r, at, set) }
+            provide { Http.Script([], "") } { scan_costs(mut r, at, at, set) }
             assert r.costs.is_some() == found && std.sys.Fs.exists("$d/data/costs2-muse.bin")? == found
         }
     }
@@ -318,6 +318,58 @@ test "Antigravity costs: its list of conversations is no conversation and leaves
     }
 }
 
+test "Grok CLI costs: an unreadable usage.json with known bytes keeps them over the signals estimate" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = GROK_MS + HOUR_MS
+        let e = "$d/.grok/sessions/a/e"
+        costs_put("$e/usage.json", [grok_doc([grok_log_turn("grok-4.5", grok_n(1000, 0, 0))])])?
+        assert more_seen(more_ask("grok", d, [], now)) == "2026-11-09 grok-4.5 1000 0 0 0 1 0.002000"
+        // Its turns were read, and now the file cannot be read while an estimate says 9000 tokens. What was read stays.
+        costs_put("$e/signals.json", ["{\"contextTokensUsed\":9000,\"primaryModelId\":\"grok-4.5\"}"])?
+        jar_run("/usr/bin/touch", ["-d", "2026-11-09T15:00:00Z", "$e/signals.json"])
+        costs_put("$e/usage.json", ["{\"turns\":["])?
+        for _ in 0..2 { let r = more_ask("grok", d, [], now); assert more_seen(r) == "2026-11-09 grok-4.5 1000 0 0 0 1 0.002000 $MORE_LOW" && r.short }
+        // Readable again with other numbers: its turns replace them.
+        costs_put("$e/usage.json", [grok_doc([grok_log_turn("grok-4.5", grok_n(2000, 0, 0))])])?
+        assert more_seen(more_ask("grok", d, [], now)) == "2026-11-09 grok-4.5 2000 0 0 0 1 0.004000"
+        // Nothing was read before: the estimate stands in while the turns cannot be read, and says that a log is unreadable.
+        std.sys.Fs.remove("$d/data/costs2-grok.bin")?
+        costs_put("$e/usage.json", ["{\"turns\":["])?
+        for _ in 0..2 { let r = more_ask("grok", d, [], now); assert more_seen(r) == "2026-11-09 grok-4.5 9000 0 0 0 1 none $MORE_LOW" && r.short }
+    }
+}
+test "Grok CLI costs: a sum may count too much or too little, and only too little says over" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = GROK_MS + 3.0 * HOUR_MS
+        let old = "$d/.grok/sessions/a"
+        // One session that reads, one that cannot be read, and a subagent that a later turn of its parent could hold.
+        costs_put("$old/ok/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(50000, 0, 0))])])?
+        costs_put("$old/bad/usage.json", ["{\"turns\":["])?
+        costs_put("$old/p/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(50000, 0, 0)).replace("15:00:00", "14:30:00"), grok_log_turn("grok-4.7", grok_n(190000, 0, 0)).replace("15:00:00", "17:00:00")])])?
+        costs_put("$old/c/summary.json", ["{\"session_kind\":\"subagent\",\"parent_session_id\":\"p\"}"])?
+        costs_put("$old/c/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(100000, 0, 0)).replace("15:00:00", "14:00:00")])])?
+        let r = more_ask("grok", d, [], now)
+        assert more_twice("grok", cost_load(cost_path("$d/data", CostSource { name: "grok" })) ?? CostBook {}) == 1 && !r.short && r.missing == "$MORE_LOW 1 request of subagents may count twice, so the total can be too high."
+        // 50000 + 50000 + 190000 + 100000 tokens at $2 per million. It may be too high, so it is not "over".
+        let rep = Report { provider: "grok", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        rep.take_costs(r, "2026-11-09")
+        assert history_cost(rep.costs ?? fail garbled("no costs")) == "$$0.78"
+        // A parent turn that can hold the subagent takes it in, so only the unreadable log is left and the sum says over.
+        costs_put("$old/p/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(190000, 0, 0))])])?
+        let r2 = more_ask("grok", d, [], now)
+        assert more_twice("grok", cost_load(cost_path("$d/data", CostSource { name: "grok" })) ?? CostBook {}) == 0 && r2.short && r2.missing == MORE_LOW
+        let rep2 = Report { provider: "grok", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+        rep2.take_costs(r2, "2026-11-09")
+        assert history_cost(rep2.costs ?? fail garbled("no costs")) == "over $$0.48"
+    }
+}
+
 test "Grok CLI costs: a file that cannot be read keeps what was known, says so, and is read as soon as it can be" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("more")?
@@ -368,18 +420,22 @@ test "Grok CLI costs: a file that cannot be read keeps what was known, says so, 
         assert more_seen(more_ask("grok", d, [], now)) == "$b 1 request could not be read in full, so the total is too low."
     }
 }
-test "Grok CLI costs: a subagent that ended long before its parent's turn says that it may count twice" {
+test "Grok CLI costs: a subagent counts in its parent's next turn however long the gap, and one that does not fit may count twice" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("more")?
         defer std.r#test.TempDir.close_quiet(move t)
         let d = t.path().clone()
         let old = "$d/.grok/sessions/a"
-        costs_put("$old/p/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(190000, 0, 0))])])?
+        let now = GROK_MS + 3.0 * HOUR_MS
+        let child = grok_log_turn("grok-4.7", grok_n(100000, 0, 0)).replace("15:00:00", "14:00:00")
         costs_put("$old/c/summary.json", ["{\"session_kind\":\"subagent\",\"parent_session_id\":\"p\"}"])?
-        for (ended, seen) in [("14:29:59", "2026-11-09 grok-4.7 290000 0 0 0 2 0.580000 (not over) 1 request of subagents may count twice, so the total can be too high."), ("14:30:01", "2026-11-09 grok-4.7 190000 0 0 0 1 0.380000")] {
-            costs_put("$old/c/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(100000, 0, 0)).replace("15:00:00", ended)])])?
-            for _ in 0..2 { assert more_seen(more_ask("grok", d, [], GROK_MS + HOUR_MS)) == seen }
-        }
+        costs_put("$old/c/usage.json", [grok_doc([child.clone()])])?
+        // A helper that ended three hours before its parent's next turn is in that turn's row.
+        costs_put("$old/p/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(190000, 0, 0)).replace("15:00:00", "17:00:00")])])?
+        for _ in 0..2 { assert more_seen(more_ask("grok", d, [], now)) == "2026-11-09 grok-4.7 190000 0 0 0 1 0.380000" }
+        // A turn after it that is too small for it, and a later one that could hold it: it stays, and the sum says that it may count twice.
+        costs_put("$old/p/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(50000, 0, 0)).replace("15:00:00", "14:30:00"), grok_log_turn("grok-4.7", grok_n(190000, 0, 0)).replace("15:00:00", "17:00:00")])])?
+        for _ in 0..2 { assert more_seen(more_ask("grok", d, [], now)) == "2026-11-09 grok-4.7 340000 0 0 0 3 0.680000 (not over) 1 request of subagents may count twice, so the total can be too high." }
     }
 }
 priv fn more_value(l: DeskLine) -> str { if l.control is .Value { text } { text.clone() } else { "" } }
@@ -396,15 +452,17 @@ test "more costs: only a scan that did not get to its end says so far, and views
         let lines = log_cost_lines(r)
         assert (lines[1].note.ends_with(" $missing") || missing.is_empty()) && more_value(lines[1]) == "$sum · 1 tokens"
         assert missing.is_empty() || std.json.encode(desktop_frame(s, [r.clone()], [], LOGS_NOW, 0.0)).contains(missing)
-        let page = (provide { Ruler.Even } { spending_scene(s, [r.clone()]) }) ?? Scene { width: 0.0 }
+        let page = (provide { Ruler.Even } { spending_scene(s, [r.clone()], "2026-12-28") }) ?? Scene { width: 0.0 }
         assert page.items.any({ i => if i.shape is .Words { text, .. } { text == "Grok: $missing" } else { false } }) != missing.is_empty()
-        // Only the sum of all days says "over", because nobody knows from which day a log is.
-        let l = ledger_of(s, [r.clone()]) ?? fail garbled("no costs")
+        // A log that could not be read belongs to no known day: today, 7 days and 30 days all say "over".
+        let week = if short { sum.clone() } else { "$$5.00" }
+        let l = ledger_of(s, [r.clone()], "2026-12-28") ?? fail garbled("no costs")
         let last = Stretch { from: l.last - 29, days: 30 }
-        assert l.sum(last, 0).money() == sum && l.sum(last, 1).money() == sum && l.sum(Stretch { from: l.last - 6, days: 7 }, 0).money() == "$$5.00"
-        assert (spent_lately(["grok"], [r.clone()]) ?? Lately {}).sum(2).money() == sum && (spent_lately(["grok"], [r.clone()]) ?? Lately {}).sum(0).money() == "$$5.00"
+        assert l.sum(last, 0).money() == sum && l.sum(last, 1).money() == sum && l.sum(Stretch { from: l.last - 6, days: 7 }, 0).money() == week
+        let lately = spent_lately(["grok"], [r.clone()], "2026-12-28") ?? Lately {}
+        assert lately.sum(2).money() == sum && lately.sum(1).money() == week && lately.sum(0).money() == week
         let money = figure_moneys(["grok"], [r.clone()])[0].clone()
-        assert money.sum == sum && money.today == "$$5.00"
+        assert money.sum == sum && money.today == week
         let board = one_board(r, .Full, false).providers[0].cost ?? fail garbled("no costs")
         assert board.incomplete.is_some() == short && (board.note ?? "") == missing && board.last30DaysUSD == .Some(4.999)
         // The file with the last figures keeps it.
@@ -419,6 +477,59 @@ test "more costs: only a scan that did not get to its end says so far, and views
     assert board.last30DaysUSD.is_none() && board.todayUSD.is_none() && board.daily.is_empty()
     none.take_costs(CostReport { days: [day], partial: true }, "2026-12-28")
     assert (none.costs ?? fail garbled("no costs")).historyLabel == COSTS_SO_FAR
+}
+priv fn more_words(s: Scene) -> Vec<str> { let out: Vec<str> = []; for i in s.items { if i.shape is .Words { text, .. } { out.push(text.clone()) } }; out }
+test "more costs: a combined sum that leaves an unreadable log out says over for today, 7 and 30 days" {
+    let s = Settings { providers: ["codex", "grok"] }
+    let day = CostDay { day: "2026-12-28", model: "m", input: 1.0, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, requests: 1.0, cost: .Some(5.0) }
+    let codex = Report { provider: "codex", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+    codex.take_costs(CostReport { days: [day] }, "2026-12-28")
+    // Grok's log could not be read: it has no sums of its own, but the combined sum leaves it out.
+    let grok = Report { provider: "grok", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+    grok.take_costs(CostReport { short: true, missing: MORE_LOW.clone() }, "2026-12-28")
+    let reports = [codex.clone(), grok.clone()]
+    let lately = spent_lately(["codex", "grok"], reports.to_vec(), "2026-12-28") ?? Lately {}
+    assert lately.sum(0).money() == "over $$5.00" && lately.sum(1).money() == "over $$5.00" && lately.sum(2).money() == "over $$5.00"
+    // The spending page says it before any click, names the source, and speaks it too.
+    let page = (provide { Ruler.Even } { spending_scene(s, reports.to_vec(), "2026-12-28") }) ?? Scene { width: 0.0 }
+    let words = more_words(page)
+    assert words.filter({ w => w == "over $$5.00" }).len() >= 3 && words.contains("Grok: $MORE_LOW")
+    assert page.spoken.starts_with("Spending. Today over $$5.00. Last 7 days over $$5.00. Last 30 days over $$5.00.")
+    // The Overview line says it as well.
+    let ov = provide { Ruler.Even } { menu_deck(["overview", "codex", "grok"], reports.to_vec(), [], LOGS_NOW, s, false).scene(View {}) }
+    assert more_words(ov).filter({ w => w == "over $$5.00" }).len() == 3 && ov.spoken.contains("Spent today: over $$5.00. In 30 days: over $$5.00.")
+    // So does the Linux window, for the sum and for Grok's row, whose details name the unreadable log.
+    let f = desktop_frame(s, reports.to_vec(), [], LOGS_NOW, 0.0)
+    assert f.spent == "Today  over $$5.00     7 days  over $$5.00     30 days  over $$5.00" && f.rows[0].spent == "Today  $$5.00     7 days  $$5.00     30 days  $$5.00"
+    assert f.rows[1].spent == "Today  cost not known     7 days  cost not known     30 days  cost not known" && f.rows[1].details.any({ d => d.note == MORE_LOW })
+    // A widget shows one account's own use: Codex's is whole, and Grok's, whose log could not be read, is unknown.
+    let money = figure_moneys(["codex"], [codex.clone()])[0].clone()
+    assert money.sum == "$$5.00" && money.today == "$$5.00"
+    let none = figure_moneys(["grok"], [grok])[0].clone()
+    assert none.sum == "Not known" && none.today == "Not known"
+    // With some of Grok's sums there, the combined sum is over the whole of it.
+    let part = Report { provider: "grok", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+    part.take_costs(CostReport { days: [CostDay { day: "2026-12-28", model: "grok-4.7", input: 2.0, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, requests: 1.0, cost: .Some(2.0) }], short: true, missing: MORE_LOW.clone() }, "2026-12-28")
+    let pm = figure_moneys(["grok"], [part.clone()])[0].clone()
+    assert pm.sum == "over $$2.00" && pm.today == "over $$2.00"
+    let both = [codex, part]
+    let more = desktop_frame(s, both.to_vec(), [], LOGS_NOW, 0.0)
+    assert more.spent == "Today  over $$7.00     7 days  over $$7.00     30 days  over $$7.00" && more.rows[1].spent == "Today  over $$2.00     7 days  over $$2.00     30 days  over $$2.00" && more.rows[0].spent == "Today  $$5.00     7 days  $$5.00     30 days  $$5.00"
+    let p2 = (provide { Ruler.Even } { spending_scene(s, both.to_vec(), "2026-12-28") }) ?? Scene { width: 0.0 }
+    assert more_words(p2).filter({ w => w == "over $$7.00" }).len() >= 3
+}
+test "more costs: the Spending tab names a provider whose logs could not be read" {
+    let s = Settings { providers: ["grok"] }
+    let grok = Report { provider: "grok", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+    grok.take_costs(CostReport { short: true, missing: MORE_LOW.clone() }, "2026-12-28")
+    // It has no sums and the page has no chart, so its note stands in place of the old sentence.
+    let page = provide { Ruler.Even } { menu_deck(["overview", "grok"], [grok], [], LOGS_NOW, s, false).scene(View { page: 1, panel: true }) }
+    let words = more_words(page)
+    assert words.contains("Grok: $MORE_LOW") && !words.contains("No provider reports costs yet.") && page.spoken.contains("Grok: $MORE_LOW")
+    // Nothing to say about any log: the old sentence stays.
+    let quiet = Report { provider: "grok", at: LOGS_NOW, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 5.0 }) }) }
+    let none = provide { Ruler.Even } { menu_deck(["overview", "grok"], [quiet], [], LOGS_NOW, s, false).scene(View { page: 1, panel: true }) }
+    assert more_words(none).contains("No provider reports costs yet.") && !none.spoken.contains(MORE_LOW)
 }
 test "more costs: they go as soon as the switch is off, also when the next check fails" {
     provide { std.sys.Host } {
@@ -475,6 +586,31 @@ test "more costs: they go as soon as the switch is off, also when the next check
         assert std.sys.Fs.exists("$d/data/costs2-codex.bin")? && !std.sys.Fs.exists("$d/data/costs2-muse.bin")? && std.sys.Fs.exists("$d/data/costs2-grok.bin")?
     }
 }
+test "more costs: bloodbar set --value off deletes the sums that can be made again, as the command line does it" {
+    provide { std.sys.Host, Crypt, Security } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = Place { home: d.clone(), folder: "$d/data", env: ["HOME=$d"] }
+        let key = secret_name("grok", LOCAL_COSTS)
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let turn = grok_log_turn("grok-4.7", grok_n(50000, 0, 0)).replace(GROK_AT, iso(now - 60000.0))
+        for gone in [false, true] {
+            for name in ["a", "b"] { costs_put("$d/.grok/agent-host/sessions/$name/usage.json", [grok_doc([turn.clone()])])? }
+            let s = Settings { providers: ["grok"] }
+            s.values.insert(key.clone(), "on")
+            assert save_settings(at.folder, s)
+            assert more_ask("grok", d, [], now).days.len() == 1 && costs_left(at.folder, "grok")
+            if gone { std.sys.Fs.remove("$d/.grok/agent-host/sessions/a/usage.json")?; assert more_ask("grok", d, [], now).days.len() == 1 }
+            let o = options(["set", "--provider", "grok", "--name", LOCAL_COSTS, "--value", "off"]) ?? Options {}
+            assert change_settings(at, o) == 0
+            assert !counts_logs("grok", desk_need(load_settings(at.folder))?) && costs_left(at.folder, "grok") == gone && std.sys.Fs.exists("$d/data/costs2-grok.bin")? == gone
+            let on = options(["set", "--provider", "grok", "--name", LOCAL_COSTS, "--value", "on"]) ?? Options {}
+            assert change_settings(at, on) == 0 && counts_logs("grok", desk_need(load_settings(at.folder))?)
+            if gone { std.sys.Fs.remove("$d/data/costs2-grok.bin")? }
+        }
+    }
+}
 test "more costs: bloodbar cost with a period says which logs it could not read" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("more")?
@@ -495,9 +631,40 @@ test "more costs: bloodbar cost with a period says which logs it could not read"
         std.sys.Fs.remove("$root/b/usage.json")?
         let whole = cost_answer(["grok"], s, at, ask, GROK_MS + HOUR_MS, "UTC", until).ok() ?? ""
         assert whole.contains("Last 7 days: $$0.10") && !whole.contains("incomplete")
+        // Nothing was read at all: the period says that its cost is not known, never that nobody used it.
+        std.sys.Fs.remove("$root/a/usage.json")?
+        std.sys.Fs.remove("$d/data/costs2-grok.bin")?
+        costs_put("$root/b/usage.json", ["{\"turns\":["])?
+        let none = cost_answer(["grok"], s, at, ask, GROK_MS + HOUR_MS, "UTC", until).ok() ?? ""
+        assert none.contains("Last 7 days: cost not known  ·  incomplete") && !none.contains("no sessions found") && none.contains(MORE_LOW)
     }
 }
 test "Settings says that OMP's folder is no Gemini profile" {
     let d = Desk { settings: Settings { providers: ["antigravity"] }, at: Place { home: "", folder: "" }, pane: "antigravity" }
     assert (line_of(desk_page(d, LOGS_NOW), "value/antigravity/$GEMINI_PROFILES") ?? DeskLine { title: "" }).note.contains("OMP’s own folder does not belong here")
+}
+
+test "Grok CLI costs: an unreadable log does not make the next scan write the cache again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let now = GROK_MS + HOUR_MS
+        let b = "$d/.grok/agent-host/sessions/b/usage.json"
+        costs_put("$d/.grok/agent-host/sessions/a/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(50000, 0, 0))])])?
+        costs_put(b, [grok_doc([grok_log_turn("grok-4.7", grok_n(60000, 0, 0))])])?
+        assert more_ask("grok", d, [], now).days.len() == 1
+        // The file becomes unreadable: the first scan after that saves the new state, and the next one has nothing to save.
+        costs_put(b, ["{\"turns\":["])?
+        let first = more_ask("grok", d, [], now)
+        let saved = std.sys.Fs.stat("$d/data/costs2-grok.bin")?
+        let again = more_ask("grok", d, [], now)
+        let after = std.sys.Fs.stat("$d/data/costs2-grok.bin")?
+        assert more_seen(first) == "2026-11-09 grok-4.7 110000 0 0 0 2 0.220000 $MORE_LOW" && more_seen(again) == more_seen(first)
+        assert saved.modified.ns == after.modified.ns && saved.inode == after.inode
+        // A changed log is saved again.
+        costs_put("$d/.grok/agent-host/sessions/a/usage.json", [grok_doc([grok_log_turn("grok-4.7", grok_n(70000, 0, 0))])])?
+        assert more_seen(more_ask("grok", d, [], now)) == "2026-11-09 grok-4.7 130000 0 0 0 2 0.260000 $MORE_LOW"
+        assert std.sys.Fs.stat("$d/data/costs2-grok.bin")?.modified.ns != after.modified.ns
+    }
 }

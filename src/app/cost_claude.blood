@@ -11,7 +11,8 @@ priv const CLAUDE_SIDE: u8 = 2
 priv const CLAUDE_LOOSE: u8 = 8     // the log does not say which answer it is
 priv const CLAUDE_DAILY: u8 = 16    // only the day is known, from the cache of BloodBar up to 0.11
 
-priv fn claude_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
+/// The folders of Claude and of its desktop app that belong to the main account.
+pub fn claude_own_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
     let custom = ""
     for h in env { if h.name == "CLAUDE_CONFIG_DIR" { custom = h.value.clone() } }
     let all: Vec<str> = []
@@ -20,7 +21,10 @@ priv fn claude_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs
         all.push("$home/.claude/projects")
         for name in ["local-agent-mode-sessions", "claude-code-sessions"] { claude_desktop("$home/Library/Application Support/Claude/$name", 0, mut all) }
     }
-    // Profiles of claude-swap: "1-work", "2-home".
+    claude_resolved(all)
+}
+/// Folders of claude-swap's profiles. They stay with the main account unless an added account has one as its sign-in folder.
+pub fn claude_swap_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
     let slots = "$home/.claude-swap-backup/sessions"
     let names: Vec<str> = []
     for e in std.sys.Fs.list(slots) ?? [] {
@@ -28,12 +32,28 @@ priv fn claude_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs
         if all_digits(e.name[0..dash].clone()) && to_number(e.name[0..dash].clone()) > 0.0 { names.push(e.name.clone()) }
     }
     names.sort()
+    let all: Vec<str> = []
     for n in names { all.push("$slots/$n/projects") }
+    claude_resolved(all)
+}
+priv fn claude_resolved(all: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for p in all {
         let real = if p.ends_with(".jsonl") { p.clone() } else { cost_folder(p) ?? continue }
-        if !out.contains(real) { out.push(real) }
+        if !out.contains(real.clone()) { out.push(real.clone()) }
     }
+    out
+}
+pub fn claude_roots_split(home: str, env: Vec<Header>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let own = claude_own_roots(home, env)
+    let extra: Vec<str> = []
+    for p in claude_swap_roots(home) { if !own.contains(p.clone()) && !extra.contains(p.clone()) { extra.push(p.clone()) } }
+    (own, extra)
+}
+priv fn claude_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
+    let (own, extra) = claude_roots_split(home, env)
+    let out = own
+    for p in extra { out.push(p.clone()) }
     out
 }
 // The desktop app keeps a small Claude folder, or an audit log, inside each of its sessions.
@@ -184,7 +204,9 @@ priv fn claude_next(mut c: CostIn) -> ClaudeRow {
 }
 
 priv fn claude_read(mut f: CostLog, stat: CostStat, mut run: CostRun) needs { std.sys.Fs, std.sys.Clock } {
-    let .Ok(fd) = try std.sys.Fs.open(f.name, .Read) else { return }
+    // Its old sums count until it can be read again.
+    let .Ok(fd) = try std.sys.Fs.open(f.name, .Read) else { f.done = false; f.shut = true; return }
+    f.shut = false
     let rows: Vec<ClaudeRow> = []
     let places: Map<u64, u64> = Map.new()
     let at: u64 = 0
@@ -229,17 +251,17 @@ priv struct ClaudeBest { rank: u8, log: u64, sum: CostRow }
 priv fn claude_total(mut run: CostRun, mut store: CostBook) -> Vec<CostRow> needs { std.sys.Fs } {
     let .Ok(fd) = try cost_reader(run.file) else { return store.total.clone() }
     defer std.sys.Fs.close_quiet(move fd)
-    let sums = CostSums {}
     let places = store.join_sessions()
     let order: Vec<u64> = []
     for gone in [false, true] { for i in 0..store.logs.len() { if store.logs[i].kept == gone { order.push(i) } } }
     let any_gone = store.logs.any({ f => f.kept })
     let keys: Vec<u64> = []
+    let answers: u64 = 0
     for i in order {
         let c = CostIn { b: store.logs[i].bytes(fd) }
         // Damaged: the next scan reads this log again.
         if c.b.is_empty() && store.logs[i].has_bytes() { store.logs[i].at = 0; store.logs[i].done = false; if !store.logs[i].kept { run.partial = true } }
-        while c.at < c.b.len() && !c.bad { let r = claude_next(mut c); if (r.marks & CLAUDE_LOOSE) == 0 { keys.push(r.key) } }
+        while c.at < c.b.len() && !c.bad { let r = claude_next(mut c); answers += 1; if (r.marks & CLAUDE_LOOSE) == 0 { keys.push(r.key) } }
     }
     keys.sort()
     // Nearly every answer exists once, so only the names that repeat are kept.
@@ -249,11 +271,15 @@ priv fn claude_total(mut run: CostRun, mut store: CostBook) -> Vec<CostRow> need
     let best: Map<u64, ClaudeBest> = Map.new()
     let loose: Set<u64> = Set.new()
     let used: Vec<bool> = Vec.filled(store.logs.len(), false)
+    // Each log is added up on its own, because one table for all of them would need more memory than everything else. Rows of a session in
+    // several logs then stay apart, which changes no sum. Only what is filled of the room takes memory.
+    let total: Vec<CostRow> = Vec.with_capacity(answers)
     for i in order {
         let kept = store.logs[i].kept
         let sub: u8 = if store.logs[i].name.contains("/subagents/") { 1 } else { 0 }
         let c = CostIn { b: store.logs[i].bytes(fd) }
         let mine: Vec<u64> = []
+        let sums = CostSums {}
         while c.at < c.b.len() && !c.bad {
             let r = claude_next(mut c)
             if c.bad || r.sum.model.to_u64() >= run.models.len() || r.sum.session.to_u64() >= places[i].len() { break }
@@ -268,12 +294,17 @@ priv fn claude_total(mut run: CostRun, mut store: CostBook) -> Vec<CostRow> need
             best.insert(r.key, ClaudeBest { rank, log: i, sum })
         }
         for k in mine { let _ = loose.insert(k) }
+        for x in sums.list { total.push(x) }
     }
-    best.for_each { _, b => sums.add(b.sum); used[b.log] = true }
+    let shared = CostSums {}
+    best.for_each { _, b => shared.add(b.sum); used[b.log] = true }
+    for x in shared.list { total.push(x) }
     // A log that is gone and whose answers are all in others, for example because it was moved.
+    let all = true
+    for i in 0..store.logs.len() { if !used[i] && store.logs[i].kept { all = false } }
+    if all { return total }
     let left: Vec<CostLog> = []
-    for i in 0..store.logs.len() { if used[i] || !store.logs[i].kept { left.push(store.logs[i].clone()) } }
-    if left.len() == store.logs.len() { return sums.list.clone() }
+    for i in 0..store.logs.len() { if used[i] || !store.logs[i].kept { left.push(cost_take(mut store.logs, i)) } }
     store.logs = left
     claude_total(mut run, mut store)
 }
@@ -317,6 +348,7 @@ priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befo
     if run.oldest < store.from { for i in 0..store.logs.len() { if !store.logs[i].kept { store.logs[i].at = 0; store.logs[i].done = false } } }
     let paths: Vec<str> = []
     for r in roots { if r.ends_with(".jsonl") { paths.push(r.clone()) } else { cost_walk(r, 32, mut paths) } }
+    let paths = owned_paths(paths, run)
     paths.sort()
     let known: Map<str, u64> = Map.new()
     // Kept sums stay beside a log that comes back under the same name; the total counts each answer once.
@@ -329,16 +361,19 @@ priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befo
         let stat = cost_stat(paths[i]) ?? continue
         if stat.size == 0 || stat.time.to_f64() / 1000000.0 < run.oldest { continue }
         if known.lookup(paths[i]) is .Some(k) {
-            files.push(std.mem.replace(mut store.logs[k], CostLog { name: "" }))
+            files.push(cost_take(mut store.logs, k))
         } else { files.push(CostLog { name: paths[i].clone() }) }
         stats.push(stat)
     }
     // Claude Code deletes its logs after a while. Their sums stay.
     let gone: Vec<CostLog> = []
-    for f in store.logs {
+    for i in 0..store.logs.len() {
+        let f = cost_take(mut store.logs, i)
         if f.name.is_empty() { continue }
+        // An old log in another account's folder is no longer this account's, whether it is gone or not.
+        if !run.owner.is_empty() && !run.claim.owns_path(run.owner, f.name) { fresh = true; continue }
         if !f.has_bytes() || (!f.kept && cost_stat(f.name).is_some()) || f.time.to_f64() / 1000000.0 < run.oldest { fresh = true; continue }
-        let g = f.clone()
+        let g = f
         if !g.kept { g.kept = true; g.done = true; fresh = true }
         gone.push(g)
     }
@@ -352,7 +387,7 @@ priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, befo
         claude_read(mut files[i], stats[i], mut run)
         fresh = true
     }
-    for g in gone { files.push(g.clone()) }
+    for i in 0..gone.len() { files.push(cost_take(mut gone, i)) }
     store.logs = files
     run.partial = run.stop
     if fresh || store.partial != run.partial {

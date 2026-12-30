@@ -1,0 +1,134 @@
+namespace bloodbar
+
+// The log file, and what `--verbose` says while a check runs. Both are made from the record of a check only, which cannot hold a key, an
+// account's name or a service's words. See check_steps.blood.
+
+pub const LOG_LEVELS: [(str, str); 4] = [("off", "Off"), ("problems", "Problems only"), ("checks", "Every check"), ("steps", "Every step")]
+pub const LOG_NAME: str = "bloodbar.log"
+priv const LOG_OLD: str = "bloodbar.old.log"
+/// The most that one of the two files may have.
+pub const LOG_MOST: u64 = 500000
+/// The most that waits in memory for its turn.
+pub const LOG_WAITING: u64 = 50000
+
+/// An unknown level counts as off.
+pub fn log_level_of(s: Settings) -> str { if LOG_LEVELS.any({ x => x.0 == s.logLevel }) { s.logLevel.clone() } else { "off" } }
+/// The provider, and the number of an added account instead of its name.
+pub fn log_who(id: str, s: Settings) -> str { let n = account_number(id, s); "${listed_name(kind_of(id)).text()}${if n > 1 { " $n" } else { "" }}" }
+priv fn step_failed(step: CheckStep) -> bool {
+    match step {
+        .Source { end, .. } => end != .Fine, .Request { end, .. } => end != .Fine, .Browser { end, .. } => end == .Locked || end == .Unreadable
+        .Program { answered, .. } => !answered, .Uses { found, .. } => !found, .Folder { .. } => false
+    }
+}
+pub fn step_line(step: CheckStep) -> str {
+    let (kind, name, words) = step.row()
+    let what = match kind { 0 => "source", 1 => "request", 2 => "browser", 3 => "program", _ => "folder" }
+    if words.is_empty() { "$what $name" } else { "$what $name: $words" }
+}
+/// What a check adds to the log, or "". A failed check always says which steps failed.
+pub fn log_lines(r: Report, s: Settings) -> str {
+    let level = log_level_of(s)
+    if level == "off" { return "" }
+    let who = log_who(r.provider, s)
+    let c = r.record()
+    if level == "problems" && c.end == .Fine { return "" }
+    let start = "${iso(c.at)} $who"
+    let out = "$start: ${step_words(c.end)}\n"
+    for x in c.steps { if level == "steps" || (c.end != .Fine && step_failed(x)) { out.push("$start  ${step_line(x)}\n") } }
+    out
+}
+priv fn write_end(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Fs.size(fd)?
+    // A full disk must not leave half a line.
+    if (try std.sys.Fs.write_at(fd, end, bytes)) != .Ok(bytes.len()) { std.sys.Fs.truncate(fd, end)? }
+}
+priv fn add_entry(folder: str, text: str) needs { std.sys.Fs } {
+    if text.len() > LOG_MOST { return }
+    let path = "$folder/$LOG_NAME"
+    if (try std.sys.Fs.lstat(path)) is .Ok(old) {
+        if !(old.kind is .File) { return }
+        // Bigger than BloodBar makes one, so it would stay that big as the older file.
+        if old.len > LOG_MOST { if (try std.sys.Fs.remove(path)).is_err() { return } }
+        // Others could read this one, and a new name would not change that. So its text moves into a file of the user's own.
+        else if old.mode % 64 != 0 {
+            let .Ok(kept) = try std.sys.Fs.read_regular_bounded_nofollow(path, LOG_MOST) else { return }
+            if (try write_private("$folder/$LOG_OLD", kept.view_of())).is_err() || (try std.sys.Fs.remove(path)).is_err() { return }
+        } else if old.len + text.len() > LOG_MOST { if (try std.sys.Fs.rename(path, "$folder/$LOG_OLD")).is_err() { return } }
+    }
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) else { return }
+    let _ = try write_end(fd, std.bytes.of_str(text).view_of())
+    let _ = try std.sys.Fs.close(move fd)
+}
+/// Adds entries at the end. False when another copy of BloodBar has the log right now, because nobody waits for it. Whatever else goes
+/// wrong here is not worth another try.
+pub fn write_log(folder: str, entries: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if folder.is_empty() { return true }
+    let lock = match try std.sys.Fs.lock_path_within("$folder/$LOG_NAME", std.time.millis(0)) { .Ok(x) => move x, .Err(e) => return !(e.kind is .TimedOut) }
+    for x in entries { add_entry(folder, x) }
+    std.sys.Fs.Lock.release(move lock)
+    true
+}
+/// The log of a program that has the results of checks. A copy that only asks for another one never writes: whoever started it would wait
+/// for its end. A late or a lost line is better than a late figure, so what finds the log in use stays here until the next time.
+pub struct LogBook { waiting: Vec<str> = [], missing: u64 = 0 }
+/// Call this once the results are shown. A check without a record broke down and could not say anything itself.
+pub fn LogBook.add(mut b: LogBook, folder: str, s: Settings, done: Vec<Report>) needs { std.sys.Fs, std.sys.Clock } {
+    if log_level_of(s) == "off" { b.waiting = []; b.missing = 0; return }
+    let new: Vec<str> = []
+    for r in done {
+        // The number of an account that is gone would be another one's.
+        let text = if is_known(r.provider, s) { log_lines(r, s) } else { "" }
+        if !text.is_empty() { new.push(text) }
+    }
+    let all = b.waiting.clone()
+    if b.missing > 0 { all.push("${iso(now_ms())} ${if b.missing == 1 { "1 entry is" } else { "${b.missing} entries are" }} missing\n") }
+    for x in new { all.push(x.clone()) }
+    if all.is_empty() { return }
+    if write_log(folder, all) { b.waiting = []; b.missing = 0; return }
+    let size: u64 = 0
+    for x in b.waiting { size += x.len() }
+    for x in new {
+        // After the first one that does not fit, none does, so the gap is in one place.
+        if b.missing > 0 || size + x.len() > LOG_WAITING { b.missing += 1 } else { size += x.len(); b.waiting.push(x.clone()) }
+    }
+}
+
+// ---- On the command line ----
+
+/// Says each step on standard error while the check runs, so that one that hangs can be seen.
+pub layer Notes.Aloud(who: str): Notes needs { std.sys.Stdio } {
+    fn begin(name: ListedName) { std.sys.Stdio.eprintln("$who: asking ${if name.is_other() { "another server or program" } else { name.text() }}…") }
+    fn add(step: CheckStep) { std.sys.Stdio.eprintln("$who: ${step_line(step)}") }
+}
+/// What the search for programs added after the check.
+pub fn say_programs(who: str, r: Report) needs { std.sys.Stdio } {
+    if r.details is .Some(c) { for x in c.steps { if x is .Uses { .. } { std.sys.Stdio.eprintln("$who: ${step_line(x)}") } } }
+}
+
+// ---- In Settings ----
+
+pub fn log_group(d: Desk) -> DeskGroup {
+    let level = log_level_of(d.settings)
+    DeskGroup { title: "Log", lines: [
+        DeskLine { key: "log", title: "Write a log", note: match level {
+            "problems" => "Only checks that failed, and which steps did.", "checks" => "Each check with its result, and the steps that failed.", "steps" => "Each check with everything that was tried."
+            _ => "BloodBar writes nothing down. Turn this on to find out why a check fails now and then."
+        }, control: .Choice { options: LOG_LEVELS.to_vec(), now: level.clone() } }
+        DeskLine { key: "log-open", title: "Log file", note: if !d.logged { "There is none yet. It will be $LOG_NAME in the settings folder." } else if level == "off" { "What was written stays in the settings folder until you delete it: $LOG_NAME, and $LOG_OLD with older entries." } else { "$LOG_NAME in the settings folder, and $LOG_OLD with older entries." }, control: .Buttons { list: [
+            Press { key: "log-open", title: "Open" }, Press { key: "log-delete", title: "Delete", enabled: d.logged }
+        ], busy: false } }
+    ], foot: "It stays on this Mac, at most 1 MB, and has no keys, account names or answers in it." }
+}
+pub fn open_log(mut d: Desk) needs { DeskWork } {
+    let path = "${d.at.folder}/$LOG_NAME"
+    if !(std.sys.Fs.exists(path) ?? false) { d.note = if log_level_of(d.settings) == "off" { "There is no log yet. Choose first what BloodBar writes down." } else { "There is no log yet. It begins with the next check that fits your choice." }; return }
+    if !Hands.open(path) { d.note = "macOS did not open the log." }
+}
+/// Whether there is something to delete. A link counts too, and only the link would go.
+pub fn has_log(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat("$folder/$LOG_NAME")).is_ok() || (try std.sys.Fs.lstat("$folder/$LOG_OLD")).is_ok() }
+pub fn delete_log(mut d: Desk) needs { std.sys.Fs } {
+    for name in [LOG_NAME, LOG_OLD] { let _ = try std.sys.Fs.remove("${d.at.folder}/$name") }
+    d.logged = has_log(d.at.folder)
+    d.note = if d.logged { "BloodBar could not delete the log in the settings folder." } else { "" }
+}

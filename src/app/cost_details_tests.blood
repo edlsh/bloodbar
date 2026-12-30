@@ -225,11 +225,14 @@ test "cost: Claude's input leaves out the cache, and unfinished requests are cou
         assert all.get("inputTokens").num() == .Some(100.0) && all.get("cacheReadTokens").num() == .Some(200.0) && all.get("cacheCreationTokens").num() == .Some(300.0) && all.get("totalTokens").num() == .Some(640.0)
         assert all.get("incompleteRequestCount").num() == .Some(1.0) && all.get("coverage").get("unmetered").num() == .Some(1.0) && j.get("incompleteRequestCount").num() == .Some(1.0)
         assert costly_ask(d, "claude", CostFlags { days: .Some("7") }).contains("  ·  1 request unfinished\n")
+        std.sys.write_text("$d/data/prices.txt", "")?
+        assert costly_said(d, ["cost", "--provider", "claude"]).contains("  Last 30 days: $$0.00  ·  640 tokens  ·  1 request unfinished\n")
         // Alone it says nothing about tokens or costs.
         costs_put("$d/.claude/projects/p/s1.jsonl", [guess])?
         let alone = J.of(std.json.Doc.parse(costly_json(d, "claude", CostFlags { days: .Some("7") }))?).list()[0].get("totals")
         assert alone.get("totalTokens").num().is_none() && alone.get("totalCost").num().is_none()
         assert costly_ask(d, "claude", CostFlags { days: .Some("7") }).contains("  Last 7 days: cost not known  ·  1 request unfinished\n")
+        assert costly_said(d, ["cost", "--provider", "claude"]) == "0 Claude\n  Last 30 days: cost not known  ·  1 request unfinished\n"
         // Claude Code deletes its logs after 30 days. One old request proves nothing, because its session can have gone on since.
         costs_put("$d/.claude/projects/p/s2.jsonl", [cl("2026-08-20T15:00:00.000Z", "m5", "q5", "claude-haiku-4-5", [1, 0, 0, 0], ""), cl(at, "m6", "q6", "claude-haiku-4-5", [1, 0, 0, 0], "")])?
         assert !costly_ask(d, "claude", CostFlags { days: .Some("30") }).contains("incomplete")
@@ -290,12 +293,12 @@ test "cost: compressed logs that nobody read make a period incomplete, and only 
         std.sys.Fs.remove_tree("$d/data")?
         std.sys.Fs.remove("$d/.codex/sessions/2026/10/20/rollout-2026-10-20T10-00-00-cccc.jsonl")?
         std.sys.Fs.remove("$d/.codex/sessions/2026/10/20/rollout-2026-10-20T10-00-00-dddd.jsonl")?
-        assert costly_ask(d, "codex", CostFlags { days: .Some("30") }).contains("  Last 30 days: no sessions found  ·  incomplete\n")
+        assert costly_ask(d, "codex", CostFlags { days: .Some("30") }).contains("  Last 30 days: cost not known  ·  incomplete\n")
         assert costly_ask(d, "codex", CostFlags { summary: true, days: .Some("30") }).contains("\"history\":{\"totalTokens\":null,\"costUSD\":null")
     }
 }
 
-priv fn costly_said(d: str, words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn costly_said(d: str, words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     provide { std.sys.Stdio.Capture } {
         let code = provide { std.sys.Clock.Nov10 } { cost_command(Settings {}, costly_place(d), options(words) ?? Options {}) }
         "$code ${std.sys.Stdio.Capture.stdout_text() ?? "?"}"
@@ -342,6 +345,7 @@ test "cost: both, twice the same and several accounts, with a period" {
         assert costly_said(d, "cost --provider claude,both --days 7".split(" ")) == "0 $claude$codex"
         assert costly_said(d, "cost --provider both --summary-only".split(" ")).starts_with("1 ")
         assert costly_said(d, "cost --provider codex,ghost --days 7".split(" ")).starts_with("1 ")
+        assert cost_flags_problem(["codex", "claude"], CostFlags { remote: .Some("mini") }).contains("--provider codex")
         let j = J.of(std.json.Doc.parse(costly_said(d, "cost --provider both --days 7 --json".split(" ")).replace("0 [{\"provider", "[{\"provider"))?).list()
         assert j.map({ x => x.get("provider").str() ?? "" }) == ["codex", "claude"]
     }
@@ -501,7 +505,7 @@ test "cost: an account whose folder is a link says so, and has no sums" {
         std.sys.Fs.make_dir_all("$d/data/accounts")?
         std.sys.Fs.symlink("$d/elsewhere", "$d/data/accounts/codex@Work")?
         let said = costly_ask(d, "codex@Work", CostFlags { days: .Some("30") })
-        assert said.contains("  Last 30 days: no sessions found  ·  incomplete\n") && said.contains("  The account's folder is a link, so its logs are not read.") && !said.contains("tokens")
+        assert said.contains("  Last 30 days: cost not known  ·  incomplete\n") && said.contains("  The account's folder is a link, so its logs are not read.") && !said.contains("tokens")
         let j = J.of(std.json.Doc.parse(costly_json(d, "codex@Work", CostFlags { days: .Some("30") }))?).list()[0]
         assert j.get("historyGaps").list().map({ x => x.str() ?? "" }) == ["missing-logs"] && j.get("totals").get("totalTokens").num().is_none() && j.get("sessionCostUSD").num().is_none()
     }
@@ -549,6 +553,13 @@ test "cost: no text of a log can steer the terminal, in JSON either, and the hom
         assert place.contains("/work/odd\u{202e}\u{2066}\u{2029}\u{e9}")
         assert calm_json("a\u{e9}\u{20ac}\u{1f600}\u{85}z") == "a\u{e9}\u{20ac}\u{1f600}\\u0085z"
     }
+}
+
+test "cost: a scan that did not finish does not say today cost nothing" {
+    let h = History { currency: "USD", historyDays: 30.0, historyLabel: COSTS_SO_FAR.clone(), windowEnd: "2026-11-10", entries: [] }
+    assert cost_today_line(h, 0.0, false) == "  Today: not known  ·  not all logs were read yet"
+    let full = History { currency: "USD", historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-11-10", entries: [] }
+    assert cost_today_line(full, 0.0, false) == "  Today: $$0.00"
 }
 
 test "cost: without a new flag the text and the JSON are what they were" {

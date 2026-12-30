@@ -1,0 +1,65 @@
+namespace bloodbar
+
+// Asks Augment's site about the browser's session now and then, because a session that is used ends later.
+
+/// The setting that turns this on.
+pub const AUGMENT_ALIVE: str = "AUGMENT_KEEPALIVE"
+priv const AUGMENT_WISH: str = "augment.renew"
+priv const AUGMENT_STATE: str = "augment.session"
+priv const AUGMENT_PAUSE: f64 = 1800000.0
+// After so many refusals the same cookies are not tried again, unless the user asks.
+priv const AUGMENT_TRIES: u64 = 3
+
+/// `mark` is a hash of the session's cookies, `lost` how often in a row the site refused them.
+@derive(std.Json)
+priv struct AugmentSession { at: f64 = 0.0, mark: str = "", lost: u64 = 0 }
+/// Has the next check renew the session, also when the setting is off.
+pub fn wish_renewal() needs { Memory } { Memory.keep(AUGMENT_WISH, "1") }
+
+/// Whether the site knows the session, or nothing when it did not say.
+priv fn augment_knows(ctx: Ctx, cookies: str) -> Option<bool> needs { Net } {
+    let refused = false
+    for path in ["auth/session", "session", "user"] {
+        let a = ask("https://app.augmentcode.com/api/$path").within(10).with("Cookie", cookies).with("Accept", "application/json")
+        let .Ok(r) = try ctx.send(a.with("Origin", "https://app.augmentcode.com").with("Referer", "https://app.augmentcode.com")) else { continue }
+        if r.status == 401 { refused = true }
+        if r.status != 200 { continue }
+        let d = r.doc() ?? continue
+        for name in ["user", "email", "session"] { if !J.of(d).get(name).absent() { return .Some(true) } }
+    }
+    if refused { .Some(false) } else { .None }
+}
+/// Renews the session when it is time or the user asked for it. Returns whether the site last said that it has ended.
+pub fn augment_renew(ctx: Ctx) -> bool needs { Net } {
+    if ctx.setting("SOURCE_MODE") == "cli" { return false }
+    let wished = !Memory.recall(AUGMENT_WISH).is_empty()
+    if wished { Memory.keep(AUGMENT_WISH, "") }
+    if !wished && ctx.setting(AUGMENT_ALIVE) != "on" { return false }
+    let mine: Vec<str> = []
+    let marks = ""
+    for s in ctx.sessions {
+        let own = keep_cookies(s.header, AUGMENT_NAMES)
+        if own.is_empty() && ctx.setting("COOKIE_MODE") != "manual" { continue }
+        mine.push(s.header.clone())
+        marks.push("${if own.is_empty() { s.header } else { own }}|")
+    }
+    if mine.is_empty() { return false }
+    let mark = key_mark(marks)
+    let old = std.json.decode<AugmentSession>(Memory.recall(AUGMENT_STATE)) ?? AugmentSession {}
+    let same = old.mark == mark
+    let age = ctx.now - old.at
+    let early = age >= 0.0 && age < AUGMENT_PAUSE
+    // Other cookies after a refusal are a new sign-in, which does not have to wait.
+    if !wished && ((same && old.lost >= AUGMENT_TRIES) || (early && (same || old.lost == 0))) { return same && old.lost > 0 }
+    let lost: u64 = if same && !wished { old.lost } else { 0 }
+    let refused = false
+    let alive = false
+    for cookies in mine {
+        let known = augment_knows(ctx, cookies)
+        if known == .Some(true) { alive = true; break }
+        if known == .Some(false) { refused = true }
+    }
+    if alive { lost = 0 } else if refused { lost += 1 }
+    Memory.keep(AUGMENT_STATE, std.json.encode(AugmentSession { at: ctx.now, mark, lost }))
+    lost > 0
+}

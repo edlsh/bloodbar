@@ -44,6 +44,7 @@ JSON stays as it was. There a request without a known price has the cost 0, and 
 | `--group-by project\|session` | A line per project, or per session. Only this shows names of folders or session IDs. |
 | `--json`, `--pretty` | JSON, and with line breaks. |
 | `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
+| `--remote HOST` | Also the Codex costs of another computer. Needs `--provider codex` and at most 365 days. |
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
@@ -60,7 +61,16 @@ BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` a
   with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log of Codex or Claude that
   BloodBar is not allowed to read is left out without a word.
 
-Exit code: 0, 1 for a wrong value, 64 for an unknown flag.
+**Another computer.** `bloodbar cost --provider codex --remote mini` shows this computer and `mini`, each on its own. They are not added
+up, because the same session can be on both. BloodBar asks through your own SSH setup, so `HOST` is what you would type after `ssh`; ports
+and other options belong in `~/.ssh/config`. It never asks for a password, and refuses a computer that SSH does not know yet or whose key
+has changed. A program that keeps your SSH keys may still ask you to allow their use. BloodBar or CodexBar has to be installed there, in a
+version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
+names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
+SSH gets only the environment variables that it needs, so no keys that are in others.
+
+Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
+another computer.
 
 ## `bloodbar dashboard`
 
@@ -112,7 +122,7 @@ Settings › Advanced › Web Dashboard runs the same server while BloodBar is i
 | `GET /` | no | The page. It asks for the token and holds no data itself. |
 | `GET /icons/ID.png` | no | A provider's icon, the same for everybody. Black where it is solid; the page gives it the provider's colour. |
 | `GET /health` | no | `{"status":"ok","version":"…"}` |
-| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. |
+| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. Its `settingsSince` changes when the settings do: forget older answers then, because the same ID can stand for another account. |
 | `GET /usage` | yes | The raw reports, as in `usage --json`. `?provider=ID`, and with it `&allAccounts=true`. |
 | `GET /cost` | yes | Costs from the session logs of Codex and Claude. Disabled (403) with `--no-cost`. |
 | `GET /accounts`, `/accounts/ID` | yes | The accounts of providers that have more than one. |
@@ -134,7 +144,9 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `staleAfterSeconds`: three times the refresh interval, at least 180.
 - `providers[]`: `id`, `name`, `enabled`, `source`, `status`, `identity` (`accountEmail`, `plan`), `windows`, `credits`, `cost`, `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
   own `reason`), `updatedAt`, `pluginDetails`, and `accounts` with `--all-accounts`.
-- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. Two counts say that a cost is too low, and
+- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. `todayUSD` is null when the logs were last
+  read before today. No day is later than today on this computer: what a service that counts in UTC dates one day ahead is in today's, and
+  later dates are left out. Two counts say that a cost is too low, and
   are absent when it is complete. `incompleteRequestCount`: requests of Claude that never finished, which no figure includes.
   `unpricedRequestCount`: requests without a known price; their tokens are counted elsewhere. For the sums they are called
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When

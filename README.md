@@ -282,7 +282,8 @@ After you installed something, **Refresh Now** and **Check Now** ask again. The 
 | `aws` | `AWS_CLI_PATH` | The search goes on |
 
 Settings counts before the variable, and a choice is for all accounts. Apps opened from Finder usually don't get variables that you set
-in your shell's files.
+in your shell's files. During a check, a tool gets no program that opens a browser, so no sign-in page appears by itself.
+**Sign In…** can open one.
 
 </details>
 

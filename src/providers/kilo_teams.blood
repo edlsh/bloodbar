@@ -1,0 +1,75 @@
+namespace bloodbar
+
+// The organizations of a Kilo sign-in, next to its personal account. The figures themselves are read in kilo.blood.
+
+/// The setting with the IDs of the organizations to show.
+pub const KILO_TEAMS: str = "KILO_ORGANIZATIONS"
+/// Each one is a request of its own at every check.
+pub const KILO_MOST: u64 = 10
+priv const KILO_LIST_KEY: str = "kilo.organizations"
+priv const KILO_LIST_URL: str = "https://app.kilo.ai/api/trpc/user.getOrganizations?batch=1&input=%7B%220%22:%7B%22json%22:null%7D%7D"
+priv const KILO_PROFILE_URL: str = "https://api.kilo.ai/api/profile"
+
+@derive(std.Json)
+pub struct KiloTeam { id: str, name: str, role: str = "" }
+/// What the last list said, and when that was; 0 before the first one.
+@derive(std.Json)
+pub struct KiloTeams { at: f64 = 0.0, list: Vec<KiloTeam> = [] }
+pub fn kept_kilo_teams() -> KiloTeams needs { Memory } { std.json.decode<KiloTeams>(Memory.recall(KILO_LIST_KEY)) ?? KiloTeams {} }
+pub fn KiloTeams.find(s: KiloTeams, id: str) -> Option<KiloTeam> {
+    for x in s.list { if x.id == id { return .Some(x.clone()) } }
+    .None
+}
+/// The chosen IDs. Each becomes a request header, so anything but a plain ID is left out.
+pub fn kilo_chosen(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") { let id = trim(part); if is_name(id, 200) && !out.contains(id) && out.len() < KILO_MOST { out.push(id) } }
+    out
+}
+/// The organizations of an answer, or nothing when it has no list.
+pub fn kilo_team_list(root: J) -> Option<Vec<KiloTeam>> {
+    let data = (if root.is_list() { root.at(0) } else { root }).get("result").get("data")
+    let all = data.get("json")
+    for x in [root.get("organizations"), data.get("json").get("organizations"), data] { if !all.is_list() && x.is_list() { all = x } }
+    if !all.is_list() { return .None }
+    let out: Vec<KiloTeam> = []
+    for x in all.list() {
+        let id = x.get("id").str() ?? ""
+        if !is_name(id, 200) || out.any({ o => o.id == id }) { continue }
+        out.push(KiloTeam { id: id.clone(), name: first_chars(trim((x.get("name").text() ?? id).replace("\n", " ")), 40), role: first_chars(x.get("role").text() ?? "", 40) })
+    }
+    .Some(out)
+}
+priv fn kilo_look_up(ctx: Ctx, token: str) needs { Net } {
+    let .Ok(first) = try ctx.send(ask(KILO_LIST_URL).within(10).with("Authorization", "Bearer $token")) else { return }
+    // Kilo's older servers have the list only in the profile.
+    let r = if first.status == 404 { ctx.extra(ask(KILO_PROFILE_URL).with("Authorization", "Bearer $token")) ?? return } else { first }
+    if !r.ok() { return }
+    let d = r.doc() ?? return
+    let list = kilo_team_list(J.of(d)) ?? return
+    Memory.keep(KILO_LIST_KEY, std.json.encode(KiloTeams { at: ctx.now, list }))
+}
+priv fn kilo_lost(id: str, name: str, why: str) -> Extra { Extra { id: "organization-$id", title: name.clone(), window: Limit { usedPercent: 0.0, resetDescription: .Some(why.clone()) }, usageKnown: false } }
+/// Adds the chosen organizations to the figures of the personal account. What goes wrong with one only concerns that one.
+pub fn kilo_with_teams(ctx: Ctx, token: str, move out: Snapshot) -> Snapshot needs { Net } {
+    if !ctx.setting("BY_HAND").is_empty() { kilo_look_up(ctx, token) }
+    let chosen = kilo_chosen(ctx.setting(KILO_TEAMS))
+    if chosen.is_empty() { return out }
+    let known = kept_kilo_teams()
+    let all: Vec<Ask> = []
+    for id in chosen { all.push(kilo_ask(token).with("X-KILOCODE-ORGANIZATIONID", id)) }
+    let answers = ctx.send_all(move all)
+    let plans: Vec<Row> = []
+    for i in 0..chosen.len() {
+        let id = chosen[i].clone()
+        let name = (known.find(id) ?? KiloTeam { id: id.clone(), name: first_chars(id, 20) }).name
+        let r = match answers[i] { .Ok(x) => x.clone(), .Err(_) => { out.extraWindows.push(kilo_lost(id, name, "No answer")); continue } }
+        let s = match try kilo_read(r) { .Ok(x) => x, .Err(f) => { out.extraWindows.push(kilo_lost(id, name, if f.kind == "authentication-expired" { "No access" } else { "Unavailable" })); continue } }
+        if s.primary is .Some(w) { out.extraWindows.push(Extra { id: "organization-$id-credits", title: "$name credits", window: w.clone() }) }
+        if s.secondary is .Some(w) { out.extraWindows.push(Extra { id: "organization-$id-pass", title: "$name Kilo Pass", window: w.clone() }) }
+        if s.primary.is_none() && s.secondary.is_none() { out.extraWindows.push(kilo_lost(id, name, "No credits")) }
+        if s.identity is .Some(i) { if i.loginMethod is .Some(t) { if !t.is_empty() { plans.push(row(name, t)) } } }
+    }
+    if !plans.is_empty() { out.details.push(section("Organizations", plans)) }
+    out
+}

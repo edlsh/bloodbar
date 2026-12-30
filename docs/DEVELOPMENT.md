@@ -9,10 +9,25 @@ tools/install.sh          # builds, replaces /Applications/BloodBar.app and star
 Code would start it with your real sign-in, and plain `blood test` does not prevent that. In the sandbox only the system's programs,
 the compiler and the tests' own files can start. Your home folder (except this project and Blood's cache), your Keychain, the apps,
 `/opt`, `/usr/local` and every other computer are out of reach. The script first tries the most important of these rules, with harmless
-commands and a stand-in for an installed program, and stops if one does not hold. It does not try every rule: writing outside of the
-tests' own folders, for example, is forbidden but not tried. Programs that listen on this Mac can be reached, but tests can stop only
+commands and a stand-in for an installed program, and stops if one does not hold. It does not try every rule: writing into your home
+folder, for example, is forbidden but not tried. Programs that listen on this Mac can be reached, but tests can stop only
 what they started. The script cannot run inside another sandbox, and tests cannot use `ps`, which macOS starts in no sandbox. When
 Blood's cache is empty, run `blood pkg fetch` first, because the tests cannot download packages.
+
+macOS saves some things for a program through services that run outside of its sandbox, whatever `HOME` says. A test that used
+`NSUserDefaults` or `setFrameAutosaveName:` once left a file in the real `~/Library/Preferences`. The script therefore refuses the services
+for preferences, recent documents, the list of known apps, notices, login items, windows to reopen, downloads in the background, the
+newer Keychain and messages to other programs, and tries this before each run. A preference that a test sets lasts only as long as its
+process. Nothing is saved, and the test can pass all the same. Tests also cannot read your preferences, but AppKit still tells them
+whether this Mac is light or dark.
+
+Tests can still write files in `/private/tmp` and other shared folders outside of your home folder. The sandbox also cannot protect your
+clipboard, because macOS has one service for all clipboards. A test or hidden preview must make its own with `pasteboardWithUniqueName`,
+and hand it to a function that would take yours. The hidden previews run outside of the sandbox, so they must not save a preference
+either, for example with `setFrameAutosaveName:`. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
+line breaks one of these rules, so it needs Node. A preview is every file or folder with "preview" in its name, and every program next to
+the app. The check follows calls by name. It misses a click or key that AppKit itself delivers, a function that is passed on without being
+called, and C code.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
 run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the
@@ -52,11 +67,12 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
+    `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
@@ -78,6 +94,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
+| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard or save a preference, and checks the rules themselves with invented source. |
 | `node --test tools/leftovers.test.mjs` | Leaves programs running on purpose, in a small project of its own, and fails when `tools/test.sh` does not stop and name them. |
 | `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
@@ -99,6 +116,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
    small one with an API key.
 2. Add it to `catalog`, `wiring`, `looks` and `plans` in `tools/wiring`, and its icon to `assets/icons`.
    In `wiring`, `dashboards` has the usage pages of other regions or tenants, and `charges` says what being asked costs.
+   `key_pages` has the page where the user creates a key, when the dashboard is another one. Its button is called
+   "Open API Keys"; `key_label` is for a page that is something else.
    Credits and spending next to a quota belong in `src/providers/extra.blood`, for the "Show extra usage" switch.
 3. Run `bun tools/generate.mjs` and `swift tools/masks.swift`.
 4. Test it with invented answers, as in `src/app/accounts_tests.blood`.
@@ -135,12 +154,16 @@ continued Codex session goes on after the log that it continues is gone, what is
 `cost_source` returns.
 
 Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
-form while a second copy stays as it was, the difference can count twice. When a continued session has two copies and one is deleted
-after the other was unused for days, an amount can go missing later.
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
 combined spending leaves out what Pi used through it, up to the last day of that report.
+
+Use with tokens but a cost of 0 or none counts in `unpricedRequestCount`, unless the model is known to be free: see `free_model`,
+`pi_free` and `unpriced_requests`. This also holds for LiteLLM and Cloudflare. OpenRouter reports what it charged, so its 0 stays a 0.
+OpenCode writes cost and tokens together, so an answer without a cost is left out as unfinished.
 
 ## The quota feed
 

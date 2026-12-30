@@ -1,0 +1,132 @@
+namespace bloodbar
+
+// Starts claude-swap after a click in the menu, and never for anything else. It renews sign-ins and writes them back, so it is never
+// stopped halfway: it has no time limit, runs in a session of its own and goes on when BloodBar quits. Its answer goes to a file, because
+// a pipe would break with the menu.
+
+/// What the user clicked: a switch to this account, or an update when the number is 0.
+@derive(std.Json)
+pub struct SwapWish { number: u64 = 0, email: str = "", space: str = "", name: str = "" }
+@derive(std.Json)
+pub struct SwapRun { pid: u64, at: f64, wish: SwapWish }
+/// `child` is for noticing its end. Let it go with `leave_swap`, never with `abort`.
+pub linear struct SwapStart { run: SwapRun, why: str = "", child: Vec<std.sys.IoChild> }
+priv const SWAP_RUN: str = "claude-swap-run.json"
+priv const SWAP_ANSWER: str = "claude-swap-answer.json"
+priv const SWAP_SLOW: f64 = 60000.0
+priv const SWAP_FORGET: f64 = 86400000.0
+
+pub fn SwapWish.args(w: SwapWish) -> Vec<str> { if w.number == 0 { ["--list", "--json"] } else { ["--switch-to", "${w.number}", "--json"] } }
+pub const UPDATE_SWAP: str = "Update with claude-swap"
+pub const SWITCH_TO: str = "Switch Claude Code to"
+/// Has to be seen or heard before the click, because a switch acts at once.
+pub const SWITCH_RISK: str = "Open Claude Code sessions may stop"
+/// The native item. It says the same as the drawing does under the pointer, for the keyboard and VoiceOver.
+pub fn switch_title(w: SwapWish) -> str { "$SWITCH_TO ${w.name}  ·  $SWITCH_RISK" }
+/// For Settings. By claude-swap's documentation, and BloodBar never changes that setting itself.
+pub const SESSIONS_STOP: str = "A switch changes the sign-in of Claude Code. It can stop open Claude Code sessions with a question and end the background agents in them."
+pub const SESSIONS_GO_ON: str = "“cswap config set claude.disableAccountDialog true” lets sessions that you start later carry on; the new account then sees what was said in them."
+/// What the menu says about the last click: that it is still at work, or what came of it.
+@derive(std.Json)
+pub struct SwapNote { busy: bool = false, words: str = "", bad: bool = false }
+/// Whether a click can have claude-swap update its figures.
+pub fn swap_updates(x: Switcher) -> bool { x.source == SWAP && x.known && x.accounts.len() > 0 }
+/// The accounts that a click can switch to.
+pub fn swap_choices(x: Switcher) -> Vec<SwapWish> {
+    let out: Vec<SwapWish> = []
+    if x.source != SWAP || !x.known { return out }
+    for a in x.accounts { if !a.active { out.push(SwapWish { number: a.number, email: a.email.clone(), space: a.space.clone(), name: x.name(a) }) } }
+    out
+}
+/// What the menu says while it runs.
+pub fn SwapRun.words(r: SwapRun, now: f64) -> str {
+    let what = if r.wish.number == 0 { "claude-swap is updating its accounts" } else { "claude-swap is switching to ${r.wish.name}" }
+    if now - r.at < SWAP_SLOW { "$what…" } else { "Still running: $what. BloodBar does not stop it." }
+}
+// The list can have changed since the menu was drawn, and claude-swap uses the numbers again.
+priv fn swap_refusal(w: SwapWish, folder: str, now: f64) -> str needs { Tool } {
+    let list = read_swap(folder, now)
+    if !list.known { return if list.note.is_empty() { SWAP_NEWER.clone() } else { list.note.clone() } }
+    if w.number == 0 { return "" }
+    for a in list.accounts { if a.number == w.number && a.email == w.email && a.space == w.space { return "" } }
+    "Not switched: claude-swap’s list has changed, and number ${w.number} is no longer ${w.name}."
+}
+priv fn swap_alive(r: SwapRun) -> bool needs { std.sys.Process } { r.pid > 0 && (try std.sys.Process.kill(r.pid, 0)).is_ok() }
+priv fn swap_noted(folder: str) -> Option<SwapRun> needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/$SWAP_RUN", 65536) else { return .None }
+    (try std.json.decode_bytes<SwapRun>(b)).ok()
+}
+/// The run that has not ended yet, also one that an earlier start of BloodBar began.
+pub fn swap_running(folder: str, now: f64) -> Option<SwapRun> needs { std.sys.Fs, std.sys.Process } {
+    let r = swap_noted(folder) ?? return .None
+    // The number of a process is used again some day.
+    if now - r.at > SWAP_FORGET || !swap_alive(r) { .None } else { .Some(r) }
+}
+/// Starts claude-swap with fixed arguments and nothing to read, so that a question in it cannot wait unseen.
+pub fn start_swap(w: SwapWish, s: Settings, at: Place, linux: bool, now: f64) -> SwapStart needs { Machine } {
+    if !switcher_on(s, SWAP) { return swap_refused("claude-swap is turned off in Settings.") }
+    let .Ok(lock) = try std.sys.Fs.lock_path_within("${at.folder}/$SWAP_RUN", std.time.seconds(1)) else { return swap_refused("claude-swap could not be started. Try again.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    if swap_running(at.folder, now) is .Some(r) { return swap_refused(r.words(now)) }
+    let why = provide { Tool.Mac(at) } { swap_refusal(w, swap_folder(at, linux), now) }
+    if !why.is_empty() { return swap_refused(why) }
+    let .Some(program) = find_tool(at, switcher_program(s, at, SWAP), .Daily) else { return swap_refused("claude-swap was not found. Enter its path in Settings.") }
+    // Made first, so that only this user can read the emails in it.
+    let answer = "${at.folder}/$SWAP_ANSWER"
+    if (try write_private(answer, "")).is_err() { return swap_refused("claude-swap could not be started. Try again.") }
+    let cmd = tool_command(at, program, w.args(), 0)
+    let .Ok(c) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: answer, append: false }, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return swap_refused("claude-swap could not be started. Check its path in Settings.") }
+    let run = SwapRun { pid: c.pid().to_u64(), at: now, wish: w.clone() }
+    let _ = try write_private("${at.folder}/$SWAP_RUN", std.json.encode(run))
+    let child = Vec.new_linear<std.sys.IoChild>()
+    child.push_linear(move c)
+    SwapStart { run, child: move child }
+}
+priv fn swap_refused(why: str) -> SwapStart { SwapStart { run: SwapRun { pid: 0, at: 0.0, wish: SwapWish {} }, why: why.clone(), child: Vec.new_linear<std.sys.IoChild>() } }
+/// Lets a run go on by itself, for the end of the menu.
+pub fn leave_swap(move all: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    all.drain_with { move c => match std.sys.IoChild.detach(move c) {
+        .Ok(_) => ()
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; let _ = try std.sys.IoChild.wait(move child) }
+    } }
+}
+
+/// What came of it, for one line in the menu.
+pub struct SwapEnd { well: bool, words: str, switched: bool = false }
+/// claude-swap's exit code says less than its answer.
+pub fn swap_outcome(w: SwapWish, text: str) -> SwapEnd {
+    let odd = if w.number == 0 { "claude-swap did not finish the update." } else { "claude-swap did not say whether it switched. Check with cswap status." }
+    let .Ok(d) = try std.json.Doc.parse(text) else { return SwapEnd { well: false, words: odd } }
+    let j = J.of(d)
+    if j.get("schemaVersion").num() != .Some(1.0) { return SwapEnd { well: false, words: odd } }
+    if j.get("error").is_obj() { return SwapEnd { well: false, words: "claude-swap: ${no_tokens(j.get("error").get("message").text() ?? "unknown error")}" } }
+    if w.number == 0 { return if j.get("accounts").is_list() { SwapEnd { well: true, words: "" } } else { SwapEnd { well: false, words: odd } } }
+    let to = j.get("to")
+    if to.get("number").num() != .Some(w.number.to_f64()) || to.get("email").str() != .Some(w.email.clone()) { return SwapEnd { well: false, words: odd } }
+    if j.get("switched").is_true() { return SwapEnd { well: true, words: "Claude Code now uses ${w.name}.", switched: true } }
+    if j.get("reason").str() == .Some("already-active") { return SwapEnd { well: true, words: "Claude Code already uses ${w.name}." } }
+    SwapEnd { well: false, words: "Not switched: ${no_tokens(j.get("message").text() ?? j.get("reason").text() ?? "claude-swap gave no reason")}" }
+}
+/// Whether the run is over. The menu only has a child when it began the run itself.
+pub fn swap_ended(mut all: Vec<std.sys.IoChild>, folder: str, now: f64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(c) = try all.pop_linear() else { return swap_running(folder, now).is_none() }
+    if (try c.try_wait()) is .Ok(.None) { all.push_linear(move c); return false }
+    let _ = try std.sys.IoChild.wait(move c)
+    true
+}
+/// What came of a run that ended while BloodBar was closed. After an hour it is no news any more. Its answer has emails and goes either way.
+pub fn missed_swap(folder: str, now: f64) -> SwapNote needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if swap_running(folder, now).is_some() { return SwapNote {} }
+    let r = swap_noted(folder) ?? return SwapNote {}
+    let end = end_swap(r, folder)
+    if now - r.at < 3600000.0 { SwapNote { words: end.words, bad: !end.well } } else { SwapNote {} }
+}
+/// Takes in the answer of a run that has ended, and forgets the run.
+pub fn end_swap(r: SwapRun, folder: str) -> SwapEnd needs { std.sys.Fs, std.sys.Clock } {
+    let text = match try std.sys.Fs.read_regular_bounded_nofollow("$folder/$SWAP_ANSWER", 1048576) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
+    for name in [SWAP_ANSWER, SWAP_RUN] { let _ = try std.sys.Fs.remove("$folder/$name") }
+    let out = swap_outcome(r.wish, text)
+    // Anthropic asked the other account to wait, not this one.
+    if out.switched { provide { Memory.File(folder, "") } { Memory.keep("claude.blocked", "") } }
+    out
+}

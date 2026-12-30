@@ -133,7 +133,7 @@ It is off at first.
 
 **Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own. Until you change something, the menu bar stays as it is.
 
-**Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
+**Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
 <p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>
 
@@ -257,8 +257,12 @@ Muse Code: when macOS does not let BloodBar read Muse's sign-in, **Automatic** a
 Gemini CLI: **Use another Google account** signs in in an empty folder first. The present account is replaced only when the new
 sign-in is complete, so cancelling changes nothing. Quit Gemini CLI first: one that is still open could save its old sign-in again.
 
-Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
-dashboard.
+Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key, open its
+dashboard, or turn it on or off. For AWS Bedrock, where a check costs money, it opens the page with the costs instead.
+
+The button next to the search field sorts the sidebar by name, which leaves the menu as it is, or brings back the usual order for
+both. **⌘Z** takes back a new order, and **⌘[** and **⌘]** go back and forward through the pages you opened. A colored dot on an
+icon means that the service reports trouble.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching

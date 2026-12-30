@@ -1,5 +1,7 @@
 // Cross-platform, same-user process metadata. No shell, transcripts or environments.
-// Output records are pid, parent-app candidate PIDs, start second, agent name, cwd.
+// Output records are pid, parent-app candidate PIDs, start second, agent name, cwd, where it runs ("cli",
+// "desktopApp" or "ide"), 1 for the program behind a node shim, and the Codex logs that it has open.
+// The name "codex-server" is a Codex that runs the sessions of an app, an editor or a terminal.
 // Do not return command lines (prompts and credentials can be command arguments).
 #include <limits.h>
 #include <stdbool.h>
@@ -44,6 +46,27 @@ static void directory(struct info *p) {
     struct proc_vnodepathinfo v;
     if (proc_pidinfo(p->pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) == sizeof v)
         strlcpy(p->dir, v.pvi_cdir.vip_path, sizeof p->dir);
+}
+
+static void program(pid_t pid, char *out, size_t size) {
+    if (proc_pidpath(pid, out, (uint32_t)size) <= 0) *out = 0;
+}
+
+static size_t add_log(const char *path, char *out, size_t used, size_t cap);
+static void open_logs(pid_t pid, char *out, size_t cap) {
+    int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (size <= 0 || size > 1024*1024) return;
+    struct proc_fdinfo *all = malloc((size_t)size);
+    if (!all) return;
+    size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, all, size);
+    size_t used = 0;
+    for (int i = 0; i < size / (int)sizeof *all; i++) {
+        struct vnode_fdinfowithpath v;
+        if (all[i].proc_fdtype == PROX_FDTYPE_VNODE &&
+            proc_pidfdinfo(pid, all[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &v, sizeof v) == sizeof v)
+            used = add_log(v.pvip.vip_path, out, used, cap);
+    }
+    free(all);
 }
 
 // Skip the executable and return only arguments, never the environment. Constrain argc
@@ -110,6 +133,31 @@ static void directory(struct info *p) {
     if (n > 0) p->dir[n] = 0;
 }
 
+static void program(pid_t pid, char *out, size_t size) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/exe", pid);
+    ssize_t n = readlink(path, out, size - 1);
+    out[n > 0 ? n : 0] = 0;
+}
+
+static size_t add_log(const char *path, char *out, size_t used, size_t cap);
+static void open_logs(pid_t pid, char *out, size_t cap) {
+    char path[320], file[PATH_MAX];
+    snprintf(path, sizeof path, "/proc/%d/fd", pid);
+    DIR *all = opendir(path);
+    if (!all) return;
+    size_t used = 0;
+    struct dirent *d;
+    while ((d = readdir(all))) {
+        snprintf(path, sizeof path, "/proc/%d/fd/%s", pid, d->d_name);
+        ssize_t n = readlink(path, file, sizeof file - 1);
+        if (n <= 0) continue;
+        file[n] = 0;
+        used = add_log(file, out, used, cap);
+    }
+    closedir(all);
+}
+
 static char *first_args(pid_t pid, char *buffer, size_t size, char **end) {
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
@@ -122,6 +170,24 @@ static char *first_args(pid_t pid, char *buffer, size_t size, char **end) {
     return buffer;
 }
 #endif
+
+// Codex keeps the log of each session it runs open. Each one goes behind a tab.
+static size_t add_log(const char *path, char *out, size_t used, size_t cap) {
+    const char *base = strrchr(path, '/');
+    size_t n = strlen(path);
+    if (*path != '/' || strncmp(base + 1, "rollout-", 8) || strcmp(path + n - 6, ".jsonl") || used + n + 2 > cap) return used;
+    for (const char *s = path; *s; s++) if ((unsigned char)*s < 32 || *s == 127) return used;
+    out[used] = '\t';
+    memcpy(out + used + 1, path, n + 1);
+    return used + n + 1;
+}
+
+// Claude's desktop app and the editors' extensions bring a Claude Code of their own.
+static const char *place(const char *path) {
+    if (strstr(path, "/Application Support/Claude/")) return "desktopApp";
+    if (strstr(path, "/extensions/anthropic.claude-code-")) return "ide";
+    return "cli";
+}
 
 static const char *agent(const char *path) {
     const char *base = strrchr(path, '/');
@@ -149,7 +215,8 @@ static const char *provider(struct info *p) {
     // Ignore helper subcommands, including after Codex options and a Node entry point.
     if (name && !strcmp(name, "codex")) {
         for (char *arg = second; arg < end; arg += strlen(arg) + 1) {
-            if (!strcmp(arg, "app-server") || !strcmp(arg, "mcp-server")) return NULL;
+            if (!strcmp(arg, "app-server")) return "codex-server";
+            if (!strcmp(arg, "mcp-server")) return NULL;
             if (*arg != '-' || !strcmp(arg, "--")) break;
             if (!strcmp(arg, "-s") || !strcmp(arg, "--sandbox") || !strcmp(arg, "-a") ||
                 !strcmp(arg, "--ask-for-approval") || !strcmp(arg, "-c") || !strcmp(arg, "--config") ||
@@ -170,21 +237,24 @@ static size_t emit(pid_t pid, char *out, size_t cap) {
     if (!name) return 0;
     directory(&p);
     for (char *s = p.dir; *s; s++) if ((unsigned char)*s < 32 || *s == 127) *s = '?';
-    char parents[256] = "";
+    char parents[256] = "", path[PATH_MAX], logs[32768] = "";
+    bool shimmed = false;
     size_t at = 0;
     pid_t parent = p.parent;
     for (int i = 0; i < 16 && parent > 1; i++) {
         struct info ancestor = {0};
         if (!inspect(parent, &ancestor)) break;
-        // Ignore a node shim which launched a native binary of the same provider.
+        // A node shim launched this native binary of the same provider. They are one agent.
         if (i == 0 && (!strcmp(ancestor.name, "node") || !strcmp(ancestor.name, "bun"))) {
             const char *outer = provider(&ancestor);
-            if (outer && !strcmp(outer, name)) return 0;
+            shimmed = outer && !strcmp(outer, name);
         }
         at += snprintf(parents + at, sizeof parents - at, "%d,", parent);
         parent = ancestor.parent;
     }
-    int n = snprintf(out, cap, "%d\t%s\t%lld\t%s\t%s\n", pid, parents, p.started, name, p.dir);
+    program(pid, path, sizeof path);
+    if (!strncmp(name, "codex", 5)) open_logs(pid, logs, sizeof logs);
+    int n = snprintf(out, cap, "%d\t%s\t%lld\t%s\t%s\t%s\t%d%s\n", pid, parents, p.started, name, p.dir, place(path), shimmed, logs);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 

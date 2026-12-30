@@ -118,7 +118,9 @@ company set for you.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Desktop widget.** The [small and medium widgets](docs/WIDGET.md) show the three or four quotas that need attention first. The widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add your balance, or what you spent of a budget. Until you change something, the menu bar stays as it is.
+
+**Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
 <p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>
 
@@ -372,7 +374,7 @@ bloodbar usage --provider factory@Work
 bloodbar profiles                                    # available Mac browser profiles
 bloodbar cards --brief                               # compact terminal table
 bloodbar dashboard --identity none --pretty          # JSON snapshot without identities
-bloodbar sessions --json-v2                          # local Codex, Claude, Pi and OMP processes
+bloodbar sessions                                    # running Codex, Claude, Pi and OMP agents, working or waiting
 bloodbar hooks list                                  # local event rules, disabled by default
 bloodbar plugins list                                # local JavaScript and TypeScript providers
 bloodbar help                                        # or bloodbar usage --help for one command
@@ -395,7 +397,7 @@ ends in exit code 69 after that many seconds; without it, a check can take minut
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` lists local agents and can activate their Mac app | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app | Remote SSH hosts and richer session metadata |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

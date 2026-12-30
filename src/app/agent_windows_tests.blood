@@ -1,0 +1,113 @@
+namespace bloodbar
+
+// Stand-ins for macOS. No test here sees a real window or changes when this Mac sleeps.
+
+/// Allows nothing and does nothing.
+pub layer AgentDesk.Still: AgentDesk {
+    fn may_raise() -> bool { false }
+    fn titles(pid: i32) -> Vec<str> { [] }
+    fn raise(pid: i32, title: str) -> bool { false }
+    fn awake(on: bool) -> bool { false }
+}
+/// Writes down what it is asked to do.
+layer AgentDesk.Noted(folder: str, may: bool, open: Vec<str>): AgentDesk needs { std.sys.Fs } {
+    fn may_raise() -> bool { may }
+    fn titles(pid: i32) -> Vec<str> { noted(folder, "titles $pid"); open.clone() }
+    fn raise(pid: i32, title: str) -> bool { noted(folder, "raise $pid $title"); true }
+    fn awake(on: bool) -> bool { noted(folder, "awake $on"); on }
+}
+priv fn aw_said(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = file_text("$folder/hands.txt").split("\n").filter { x => !x.is_empty() }
+    let _ = try std.sys.write_text("$folder/hands.txt", "")
+    out
+}
+
+test "the window with the session's name comes first, then the one with its folder, and never a similar one" {
+    let a = ag_agent("a", "claude", "app", "active", "cli", 5.0)
+    assert window_for(["my-app-2", "app-old", "apple", "app_test"], a).is_none() && window_for([], a).is_none()
+    assert window_for(["other", "~/code/App — zsh"], a) == .Some("~/code/App — zsh")
+    // A longer name before the right one in the same title.
+    assert window_for(["my-app: app"], a) == .Some("my-app: app")
+    a.info.sessionName = .Some("Fix the login")
+    assert window_for(["app — zsh", "✳ Fix the login"], a) == .Some("✳ Fix the login") && window_for(["app — zsh"], a) == .Some("app — zsh")
+    a.info.sessionName = .None
+    a.info.projectName = .None
+    assert window_for(["", "anything"], a).is_none()
+}
+
+test "a window is raised only with macOS's permission, and without one that fits nothing is raised" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar windows")?
+        defer t.close_quiet()
+        let f = t.path()
+        let a = ag_agent("a", "claude", "app", "active", "cli", 5.0)
+        assert !(provide { AgentDesk.Noted(f, false, ["app"]) } { raise_window(a, 7) }) && aw_said(f).is_empty()
+        assert !(provide { AgentDesk.Noted(f, true, ["other"]) } { raise_window(a, 7) }) && aw_said(f) == ["titles 7"]
+        assert provide { AgentDesk.Noted(f, true, ["other", "app"]) } { raise_window(a, 7) }
+        assert aw_said(f) == ["titles 7", "raise 7 app"]
+    }
+}
+
+test "macOS is asked for the permission only when the user turns the jump on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar windows")?
+        defer t.close_quiet()
+        let f = t.path()
+        let at = Place { home: f.clone(), folder: "$f/settings" }
+        assert !Settings {}.agentWindow && save_settings(at.folder, Settings {})
+        provide { Hands.Noted(f, false), Keys.Fixed(Map.new()) } {
+            let d = first_desk(at, "/x/BloodBar", "menu", AG_NOW)
+            let _ = reread(mut d, AG_NOW)
+            for key in ["agents", "agent-names", "agents-awake"] { let _ = perform(mut d, wanted(key, true, "") ?? .Close, "") }
+            assert aw_said(f).is_empty()
+            let _ = perform(mut d, wanted("agent-window", true, "") ?? .Close, "")
+            assert aw_said(f) == ["may raise true"] && d.settings.agentWindow && !d.may_raise
+            // Looking again never asks, and the pane says what is missing.
+            let _ = reread(mut d, AG_NOW)
+            assert aw_said(f) == ["may raise false"]
+            let line = line_of(desk_page(d, AG_NOW), "agent-window") ?? return assert false
+            assert line.problem.contains("not given the permission")
+            let _ = perform(mut d, wanted("accessibility", false, "") ?? .Close, "")
+            assert aw_said(f)[0].starts_with("open x-apple.systempreferences:")
+            let _ = perform(mut d, wanted("agent-window", false, "") ?? .Close, "")
+            assert aw_said(f).is_empty() && !d.settings.agentWindow
+        }
+        // Given in System Settings meanwhile: the pane notices it.
+        provide { Hands.Noted(f, true), Keys.Fixed(Map.new()) } {
+            assert save_settings(at.folder, Settings { agentWindow: true })
+            let d = first_desk(at, "/x/BloodBar", "menu", AG_NOW)
+            d.may_raise = false
+            assert reread(mut d, AG_NOW) && d.may_raise
+            assert (line_of(desk_page(d, AG_NOW), "agent-window") ?? return assert false).problem.is_empty()
+        }
+    }
+}
+
+test "the Mac stays awake while an agent runs, also without the list, and no longer" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar awake")?
+        defer t.close_quiet()
+        let f = t.path()
+        assert !Settings {}.agentsAwake
+        let state = State { settings: Settings { agents: true } }
+        let w = AgentWatch {}
+        let idle: Option<Vec<Agent>> = .Some([ag_agent("a", "codex", "site", "idle", "cli", 7200.0)])
+        provide { AgentDesk.Noted(f, false, []) } {
+            // The list alone never touches the Mac's sleep.
+            assert w.step(mut state, AG_NOW) { _ => idle.clone() } && aw_said(f).is_empty()
+            state.settings = Settings { agentsAwake: true }
+            assert w.step(mut state, AG_NOW + 1.0) { _ => idle.clone() } && state.agents.is_none() && w.awake
+            assert aw_said(f) == ["awake true"]
+            // Its last agent has ended.
+            let _ = w.step(mut state, AG_NOW + 30001.0) { _ => .Some([]) }
+            assert aw_said(f) == ["awake false"] && !w.awake
+            let _ = w.step(mut state, AG_NOW + 60001.0) { _ => idle.clone() }
+            assert aw_said(f) == ["awake true"]
+            // Switched off: at once, and without another look.
+            state.settings.agentsAwake = false
+            assert !w.step(mut state, AG_NOW + 60002.0) { _ => ag_wrong() }
+            assert aw_said(f) == ["awake false"] && state.agents.is_none()
+            assert !w.step(mut state, AG_NOW + 999999.0) { _ => ag_wrong() } && aw_said(f).is_empty()
+        }
+    }
+}

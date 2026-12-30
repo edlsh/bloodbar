@@ -61,19 +61,118 @@ test "without a status, the last change of the log tells whether an agent works"
     }
 }
 
-test "two agents in one folder are not given each other's log" {
+test "with several agents in one folder, none is given a log that may be another's" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar agents")?
         defer t.close_quiet()
         let h = t.path()
-        let rows = "${ag_row(31, "1", "claude", "/work/a", "cli", false, [])}${ag_row(32, "1", "claude", "/work/a", "cli", false, [])}"
+        let two = "${ag_row(31, "1", "claude", "/work/a", "cli", false, [])}${ag_row(32, "1", "claude", "/work/a", "cli", false, [])}"
         let dir = "$h/.claude/projects/-work-a"
-        ag_file("$dir/one.jsonl", "", 10.0)?
-        assert ag_doing(rows, h) == ["running", "running"]
-        ag_file("$dir/two.jsonl", "", 20.0)?
-        assert ag_doing(rows, h) == ["working", "working"]
-        for n in ["one", "two"] { ag_file("$dir/$n.jsonl", "", 900.0)? }
-        assert ag_doing(rows, h) == ["waiting", "waiting"]
+        // However many logs there are, and however old: one can be a helper's.
+        for (one, other) in [(10.0f64, 1800.0f64), (10.0, 20.0), (900.0, 900.0)] {
+            ag_file("$dir/one.jsonl", "", one)?
+            ag_file("$dir/agent-two.jsonl", "", other)?
+            assert ag_doing(two, h) == ["running", "running"]
+        }
+        // Two folders whose names lead to the same logs.
+        ag_file("$dir-b/one.jsonl", "", 5.0)?
+        assert ag_doing("${ag_row(33, "1", "claude", "/work/a.b", "cli", false, [])}${ag_row(34, "1", "claude", "/work/a-b", "cli", false, [])}", h) == ["running", "running"]
+        // One says itself what it does. The other does not get its log.
+        ag_file("$h/.claude/sessions/31.json", "{\"sessionId\":\"one\",\"startedAt\":1798596401000,\"status\":\"busy\"}", 5.0)?
+        ag_file("$dir/one.jsonl", "", 5.0)?
+        let all = agents_in(two, ag_place(h), Settings {}, AG_NOW)
+        assert ag_say(all) == ["claude 31 working terminal a", "claude 32 running terminal a"] && all[1].info.lastActivityAt.is_none()
+        // The usual folder under a second name is still one folder.
+        let named = ag_place(h)
+        std.sys.Fs.symlink("$h/.claude", "$h/other")?
+        named.env = ["CLAUDE_CONFIG_DIR=$h/other"]
+        assert claude_homes(named, Settings {}).len() == 1
+    }
+}
+
+test "a session of the shared Codex process goes to a terminal only when it can be no other's" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agents")?
+        defer t.close_quiet()
+        let h = t.path()
+        for n in ["a", "b"] { ag_file("$h/s/rollout-$n.jsonl", ag_opening("s$n", "/work/x", "codex-tui", "cli"), 5.0)? }
+        let one = ag_row(42, "1", "codex", "/work/x", "cli", false, [])
+        let two = "$one${ag_row(43, "1", "codex", "/work/x", "cli", false, [])}"
+        assert ag_doing("${ag_row(41, "40,", "codex-server", "/", "cli", false, ["$h/s/rollout-a.jsonl"])}$one", h) == ["working"]
+        assert ag_doing("${ag_row(41, "40,", "codex-server", "/", "cli", false, ["$h/s/rollout-a.jsonl"])}$two", h) == ["running", "running"]
+        assert ag_doing("${ag_row(41, "40,", "codex-server", "/", "cli", false, ["$h/s/rollout-a.jsonl", "$h/s/rollout-b.jsonl"])}$one", h) == ["running"]
+    }
+}
+
+test "a status file counts only when it is this process's own, a plain file and small" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agents")?
+        defer t.close_quiet()
+        let h = t.path()
+        let row = ag_row(11, "1", "claude", "/work/x", "cli", false, [])
+        let file = "$h/.claude/sessions/11.json"
+        let good = "{\"startedAt\":1798596401000,\"status\":\"busy\"}"
+        ag_file(file, good, 5.0)?
+        assert ag_doing(row, h) == ["working"]
+        // Without a start time that can be read, nobody knows whose it is.
+        for bad in ["{\"status\":\"busy\"}", "{\"startedAt\":\"2026-12-01T00:00:00Z\",\"status\":\"busy\"}", "{\"startedAt\":1798500000000,\"status\":\"busy\"}", "[1]", "", "{\"startedAt\":17", "$good${" ".repeat(70000)}"] {
+            ag_file(file, bad, 5.0)?
+            assert ag_doing(row, h) == ["running"]
+        }
+        ag_file("$h/elsewhere.json", good, 5.0)?
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("$h/elsewhere.json", file)?
+        assert ag_doing(row, h) == ["running"]
+    }
+}
+
+test "a time before the agent began, or far ahead, says nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agents")?
+        defer t.close_quiet()
+        let h = t.path()
+        let row = ag_row(11, "1", "claude", "/work/x", "cli", false, [])
+        // In seconds instead of milliseconds, in the year 2286, and before 1970.
+        for at in ["1798599000", "9999999999999", "-5"] {
+            ag_file("$h/.claude/sessions/11.json", "{\"startedAt\":1798596401000,\"status\":\"idle\",\"statusUpdatedAt\":$at}", 5.0)?
+            let a = agents_in(row, ag_place(h), Settings {}, AG_NOW)[0].clone()
+            assert a.since(AG_NOW) == "waiting" && a.info.lastActivityAt.is_none()
+        }
+        // The clock was set back by an hour: the log does not keep the agent at work until then.
+        ag_file("$h/log/rollout-1.jsonl", "", -3600.0)?
+        assert ag_doing(ag_row(25, "1", "codex", "/work/c", "cli", false, ["$h/log/rollout-1.jsonl"]), h) == ["running"]
+        ag_file("$h/log/rollout-1.jsonl", "", -5.0)?
+        let near = agents_in(ag_row(25, "1", "codex", "/work/c", "cli", false, ["$h/log/rollout-1.jsonl"]), ag_place(h), Settings {}, AG_NOW)[0].clone()
+        assert near.doing() == "working" && near.at == AG_NOW
+    }
+}
+
+test "no control character from a log reaches the menu, the table or an ID" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agents")?
+        defer t.close_quiet()
+        let h = t.path()
+        let evil = "\\u001b]0;owned\\u0007\\nnext\\u009b2J\\u202e"
+        ag_file("$h/s/rollout-a.jsonl", ag_opening("aa", "/work/a$evil", "Codex Desktop", "vscode"), 5.0)?
+        ag_file("$h/s/rollout-b.jsonl", ag_opening("bb$evil", "/work/b", "Codex Desktop", "vscode"), 5.0)?
+        let all = agents_in(ag_row(41, "1", "codex-server", "/", "cli", false, ["$h/s/rollout-a.jsonl", "$h/s/rollout-b.jsonl"]), ag_place(h), Settings {}, AG_NOW)
+        assert all.len() == 1
+        for text in [all[0].info.projectName.clone() ?? "", all[0].info.cwd.clone() ?? "", all[0].info.id.clone(), all[0].line(AG_NOW)] {
+            assert !text.is_empty()
+            for c in text.chars() { assert c >= 32 && (c < 127 || c > 159) && c != 0x202E }
+        }
+    }
+}
+
+test "a click never reaches an agent that only has the number of an earlier one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar agents")?
+        defer t.close_quiet()
+        let row = ag_row(7, "70,", "claude", "/work/x", "cli", false, [])
+        let old = agents_in(row, ag_place(t.path()), Settings {}, AG_NOW)[0].info.id.clone()
+        assert (agent_with(agents_in(row, ag_place(t.path()), Settings {}, AG_NOW), old) ?? return assert false).info.id == old
+        // The same number and tool, started a minute later.
+        assert agent_with(agents_in(row.replace("1798596400", "1798596460"), ag_place(t.path()), Settings {}, AG_NOW), old).is_none()
     }
 }
 
@@ -138,6 +237,9 @@ test "no agent is looked for until the setting is on, and then every 30 seconds"
     // The same answer draws nothing again.
     assert !w.step(mut state, AG_NOW + 30000.0) { _ => .Some([ag_agent("a", "codex", "site", "active", "cli", 5.0)]) }
     assert w.step(mut state, AG_NOW + 60000.0) { _ => .None } && (state.agents ?? [ag_agent("a", "codex", "site", "active", "cli", 5.0)]).is_empty()
+    // The clock was set back by two hours. The next look does not wait for the old time.
+    assert w.step(mut state, AG_NOW - 7200000.0) { _ => .Some([ag_agent("b", "codex", "site", "active", "cli", 5.0)]) }
+    assert !w.step(mut state, AG_NOW - 7171000.0) { _ => ag_wrong() }
     // Off again: the list is gone at once.
     state.settings.agents = false
     assert w.step(mut state, AG_NOW + 60001.0) { _ => ag_wrong() } && state.agents.is_none()

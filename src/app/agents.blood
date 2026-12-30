@@ -24,6 +24,9 @@ pub struct Agent { info: SessionInfo, parents: Vec<str>, at: f64 = 0.0, known: b
 pub fn Agent.doing(a: Agent) -> str { if !a.known { "running" } else if a.info.state == "active" { "working" } else { "waiting" } }
 pub fn Agent.place(a: Agent) -> str { match a.info.source { "desktopApp" => "app", "ide" => "editor", _ => "terminal" } }
 
+/// The agent with this whole ID, which has its start time. A number alone may be another program's by now.
+pub fn agent_with(all: Vec<Agent>, id: str) -> Option<Agent> { for a in all { if a.info.id == id { return .Some(a.clone()) } }; .None }
+
 priv struct AgentProcess {
     pid: u32, parents: Vec<str>, start: f64, tool: str, dir: str, place: str, logs: Vec<str> = []
     // The program that a node shim started.
@@ -59,16 +62,15 @@ priv fn agent_stamp(path: str) -> f64 needs { std.sys.Fs } {
     let .Ok(s) = try std.sys.Fs.stat(path) else { return 0.0 }
     if s.kind == .File { s.modified.ns.to_f64() / 1000000.0 } else { 0.0 }
 }
-// When each log in a folder was last changed, the newest first.
-priv fn agent_stamps(dir: str) -> Vec<f64> needs { std.sys.Fs } {
-    let out: Vec<f64> = []
-    for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .File && e.name.ends_with(".jsonl") && !e.name.starts_with(".") { out.push(agent_stamp("$dir/${e.name}")) } }
-    out.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+// When a log in one of these folders was last changed.
+priv fn newest_log(dirs: Vec<str>) -> f64 needs { std.sys.Fs } {
+    let out = 0.0
+    for dir in dirs { for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .File && e.name.ends_with(".jsonl") && !e.name.starts_with(".") { out = most(out, agent_stamp("$dir/${e.name}")) } } }
     out
 }
 priv fn Agent.did(mut a: Agent, at: f64, now: f64) {
-    if at <= 0.0 { return }
-    // A clock that was set back must not make an agent work for hours.
+    // After the clock was set back, a time can be far ahead. It says nothing then, or the agent would work until that time comes.
+    if at <= 0.0 || at > now + AGENT_FRESH { return }
     a.at = least(at, now)
     a.known = true
     a.info.lastActivityAt = .Some(iso(a.at))
@@ -81,9 +83,14 @@ priv fn Agent.did(mut a: Agent, at: f64, now: f64) {
 pub fn claude_homes(at: Place, s: Settings) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let own = at.var("CLAUDE_CONFIG_DIR")
-    if own.starts_with("/") { out.push(own) }
-    out.push("${at.home}/.claude")
-    for id in s.accounts { if kind_of(id) == "claude" { let dir = account_place(at, id, s).var("CLAUDE_CONFIG_DIR"); if dir.starts_with("/") && !out.contains(dir) { out.push(dir) } } }
+    let all: Vec<str> = [own, "${at.home}/.claude"]
+    for id in s.accounts { if kind_of(id) == "claude" { all.push(account_place(at, id, s).var("CLAUDE_CONFIG_DIR")) } }
+    for dir in all {
+        if !dir.starts_with("/") { continue }
+        // One folder can have several names.
+        let real = std.sys.Fs.resolve(dir) ?? dir.clone()
+        if !out.contains(real) { out.push(real) }
+    }
     out
 }
 // Every character that is not a letter or a digit becomes a dash.
@@ -93,23 +100,28 @@ priv fn claude_project(dir: str) -> str {
     out
 }
 // Claude Code keeps a status file for each of its processes. It stays behind after a crash, so an older process may have written it.
+// True when this one wrote it. Then nothing else is looked for: another log would be another agent's.
 priv fn Agent.claude_status(mut a: Agent, p: AgentProcess, homes: Vec<str>, now: f64) -> bool needs { std.sys.Fs } {
     for home in homes { for pid in [p.inner, p.pid] {
         if pid == 0 { continue }
         let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$home/sessions/$pid.json", 65536) else { continue }
         let .Ok(d) = try std.json.Doc.parse(b.to_str() ?? "") else { continue }
         let j = J.of(d)
-        if (j.get("startedAt").num() ?? now) < p.start - 2000.0 { continue }
+        let from = p.start - 2000.0
+        if (j.get("startedAt").num() ?? continue) < from { continue }
         let session = j.get("sessionId").str() ?? ""
         let log = if is_name(session, 100) && !p.dir.is_empty() { agent_stamp("$home/projects/${claude_project(p.dir)}/$session.jsonl") } else { 0.0 }
-        a.did(most(log, j.get("statusUpdatedAt").num() ?? 0.0), now)
+        // It cannot have done anything before it began, and one time that is far ahead must not hide the other.
+        let last = 0.0
+        for t in [log, j.get("statusUpdatedAt").num() ?? 0.0] { if t >= from && t <= now + AGENT_FRESH { last = most(last, t) } }
+        a.did(last, now)
         // An open dialog of Claude's own, such as the one for the model, also counts as waiting.
         match j.get("status").str() ?? "" {
             "busy" | "shell" => { a.known = true; a.info.state = "active" }
             "idle" | "waiting" => { a.known = true; a.info.state = "idle" }
             _ => ()
         }
-        return a.known
+        return true
     } }
     false
 }
@@ -138,7 +150,10 @@ priv fn codex_opening(path: str) -> Option<CodexOpening> needs { std.sys.Fs } {
         else if who.contains("ide") || who.contains("vscode") || who.contains("cursor") || who.contains("zed") { "ide" }
         else if who.contains("exec") || who.contains("cli") { "cli" } else { "desktopApp" }
     // The session of a helper agent is the one that started it.
-    .Some(CodexOpening { session: m.get("session_id").str() ?? (m.get("id").str() ?? return .None), dir: m.get("cwd").str() ?? "", source })
+    let session = m.get("session_id").str() ?? (m.get("id").str() ?? "")
+    if !is_name(session, 100) { return .None }
+    let dir = m.get("cwd").str() ?? ""
+    .Some(CodexOpening { session, dir: if dir.len() > 4096 { "" } else { dir }, source })
 }
 
 // ---- Pi and OMP
@@ -147,31 +162,19 @@ priv fn pi_project(dir: str) -> str {
     let rest = dir[1..dir.len()].clone()
     "--${rest.replace("/", "-").replace(":", "-")}--"
 }
-priv fn pi_logs(tool: str, dir: str, at: Place) -> Vec<f64> needs { std.sys.Fs } {
+priv fn pi_folder(tool: str, dir: str, at: Place) -> str {
     if tool == "omp" {
         let root = "${at.home}/.omp/agent/sessions"
         if dir == at.home || dir.starts_with("${at.home}/") {
             let rest = dir[at.home.len()..dir.len()].clone()
-            return agent_stamps("$root/${if rest.is_empty() { "-" } else { rest.replace("/", "-").replace(":", "-") }}")
+            return "$root/${if rest.is_empty() { "-" } else { rest.replace("/", "-").replace(":", "-") }}"
         }
-        return agent_stamps("$root/${pi_project(dir)}")
+        return "$root/${pi_project(dir)}"
     }
     let own = at.var("PI_CODING_AGENT_DIR")
-    agent_stamps("${if own.starts_with("/") { own } else { "${at.home}/.pi/agent" }}/sessions/${pi_project(dir)}")
+    "${if own.starts_with("/") { own } else { "${at.home}/.pi/agent" }}/sessions/${pi_project(dir)}"
 }
 
-// Agents of one kind in one folder share a folder of logs, and nothing tells whose log is whose. What is certain is still said:
-// that none of them works, or that all do.
-priv fn share_logs(mut out: Vec<Agent>, mine: Vec<u64>, logs: Vec<f64>, now: f64) {
-    if mine.len() == 1 {
-        let i = mine[0]
-        if logs.len() > 0 { if logs[0] >= to_start(out[i]) { out[i].did(logs[0], now) } }
-        return
-    }
-    let fresh = logs.filter { t => now - t <= AGENT_FRESH }.len()
-    if logs.is_empty() || (fresh > 0 && fresh < mine.len()) { return }
-    for i in mine { out[i].known = true; out[i].info.state = if fresh > 0 { "active" } else { "idle" } }
-}
 priv fn to_start(a: Agent) -> f64 { timestamp(a.info.startedAt) ?? 0.0 }
 
 priv fn agent_of(p: AgentProcess) -> Agent {
@@ -184,40 +187,46 @@ priv fn agent_of(p: AgentProcess) -> Agent {
 }
 priv fn Agent.settle_in(mut a: Agent, dir: str) {
     if !dir.starts_with("/") { return }
-    a.info.cwd = .Some(dir.clone())
-    a.info.projectName = (try std.path.file_name(dir)).ok()
+    // For a terminal and the menu. A log can hold any characters.
+    let shown = plain_line(dir)
+    a.info.projectName = (try std.path.file_name(shown)).ok()
+    a.info.cwd = .Some(shown)
 }
+
+// Where the agent's logs are, among those of all agents of its kind in that place. Different folders can have one place.
+priv fn log_place(p: AgentProcess, at: Place) -> str { match p.tool { "codex" => p.dir.clone(), "claude" => claude_project(p.dir), _ => pi_folder(p.tool, p.dir, at) } }
+// An agent whose own files say nothing, and where its logs are.
+priv struct Unsure { i: u64, tool: str, place: str }
 
 /// The agents in a list of processes from native/sessions.c: first those that work, then those that did something last.
 pub fn agents_in(text: str, at: Place, s: Settings, now: f64) -> Vec<Agent> needs { std.sys.Fs } {
     let all = agent_processes(text)
     let out: Vec<Agent> = []
     let homes = claude_homes(at, s)
-    // Those whose own files say nothing, by tool and folder.
-    let unsure: Map<str, Vec<u64>> = Map.new()
+    let unsure: Vec<Unsure> = []
+    // How many agents of one kind have their logs in one place.
+    let crowd: Map<str, u64> = Map.new()
     for p in all {
         if p.tool == "codex-server" { continue }
         let a = agent_of(p)
         let last = 0.0
         for l in p.logs { last = most(last, agent_stamp(l)) }
         a.did(last, now)
-        let sure = if p.tool == "claude" { a.claude_status(p, homes, now) } else { a.known }
+        let sure = if p.tool == "claude" { a.claude_status(p, homes, now) } else { !p.logs.is_empty() }
         out.push(a)
-        if !sure && !p.dir.is_empty() {
-            let key = "${p.tool}\t${p.dir}"
-            let mine = unsure.lookup(key) ?? []
-            mine.push(out.len() - 1)
-            unsure.insert(key, mine)
-        }
+        if p.dir.is_empty() { continue }
+        let place = log_place(p, at)
+        crowd.insert("${p.tool}\t$place", (crowd.lookup("${p.tool}\t$place") ?? 0) + 1)
+        if !sure { unsure.push(Unsure { i: out.len() - 1, tool: p.tool.clone(), place }) }
     }
-    for p in all { if p.tool == "codex-server" { served(mut out, mut unsure, p, now) } }
-    for key in unsure.keys_view() {
-        let part = key.split("\t")
-        let mine = unsure.lookup(key) ?? continue
-        let logs: Vec<f64> = []
-        if part[0] == "claude" { for home in homes { for t in agent_stamps("$home/projects/${claude_project(part[1])}") { logs.push(t) } }; logs.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } } }
-        else if part[0] != "codex" { logs = pi_logs(part[0], part[1], at) }
-        share_logs(mut out, mine, logs, now)
+    served(mut out, unsure, all, now)
+    for u in unsure {
+        // Nothing tells whose log is whose, also when another of them has said which one is its own: the rest can be helpers' logs
+        // or older ones.
+        if u.tool == "codex" || crowd.lookup("${u.tool}\t${u.place}") != .Some(1) { continue }
+        let dirs: Vec<str> = if u.tool == "claude" { homes.map { home => "$home/projects/${u.place}" } } else { [u.place.clone()] }
+        let last = newest_log(dirs)
+        if last >= to_start(out[u.i]) { out[u.i].did(last, now) }
     }
     out.sort_by { a, b =>
         let first = a.info.state == "active"
@@ -228,36 +237,38 @@ pub fn agents_in(text: str, at: Place, s: Settings, now: f64) -> Vec<Agent> need
     }
     out
 }
-// The sessions that one Codex process runs for an app, an editor or a terminal. It keeps their logs open.
-priv fn served(mut out: Vec<Agent>, mut unsure: Map<str, Vec<u64>>, p: AgentProcess, now: f64) needs { std.sys.Fs } {
-    let seen: Vec<(str, u64)> = []
-    for l in p.logs {
-        let last = least(agent_stamp(l), now)
+// A session that a shared Codex process runs.
+priv struct Served { owner: AgentProcess, opening: CodexOpening, last: f64 }
+// The sessions that a Codex process runs for an app, an editor or a terminal. It keeps their logs open.
+priv fn served(mut out: Vec<Agent>, unsure: Vec<Unsure>, all: Vec<AgentProcess>, now: f64) needs { std.sys.Fs } {
+    let found: Vec<Served> = []
+    for p in all { if p.tool == "codex-server" { for l in p.logs {
+        let last = agent_stamp(l)
         if last <= 0.0 || now - last > AGENT_KEPT { continue }
-        let o = codex_opening(l) ?? continue
+        let opening = codex_opening(l) ?? continue
         let old = false
-        for x in seen { if x.0 == o.session { old = true; if last > out[x.1].at { out[x.1].did(last, now) } } }
-        if old { continue }
-        // A terminal that lets this process do the work is already in the list.
-        let key = "codex\t${o.dir}"
-        let terminals = unsure.lookup(key) ?? []
-        if o.source == "cli" && terminals.len() > 0 {
-            let i = terminals[0]
-            out[i].did(last, now)
-            unsure.insert(key, terminals.filter { x => x != i })
-            seen.push((o.session.clone(), i))
-            continue
+        for i in 0..found.len() { if found[i].opening.session == opening.session { old = true; found[i].last = most(found[i].last, last) } }
+        if !old { found.push(Served { owner: p.clone(), opening, last }) }
+    } } }
+    for x in found {
+        let dir = x.opening.dir.clone()
+        if x.opening.source == "cli" {
+            // A terminal that lets this process do the work is already in the list. Only one terminal and one session surely belong
+            // together.
+            let terminals = unsure.filter { u => u.tool == "codex" && u.place == dir }
+            let sessions = found.filter { y => y.opening.source == "cli" && y.opening.dir == dir }.len()
+            if terminals.len() == 1 && sessions == 1 { out[terminals[0].i].did(x.last, now) }
+            if terminals.len() > 0 { continue }
         }
-        let a = agent_of(p)
+        let a = agent_of(x.owner)
         a.info.provider = "codex"
-        a.info.id = "codex:${p.pid}:${(p.start / 1000.0).to_u64()}:${o.session}"
-        a.info.source = o.source.clone()
+        a.info.id = "codex:${x.owner.pid}:${(x.owner.start / 1000.0).to_u64()}:${x.opening.session}"
+        a.info.source = x.opening.source.clone()
         a.info.cwd = .None
         a.info.projectName = .None
-        a.settle_in(o.dir)
-        a.did(last, now)
+        a.settle_in(dir)
+        a.did(x.last, now)
         out.push(a)
-        seen.push((o.session.clone(), out.len() - 1))
     }
 }
 /// The agents on this computer, or nothing when the system does not list its processes.

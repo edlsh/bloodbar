@@ -154,7 +154,8 @@ from the logs in its own sign-in folder.
 The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
 quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
 and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
-loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+loads these files; the short-lived copies do. `cost_details.blood` has the other periods, groups and totals of `bloodbar cost`, and
+decides when a period is incomplete. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 

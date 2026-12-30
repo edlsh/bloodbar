@@ -120,7 +120,7 @@ company set for you.
 
 **Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own. Until you change something, the menu bar stays as it is.
 
-**Desktop widget.** The [small and medium widgets](docs/WIDGET.md) show the three or four quotas that need attention first. The widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
+**Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
 <p align="center"><img src="docs/images/widget.png" width="532" alt="Small and medium Mac widgets showing Claude Work at 6%, Codex at 69% and Grok Build at 82%"></p>
 

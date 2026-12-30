@@ -78,6 +78,11 @@ pub struct KeyWatch {
     folder: str = ""
     // Whether the shortcuts are given back right now, while Settings records new ones.
     recording: bool = false
+    // Whether the keys were set at least once, and whether to look again after a notification or a check.
+    settled: bool = false
+    reread: bool = false
+    // When the recording was last checked while it runs.
+    checked: u64 = 0
     // The shortcuts that macOS gave us, and those that it refused, as `chord_mark` writes them. Nothing before the first try.
     set: Vec<(str, Chord)> = []
     refused: Option<str> = .None
@@ -92,6 +97,7 @@ pub struct KeyWatch {
 }
 priv const REFUSED_KEYS: str = "keys.refused"
 priv const ICON_SHOWS: str = "icon.shows"
+priv const ICON_CHOSEN: str = "icon.chosen"
 priv fn chord_mark(id: str, c: Chord) -> str { "$id/${c.code}/${c.mods}" }
 /// Gives the shortcuts back until the menu is closed.
 pub fn KeyWatch.pause(mut w: KeyWatch, to: u64) needs { HotKeys } {
@@ -100,9 +106,9 @@ pub fn KeyWatch.pause(mut w: KeyWatch, to: u64) needs { HotKeys } {
     w.set = []
 }
 /// The main loop runs again, so no menu is open any more.
-pub fn KeyWatch.closed(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, std.sys.Process, std.sys.Fs } { if w.open { w.gate = KeyGate {}; w.settle(s, to) } }
+pub fn KeyWatch.closed(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, std.sys.Process, std.sys.Fs, std.sys.Clock } { if w.open { w.gate = KeyGate {}; w.settle(s, to) } }
 /// Brings macOS to the shortcuts of the settings. It asks again for one that was refused.
-pub fn KeyWatch.settle(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, std.sys.Process, std.sys.Fs } {
+pub fn KeyWatch.settle(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     w.open = false
     w.keys = shortcuts_of(s)
     let refused: Vec<str> = []
@@ -132,6 +138,7 @@ pub fn KeyWatch.settle(mut w: KeyWatch, s: Settings, to: u64) needs { HotKeys, s
         if HotKeys.set(id, .Some(c.clone()), to) { w.set.push((id.clone(), c)) } else { refused.push(chord_mark(id, c)) }
     }
     w.refused = .Some(std.text.join(refused, " "))
+    w.settled = true
 }
 /// Whether macOS refused these keys to the menu when it asked last.
 pub fn were_refused(folder: str, id: str, c: Chord) -> bool needs { std.sys.Fs, std.sys.Clock } { (provide { Memory.File(folder, "") } { Memory.recall(REFUSED_KEYS) }).split(" ").contains(chord_mark(id, c)) }
@@ -146,6 +153,7 @@ priv fn with_watch<R>(to: u64, work: (mut KeyWatch) -> R) -> Option<R> {
 /// Starts to listen. Returns the name of what the callbacks know, 0 when there is none.
 pub fn start_keys(mut state: State, folder: str) -> u64 needs { HotKeys, std.sys.Fs, std.sys.Clock } {
     state.turned = provide { Memory.File(folder, "") } { Memory.recall(ICON_SHOWS) }
+    state.chosen = provide { Memory.File(folder, "") } { Memory.recall(ICON_CHOSEN) }
     match std.hot.try_box_new<KeyWatch>(KeyWatch { folder: folder.clone() }) { .Ok(to) => { HotKeys.watch(to); to }, .Err(_) => 0 }
 }
 /// After each drawing of the menus: their new cards, and maybe other keys.
@@ -170,13 +178,28 @@ pub fn bar_to_open(groups: Vec<str>, last: str) -> Option<u64> {
 }
 /// Does what a shortcut asked for since the last call. `click` opens the menu of an icon and comes back when it is closed.
 pub fn follow_keys(to: u64, mut state: State, bars: Vec<Bar>, folder: str, click: |Obj| -> ()) -> str needs { Cocoa, Canvas, HotKeys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    // Settings may have removed the shortcut or cleared the turned icon.
-    turn_back(mut state, state.settings.clone(), folder)
-    let (asked, last) = with_watch(to) { mut w =>
-        // Also after a notification that Settings started or stopped recording.
-        if w.open { w.closed(state.settings, to) } else { w.settle(state.settings, to) }
-        (std.mem.replace(mut w.asked, ""), w.last.clone())
+    // A turned icon that its setting no longer allows goes back without reading any file.
+    if !state.turned.is_empty() && !icon_turned(state.settings, state.turned) { keep_turned(mut state, "", folder) }
+    let (asked, last, was_open) = with_watch(to) { mut w =>
+        let was_open = w.open
+        if w.open {
+            w.closed(state.settings, to)
+        } else if !w.settled || w.reread {
+            // After a notification that Settings started or stopped recording, and at the start.
+            w.reread = false
+            w.settle(state.settings, to)
+        } else if w.recording {
+            // The settings window may have died without a word. Only while recording, and at most once a second.
+            let now = std.sys.Clock.now()
+            if now - w.checked > 1000000000 {
+                w.checked = now
+                if !is_recording(folder) { w.reread = false; w.settle(state.settings, to) }
+            }
+        }
+        (std.mem.replace(mut w.asked, ""), w.last.clone(), was_open)
     } ?? return ""
+    // The page that the menu showed last is the icon in "the one chosen in the menu".
+    if was_open && state.settings.barSource == "chosen" && bars.len() > 0 { remember_chosen(mut state, bars[0].card, folder) }
     if asked == OPEN_KEYS { if bar_to_open(bars.map { b => b.group.clone() }, last) is .Some(i) {
         click(bars[i].status)
         let _ = with_watch(to) { mut w => w.closed(state.settings, to) }
@@ -192,8 +215,32 @@ pub fn icon_account(s: Settings, turned: str) -> str { if s.providers.contains(t
 /// Whether the shortcut can turn the combined icon: one provider, and the icon shows the first provider in the list or the one chosen
 /// in the menu. With several providers in one icon, the app in front or the closest limit, it does nothing.
 pub fn turns_icon(s: Settings) -> bool { !s.separateIcons && s.providers.len() > 0 && bar_wall(s).is_empty() && (s.barSource == "first" || s.barSource == "chosen") }
-/// Whether the icon is on the provider that the shortcut turned to, and the shortcut is still there.
-pub fn icon_turned(s: Settings, turned: str) -> bool { !turned.is_empty() && s.providers.contains(turned) && turns_icon(s) && shortcuts_of(s).of(ICON_KEYS).is_some() }
+/// Whether the icon is on the provider that the shortcut turned to in "the first provider" mode, and the shortcut is still there.
+/// In "the one chosen in the menu", the opened page itself is the icon, so no turned row is shown.
+pub fn icon_turned(s: Settings, turned: str) -> bool { !turned.is_empty() && s.providers.contains(turned) && s.barSource == "first" && turns_icon(s) && shortcuts_of(s).of(ICON_KEYS).is_some() }
+/// The chosen page, when it is still a provider that is on.
+pub fn chosen_account(s: Settings, chosen: str) -> str { if s.providers.contains(chosen) { chosen.clone() } else { "" } }
+/// The page in the card that opens first: the remembered chosen provider, or the first page.
+pub fn chosen_page(pages: Vec<str>, chosen: str) -> u64 { if !chosen.is_empty() { for i in 0..pages.len() { if pages[i] == chosen { return i + 1 } } }; 1 }
+priv fn overview_first(s: Settings) -> str {
+    let kinds = overview_ids(s)
+    if kinds.is_empty() { return "" }
+    for id in s.providers { if kind_of(id) == kinds[0] { return id.clone() } }
+    ""
+}
+priv fn keep_chosen(mut state: State, id: str, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    if state.chosen == id { return }
+    state.chosen = id.clone()
+    provide { Memory.File(folder, "") } { Memory.keep(ICON_CHOSEN, id) }
+}
+/// Keeps the provider that the menu page showed last, for "the one chosen in the menu" and the next start.
+pub fn remember_chosen(mut state: State, card: Option<Obj>, folder: str) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
+    if state.settings.barSource != "chosen" { return }
+    let shown = if card is .Some(v) { shown_account(v) } else { return }
+    let id = if state.settings.providers.contains(shown) { shown } else if shown == OVERVIEW { overview_first(state.settings) } else { return }
+    let first = state.settings.providers.get_cloned(0) ?? ""
+    keep_chosen(mut state, if id == first { "" } else { id }, folder)
+}
 /// The provider that the shortcut turned the icon to, when Settings should show it, or "".
 pub fn turned_shown(folder: str, s: Settings) -> str needs { std.sys.Fs } {
     let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 262144) else { return "" }
@@ -234,11 +281,13 @@ priv fn shown_account(v: Obj) -> str needs { Cocoa, Canvas } {
 }
 priv fn turn_icon(mut state: State, card: Option<Obj>, folder: str) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
     let selected = if card is .Some(v) { menu_state(v).selected } else { [] }
-    // With "the one chosen in the menu", the page that the menu shows is the one that the shortcut turns from.
+    let first = icon_account(state.settings, "")
+    let chosen_mode = state.settings.barSource == "chosen"
+    // With "the one chosen in the menu", the page that the menu shows, or the remembered one, is what the shortcut turns from.
     let shown = if card is .Some(v) { shown_account(v) } else { "" }
-    let now = if state.settings.barSource == "chosen" && state.settings.providers.contains(shown) { shown } else { icon_account(state.settings, state.turned) }
+    let now = if chosen_mode && state.settings.providers.contains(shown) { shown } else if chosen_mode && !state.chosen.is_empty() && state.settings.providers.contains(state.chosen) { state.chosen.clone() } else { icon_account(state.settings, state.turned) }
     let next = next_in_icon(state.settings, now, selected)
-    keep_turned(mut state, if next == icon_account(state.settings, "") { "" } else { next.clone() }, folder)
+    if chosen_mode { keep_chosen(mut state, if next == first { "" } else { next.clone() }, folder) } else { keep_turned(mut state, if next == first { "" } else { next.clone() }, folder) }
     // The menu opens with the same provider.
     if card is .Some(v) { if card_deck_of(v) is .Some(d) { for i in 0..d.pages.len() { if d.pages[i] == next { open_page(v, d, i + 1) } } } }
 }
@@ -360,13 +409,24 @@ pub fn key_pass(to: u64) {
 }
 /// Wakes the menu loop when Settings starts or stops recording a shortcut.
 @c_fn("bloodbar_key_door")
-pub fn key_door(_me: Obj, _cmd: Obj, _note: Obj) { provide { Cocoa, KeyEvents } { let pool = Cocoa.pool(); end_wait(Cocoa.shared(Cocoa.application())); Cocoa.drain(pool) } }
-pub fn watch_keys(folder: str) -> Option<Obj> needs { Cocoa, Canvas } {
+pub fn key_door(me: Obj, _cmd: Obj, _note: Obj) {
+    provide { Cocoa, Canvas, KeyEvents } {
+        if Canvas.attached(me, Cocoa.selector(c"bloodbarKeyTo")) is .Some(n) {
+            let to = Canvas.number_value(n)
+            let _ = with_watch(to) { mut w => w.reread = true }
+        }
+        let pool = Cocoa.pool()
+        end_wait(Cocoa.shared(Cocoa.application()))
+        Cocoa.drain(pool)
+    }
+}
+pub fn watch_keys(folder: str, to: u64) -> Option<Obj> needs { Cocoa, Canvas } {
     let cls = Cocoa.subclass(Cocoa.item(), c"BloodBarKeyDoor", 0) ?? return .None
     if !Cocoa.method(cls, Cocoa.selector(c"bloodbarKeyDoor:"), Canvas.key_door_fn(), c"v@:@") { return .None }
     Cocoa.register(cls)
     let who = Cocoa.new_obj(cls)
     Canvas.note_observe(Canvas.note_center(Canvas.note_center_class()), who, Cocoa.selector(c"bloodbarKeyDoor:"), ns(keys_note(folder)), .None)
+    Canvas.attach(who, Cocoa.selector(c"bloodbarKeyTo"), .Some(Canvas.number(Canvas.number_class(), to)), 1)
     // Kept at the app for as long as it runs.
     Canvas.attach(Cocoa.shared(Cocoa.application()), Cocoa.selector(c"bloodbarKeyWatcher"), .Some(who), 1)
     .Some(who)

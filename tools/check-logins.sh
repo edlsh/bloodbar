@@ -72,6 +72,40 @@ echo '{"quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_in_seconds":360000
 check antigravity 75
 echo "Antigravity's last quota stayed until the next one, with its age."
 
+# Before a check BloodBar looks for the provider's tool, and asks the login shell when it is nowhere else. Only for a provider that is
+# on, or when the user asks by hand. `guard` asks no status page. Lumo's check never starts its tool, so only that search can ask.
+cat > "$temp/shell" <<SH
+#!/bin/sh
+echo x >> "$temp/asked"
+SH
+chmod 700 "$temp/shell"
+asked() { if [ -e "$temp/asked" ]; then wc -l < "$temp/asked" | tr -d ' '; else echo 0; fi; }
+for id in lumo muse; do
+    for folder in /opt/homebrew/bin /usr/local/bin /usr/bin /bin; do
+        if [ -e "$folder/$id" ]; then echo "$id is installed here, so the search for it cannot be checked." >&2; exit 1; fi
+    done
+done
+look() { SHELL="$temp/shell" BLOODBAR_HOME="$temp/look" "$bb" guard "$@" >/dev/null 2>&1 || :; }
+look --provider muse
+test "$(asked)" = 0
+SHELL="$temp/shell" BLOODBAR_HOME="$temp/look" "$bb" enable --provider lumo
+test "$(asked)" = 0
+look --provider lumo
+look --provider lumo
+test "$(asked)" = 1
+rm -r "$temp/look" "$temp/asked"
+look --provider muse --fresh
+test "$(asked)" = 1
+echo "The login shell was asked once, and only for a provider that is on or by hand."
+
+# Where the guard against the browser cannot be made, no tool starts, and the user reads why.
+mkdir -p "$temp/shut"
+: > "$temp/shut/no-browser"
+BLOODBAR_HOME="$temp/shut" "$bb" usage --provider lumo --no-cost >"$temp/out" 2>&1 || :
+grep -q "BloodBar can't start any tools" "$temp/out"
+if grep -q "$temp" "$temp/out"; then echo "The reason shows a path." >&2; exit 1; fi
+echo "Without the guard against the browser the user reads why no tool starts."
+
 # Stop the simulated login before any quota request. If the command is wrong, the
 # directory changes, or a real credential variable leaks, the witness won't exist.
 # Installers leave a link to the program, often with a relative path.

@@ -36,6 +36,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
   - `logins`: account-specific sign-in actions. For an added account, never inherit the main account's provider keys.
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
+  - `safari_storage`: Droid's access token in Safari. It never looks there unless Safari's cookies can be opened.
+  - `key_pages`: the buttons to the page where a key is made and to a tool's sign-in file.
   - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
@@ -52,7 +54,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
-  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap.
+  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+- `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
+  line there. `wall` has the clock times.
 
 ## Tools
 
@@ -66,6 +70,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
+| `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
@@ -112,6 +117,10 @@ loads these files; the short-lived copies do. `cost_details.blood` has the other
 decides when a period is incomplete. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
+
+When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days (`CostLog.kept`). The same requests in another log count once: Claude's are recognized by the hash
+of each answer, Codex' by session, where whichever has more tokens counts. When `CODEX_HOME` or `CLAUDE_CONFIG_DIR` names a folder other
+than the usual one, that folder has a file of its own, so `cost_open` only takes what `cost_source` returns.
 
 ## The quota feed
 

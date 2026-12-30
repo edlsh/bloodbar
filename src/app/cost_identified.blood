@@ -41,14 +41,14 @@ pub struct CostIdentified { reports: Vec<CostLedgerHost>, @std.Json(omit_empty) 
 
 /// From midnight UTC on the first of these days to `end`.
 @derive(Copy)
-priv struct LedgerSpan { days: u64, start: u64, end: u64 }
+pub struct LedgerSpan { days: u64, start: u64, end: u64 }
 priv fn ledger_span(days: u64, end: u64) -> LedgerSpan { let day = end / 86400000; LedgerSpan { days, end, start: (if day + 1 > days { day + 1 - days } else { 0 }) * 86400000 } }
 priv fn LedgerSpan.has(s: LedgerSpan, at: f64) -> bool { at >= s.start.to_f64() && at <= s.end.to_f64() }
 
 // Both apps have to name a request alike.
 priv fn ledger_id(thread: str, reply: str) -> str {
     let text = ""
-    for x in ["codex", thread, reply] { text.push("${x.len()}:$x") }
+    for x in ["codex", thread.clone(), reply.clone()] { text.push("${x.len()}:$x") }
     std.enc.hex_32(std.crypto.sha256(text))
 }
 priv fn is_ledger_id(id: str) -> bool { id.len() == 64 && has("^[0-9a-f]{64}$", id) }
@@ -85,6 +85,7 @@ priv fn ledger_refused(b: [u8], line: u64) -> Option<(CodexEvent, str)> {
     if root.get(b, "ordinal").num(b) is .Some(x) { e.ordinal = x.to_i64() }
     .Some((e, codex_word(b, p, ["response_id"])))
 }
+priv fn is_json(b: [u8]) -> bool { (try std.json.Doc.parse(std.text.from_utf8_slice(b) ?? "")).is_ok() }
 priv fn ledger_read(path: str, stat: CostStat, span: LedgerSpan, mut run: CostRun, mut kin: CodexKin, mut out: LedgerSum) needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { out.partial = true; return }
     let head = codex_head(fd, stat.size, mut run)
@@ -106,7 +107,8 @@ priv fn ledger_read(path: str, stat: CostStat, span: LedgerSpan, mut run: CostRu
             let b = l.view()
             replies.insert(l.line, codex_word(b, cost_whole(b).get(b, "payload"), ["response_id"]))
         } } else {
-            if cost_whole(l.view()).to == 0 { out.partial = true; continue }
+            // Whatever cannot be told from a damaged record.
+            if cost_whole(l.view()).to == 0 || (l.kind == CODEX_UNSURE && !is_json(l.view())) { out.partial = true; continue }
             if l.kind != CODEX_RECORD { continue }
             let .Some((x, reply)) = ledger_refused(l.view(), l.line) else { out.partial = true; continue }
             replies.insert(l.line, reply)
@@ -159,13 +161,23 @@ priv fn ledger_here(at: Place, span: LedgerSpan) -> Result<CostLedger, str> need
     }
     // Codex compressed these, and nobody unpacks them here.
     for t in packed { if t >= span.start.to_f64() { out.partial = true } }
-    let paths = kin.paths.clone()
-    paths.sort()
-    for path in paths {
+    let paths: Vec<str> = []
+    let stats: Vec<CostStat> = []
+    let all = kin.paths.clone()
+    all.sort()
+    for path in all {
         let .Some(stat) = cost_stat(path) else { out.partial = true; continue }
         // A log that was last written to before the period has nothing from it. One day is for a clock that was wrong.
         if stat.time.to_f64() / 1000000.0 < span.start.to_f64() - DAY { continue }
-        ledger_read(path, stat, span, mut run, mut kin, mut out)
+        // Sessions first: another one can continue them, and a file that was copied by hand can have any name.
+        let head = codex_look(path, stat.size, mut run)
+        if !head.session.is_empty() && !kin.sessions.contains(head.session) { kin.sessions.insert(head.session.clone(), path.clone()) }
+        if !head.parent.is_empty() { let mine = kin.children.lookup(head.parent) ?? []; mine.push(head.at.clone()); kin.children.insert(head.parent.clone(), mine) }
+        paths.push(path.clone())
+        stats.push(stat)
+    }
+    for i in 0..paths.len() {
+        ledger_read(paths[i], stats[i], span, mut run, mut kin, mut out)
         if out.at.len() > LEDGER_MOST || out.bad.len() > LEDGER_MOST { return .Err("There are more than ${number_in(LEDGER_MOST.to_f64(), 0, 0)} requests. Choose fewer --days.") }
     }
     let bad = out.bad.items_view().to_vec()
@@ -176,7 +188,7 @@ priv fn ledger_here(at: Place, span: LedgerSpan) -> Result<CostLedger, str> need
 
 // ---- Another computer.
 
-priv fn CostRequest.sound(x: CostRequest, span: LedgerSpan) -> bool {
+pub fn CostRequest.sound(x: CostRequest, span: LedgerSpan) -> bool {
     let highest = MAX_SAFE.to_u64()
     if !is_ledger_id(x.id) || x.timestampUnixMs < span.start || x.timestampUnixMs > span.end || x.inputTokens > highest || x.outputTokens > highest { return false }
     if x.cacheReadTokens > x.inputTokens || (x.reasoningTokens ?? 0) > x.outputTokens || (x.includedInPlan && x.timestampUnixMs.to_f64() < COST_REVIEW_CUT) { return false }
@@ -236,8 +248,9 @@ priv fn ledgers_together(all: Vec<CostLedger>, list: CostPrices) -> CostSubtotal
     if out.unpricedRequestCount == 0 { out.costUSD = .Some(cost) } else if out.unpricedRequestCount < out.requestCount { out.knownCostUSD = .Some(cost) }
     out
 }
-priv fn CostSubtotal.text(s: CostSubtotal) -> str {
-    let out: Vec<str> = [if (s.costUSD ?? s.knownCostUSD) is .Some(x) { money_in(x, "USD") } else { "no known price" }, "${compact(s.totalTokens.to_f64())} tokens", requests_text(s.requestCount.to_f64(), "with an ID")]
+pub fn CostSubtotal.text(s: CostSubtotal) -> str {
+    let known = if s.costUSD.is_some() { s.costUSD } else { s.knownCostUSD }
+    let out: Vec<str> = [if known is .Some(x) { money_in(x, "USD") } else { "no known price" }, "${compact(s.totalTokens.to_f64())} tokens", requests_text(s.requestCount.to_f64(), "with an ID")]
     if s.unpricedRequestCount > 0 { out.push(requests_text(s.unpricedRequestCount.to_f64(), "without a price")) }
     std.text.join(out, "  ·  ")
 }
@@ -245,7 +258,7 @@ priv fn identified_text(all: CostIdentified, span: LedgerSpan, list: CostPrices)
     let out: Vec<str> = ["Codex requests that name themselves, ${iso_day(span.start.to_f64())} to ${iso_day(span.end.to_f64())} UTC"]
     for h in all.reports {
         let name = if h.source == "local" { "This computer" } else { h.host.clone() }
-        if h.ledger is .Some(l) { out.push("  $name: ${ledgers_together([l], list).text()}${if l.partial { "  ·  incomplete" } else { "" }}") } else { out.push("  $name: ${h.error ?? ""}") }
+        if h.ledger is .Some(l) { out.push("  $name: ${ledgers_together([l.clone()], list).text()}${if l.partial { "  ·  incomplete" } else { "" }}") } else { out.push("  $name: ${h.error ?? ""}") }
     }
     let .Some(s) = all.subtotal else { return std.text.join(out, "\n") }
     if all.reports.len() > 1 { out.push("  Together, copies counted once: ${s.text()}${if all.partial { "  ·  incomplete" } else { "" }}") }

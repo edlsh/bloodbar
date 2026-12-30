@@ -6,7 +6,9 @@ They change no settings and no sign-ins, and never open a Keychain prompt. An it
 allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
 program, which may renew its own sign-in. BloodBar keeps small facts, such as when a service allows the next question, in
 `state.json`, and scanned costs, in its settings folder. AWS charges for the spending of Bedrock, so these commands reuse an
-answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one.
+answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new one. A request that a time limit cut off counts as
+paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer. While AWS
+answers none of them, calls with a limit show no spending and ask again after six hours.
 
 ## `bloodbar cards`
 
@@ -15,7 +17,10 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 
 | Flag | Meaning |
 | --- | --- |
-| `--provider ID[,ID]` | Ask these instead of all that are on. |
+| `--provider ID[,ID]` | Ask these instead of all that are on. `both` means Codex and Claude. Names as in CodexBar work too, such as `z.ai`, and so does `droid`. |
+| `--account NAME`, `--account-index N` | Ask only this account of the provider. Number 1 is the main account. |
+| `--all-accounts` | Ask every account of these providers, also those that are off. |
+| `--source SOURCE` | Use another source for this call only. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
 
@@ -31,7 +36,7 @@ text and JSON stay as they were.
 
 | Flag | Meaning |
 | --- | --- |
-| `--provider codex\|claude` | One of them, or an account such as `codex@Work`. Otherwise those that are on. |
+| `--provider codex\|claude\|both` | One of them, both, or an account such as `codex@Work`. Otherwise those that are on. |
 | `--days N` | The last 1 to 365 days, today included. |
 | `--period month-to-date\|all` | This month so far, or everything that the logs still have. |
 | `--breakdown` | A line per day as well. |
@@ -39,6 +44,7 @@ text and JSON stay as they were.
 | `--json`, `--pretty` | JSON, and with line breaks. |
 | `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
 | `--remote HOST` | Also the Codex costs of another computer. Needs `--provider codex` and at most 365 days. |
+| `--identified-only` | Codex requests that name themselves, added up over this and other computers. Needs `--provider codex`; `--remote` can be repeated. |
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
@@ -60,6 +66,20 @@ has changed. A program that keeps your SSH keys may still ask you to allow their
 version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
 names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
 
+**Added up over several computers.** `bloodbar cost --provider codex --identified-only --remote mini --remote box` counts each request once,
+also when its session was copied to another computer. That works only for requests whose log has an ID, as newer versions of Codex write it.
+The period is in UTC: from midnight on the first of the `--days` (30 unless you say otherwise) until now.
+
+- **What is left out:** records without an ID, and requests about which two logs contradict each other. The text says how many;
+  `partial: true` in the JSON means that something can be missing. Deleted and compressed logs are not in it, so the usual costs can be higher.
+- **Prices** are worked out on this computer. A request whose log does not say its speed or model has none. Then `costUSD` is `null`,
+  `knownCostUSD` is the cost of the others, and the text shows that amount with the number of requests without a price.
+- **What the computers tell each other:** for each request a hash in place of its ID, the time, tokens, model and speed. No name of a
+  folder or session. It is CodexBar's format, version 2, so either app can be on the other computer.
+- With `--json` and without `--remote`, it prints just that list of this computer. `--identified-end MS` sets the end of the period, which is
+  how one computer asks another for the same one.
+- At most 16 other computers, one after the other, and each of them once. When one fails, the others still count.
+
 Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag.
 
 ## `bloodbar dashboard`
@@ -70,7 +90,7 @@ Prints one dashboard-v1 snapshot as JSON and exits. It starts no server and need
 | --- | --- |
 | `--provider ID[,ID]`, `--no-cost` | As above. |
 | `--pretty` | Indent the JSON. |
-| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error. |
+| `--timeout SECONDS` | Limit for all providers together, 30 by default; 0 means none. A late provider gets a row with an error, and the programs that BloodBar started for it end with it. |
 | `--identity full\|redacted\|none` | `full` by default, `none` with `--all-accounts`. |
 | `--all-accounts` | One row per provider, with its accounts in `accounts`. |
 | `--output FILE` | Replace this file in one step, readable only by you. |
@@ -160,9 +180,12 @@ Each provider is asked by a new process of `program`, so the entry point must al
 and never prompt (`copy_args` in `src/app/collect.blood`):
 
 ```
-usage --lines [--no-cost] --provider ID
+usage --lines [--no-cost] [--source SOURCE] [--timeout SECONDS] --provider ID
+guard --lines [--source SOURCE] [--timeout SECONDS] --provider ID
 cost --lines --provider ID
 ```
+
+With `--timeout`, `usage` prints a report as soon as it has the quota and again with the costs. The last one counts.
 
 The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
 `serve.blood` is the server, `serve_page.blood` its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of

@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")/.."
 # Another name builds a copy next to the app in use.
 app=${1:-build/BloodBar.app}
+# It is deleted first.
+case "$app" in *?.app) ;; *) echo "Not the name of an app: $app" >&2; exit 1 ;; esac
 arch=${2:-$(uname -m)}
 case "$arch" in
     arm64) target=macos-arm64 ;;

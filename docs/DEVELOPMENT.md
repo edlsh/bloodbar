@@ -74,18 +74,29 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
     `bar_view` puts the result on the button, as a plain title unless a look was chosen.
-  - `check_steps`, `check_notes`, `check_text`, `check_page`: what a check tried. A step is `Copy`, so Blood refuses text in it. A new
-    provider needs nothing, but a new source, browser, program or server shows as "another" until it is in `check_names`.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
+  - `check_steps`, `check_notes`, `check_text`, `check_page`, `check_log`: what a check tried, and the log made from it. A step is `Copy`, so Blood refuses text in it. `check_names`
+    has the only names that it can show, and `tools/generate.mjs` writes it. A new program goes into the list there. A server whose
+    name the source puts together from parts shows as "another".
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane, `keys_desk` its Keyboard pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
+  - `warnings` and `more_notices` decide what is worth a notice and remember what was told in `notices.json`. `notify` and `banner`
+    show it, each in a short-lived copy of the app.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
+  - `shortcuts` has the rules for keys, without macOS. `menu_keys` follows them: it gets the shortcuts for every app from macOS through
+    `native/keys.c`, and looks for keys while a menu is open. Tests must use a stand-in for `HotKeys`, never `HotKeys.Mac`, because a
+    real shortcut takes its keys away from whoever uses this Mac. The menu gives its shortcuts back while it is open, and while Settings
+    records one (`keys.recording`, refreshed with a timestamp each loop; a dead or recycled PID no longer holds them). `turns_icon` says
+    when the icon shortcut works with the icon choices in `bar_icon.blood`; `turn_back` clears a turned icon when the shortcut, the
+    provider or the icon choice goes. In "the one chosen in the menu", `icon.chosen` remembers the page opened last.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
   `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
-  line there. `wall` has the clock times.
+  line there. `wall` has the clock times. `mac_day` says which day is today: add up or draw a
+  provider's costs only after `by_clock`, because many services count in UTC. A sum is "so far" while a
+  provider's figures end earlier, and "–" instead of $0, see `days_behind`.
 - `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
   to a sign-in, the credits page and the changelogs.
 
@@ -93,7 +104,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 
 | Tool | What it does |
 | --- | --- |
-| `bun tools/generate.mjs` | Writes the generated files from `tools/wiring/*.json`. Fails when a provider has no code or no label. |
+| `bun tools/generate.mjs` | Writes the generated files from `tools/wiring/*.json`, and `check_names.blood` from the source. Fails when a provider has no code or no label. |
 | `swift tools/masks.swift` | Turns `assets/icons` into 32 x 32 shapes. Loading the SVG files in the app cost 3 MB. |
 | `swift tools/icon.swift` | Makes `assets/BloodBar.icns` from `assets/icon.png`. |
 | `tools/shots.sh` | Draws the README's pictures with the app's own view code and invented figures. The chart comes from `docs/benchmarks.json`. |
@@ -114,7 +125,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
-| `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON or the file. `--show` prints the output. |
+| `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON, the file, `--verbose` or the log. It also starts many copies at once and looks for damaged lines in the log, and holds the log to see that no result waits for it. `--show` prints the output. |
 | `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |

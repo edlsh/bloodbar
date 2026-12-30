@@ -39,6 +39,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$build</string>
 <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
 <key>LSUIElement</key><true/>
+<key>BloodBarBuilt</key><string>$(date -u +%Y-%m-%d)</string>
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null

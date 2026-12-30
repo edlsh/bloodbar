@@ -2,10 +2,12 @@
 // in an interruptible QuickJS/WASM context without host functions or a module loader.
 import {createHash} from "node:crypto";
 import {lookup} from "node:dns/promises";
+import {once} from "node:events";
 import {readFileSync, openSync, closeSync, readSync, fstatSync, constants} from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 import * as module from "node:module";
 import variant from "@jitl/quickjs-singlefile-mjs-release-sync";
 import {newQuickJSWASMModuleFromVariant} from "quickjs-emscripten-core";
@@ -89,7 +91,54 @@ async function destination(url) {
   return address;
 }
 
-async function request(call, manifest, secret, until) {
+async function take(socket, count, signal) {
+  for (;;) {
+    const bytes = socket.read(count);
+    if (bytes) { requireThat(bytes.length === count); return bytes; }
+    requireThat(!socket.readableEnded && !socket.destroyed);
+    await once(socket, "readable", {signal});
+  }
+}
+
+// A connection to the service through the user's proxy, never around it. The proxy looks up the name, so no address can be pinned
+// here. Only origins that the user approved get this far.
+async function tunnel(proxy, url, signal) {
+  const host = proxy.host.replace(/^\[|\]$/g, "");
+  const place = {host, port:proxy.port};
+  const raw = proxy.scheme === "https" ? tls.connect({...place, servername: net.isIP(host) ? "" : host}) : net.connect(place);
+  const stop = () => raw.destroy();
+  signal.addEventListener("abort", stop, {once:true});
+  try {
+    await once(raw, proxy.scheme === "https" ? "secureConnect" : "connect", {signal});
+    const port = Number(url.port || 443);
+    if (proxy.scheme === "socks5") {
+      raw.write(Buffer.from([5, 1, 0]));
+      requireThat((await take(raw, 2, signal)).equals(Buffer.from([5, 0])));
+      const name = Buffer.from(url.hostname);
+      requireThat(name.length < 256);
+      raw.write(Buffer.concat([Buffer.from([5, 1, 0, 3, name.length]), name, Buffer.from([port >> 8, port & 255])]));
+      const [version, code, , kind] = await take(raw, 4, signal);
+      requireThat(version === 5 && code === 0 && [1, 3, 4].includes(kind));
+      await take(raw, (kind === 1 ? 4 : kind === 4 ? 16 : (await take(raw, 1, signal))[0]) + 2, signal);
+    } else {
+      raw.write(`CONNECT ${url.hostname}:${port} HTTP/1.1\r\nHost: ${url.hostname}:${port}\r\n\r\n`);
+      let head = "";
+      while (!head.endsWith("\r\n\r\n")) {
+        requireThat(head.length < 16384);
+        head += (await take(raw, 1, signal)).toString("latin1");
+      }
+      requireThat(/^HTTP\/1\.[01] 2\d\d[ \r]/.test(head));
+    }
+    const secure = tls.connect({socket:raw, servername:url.hostname});
+    await once(secure, "secureConnect", {signal});
+    return secure;
+  } catch (error) {
+    raw.destroy();
+    throw error;
+  }
+}
+
+async function request(call, manifest, secret, until, proxies) {
   const url = urlFor(call.url);
   requireThat(manifest.endpoints.includes(url.origin) && ["GET","POST"].includes(call.method));
   const headers = Object.create(null);
@@ -104,14 +153,19 @@ async function request(call, manifest, secret, until) {
     requireThat(body && Buffer.byteLength(body) <= 65536);
     headers["content-type"] = "application/json";
   }
-  const address = await destination(url);
   const transport = url.protocol === "https:" ? https : http;
   const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, until - Date.now())));
+  let way;
+  if (Object.hasOwn(proxies, url.origin)) {
+    requireThat(url.protocol === "https:");
+    const socket = await tunnel(proxies[url.origin], url, signal);
+    way = {createConnection: () => socket};
+  } else {
+    const address = await destination(url);
+    way = {agent:false, family:4, lookup: (_host, _opts, cb) => cb(null, address, 4)};
+  }
   return new Promise((resolve, reject) => {
-    const req = transport.request(url, {
-      headers, method: call.method, agent: false, signal, family:4,
-      lookup: (_host, _opts, cb) => cb(null, address, 4),
-    }, res => {
+    const req = transport.request(url, {headers, method: call.method, signal, ...way}, res => {
       const bytes = [];
       let count = 0;
       res.on("data", raw => {
@@ -205,7 +259,7 @@ async function run() {
     const digest = createHash("sha256").update(JSON.stringify([raw, manifest])).digest("hex");
     if (mode === "inspect") return {...manifest, digest};
     requireThat(mode === "fetch" && digest === approval);
-    const {secret, settings} = JSON.parse(readFileSync(0, "utf8"));
+    const {secret, settings, proxies = {}} = JSON.parse(readFileSync(0, "utf8"));
     const plain = Object.create(null);
     for (const name of manifest.plain) if (Object.hasOwn(settings, name)) plain[name] = settings[name];
     evaluate("bloodbar.start(JSON.parse(" + JSON.stringify(JSON.stringify(plain)) + "))");
@@ -216,7 +270,7 @@ async function run() {
       const result = evaluate("bloodbar.next()", true);
       if (result.snapshot) return snapshot(result.snapshot);
       requireThat(result.call && i < 8 && Date.now() < until);
-      const reply = await request(result.call, manifest, secret, until);
+      const reply = await request(result.call, manifest, secret, until, proxies);
       evaluate("bloodbar.respond(JSON.parse(" + JSON.stringify(JSON.stringify(reply)) + "))");
     }
   } finally { c.dispose(); }

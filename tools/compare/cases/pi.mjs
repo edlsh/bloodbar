@@ -17,7 +17,7 @@ export default {
     },
     cases: (now) => [{
       name: "sessions", replies: [],
-      tools: [{ name: "/.pi/agent/sessions", program: "find", value: `${now - 1000}\t2\t173\t0.500000000\t73\tanthropic\tmodel-a\n${now - 1000}\t1\t200\t0.000000000\t0\tanthropic\tmodel-a\n${new Date(now - 3 * 86400000).toISOString()}\t1\t1010\t0.250000000\t10\tlitellm\tmodel-b\nbroken\n` }],
+      tools: [{ name: "/.pi/agent/sessions", program: "find", value: `${now - 1000}\t2\t173\t0.500000000\t73\t0\tanthropic\tmodel-a\n${now - 1000}\t1\t200\t0.000000000\t0\t0\tanthropic\tmodel-a\n${new Date(now - 3 * 86400000).toISOString()}\t1\t1010\t0.250000000\t10\t0\tlitellm\tmodel-b\nbroken\n` }],
     }],
   },
 };

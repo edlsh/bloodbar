@@ -351,3 +351,73 @@ test "the menu follows a click on Switch until Claude is asked again" {
         assert switch_calls(t.path()) == "3 --switch-to 2 --json []\n"
     }
 }
+
+test "old figures and a retry at once do not ask more than once a minute" {
+    // The figures stay as they were ten minutes ago, and every answer allows the next question at once.
+    let kept: Vec<Report> = [checked("codex", AT - 10.0 * MIN, AT + 200.0 * MIN)]
+    let due = AT + 60.0 * MIN
+    merge(mut kept, [Report { provider: "codex", at: AT, kind: "rate-limited", error: "Wait", retry: .Some(AT) }], AT)
+    let now = AT
+    let n: u64 = 0
+    while now < due {
+        if next_retry(kept, ["codex"], now, due) is .Some(x) { if x.1 <= now {
+            n += 1
+            merge(mut kept, [Report { provider: "codex", at: now, kind: "rate-limited", error: "Wait", retry: .Some(now) }], now)
+            assert kept[0].at == AT - 10.0 * MIN && kept[0].asked() == now
+        } }
+        now += 1000.0
+    }
+    assert n >= 58 && n <= 60
+}
+test "only by hand has no retries after a failed start and no round after a settings change" {
+    provide { std.sys.Host, Power.Fixed(false) } {
+        // The one check at the start fails, and its provider is left alone afterwards.
+        let s = Settings { providers: ["codex"], manual: true }
+        let state = some_state(s, [])
+        let r = Rounds { opened: AT }
+        assert turn(mut r, mut state, AT) == ["codex"]
+        r.start.heard([unreached("codex", AT)])
+        let _ = r.ended(mut state, 0, AT)
+        assert r.start.next == std.f64.INFINITY && r.wake(state, AT) == std.f64.INFINITY
+        for later in [15.0f64, 45.0, 60.0, 180.0, 480.0, 3600.0] { assert turn(mut r, mut state, AT + later * 1000.0).is_empty() }
+        // Even one that was already planned is not asked.
+        r.start.next = AT + 15000.0
+        r.start.failed = ["codex"]
+        assert r.wake(state, AT) == std.f64.INFINITY && turn(mut r, mut state, AT + 15000.0).is_empty()
+        // A change of settings, even one the providers can answer differently to, brings no round.
+        r.replan(s, true, AT + 2.0 * MIN)
+        assert r.due == std.f64.INFINITY && turn(mut r, mut state, AT + 2.0 * MIN).is_empty()
+        // Switching to Only by hand closes retries that an automatic start planned.
+        let auto = Settings { providers: ["codex"], adaptive: false, refreshSeconds: 3600 }
+        let run = some_state(auto, [])
+        let a = Rounds { opened: AT }
+        assert turn(mut a, mut run, AT) == ["codex"]
+        a.start.heard([unreached("codex", AT)])
+        let _ = a.ended(mut run, 0, AT)
+        assert a.start.next == AT + 15000.0
+        auto.manual = true
+        run.settings = auto.clone()
+        a.replan(auto, false, AT + MIN)
+        assert a.start.next == std.f64.INFINITY && a.wake(run, AT + MIN) == std.f64.INFINITY
+        assert turn(mut a, mut run, AT + 15000.0).is_empty() && turn(mut a, mut run, AT + 60.0 * MIN).is_empty()
+    }
+}
+test "the desktop path drops chart samples from a clock that was ahead" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar chart")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let s = Settings { providers: [] }
+        assert save_settings(folder, s)
+        let all: Vec<Track> = [Track { provider: "codex", account: "", label: "Session", minutes: 300.0, reset: now + 14400000.0, samples: [Sample { at: now - 60000.0, used: 20.0 }, Sample { at: now + 600000.0, used: 80.0 }] }]
+        let file: ChartFile = .Fine
+        save_history(folder, all, mut file)
+        assert load_history(folder)[0].samples.len() == 2
+        provide { std.sys.Stdio.Capture } {
+            assert desktop_data("", Place { home: folder.clone(), folder: folder.clone() }, s, true, false) == 0
+        }
+        let left = load_history(folder)
+        assert left.len() == 1 && left[0].samples.len() == 1 && left[0].samples[0].at == now - 60000.0
+    }
+}

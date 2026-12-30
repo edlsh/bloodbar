@@ -342,6 +342,15 @@ class Desktop(Gtk.Application):
             finish(ok, value)
         child.communicate_utf8_async(data, None, done)
 
+    def manual_setting(self):
+        """Only the user's choice, for when no frame has said it yet. The folder follows settings_folder in settings.blood."""
+        own = os.environ.get("BLOODBAR_HOME", "")
+        folder = Path(own) if own.startswith("/") else Path.home() / ".config" / "bloodbar"
+        try:
+            return json.loads((folder / "config.json").read_text(encoding="utf-8")).get("manual") is True
+        except (OSError, ValueError):
+            return False
+
     def refresh_by_hand(self):
         # Only then may BloodBar pay again for an answer that costs money.
         self.by_hand = True
@@ -390,7 +399,7 @@ class Desktop(Gtk.Application):
             # Before anything is drawn, so that a mistake there cannot end the checks. A redraw in between does not put off the next one.
             # 0 means only by hand, also after a refresh that failed. The timer goes on, because figures still become old.
             if not self.loading:
-                pause = self.frame["seconds"] if self.frame else 300
+                pause = self.frame["seconds"] if self.frame else (0 if self.manual_setting() else 300)
                 self.due = self.asked + (pause if works else 300) if pause else float("inf")
                 self.plan()
             for title, body in frame["notices"] if works else []:

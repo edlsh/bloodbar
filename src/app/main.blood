@@ -110,7 +110,7 @@ priv fn list_providers(s: Settings, at: Place, o: Options) needs { std.sys.Stdio
 }
 
 // Saves or deletes a key. It arrives on standard input, so that it is never in a list of processes.
-priv fn change_key(home: str, w: Wiring, o: Options) -> u8 needs { std.sys.Stdio, KeychainItems, std.sys.Fs } {
+priv fn change_key(home: str, folder: str, w: Wiring, o: Options) -> u8 needs { std.sys.Stdio, KeychainItems, KeychainGate, std.sys.Fs, std.sys.Clock } {
     let name = o.flag("name")
     if name.is_empty() { if main_secret(w) is .Some(f) { name = f.name.clone() } }
     let known = false
@@ -118,8 +118,21 @@ priv fn change_key(home: str, w: Wiring, o: Options) -> u8 needs { std.sys.Stdio
     for f in w.fields { if f.name == name && f.secret && f.open() { known = true; names = f.env.clone() } }
     if !known { return refuse(o, "${w.name} has no key with that name.") }
     if !has_keyring() { return refuse(o, without_keyring(names)) }
-    if o.verb == "delete" { return if forget_secret(home, secret_name(w.id, name)) { 0 } else { refuse(o, "Could not remove the saved key.") } }
+    if o.verb == "delete" {
+        if !KeychainGate.open() {
+            let held = hold_settings(folder)
+            defer free_settings(move held)
+            let .Some(s) = load_settings(folder) else { return refuse(o, UNREADABLE) }
+            let place = secret_name(w.id, name)
+            if !s.keysToDelete.contains(place.clone()) { s.keysToDelete.push(place.clone()) }
+            if !save_settings(folder, s) { return refuse(o, "Could not save the settings.") }
+            say("Keychain access is off. The key stays in the Keychain and will be deleted when you turn access back on under Settings, Advanced.")
+            return 0
+        }
+        return if forget_secret(home, secret_name(w.id, name)) { 0 } else { refuse(o, "Could not remove the saved key.") }
+    }
     if o.verb != "set" { return refuse(o, "Use bloodbar key set or bloodbar key delete.") }
+    if !KeychainGate.open() { return refuse(o, KEYCHAIN_OFF_WORDS) }
     let value = ""
     if (try std.sys.Stdio.read_all_bytes(65536)) is .Ok(b) { value = trim(b.to_str() ?? "") }
     if value.is_empty() || (value.contains("\n") && name != "COOKIE_HEADER") { return refuse(o, "Send one key on standard input.") }
@@ -149,12 +162,15 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
     if !is_known(id, first) { return refuse(o, "There is no account $id. Add it with bloodbar account add.") }
     let removing = o.command == "account" && o.verb == "remove"
     let target = "$id@${trim(o.flag("name"))}"
+    let pending: Vec<str> = []
     if removing {
         if !first.accounts.contains(target) || !direct_home(folder, target) { return refuse(o, "There is no such account, or its folder is a link.") }
-        let code = drop_keys(at.home, o)
-        if code != 0 { return code }
+        if KeychainGate.open() {
+            let code = drop_keys(at.home, o)
+            if code != 0 { return code }
+        } else { for f in w.fields { if f.secret && f.open() { pending.push(secret_name(target, f.name)) } } }
     }
-    if o.command == "key" { let code = change_key(at.home, w, o); if code != 0 || (o.verb == "delete" && w.kind() != "claudeapi") { return code } }
+    if o.command == "key" { let code = change_key(at.home, folder, w, o); if code != 0 || (o.verb == "delete" && w.kind() != "claudeapi") { return code } }
     // Read only now: the key may have taken a while to arrive.
     let held = hold_settings(folder)
     defer free_settings(move held)
@@ -208,6 +224,10 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
             news = key_changed(mut s, w, at, o)
         }
         _ => set_enabled(mut s, id, true)
+    }
+    if pending.len() > 0 {
+        for i in 0..pending.len() { if !s.keysToDelete.contains(pending[i].clone()) { s.keysToDelete.push(pending[i].clone()) } }
+        news = "Keychain access is off. The account's saved keys stay in the Keychain and will be deleted when you turn access back on under Settings, Advanced."
     }
     if !save_settings(folder, s) { return refuse(o, "Could not save the settings.") }
     // Not on standard output, which the Linux desktop reads as JSON.
@@ -382,7 +402,8 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
 }
 
 // Copilot's sign-in with a code on GitHub's page. The token goes into the Keychain.
-priv fn login_github(home: str, id: str, s: Settings) -> str needs { Hands, Http, KeychainItems, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+priv fn login_github(home: str, id: str, s: Settings) -> str needs { Hands, Http, KeychainItems, KeychainGate, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    if !KeychainGate.open() { return KEYCHAIN_OFF_WORDS.clone() }
     let c = match try github_code(s.values.lookup(secret_name(id, "COPILOT_ENTERPRISE_HOST")) ?? "", device_client(id, s), now_ms()) { .Ok(x) => x, .Err(f) => return f.message.clone() }
     say("Your code:  ${c.code}\n\nEnter it at ${c.page}, which opens now. If your browser is signed in to another GitHub account, switch there first.\nWaiting…")
     let _ = Hands.open(c.page)
@@ -505,6 +526,7 @@ pub fn main() -> u8 {
         if !stray.is_empty() { std.sys.Stdio.eprintln(stray); return 64 }
         let at = here()
         let .Some(s) = load_settings(at.folder) else { return refuse(o, "Could not read ${at.folder}/config.json.") }
+        if !s.keychainOff && s.keysToDelete.len() > 0 && sweep_keys(at.home, at.folder) { if load_settings(at.folder) is .Some(later) { s = later.clone() } }
         if o.command == "claude-statusline" || o.command == "antigravity-statusline" {
             let kind = if o.command == "claude-statusline" { "claude" } else { "antigravity" }
             let id = if o.on("provider") { o.flag("provider") } else { kind.clone() }

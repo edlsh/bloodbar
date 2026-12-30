@@ -110,6 +110,18 @@ pub fn secret_problem(name: str, text: str) -> str {
     ""
 }
 priv fn shown_id(d: Desk, id: str) -> str { if id.is_empty() { d.pane.clone() } else { id.clone() } }
+/// Deletes the keys of accounts that were removed while Keychain access was off, once it is back on.
+priv fn sweep_desk_keys(mut d: Desk) needs { Hands, std.sys.Fs, std.sys.Clock } {
+    if d.settings.keychainOff || d.settings.keysToDelete.len() == 0 { return }
+    let gone: Vec<str> = []
+    for place in d.settings.keysToDelete { if Hands.forget(place) { gone.push(place.clone()) } }
+    if gone.is_empty() { return }
+    let held = hold_settings(d.at.folder)
+    defer free_settings(move held)
+    let .Some(s) = load_settings(d.at.folder) else { return }
+    s.keysToDelete.retain { x => !gone.contains(x.clone()) }
+    if save_settings(d.at.folder, s) { d.settings = s }
+}
 /// Does what the user wants. `secret` is the text of the secret field that is being saved.
 pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } {
     match want {
@@ -119,7 +131,11 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
                 .Shift { id, up } => Change.Shift { id: shown_id(d, id), up }
                 other => other
             }
+            let unlock = false
+            if c is .Keychain { on } { unlock = on }
             if edit(mut d, c) { if c is .Value { name, .. } { if name == FOLDER || name == GITHUB_CLIENT || name == "GROK_HOME" { look_up(mut d) } }; if c is .AgentWindow(on) { d.reach = if on { Hands.may_raise(true) } else { .Nowhere } } }
+            if unlock || (!d.settings.keychainOff && d.settings.keysToDelete.len() > 0) { sweep_desk_keys(mut d) }
+            if c is .Keychain { .. } { look_up(mut d) }
         }
         .Pane(key) => { d.adding = false; if key != d.pane && (!key.contains("@") || is_known(key, d.settings)) { leave_page(mut d); d.pane = key.clone(); d.note = ""; d.refused = Map.new(); d.login_problem = ""; look_up(mut d) } }
         .Search(text) => { d.search = text.clone() }
@@ -165,6 +181,11 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             let (fresh, note) = reset_settings(d.at.folder)
             if fresh is .Some(s) { d.settings = s.clone() }
             d.note = note.clone()
+            sweep_desk_keys(mut d)
+            if d.settings.keysToDelete.len() > 0 {
+                let more = if d.settings.keychainOff { "The keys of removed accounts stay in the Keychain until you turn Keychain access back on; BloodBar deletes them then." } else { "Some keys of removed accounts could not be deleted. BloodBar tries again." }
+                d.note = if d.note.is_empty() { more.clone() } else { "${d.note} $more" }
+            }
             look_up(mut d)
         }
         .Keep { id, name } => {
@@ -173,6 +194,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             if !f.secret { return .Done }
             let value = trim(secret)
             let problem = secret_problem(name, value)
+            if problem.is_empty() && d.settings.keychainOff { problem = KEYCHAIN_OFF_WORDS.clone() }
             if problem.is_empty() && !Hands.keep(place, value) { problem = "macOS did not save it in the Keychain." }
             let _ = d.refused.remove("keep/$place")
             if !problem.is_empty() { d.refused.insert("keep/$place", ("", problem)); return .Done }
@@ -194,6 +216,16 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
         .Forget { id, name } => {
             let place = secret_name(id, name)
             let _ = d.refused.remove("keep/$place")
+            if d.settings.keychainOff {
+                let held = hold_settings(d.at.folder)
+                defer free_settings(move held)
+                let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
+                if !s.keysToDelete.contains(place.clone()) { s.keysToDelete.push(place.clone()) }
+                if !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return .Done }
+                d.settings = s
+                d.note = "Keychain access is off. The key stays in the Keychain and is deleted when you turn access back on under Settings, Advanced."
+                return .Done
+            }
             if Hands.forget(place) { d.stored.retain { x => x != name }; touch(mut d, id) } else { d.refused.insert("keep/$place", ("", "macOS did not remove it from the Keychain.")) }
         }
         .Sign { id, way } => {
@@ -233,17 +265,23 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
         .Drop(id) => {
             let w = wiring(id) ?? return .Done
             if !w.added() || !d.settings.accounts.contains(id) || !direct_home(d.at.folder, id) { d.note = "No matching account, or its folder is a link."; return .Done }
-            for f in w.fields {
-                if !f.secret || !f.open() { continue }
-                let place = secret_name(id, f.name)
-                let there = match Keys.password(KEYCHAIN_SERVICE, place, false) { .Missing => false, _ => true }
-                if there && !Hands.forget(place) { d.note = "macOS did not delete the ${f.label} of ${w.name}, so the account stays."; return .Done }
+            let pending: Vec<str> = []
+            if d.settings.keychainOff {
+                for f in w.fields { if f.secret && f.open() { pending.push(secret_name(id, f.name)) } }
+            } else {
+                for f in w.fields {
+                    if !f.secret || !f.open() { continue }
+                    let place = secret_name(id, f.name)
+                    let there = match Keys.password(KEYCHAIN_SERVICE, place, false) { .Missing => false, _ => true }
+                    if there && !Hands.forget(place) { d.note = "macOS did not delete the ${f.label} of ${w.name}, so the account stays."; return .Done }
+                }
             }
             let held = hold_settings(d.at.folder)
             defer free_settings(move held)
             let .Some(s) = load_settings(d.at.folder) else { d.note = UNREADABLE; return .Done }
             let before = s.clone()
             remove_account(mut s, id)
+            for i in 0..pending.len() { if !s.keysToDelete.contains(pending[i].clone()) { s.keysToDelete.push(pending[i].clone()) } }
             if !save_settings(d.at.folder, s) { d.note = "BloodBar could not save the settings."; return .Done }
             drop_details(d.at.folder, before, id)
             let removed = drop_own_folder(d.at.folder, id)
@@ -252,6 +290,7 @@ pub fn perform(mut d: Desk, want: Want, secret: str) -> Step needs { DeskWork } 
             d.reports.retain { r => r.provider != id }
             d.pane = w.kind()
             d.note = if removed { "" } else { "The account was removed, but some of its private files could not be deleted." }
+            if pending.len() > 0 { d.note = "${d.note}${if d.note.is_empty() { "" } else { " " }}Its saved keys stay in the Keychain until you turn Keychain access back on; BloodBar deletes them then." }
             d.refused = Map.new()
             look_up(mut d)
         }

@@ -164,7 +164,7 @@ The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user 
 quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
 and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
 loads these files; the short-lived copies do. `cost_details.blood` has the other periods, groups and totals of `bloodbar cost`, and
-decides when a period is incomplete. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+decides when a period is incomplete. `cost_remote.blood` asks another computer for its summary, through `ssh.blood`. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 
@@ -182,6 +182,17 @@ opened that could not be opened then, it reads only the sums, which are the firs
 Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
 form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
 older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
+
+The Grok CLI, Muse Code and Antigravity are counted the same way once the user turns on `LOCAL_COSTS` in their settings; until then none
+of their logs is opened. `cost_more.blood` has their scans, and each reader has a file of its own. An Antigravity conversation that
+Tokscale copied counts from the copy until all of its own database could be read, and never from both.
+
+A log of these programs that is there but cannot be read keeps its known sums and is tried again at each refresh. `History.short` and
+`History.note` say so; "so far" is only for a scan that ran out of time. A row of a Grok session's `usage.json` holds every helper that
+finished since the row before it, whichever turn started it (codeburn, checked on Grok CLI 1.0.118), so a subagent's turn counts in the
+first turn of its parent that ends after it. Where that turn is too small or names other models, it counts on its own, and the note says
+that it may count twice. Turning the switch off takes the costs away at once (`only_counted`) and deletes the sums, except where they have
+logs that are already deleted (`drop_more_costs`).
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,

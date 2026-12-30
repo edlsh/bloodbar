@@ -1,0 +1,565 @@
+namespace bloodbar
+
+// What Antigravity used, from the database that it keeps for each conversation. Its records are in Google's binary format and hold
+// whole prompts next to the few numbers that matter here. So they are taken in as sqlite3 prints them, and texts are skipped, not held.
+// The rules are CodexBar's: a request whose time is not certain is left out rather than put on a wrong day.
+
+/// One record. IDs are kept as hashes; 0 = none. `at` is 0 while the time is unknown. A record of the table "steps" only has a step, a bot
+/// and a time.
+pub struct AgyTurn {
+    row: i64 = 0, ok: bool = false, at: f64 = 0.0
+    step: u64 = 0, bot: u64 = 0, response: u64 = 0, label: u64 = 0, model: str = "", kind: f64 = 0.0
+    input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0
+}
+/// A request that counts. `key`: its answer's ID and time, 0 without an ID. `reasoning` is a part of `output`. `free`: it used nothing and names no model.
+pub struct AgyUse { key: u64 = 0, at: f64, model: str, input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0, free: bool = false }
+/// `lost`: requests that could not be read or have no certain time. Without `sure` a file could not be read now, which says nothing about
+/// what was known of it.
+pub struct AgyRead { uses: Vec<AgyUse> = [], lost: u64 = 0, sure: bool = true }
+
+// ---- The binary format. A field's place is its number, with those of the messages around it in front, 6 bits each.
+
+priv const AGY_NONE: u32 = 4294967295
+priv const AGY_CHAT: u32 = 1
+priv const AGY_STEP: u32 = 4
+priv const AGY_USAGE: u32 = 68          // 1.4
+priv const AGY_MADE: u32 = 73           // 1.9
+priv const AGY_MODEL: u32 = 83          // 1.19
+priv const AGY_LABEL: u32 = 85          // 1.21
+priv const AGY_KIND: u32 = 4353         // 1.4.1
+priv const AGY_INPUT: u32 = 4354        // 1.4.2
+priv const AGY_CACHED: u32 = 4357       // 1.4.5
+priv const AGY_BOT: u32 = 4359          // 1.4.7
+priv const AGY_REASONING: u32 = 4361    // 1.4.9
+priv const AGY_OUTPUT: u32 = 4362       // 1.4.10
+priv const AGY_RESPONSE: u32 = 4363     // 1.4.11
+priv const AGY_TIME: u32 = 4676         // 1.9.4
+priv const AGY_SECONDS: u32 = 299265    // 1.9.4.1
+priv const AGY_NANOS: u32 = 299266      // 1.9.4.2
+// The same in the table "steps".
+priv const AGY_STEP_TIME: u32 = 1
+priv const AGY_STEP_SECONDS: u32 = 65
+priv const AGY_STEP_NANOS: u32 = 66
+priv const AGY_STEP_USAGE: u32 = 9
+priv const AGY_STEP_BOT: u32 = 583      // 9.7
+priv const AGY_STEP_ID: u32 = 12
+
+priv const AGY_TAG: u8 = 0
+priv const AGY_SIZE: u8 = 1
+priv const AGY_NUMBER: u8 = 2
+priv const AGY_TEXT: u8 = 3
+priv const AGY_NAME_ROOM: u64 = 4096
+
+@derive(Copy)
+priv struct AgyFrame { end: u64, place: u32 }
+/// Reads one record byte by byte. `skip`: how many of the next bytes nobody needs.
+pub struct AgyWire {
+    steps: bool
+    turn: AgyTurn = AgyTurn {}
+    at: u64 = 0, skip: u64 = 0, frames: Vec<AgyFrame> = []
+    stage: u8 = 0, sum: u64 = 0, shift: u64 = 0, place: u32 = 0
+    left: u64 = 0, text: std.bytes.Bytes = std.bytes.Bytes.new()
+    chat: bool = false, usage: bool = false, bad: bool = false
+    seconds: f64 = 0.0, nanos: f64 = 0.0, time_bad: bool = false, bot_bad: bool = false
+}
+pub fn AgyWire.begin(mut w: AgyWire, row: i64, size: u64) {
+    w.turn = AgyTurn { row }
+    w.at = 0
+    w.skip = 0
+    w.frames.clear()
+    w.frames.push(AgyFrame { end: size, place: 0 })
+    w.stage = AGY_TAG
+    w.sum = 0
+    w.shift = 0
+    w.text.clear()
+    w.chat = false
+    w.usage = false
+    w.bad = false
+    w.seconds = 0.0
+    w.nanos = 0.0
+    w.time_bad = false
+    w.bot_bad = false
+}
+priv fn AgyWire.end(w: AgyWire) -> u64 { w.frames[w.frames.len() - 1].end }
+// Goes on with the next field, after the messages that end here.
+priv fn AgyWire.settle(mut w: AgyWire) {
+    while w.frames.len() > 1 && w.end() == w.at { let _ = w.frames.pop() ?? break }
+    w.stage = AGY_TAG
+    w.sum = 0
+    w.shift = 0
+}
+priv fn AgyWire.pass(mut w: AgyWire, n: u64) {
+    w.at += n
+    w.skip = n
+    w.settle()
+}
+// A step without a readable time or bot still takes its place in the order. Anything else that is damaged spoils the record.
+priv fn AgyWire.spoil(mut w: AgyWire) {
+    if w.steps && w.frames.len() > 1 {
+        if w.frames[1].place == AGY_STEP_TIME { w.time_bad = true } else { w.bot_bad = true }
+        w.frames.truncate(2)
+    } else { w.bad = true; w.frames.truncate(1) }
+    let rest = w.end() - w.at
+    w.pass(rest)
+}
+priv fn AgyWire.is_message(w: AgyWire) -> bool {
+    if w.steps { w.place == AGY_STEP_TIME || w.place == AGY_STEP_USAGE } else { w.place == AGY_CHAT || w.place == AGY_USAGE || w.place == AGY_MADE || w.place == AGY_TIME }
+}
+priv fn AgyWire.is_text(w: AgyWire) -> bool {
+    if w.steps { w.place == AGY_STEP_ID || w.place == AGY_STEP_BOT } else { w.place == AGY_STEP || w.place == AGY_MODEL || w.place == AGY_LABEL || w.place == AGY_BOT || w.place == AGY_RESPONSE }
+}
+priv fn AgyWire.is_number(w: AgyWire) -> bool {
+    if w.steps { return w.place == AGY_STEP_SECONDS || w.place == AGY_STEP_NANOS }
+    match w.place { AGY_KIND | AGY_INPUT | AGY_CACHED | AGY_REASONING | AGY_OUTPUT | AGY_SECONDS | AGY_NANOS => true, _ => false }
+}
+priv fn AgyWire.tagged(mut w: AgyWire) {
+    let number = w.sum >> 3
+    let wire = w.sum & 7
+    if number == 0 || number > 536870911 { w.spoil(); return }
+    let around = w.frames[w.frames.len() - 1].place
+    w.place = if number < 64 { around * 64 + number.to_u32() } else { AGY_NONE }
+    let wrong = ((w.is_message() || w.is_text()) && wire != 2) || (w.is_number() && wire != 0)
+    if wrong {
+        // The bot only helps to find a time, so the record is good without it.
+        if w.place == AGY_BOT && !w.steps { w.bot_bad = true }
+        else if w.steps && w.frames.len() == 1 && w.is_message() { if w.place == AGY_STEP_TIME { w.time_bad = true } else { w.bot_bad = true } }
+        else { w.spoil(); return }
+        w.place = AGY_NONE
+    }
+    w.sum = 0
+    w.shift = 0
+    let rest = w.end() - w.at
+    match wire {
+        0 => { if rest == 0 { w.spoil() } else { w.stage = AGY_NUMBER } }
+        2 => { if rest == 0 { w.spoil() } else { w.stage = AGY_SIZE } }
+        1 => { if rest < 8 { w.spoil() } else { w.pass(8) } }
+        5 => { if rest < 4 { w.spoil() } else { w.pass(4) } }
+        _ => w.spoil()
+    }
+}
+priv fn AgyWire.sized(mut w: AgyWire) {
+    let size = w.sum
+    if size > w.end() - w.at { w.spoil(); return }
+    if w.is_message() {
+        if !w.steps { if w.place == AGY_CHAT { w.chat = true } else if w.place == AGY_USAGE { w.usage = true } }
+        w.frames.push(AgyFrame { end: w.at + size, place: w.place })
+        w.settle()
+    } else if w.is_text() {
+        if size > AGY_NAME_ROOM { w.spoil(); return }
+        w.text.clear()
+        w.left = size
+        w.stage = AGY_TEXT
+        if size == 0 { w.named() }
+    } else { w.pass(size) }
+}
+priv fn AgyWire.named(mut w: AgyWire) {
+    let bot = w.place == AGY_BOT || (w.steps && w.place == AGY_STEP_BOT)
+    let .Ok(raw) = try w.text.to_str() else { if bot { w.bot_bad = true; w.settle() } else { w.spoil() }; return }
+    // A blank name is none. Otherwise it stays as it is, because it has to equal the one in another record.
+    let mark: u64 = if trim(raw).is_empty() { 0 } else { cost_hash(raw) }
+    if bot { w.turn.bot = mark }
+    else if w.steps || w.place == AGY_STEP { w.turn.step = mark }
+    else if w.place == AGY_RESPONSE { w.turn.response = mark }
+    else if w.place == AGY_LABEL { w.turn.label = mark }
+    else { w.turn.model = if mark == 0 { "" } else { raw } }
+    w.settle()
+}
+priv fn AgyWire.counted(mut w: AgyWire) {
+    if !w.is_number() { w.settle(); return }
+    if w.sum > MAX_SAFE.to_u64() { w.spoil(); return }
+    let x = w.sum.to_f64()
+    match w.place {
+        AGY_SECONDS | AGY_STEP_SECONDS => { if x <= 0.0 || x > 253402300799.0 { w.spoil(); return }; w.seconds = x }
+        AGY_NANOS | AGY_STEP_NANOS => { if x > 999999999.0 { w.spoil(); return }; w.nanos = x }
+        AGY_KIND => w.turn.kind = x
+        AGY_INPUT => w.turn.input = x
+        AGY_CACHED => w.turn.cached = x
+        AGY_REASONING => w.turn.reasoning = x
+        _ => w.turn.output = x
+    }
+    w.settle()
+}
+/// Takes the next byte. Only while `skip` is 0.
+pub fn AgyWire.take(mut w: AgyWire, c: u8) {
+    if w.at >= w.frames[0].end { w.bad = true; return }
+    w.at += 1
+    if w.stage == AGY_TEXT { w.text.push_byte(c); w.left -= 1; if w.left == 0 { w.named() }; return }
+    if w.shift == 63 && c > 1 { w.spoil(); return }
+    w.sum = w.sum | ((c & 127).to_u64() << w.shift)
+    if c >= 128 { w.shift += 7; if w.at == w.end() { w.spoil() }; return }
+    if w.stage == AGY_TAG { w.tagged() } else if w.stage == AGY_SIZE { w.sized() } else { w.counted() }
+}
+/// The record, once all its bytes are in.
+pub fn AgyWire.done(mut w: AgyWire) -> AgyTurn {
+    let whole = !w.bad && w.at == w.frames[0].end && w.stage == AGY_TAG && w.shift == 0 && w.turn.row >= 0
+    let t = std.mem.replace(mut w.turn, AgyTurn {})
+    if w.bot_bad { t.bot = 0 }
+    if w.seconds > 0.0 && !w.time_bad { t.at = w.seconds * 1000.0 + std.f64.floor(w.nanos / 1000000.0) }
+    t.ok = whole && w.at > 0 && (w.steps || (w.chat && w.usage))
+    t
+}
+
+// ---- What sqlite3 prints: a letter, a number, the size of the record and the record in hex, with "|" between them. A long record goes
+// on in lines with the letter "c", because sqlite3 holds each line several times.
+
+priv const AGY_PIECE: u64 = 1048576
+
+/// `found`: whether the database has the table. `whole`: it was read to its end.
+pub struct AgyTable { turns: Vec<AgyTurn> = [], found: Option<bool> = .None, whole: bool = false }
+pub struct AgyLines { wire: AgyWire, table: AgyTable = AgyTable {}, head: str = "", bars: u64 = 0, digits: u64 = 0, size: u64 = 0, got: u64 = 0, room: u64 = 0, high: u8 = 0, half: bool = false, broken: bool = false }
+priv fn least_count(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn agy_digit(c: u8) -> u8 { if is_digit(c) { c - '0' } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 } }
+pub fn AgyLines.feed(mut l: AgyLines, d: [u8]) {
+    let i: u64 = 0
+    while i < d.len && !l.broken {
+        let c = d[i]
+        if l.bars < 3 {
+            i += 1
+            if c == '|' { l.bars += 1 }
+            if l.bars < 3 { if l.head.len() > 60 || c < ' ' || c > '~' { l.broken = true } else { l.head.push(std.text.from_utf8_slice([c]) ?? "") }; continue }
+            let f = l.head.split("|")
+            let size = std.num.parse_u64(f[2]) ?? 0
+            // A record that is not complete goes on, and only such a one does.
+            if (f[0] == "c") != (l.got < l.size) || (f[0] == "c" && size != l.size) { l.broken = true; continue }
+            if f[0] != "c" { l.size = size; l.got = 0; l.digits = 0; l.wire.begin(std.num.parse_i64(f[1]) ?? -1, size) }
+            l.room = (if l.size - l.got < AGY_PIECE { l.size - l.got } else { AGY_PIECE }) * 2
+            l.got += l.room / 2
+            continue
+        }
+        if l.digits > 0 && l.room > 0 {
+            let n = least_count(d.len - i, least_count(l.digits, l.room))
+            l.digits -= n
+            l.room -= n
+            i += n
+            continue
+        }
+        i += 1
+        if c == '\n' {
+            if l.room > 0 || l.half { l.broken = true; continue }
+            let kind = l.head.byte(0)
+            let number = std.num.parse_i64(l.head.split("|")[1]) ?? 0
+            if kind == 't' { l.table.found = .Some(number == 1) } else if kind == 'e' { l.table.whole = true } else if l.got == l.size { l.table.turns.push(l.wire.done()) }
+            l.head = ""
+            l.bars = 0
+            continue
+        }
+        let x = agy_digit(c)
+        if x > 15 || l.room == 0 { l.broken = true; continue }
+        l.room -= 1
+        if !l.half { l.high = x; l.half = true; continue }
+        l.half = false
+        l.wire.take(l.high * 16 + x)
+        l.digits = l.wire.skip * 2
+        l.wire.skip = 0
+    }
+}
+// Longer than any record that CodexBar reads.
+priv const AGY_ROOM: u64 = 16777216
+priv fn agy_sql(table: str, column: str) -> str {
+    let there = "(SELECT count(*) FROM main.sqlite_master WHERE type = 'table' AND lower(name) = '$table')"
+    let good = "typeof($column) = 'blob' AND length($column) <= $AGY_ROOM"
+    let size = "CASE WHEN $good THEN length($column) ELSE 0 END"
+    // CROSS JOIN keeps this order, so the pieces of a record follow each other without being sorted.
+    let pieces = "WITH RECURSIVE piece(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM piece WHERE n < ${AGY_ROOM / AGY_PIECE - 1})"
+    "SELECT 't', $there, 0, ''; $pieces SELECT CASE n WHEN 0 THEN 'g' ELSE 'c' END, CASE WHEN typeof(idx) = 'integer' THEN idx ELSE -1 END, $size, CASE WHEN $good THEN hex(substr($column, n * $AGY_PIECE + 1, $AGY_PIECE)) ELSE '' END FROM main.$table CROSS JOIN piece ON n = 0 OR n * $AGY_PIECE < $size WHERE $there = 1; SELECT 'e', 0, 0, '';"
+}
+/// How long one conversation may take at most, in nanoseconds.
+pub const AGY_LONGEST: u64 = 20000000000
+priv fn agy_table(path: str, steps: bool, mode: str, until: u64) -> AgyTable needs { std.sys.Clock, std.sys.Process } {
+    let l = AgyLines { wire: AgyWire { steps } }
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = ["-init", "/dev/null", "-batch", "-bail", "-noheader", "-list", "-readonly", "-cmd", ".timeout 250", "file:${encode(path).replace("%2F", "/")}?$mode", if steps { agy_sql("steps", "metadata") } else { agy_sql("gen_metadata", "data") }]
+    cmd.env = .Some([])
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return AgyTable {} }
+    let piece = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || l.broken { break }
+        piece.clear()
+        let .Ok(n) = try child.read_stdout_within(mut piece, until - now) else { break }
+        if n == 0 { break }
+        l.feed(piece)
+    }
+    std.sys.IoChild.abort(move child)
+    if l.broken { l.table.whole = false }
+    std.mem.replace(mut l.table, AgyTable {})
+}
+
+// ---- Times. Newer versions keep them in the table "steps", which a request names by its step and, if possible, by its bot.
+
+@derive(Copy)
+priv struct AgyExact { step: u64, at: f64 }
+/// Fills in the times of requests without one. Where several are possible, they stay unknown.
+pub fn agy_dates(mut turns: Vec<AgyTurn>, steps: Vec<AgyTurn>) {
+    if turns.any({ t => !t.ok }) || steps.any({ s => !s.ok }) { return }
+    let exact: Map<u64, AgyExact> = Map.new()
+    let unclear: Set<u64> = Set.new()
+    for s in steps {
+        if s.bot == 0 || unclear.contains(s.bot) { continue }
+        let same = if exact.lookup(s.bot) is .Some(x) { x.step == s.step && x.at == s.at } else { true }
+        if s.step == 0 || s.at == 0.0 || !same { let _ = unclear.insert(s.bot); let _ = exact.remove(s.bot) } else { exact.insert(s.bot, AgyExact { step: s.step, at: s.at }) }
+    }
+    let uses: Map<u64, u64> = Map.new()
+    let of_step: Map<u64, Vec<u64>> = Map.new()
+    let wanted: Vec<u64> = []
+    for i in 0..turns.len() {
+        let t = turns[i].clone()
+        if t.bot != 0 { uses.insert(t.bot, (uses.lookup(t.bot) ?? 0) + 1) }
+        if t.step == 0 { continue }
+        let all = of_step.get_cloned(t.step) ?? []
+        all.push(i)
+        of_step.insert(t.step, all)
+        if t.at == 0.0 && !wanted.contains(t.step) { wanted.push(t.step) }
+    }
+    // Requests that have a time show whether both tables tell the same story.
+    for w in wanted { for i in of_step.get_cloned(w) ?? [] {
+        let bot = turns[i].bot
+        if turns[i].at == 0.0 || bot == 0 { continue }
+        if unclear.contains(bot) { return }
+        if exact.lookup(bot) is .Some(x) { if x.step != w || (uses.lookup(bot) == .Some(1) && x.at != turns[i].at) { return } }
+    } }
+    let nameless = steps.any({ s => s.step == 0 })
+    let by_step: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..steps.len() { if steps[i].step != 0 { let all = by_step.get_cloned(steps[i].step) ?? []; all.push(i); by_step.insert(steps[i].step, all) } }
+    let found: Map<u64, f64> = Map.new()
+    for w in wanted {
+        let mine = of_step.get_cloned(w) ?? []
+        let theirs = by_step.get_cloned(w) ?? []
+        mine.sort_by { a, b => turns[a].row.cmp(turns[b].row) }
+        theirs.sort_by { a, b => steps[a].row.cmp(steps[b].row) }
+        let twice = false
+        for i in 1..mine.len() { if turns[mine[i]].row == turns[mine[i - 1]].row { twice = true } }
+        for i in 1..theirs.len() { if steps[theirs[i]].row == steps[theirs[i - 1]].row { twice = true } }
+        if twice || theirs.is_empty() { continue }
+        // One step can stand for several requests, but only when no other step could be meant.
+        let shared = theirs.len() == 1 && (mine.len() == 1 || !nameless)
+        if !shared && theirs.len() < mine.len() { continue }
+        let times: Vec<f64> = []
+        for i in 0..mine.len() { let s = steps[theirs[if shared { 0 } else { i }]].clone(); times.push(if s.bot != 0 && unclear.contains(s.bot) { 0.0 } else { s.at }) }
+        let fits = true
+        for i in 0..mine.len() { if times[i] == 0.0 || (turns[mine[i]].at != 0.0 && turns[mine[i]].at != times[i]) { fits = false } }
+        if fits { for i in 0..mine.len() { found.insert(mine[i], times[i]) } }
+    }
+    for i in 0..turns.len() {
+        if turns[i].at != 0.0 || turns[i].step == 0 { continue }
+        let at = found.lookup(i) ?? 0.0
+        let bot = turns[i].bot
+        if bot != 0 {
+            if unclear.contains(bot) { continue }
+            if exact.lookup(bot) is .Some(x) { if x.step != turns[i].step { continue }; if uses.lookup(bot) == .Some(1) { at = x.at } }
+        }
+        turns[i].at = at
+    }
+}
+/// The requests of one conversation, from all copies of it. A request that is in several of them, or that was tried again, counts once.
+pub fn agy_uses(copies: Vec<Vec<AgyTurn>>) -> AgyRead {
+    let out = AgyRead {}
+    // Some records only name the choice in the menu. Another one of the same conversation then tells which model that was.
+    let models: Map<u64, str> = Map.new()
+    let torn: Set<u64> = Set.new()
+    for c in copies { for t in c { if t.ok && t.at > 0.0 && t.label != 0 && !t.model.is_empty() { if models.lookup(t.label) is .Some(m) { if m != t.model { let _ = torn.insert(t.label) } } else { models.insert(t.label, t.model.clone()) } } } }
+    let rows: Set<i64> = Set.new()
+    let answers: Set<u64> = Set.new()
+    for c in copies { for t in c {
+        if !t.ok || t.at == 0.0 { out.lost += 1; continue }
+        if rows.contains(t.row) || (t.response != 0 && answers.contains(t.response)) { continue }
+        let _ = rows.insert(t.row)
+        if t.response != 0 { let _ = answers.insert(t.response) }
+        let model = trim(t.model)
+        if model.is_empty() && !torn.contains(t.label) { model = trim(models.lookup(t.label) ?? "") }
+        let nothing = t.input + t.cached + t.written + t.output + t.reasoning == 0.0
+        out.uses.push(AgyUse { key: if t.response == 0 { 0 } else { cost_mix(t.response, std.f64.to_bits(t.at)) }, at: t.at, free: nothing && model.is_empty(), model: if model.is_empty() { "unknown" } else { model }, input: t.input, cached: t.cached, written: t.written, output: t.output + t.reasoning, reasoning: t.reasoning })
+    } }
+    out
+}
+
+// ---- Files.
+
+/// The database with what is still in its side file, which changes first.
+pub fn agy_stat(path: str) -> Option<CostStat> needs { std.sys.Fs } {
+    let s = cost_stat(path) ?? return .None
+    if cost_stat("$path-wal") is .Some(w) { return .Some(CostStat { size: s.size + w.size, time: if w.time > s.time { w.time } else { s.time }, inode: cost_mix(s.inode, w.inode) }) }
+    .Some(s)
+}
+priv fn agy_equal(a: Option<CostStat>, b: Option<CostStat>) -> bool { if a is .Some(x) { if b is .Some(y) { return x.size == y.size && x.time == y.time && x.inode == y.inode } }; false }
+/// Reads one database. Nothing when it cannot be read now, or changed meanwhile. One without the table is of another kind and has no turns.
+pub fn agy_database(path: str, until: u64) -> Option<Vec<AgyTurn>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let before = agy_stat(path)
+    let mode = "mode=ro"
+    // With a side file but without its index SQLite would write a new index into Antigravity's folder, and "immutable" would miss what is
+    // in the side file. So such a database waits until Antigravity opens it again, unless its side file is empty.
+    if cost_stat("$path-wal") is .Some(w) { if !(std.sys.Fs.exists("$path-shm") ?? false) { if w.size > 0 { return .None }; mode = "immutable=1" } }
+    let t = agy_table(path, false, mode, until)
+    // After a clean exit there is no side file, and then macOS opens such a database only like this. It ignores locks, so not while a write
+    // is unfinished: half of it could already be in the database.
+    let writing = if cost_stat("$path-journal") is .Some(j) { j.size > 0 } else { false }
+    if t.found.is_none() && !writing && !(std.sys.Fs.exists("$path-wal") ?? true) { mode = "immutable=1"; t = agy_table(path, false, mode, until) }
+    let found = t.found ?? return .None
+    if !found { return .Some([]) }
+    if !t.whole { return .None }
+    if t.turns.any({ x => x.ok && x.at == 0.0 && x.step != 0 }) {
+        let s = agy_table(path, true, mode, until)
+        if s.found == .Some(true) && !s.whole { return .None }
+        if s.found == .Some(true) { agy_dates(mut t.turns, s.turns) }
+    }
+    if !agy_equal(before, agy_stat(path)) { return .None }
+    .Some(std.mem.take(mut t.turns))
+}
+/// A conversation, which can be in several folders.
+pub fn agy_conversation(paths: Vec<str>, until: u64) -> AgyRead needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let all: Vec<Vec<AgyTurn>> = []
+    for p in paths { all.push(agy_database(p, until) ?? return AgyRead { sure: false }) }
+    agy_uses(all)
+}
+
+/// Where conversations are. `gemini` is Gemini's folder and `more` those of other profiles that the user chose.
+pub fn agy_roots(home: str, gemini: str, more: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let main = if trim(gemini).starts_with("/") { trim(gemini) } else { "$home/.gemini" }
+    let all: Vec<str> = [main]
+    for m in more { let p = trim(m); if p == "~" { all.push(home.clone()) } else if p.starts_with("~/") { all.push("$home${p[1..p.len()]}") } else if p.starts_with("/") { all.push(p) } }
+    for i in 0..all.len() {
+        let dir = all[i].clone()
+        while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+        let real = std.sys.Fs.resolve(dir) ?? dir
+        if i > 0 {
+            // Orca keeps a folder for each session instead.
+            let one = ""
+            let many = ""
+            for d in [dir.clone(), real.clone()] {
+                if !one.is_empty() || !many.is_empty() { continue }
+                if d.ends_with("/agy-sessions") { many = d.clone() } else if (std.path.parent(d) ?? "").ends_with("/agy-sessions") { one = d.clone() }
+            }
+            if !one.is_empty() { out.push("$one/conversations"); continue }
+            if !many.is_empty() { for e in std.sys.Fs.list(many) ?? [] { if e.kind == .Dir && !e.name.starts_with(".") { out.push("$many/${e.name}/conversations") } }; continue }
+        }
+        for tail in ["antigravity-cli/conversations", "antigravity", "antigravity/conversations", "antigravity-acp/conversations"] { out.push("$dir/$tail") }
+    }
+    out
+}
+pub struct AgyFound { name: str, paths: Vec<str> = [] }
+/// The files with this ending in these folders, those of one conversation together. Nothing when a folder is there but cannot be listed,
+/// because then nobody knows what is gone.
+pub fn agy_files(roots: Vec<str>, ending: str) -> Option<Vec<AgyFound>> needs { std.sys.Fs } {
+    let out: Vec<AgyFound> = []
+    let at: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for r in roots {
+        let all = match try std.sys.Fs.list(r) { .Ok(x) => x, .Err(e) if e.kind is .NotFound => continue, .Err(_) => return .None }
+        for e in all {
+            if e.name.starts_with(".") || !e.name.lower().ends_with(ending) { continue }
+            let real = std.sys.Fs.resolve("$r/${e.name}") ?? continue
+            if cost_stat(real).is_none() || !seen.insert(real.clone()) { continue }
+            let name = e.name[0..e.name.len() - ending.len()].clone()
+            let i = at.lookup(name) ?? out.len()
+            if i == out.len() { at.insert(name.clone(), i); out.push(AgyFound { name }) }
+            out[i].paths.push(real)
+        }
+    }
+    .Some(out)
+}
+
+// ---- Tokscale's copy, one line for each request. It can have conversations that Antigravity keeps in no database.
+
+/// `apart`: the output leaves out the reasoning, since the second version of the format. Before, it was a part of it.
+pub struct AgyCopy { id: str = "", model: str = "", line: i64 = 0, apart: bool = false }
+// The value under one of these names. Two different ones are an error.
+priv fn agy_text(b: [u8], s: CostSpan, names: [str]) -> Option<str> {
+    let out = ""
+    for n in names {
+        let v = s.get(b, n)
+        if v.to == 0 || v.is(b, "null") { continue }
+        if !v.is_text(b) { return .None }
+        let x = v.text(b)
+        if trim(x).is_empty() { continue }
+        if !out.is_empty() && out != x { return .None }
+        out = x
+    }
+    .Some(out)
+}
+priv fn agy_count(b: [u8], s: CostSpan, names: [str]) -> Option<f64> {
+    let out: Option<f64> = .None
+    for n in names {
+        if s.get(b, n).to == 0 { continue }
+        let x = grok_tokens(b, s.get(b, n)) ?? return .None
+        if out is .Some(y) { if y != x { return .None } }
+        out = .Some(x)
+    }
+    .Some(out ?? 0.0)
+}
+priv fn agy_line(b: [u8], mut c: AgyCopy) -> Option<AgyTurn> {
+    let s = cost_whole(b)
+    let id = agy_text(b, s, ["sessionId"]) ?? return .None
+    if !c.id.is_empty() && !id.is_empty() && id != c.id { return .None }
+    let model = agy_text(b, s, ["modelId", "model_id"]) ?? return .None
+    if s.get(b, "type").text(b) == "session_meta" {
+        if id.is_empty() { return .None }
+        c.id = id
+        c.model = model
+        c.apart = s.get(b, "version").is(b, "2")
+        return .Some(AgyTurn { row: -1 })
+    }
+    if s.get(b, "type").text(b) != "usage" || (id.is_empty() && c.id.is_empty()) { return .None }
+    if s.get(b, "input").to == 0 || s.get(b, "output").to == 0 { return .None }
+    let at = grok_tokens(b, s.get(b, "timestamp")) ?? return .None
+    if at == 0.0 || at > 253402300799999.0 { return .None }
+    let output = agy_count(b, s, ["output"]) ?? return .None
+    let reasoning = agy_count(b, s, ["reasoning"]) ?? return .None
+    if !c.apart && !s.get(b, "v").is(b, "2") { if reasoning > output { return .None }; output -= reasoning }
+    let answer = agy_text(b, s, ["responseId", "response_id"]) ?? return .None
+    let out = AgyTurn {
+        row: c.line, ok: true, at, model: if model.is_empty() { c.model.clone() } else { model }, response: if answer.is_empty() { 0 } else { cost_hash(answer) }
+        input: agy_count(b, s, ["input"]) ?? return .None, output, reasoning
+        cached: agy_count(b, s, ["cacheRead", "cache_read"]) ?? return .None, written: agy_count(b, s, ["cacheWrite", "cache_write"]) ?? return .None
+    }
+    if c.id.is_empty() { c.id = id }
+    .Some(out)
+}
+/// One file of the copy: its conversation and requests. A line that cannot be read is a request that is lost.
+pub fn agy_copy(path: str) -> Option<(str, Vec<AgyTurn>)> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    let c = AgyCopy {}
+    let out: Vec<AgyTurn> = []
+    let l = LogLines {}
+    while l.next(fd) {
+        c.line += 1
+        if !l.long && cost_gap(l.b, l.from, l.to) == l.to { continue }
+        let t = if l.long { AgyTurn {} } else { agy_line(l.view(), mut c) ?? AgyTurn {} }
+        if t.row >= 0 { out.push(t) }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if l.failed || c.id.is_empty() { return .None }
+    .Some((c.id.clone(), out))
+}
+
+// ---- Prices.
+
+/// The names under which a price list may have this model, best first. Antigravity adds how hard a model should think, and calls some
+/// models by names of its own.
+pub fn agy_price_names(model: str) -> Vec<str> {
+    let low = model.lower()
+    let out: Vec<str> = [model.clone()]
+    let alias = agy_alias(low)
+    if alias.is_empty() {
+        let ends: Vec<str> = ["-tiered", "-low", "-thinking"]
+        if low.starts_with("claude-") { ends.push("-medium"); ends.push("-high") }
+        for e in ends {
+            if !low.ends_with(e) || low.len() == e.len() { continue }
+            let base = (if low.starts_with("claude-") { low } else { model })[0..model.len() - e.len()].clone()
+            alias = agy_alias(base.lower())
+            if alias.is_empty() { alias = base }
+            break
+        }
+    }
+    if !alias.is_empty() { out.push(alias) }
+    if low == "gemini-4-helium" { out.push("google/gemini-helium") }
+    if low == "gpt-oss-120b-medium" { out.push("google-vertex/openai/gpt-oss-120b-maas") }
+    out
+}
+priv fn agy_alias(low: str) -> str {
+    match low {
+        "gemini-pro-default" | "gemini-pro-agent" | "gemini-3.1-pro" | "gemini-3.1-pro-high" | "gemini-3.1-pro-low" => "gemini-3.1-pro-preview"
+        "gemini-3.7-flash-safety-le" => "gemini-3.7-flash"
+        _ => ""
+    }
+}

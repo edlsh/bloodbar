@@ -279,8 +279,10 @@ figures. Both are off until you turn them on in **Settings → Claude → Option
 - **claude-swap** 0.17 or newer. The Linux window shows its accounts but has no switching.
   BloodBar reads its account list (`sequence.json`) and its last figures (`cache/usage.json`), and nothing else in its folder. A
   refresh and **Check Now** never start it, so the figures are as old as its own last check.
-- Before a switch, BloodBar reads the list again. If the number no longer belongs to the same account, nothing is switched, and the menu
-  shows the new list at once. If the list cannot be read, the buttons go away and the menu says why.
+- Before a switch, BloodBar reads the list again. If the number no longer belongs to the same account, or the account has another name
+  than the button said, nothing is switched, and the menu shows the new list at once. If the list cannot be read, the buttons go away and
+  the menu says why.
+- Accounts that could be taken for each other, such as one email in two organizations, start with their number in the program's list.
 - BloodBar never stops claude-swap halfway and never starts it twice. It goes on when you quit BloodBar.
 - After a switch, a running Claude Code can take a while to use the new account. By claude-swap's
   [documentation](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code), it can also

@@ -1,0 +1,415 @@
+namespace bloodbar
+
+// What `bloodbar cost` says beyond the last 30 days: other periods, days, projects, sessions, and totals for other programs. The JSON
+// has CodexBar's field names, so that what reads its answer can read this one. Folders and session IDs are in it only when asked for.
+
+/// The flags as typed.
+pub struct CostFlags { days: Option<str> = .None, period: Option<str> = .None, group: Option<str> = .None, breakdown: bool = false, summary: bool = false, json: bool = false, pretty: bool = false }
+/// Flags that no other command has.
+pub const COST_FLAGS: [str; 5] = ["days", "period", "group-by", "breakdown", "summary-only"]
+pub fn CostFlags.any(f: CostFlags) -> bool { f.days.is_some() || f.period.is_some() || f.group.is_some() || f.breakdown || f.summary }
+
+/// The days that count, up to today. Without a limit `first` is "" and `days` is 0.
+priv struct CostPeriod { name: str, label: str, first: str = "", days: u64 = 0 }
+priv fn cost_period(f: CostFlags, today: str) -> Result<CostPeriod, str> {
+    if f.days.is_some() && f.period.is_some() { return .Err("Use either --days or --period.") }
+    if f.period is .Some(name) {
+        if name == "all" { return .Ok(CostPeriod { name: "all", label: "All history" }) }
+        if name != "month-to-date" { return .Err("--period takes month-to-date or all.") }
+        return .Ok(CostPeriod { name: "month-to-date", label: "Month to date", first: "${today[0..8]}01", days: to_number(today[8..10].clone()).to_u64() })
+    }
+    let typed = f.days ?? "30"
+    let n = if has("^[0-9]{1,3}$", typed) { to_number(typed).to_u64() } else { 0 }
+    if n == 0 || n > 365 { return .Err("--days takes 1 to 365. For everything, use --period all.") }
+    .Ok(CostPeriod { name: "rolling:$n", label: if n == 1 { "Today" } else { "Last $n days" }, first: days_before(today, n - 1), days: n })
+}
+priv fn days_before(day: str, n: u64) -> str { iso_day((cost_day_number(day, 0) - n.to_i64()).to_f64() * DAY) }
+/// Why these flags don't go together, or "".
+priv fn cost_flags_problem(ids: Vec<str>, f: CostFlags) -> str {
+    if cost_period(f, "2026-01-01") is .Err(why) { return why.clone() }
+    if ids.is_empty() && !f.json && !f.summary { return "Nothing that keeps logs of its costs is on. Name one with --provider." }
+    if f.group is .Some(name) { if name != "project" && name != "session" { return "--group-by takes project or session." } }
+    if f.summary {
+        if ids != ["codex"] { return "--summary-only is for Codex. Add --provider codex." }
+        if f.group.is_some() || f.breakdown { return "--summary-only has no details. Leave out --group-by and --breakdown." }
+        if f.period == .Some("all") { return "--summary-only covers 1 to 365 days. Use --days." }
+    }
+    if f.group.is_some() && f.breakdown { return "Use either --group-by or --breakdown." }
+    ""
+}
+
+// ---- Reading.
+
+/// The sums of one account. `oldest`: the first day with a request. `unread`: when compressed Codex logs were last written to, if BloodBar
+/// has not counted them or not to their end. `lost`: the same for sessions that continue one whose log is gone. `note`: why nothing could
+/// be read. `partial`: the time ran out before all logs were read.
+priv struct CostView {
+    id: str, home: str, books: Vec<CostBook> = [], prices: CostPrices, zone: CostZone, zone_name: str, now: f64, today: str, period: CostPeriod
+    oldest: str = "", unread: Vec<f64> = [], lost: Vec<f64> = [], partial: bool = false, note: str = ""
+}
+/// `until`: when no further scan begins. A period that BloodBar never read before can need several.
+priv fn cost_view(id: str, s: Settings, at: Place, period: CostPeriod, now: f64, zone: str, until: u64) -> Result<CostView, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("${at.folder}/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+    let v = CostView { id: id.clone(), home: at.home.clone(), prices: list, zone: cost_zone(zone), zone_name: zone.clone(), now, today: cost_day_name(now, zone), period: period.clone() }
+    let mark = account_of(id)
+    if !mark.is_empty() {
+        if !direct_home(at.folder, id) { v.note = "The account's folder is a link, so its logs are not read."; return .Ok(v) }
+        if !(std.sys.Fs.exists(at.home) ?? false) { return .Ok(v) }
+    }
+    let env = cost_env(id, s, at)
+    let days = if period.days == 0 { cost_day_number(v.today, 0).to_u64() + 1 } else if period.days > ACTIVITY_DAYS { period.days } else { ACTIVITY_DAYS }
+    // Scans of the usual length, so that the menu bar app doesn't wait long for its turn.
+    let c = cost_scan_book(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET)
+    while c.partial && std.sys.Clock.now() < until { c = cost_scan_book(kind_of(id), mark, at.home, at.folder, env, now, zone, days, COST_BUDGET) }
+    // Not always from the file, which stays an older one when it cannot be written.
+    let CostScan { book, partial, note, .. } = move c
+    v.partial = partial
+    v.note = note
+    if kind_of(id) == "codex" { v.unread = unread_logs(codex_roots(at.home, env), book.logs); v.lost = lost_logs(book.logs) }
+    if !book.logs.is_empty() { book.flatten() }
+    v.books.push(book)
+    for l in v.table("", [.Day]) { if l.requests > 0.0 { v.oldest = l.day.clone(); break } }
+    .Ok(v)
+}
+priv fn lost_logs(logs: Vec<CostLog>) -> Vec<f64> {
+    let counted: Set<str> = Set.new()
+    for f in logs { if !f.rows.is_empty() { let _ = counted.insert(codex_key(f)) } }
+    let out: Vec<f64> = []
+    for f in logs { if !f.wait.is_empty() && !counted.contains(codex_key(f)) { out.push(f.time.to_f64() / 1000000.0) } }
+    out
+}
+// Codex compresses a log a week after its last use and keeps the date of that. BloodBar has its sums if it read the log at that date.
+priv fn unread_logs(roots: Vec<str>, logs: Vec<CostLog>) -> Vec<f64> needs { std.sys.Fs } {
+    let known: Map<str, i64> = Map.new()
+    for f in logs {
+        let names: Vec<str> = [f.name.clone(), f.session.clone()]
+        for s in f.sessions { names.push(s.id.clone()) }
+        for n in names { if !n.is_empty() && f.time > (known.lookup(n) ?? -1) { known.insert(n.clone(), f.time) } }
+    }
+    let out: Vec<f64> = []
+    for r in roots { packed_logs(r, 8, known, mut out) }
+    out
+}
+priv fn packed_logs(dir: str, deep: u64, known: Map<str, i64>, mut out: Vec<f64>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(".") { continue }
+        if e.kind == .Dir { if deep > 0 { packed_logs("$dir/${e.name}", deep - 1, known, mut out) }; continue }
+        if !e.name.starts_with("rollout-") || !e.name.ends_with(".jsonl.zst") { continue }
+        let plain = "$dir/${e.name[0..e.name.len() - 4]}"
+        let name = cost_log_name(plain)
+        // The name ends with the session's ID, and the session may have moved to another folder.
+        let id = if name.len() > 36 && name.is_char_boundary(name.len() - 36) { name[name.len() - 36..name.len()].clone() } else { name }
+        if cost_stat(plain).is_some() { continue }
+        let s = cost_stat("$plain.zst") ?? continue
+        let read = known.lookup(plain) ?? known.lookup(id) ?? -1
+        if s.time > read { out.push(s.time.to_f64() / 1000000.0) }
+    }
+}
+priv fn CostView.table(v: CostView, from: str, by: Vec<CostBy>) -> Vec<CostLine> { cost_table(v.books, v.prices, CostAsk { from: from.clone(), to: v.today.clone(), zone: v.zone.clone(), by: by.clone(), served: [kind_of(v.id)] }) }
+priv fn CostView.sum(v: CostView, from: str) -> CostLine { v.table(from, []).get_cloned(0) ?? CostLine {} }
+// Sums that came from the file of BloodBar up to 0.11 have a day, but neither a time nor a folder. That is not a chat without a project.
+priv const NO_FOLDER_KNOWN: str = "?"
+/// The sums by project, and by model too when `models`.
+priv fn CostView.projects(v: CostView, models: bool) -> Vec<CostLine> {
+    let dated: Set<str> = Set.new()
+    for l in v.table(v.period.first, [.Session]) { if l.last > 0.0 { let _ = dated.insert(l.session.clone()) } }
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<CostLine> = []
+    for l in v.table(v.period.first, if models { [.Project, .Session, .Model] } else { [.Project, .Session] }) {
+        let project = if l.project.is_empty() && !dated.contains(l.session) { NO_FOLDER_KNOWN.clone() } else { l.project.clone() }
+        let key = "$project\n${l.model}"
+        let i = at.lookup(key) ?? out.len()
+        if i == out.len() { at.insert(key, i); out.push(CostLine { project, model: l.model.clone() }) }
+        out[i].last = most(out[i].last, l.last)
+        out[i].input += l.input
+        out[i].cached += l.cached
+        out[i].written += l.written
+        out[i].output += l.output
+        out[i].reasoning += l.reasoning
+        out[i].requests += l.requests
+        out[i].left_out += l.left_out
+        out[i].unpriced += l.unpriced
+        if l.cost is .Some(c) { out[i].cost = .Some((out[i].cost ?? 0.0) + c) }
+    }
+    by_cost(mut out)
+    out
+}
+/// How many of these logs were used on this day or later. Before that they had nothing to add.
+priv fn CostView.since(v: CostView, times: Vec<f64>, first: str) -> u64 {
+    if first.is_empty() { return times.len() }
+    let zone = v.zone.clone()
+    let start = zone.start(cost_day_number(first, 0))
+    times.filter({ t => t >= start }).len()
+}
+/// Why the sums from this day on can be too low. Empty = nothing is known to be missing.
+priv fn CostView.gaps(v: CostView, first: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.partial { out.push("unfinished-scan") }
+    if !v.note.is_empty() || v.since(v.lost, first) > 0 { out.push("missing-logs") }
+    if v.since(v.unread, first) > 0 { out.push("compressed-logs") }
+    // Claude Code deletes a log 30 days after its last use, unless its settings say otherwise. A log that is still there proves nothing about
+    // the others, and nobody knows since when BloodBar has been reading.
+    if first.is_empty() || (kind_of(v.id) == "claude" && first < days_before(v.today, 29)) { out.push("deleted-logs") }
+    out
+}
+priv fn CostView.whole(v: CostView, first: str) -> bool { v.gaps(first).is_empty() }
+
+priv fn CostLine.total(l: CostLine) -> f64 { l.input + l.cached + l.written + l.output }
+// Nothing found means zero only when everything was read. Unfinished requests say nothing about tokens or cost.
+priv fn CostLine.nothing(l: CostLine, whole: bool) -> bool { l.requests == 0.0 && (l.left_out > 0.0 || !whole) }
+priv fn CostLine.tokens(l: CostLine, whole: bool) -> Option<u64> { if l.nothing(whole) { .None } else { .Some(l.total().to_u64()) } }
+priv fn CostLine.dollars(l: CostLine, whole: bool) -> Option<f64> { if l.cost.is_none() && l.requests == 0.0 && !l.nothing(whole) { .Some(0.0) } else { l.cost } }
+// The most expensive first, then what has no price.
+priv fn by_cost(mut all: Vec<CostLine>) {
+    all.sort_by { a, b =>
+        let x = a.cost ?? -1.0
+        let y = b.cost ?? -1.0
+        if x > y { .Less } else if x < y { .Greater } else if a.total() > b.total() { .Less } else if a.total() < b.total() { .Greater } else { a.project.cmp(b.project) }
+    }
+}
+priv fn by_time(mut all: Vec<CostLine>) { all.sort_by { a, b => if a.last > b.last { .Less } else if a.last < b.last { .Greater } else { a.session.cmp(b.session) } } }
+/// The lines of the models, under what `key` gives for each.
+priv fn models_under(all: Vec<CostLine>, key: fn(CostLine) -> str) -> Map<str, Vec<CostLine>> {
+    let out: Map<str, Vec<CostLine>> = Map.new()
+    for l in all { let mine = out.lookup(key(l)) ?? []; mine.push(l.clone()); out.insert(key(l), mine) }
+    out
+}
+priv fn day_key(l: CostLine) -> str { l.day.clone() }
+priv fn project_key(l: CostLine) -> str { l.project.clone() }
+priv fn session_key(l: CostLine) -> str { l.session.clone() }
+priv fn project_label(path: str) -> str {
+    if path == NO_FOLDER_KNOWN { return "Not known" }
+    let parts = path.split("/").filter { x => !x.is_empty() }
+    if parts.is_empty() { "No project" } else { parts[parts.len() - 1].clone() }
+}
+// The storage knows the quarter hour, so this is when it began.
+priv fn CostLine.active(l: CostLine) -> Option<f64> { if l.last > 0.0 { .Some(l.last - COST_SLOT) } else { .None } }
+
+// ---- As text.
+
+priv fn requests_text(n: f64, what: str) -> str { "${number_in(n, 0, 0)} ${if n == 1.0 { "request" } else { "requests" }} $what" }
+/// A cost in the words of the menu. `unpriced`: requests without a known price are missing in it.
+pub fn cost_words(cost: Option<f64>, unpriced: bool, code: str) -> str {
+    let x = cost ?? return if unpriced { NO_PRICE.clone() } else { "cost not known" }
+    if unpriced { short_cost(x, code) } else { money_in(x, code) }
+}
+priv fn sum_text(l: CostLine, whole: bool) -> str {
+    let out: Vec<str> = [cost_words(l.dollars(whole), l.unpriced > 0.0, "USD")]
+    if l.tokens(whole) is .Some(n) { out.push("${compact(n.to_f64())} tokens") }
+    if l.unpriced > 0.0 { out.push(requests_text(l.unpriced, "without a price")) }
+    if l.left_out > 0.0 { out.push(requests_text(l.left_out, "unfinished")) }
+    std.text.join(out, "  ·  ")
+}
+priv fn models_text(all: Vec<CostLine>) -> str {
+    if all.is_empty() { return "" }
+    "  ·  ${plain_line(all[0].model)}${if all.len() > 1 { " +${all.len() - 1}" } else { "" }}"
+}
+priv fn CostView.text(v: CostView, f: CostFlags) -> str {
+    let out: Vec<str> = [if wiring(v.id) is .Some(w) { w.name.clone() } else { v.id.clone() }]
+    let gaps = v.gaps(v.period.first)
+    let whole = gaps.is_empty()
+    let all = v.sum(v.period.first)
+    if v.period.days != 1 { out.push("  Today: ${sum_text(v.sum(v.today), v.whole(v.today))}") }
+    out.push("  ${v.period.label}: ${if all.requests + all.left_out == 0.0 { "no sessions found" } else { sum_text(all, whole) }}${if whole { "" } else { "  ·  incomplete" }}")
+    if f.group == .Some("project") {
+        for l in v.projects(false) {
+            let path = if l.project == NO_FOLDER_KNOWN { "" } else if l.project.starts_with("${v.home}/") { "~${l.project[v.home.len()..l.project.len()]}" } else { l.project.clone() }
+            out.push("    ${plain_line(project_label(l.project))}: ${sum_text(l, true)}${if path.is_empty() { "" } else { "  ·  ${plain_line(path)}" }}")
+        }
+    } else if f.group == .Some("session") {
+        let mine = v.table(v.period.first, [.Session])
+        by_time(mut mine)
+        let models = models_under(v.table(v.period.first, [.Session, .Model]), session_key)
+        let zone = v.zone.clone()
+        for l in mine {
+            let when = if l.active() is .Some(t) { let c = iso(t + zone.offset(t)); "  ·  ${month_day(t + zone.offset(t))}, ${c[11..16]}" } else { "" }
+            out.push("    ${plain_line(l.session)}: ${sum_text(l, true)}${models_text(models.lookup(l.session) ?? [])}$when")
+        }
+    } else { for l in v.table(v.period.first, [.Model]) { out.push("    ${plain_line(l.model)}: ${sum_text(l, true)}") } }
+    if f.breakdown {
+        let mine = v.table(v.period.first, [.Day])
+        if !mine.is_empty() { out.push("  Days") }
+        let models = models_under(v.table(v.period.first, [.Day, .Model]), day_key)
+        for l in mine { out.push("    ${l.day}: ${sum_text(l, true)}${models_text(models.lookup(l.day) ?? [])}") }
+    }
+    if all.unpriced > 0.0 { out.push("  Requests without a price count with their tokens, but are missing in the costs.") }
+    if all.left_out > 0.0 { out.push("  Unfinished requests are missing in tokens and costs.") }
+    if v.partial { out.push("  Not all logs were read yet. Run the command again to go on.") }
+    if !v.note.is_empty() { out.push("  ${v.note}") }
+    let gone = v.since(v.lost, v.period.first)
+    if gone > 0 { out.push("  $gone continued Codex ${if gone == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if gone == 1 { "it continues" } else { "they continue" }} is missing.") }
+    let n = v.since(v.unread, v.period.first)
+    if n > 0 { out.push("  $n ${if n == 1 { "log is" } else { "logs are" }} missing, because Codex compressed ${if n == 1 { "it" } else { "them" }} before BloodBar could read ${if n == 1 { "it" } else { "them" }}.") }
+    if gaps.contains("deleted-logs") { out.push("  Deleted logs can be missing. BloodBar keeps the costs of those that it read, for up to $COST_KEPT_DAYS days.${if v.oldest.is_empty() { "" } else { " The oldest day found is ${v.oldest}." }}") }
+    std.text.join(out, "\n")
+}
+
+// ---- As JSON. A cost that is not known is null, never 0.
+
+@derive(Copy, std.Json)
+pub struct CostCoverage { priced: u64, unpriced: u64, unmetered: u64, estimated: u64 = 0 }
+@derive(std.Json)
+pub struct CostModelJson {
+    modelName: str, cost: Option<f64>, totalTokens: Option<u64>, requestCount: u64
+    @std.Json(omit_empty) incompleteRequestCount: Option<u64> = .None
+    @std.Json(omit_empty) unpricedRequestCount: Option<u64> = .None
+}
+/// As in CodexBar, the input of Codex includes cached tokens and that of Claude doesn't. `totalTokens` counts each token once.
+@derive(std.Json)
+pub struct CostTokensJson {
+    @std.Json(omit_empty) date: Option<str> = .None
+    inputTokens: Option<u64>, outputTokens: Option<u64>
+    @std.Json(omit_empty) cacheReadTokens: Option<u64> = .None
+    @std.Json(omit_empty) cacheCreationTokens: Option<u64> = .None
+    @std.Json(omit_empty) reasoningTokens: Option<u64> = .None
+    totalTokens: Option<u64>, totalCost: Option<f64>, requestCount: u64
+    @std.Json(omit_empty) incompleteRequestCount: Option<u64> = .None
+    @std.Json(omit_empty) unpricedRequestCount: Option<u64> = .None
+    @std.Json(omit_empty) modelsUsed: Option<Vec<str>> = .None
+    @std.Json(omit_empty) modelBreakdowns: Option<Vec<CostModelJson>> = .None
+    @std.Json(omit_empty) provenance: Option<str> = .None
+    @std.Json(omit_empty) coverage: Option<CostCoverage> = .None
+}
+/// A project, or with `sessionID` a session. `lastActivity` is exact to the quarter hour.
+@derive(std.Json)
+pub struct CostGroupJson {
+    @std.Json(omit_empty) name: Option<str> = .None
+    @std.Json(omit_empty) path: Option<str> = .None
+    @std.Json(omit_empty) sessionID: Option<str> = .None
+    @std.Json(omit_empty) lastActivity: Option<str> = .None
+    totalTokens: Option<u64>, totalCost: Option<f64>, requestCount: u64
+    @std.Json(omit_empty) incompleteRequestCount: Option<u64> = .None
+    @std.Json(omit_empty) unpricedRequestCount: Option<u64> = .None
+    modelBreakdowns: Vec<CostModelJson>
+}
+@derive(std.Json)
+pub struct CostJson {
+    provider: str, source: str = "local", updatedAt: str, currencyCode: str = "USD"
+    // Today's, as CodexBar calls them.
+    sessionTokens: Option<u64>, sessionCostUSD: Option<f64>
+    // `historyGaps` says why it is not established: "unfinished-scan", "missing-logs", "compressed-logs" or "deleted-logs".
+    historyDays: u64, reportingPeriod: str, historyLabel: str, historyCoverageIsEstablished: bool
+    @std.Json(omit_empty) historyGaps: Vec<str> = []
+    @std.Json(omit_empty) unreadLogCount: Option<u64> = .None
+    last30DaysTokens: Option<u64>, last30DaysCostUSD: Option<f64>
+    daily: Vec<CostTokensJson>
+    @std.Json(omit_empty) projects: Option<Vec<CostGroupJson>> = .None
+    @std.Json(omit_empty) sessions: Option<Vec<CostGroupJson>> = .None
+    totals: CostTokensJson, provenance: str, coverage: CostCoverage
+    @std.Json(omit_empty) incompleteRequestCount: Option<u64> = .None
+}
+@derive(std.Json)
+pub struct CostWindow { totalTokens: Option<u64>, costUSD: Option<f64>, incompleteRequestCount: u64, coverage: CostCoverage, provenance: str }
+/// CodexBar's summary for other programs, version 1. Nothing in it names an account, a folder, a model or a session.
+@derive(std.Json)
+pub struct CostSummary {
+    schemaVersion: u64 = 1, provider: str = "codex", updatedAt: str, bucketTimeZone: str, currencyCode: str = "USD"
+    historyDays: u64, historyCoverageIsEstablished: bool, today: CostWindow, history: CostWindow
+    // BloodBar's own, see CostJson.
+    @std.Json(omit_empty) historyGaps: Vec<str> = []
+}
+
+/// Characters that can steer a terminal, or turn the direction of what follows, are written as \u009b and the like. Only texts can have
+/// them, so for a program nothing changes.
+pub fn cost_json<T: std.Json>(value: T, pretty: bool) -> str { calm_json(if pretty { std.json.encode_pretty(value) } else { std.json.encode(value) }) }
+priv fn calm_json(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if (c >= 0x7F && c < 0xA0) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) {
+            out.push(text[from..at])
+            out.push("\\u")
+            for shift in [12u32, 8, 4, 0] { let d = ((c >> shift) & 15).to_u64(); out.push("0123456789abcdef"[d..d + 1]) }
+            from = at + n
+        }
+        at += n
+    }
+    out.push(text[from..at])
+    out
+}
+priv fn whole_second(t: f64) -> str { "${iso(t)[0..19]}Z" }
+priv fn count_if(x: f64) -> Option<u64> { some_count(x.to_u64()) }
+priv fn CostLine.coverage(l: CostLine) -> CostCoverage { CostCoverage { priced: (l.requests - l.unpriced).to_u64(), unpriced: l.unpriced.to_u64(), unmetered: l.left_out.to_u64() } }
+priv fn CostLine.provenance(l: CostLine) -> str { if l.cost.is_some() { "listPriceEstimate" } else { "unknown" } }
+priv fn CostLine.window(l: CostLine, whole: bool) -> CostWindow { CostWindow { totalTokens: l.tokens(whole), costUSD: l.dollars(whole), incompleteRequestCount: l.left_out.to_u64(), coverage: l.coverage(), provenance: l.provenance() } }
+priv fn models_json(all: Vec<CostLine>) -> Vec<CostModelJson> {
+    all.map { l => CostModelJson { modelName: l.model.clone(), cost: l.cost, totalTokens: l.tokens(true), requestCount: l.requests.to_u64(), incompleteRequestCount: count_if(l.left_out), unpricedRequestCount: count_if(l.unpriced) } }
+}
+priv fn CostView.tokens_json(v: CostView, l: CostLine, whole: bool) -> CostTokensJson {
+    let none = l.nothing(whole)
+    let input = if kind_of(v.id) == "codex" { l.input + l.cached + l.written } else { l.input }
+    CostTokensJson {
+        inputTokens: if none { .None } else { .Some(input.to_u64()) }, outputTokens: if none { .None } else { .Some(l.output.to_u64()) }
+        cacheReadTokens: count_if(l.cached), cacheCreationTokens: count_if(l.written), reasoningTokens: count_if(l.reasoning)
+        totalTokens: l.tokens(whole), totalCost: l.dollars(whole), requestCount: l.requests.to_u64(), incompleteRequestCount: count_if(l.left_out), unpricedRequestCount: count_if(l.unpriced)
+    }
+}
+priv fn group_json(l: CostLine, models: Vec<CostLine>) -> CostGroupJson {
+    CostGroupJson { totalTokens: l.tokens(true), totalCost: l.cost, requestCount: l.requests.to_u64(), incompleteRequestCount: count_if(l.left_out), unpricedRequestCount: count_if(l.unpriced), modelBreakdowns: models_json(models) }
+}
+priv fn CostView.json(v: CostView, f: CostFlags) -> CostJson {
+    let first = v.period.first.clone()
+    let whole = v.whole(first)
+    let all = v.sum(first)
+    let today = v.sum(v.today)
+    let recent = if v.period.days > 0 && v.period.days <= 30 { first.clone() } else { days_before(v.today, 29) }
+    let month = v.sum(recent)
+    let days: Vec<CostTokensJson> = []
+    let day_models = models_under(v.table(first, [.Day, .Model]), day_key)
+    let lines = v.table(first, [.Day])
+    for l in lines {
+        let models = day_models.lookup(l.day) ?? []
+        days.push(CostTokensJson { date: .Some(l.day.clone()), modelsUsed: .Some(models.map { m => m.model.clone() }), modelBreakdowns: .Some(models_json(models)), ..v.tokens_json(l, true) })
+    }
+    let known = if v.period.days > 0 { v.period.days } else if lines.is_empty() { 0 } else { (cost_day_number(v.today, 0) - cost_day_number(lines[0].day, 0)).to_u64() + 1 }
+    let out = CostJson {
+        provider: v.id.clone(), updatedAt: whole_second(v.now), sessionTokens: today.tokens(v.whole(v.today)), sessionCostUSD: today.dollars(v.whole(v.today))
+        historyDays: known, reportingPeriod: v.period.name.clone(), historyLabel: v.period.label.clone(), historyCoverageIsEstablished: whole
+        historyGaps: v.gaps(first), unreadLogCount: some_count(v.since(v.unread, first))
+        last30DaysTokens: month.tokens(v.whole(recent)), last30DaysCostUSD: month.dollars(v.whole(recent)), daily: days
+        totals: CostTokensJson { provenance: .Some(all.provenance()), coverage: .Some(all.coverage()), ..v.tokens_json(all, whole) }
+        provenance: all.provenance(), coverage: all.coverage(), incompleteRequestCount: count_if(all.left_out)
+    }
+    if f.group == .Some("project") {
+        let mine = v.projects(false)
+        let models = models_under(v.projects(true), project_key)
+        out.projects = .Some(mine.map { l => CostGroupJson { name: .Some(project_label(l.project)), path: if l.project.is_empty() || l.project == NO_FOLDER_KNOWN { .None } else { .Some(l.project.clone()) }, ..group_json(l, models.lookup(l.project) ?? []) } })
+    } else if f.group == .Some("session") {
+        let mine = v.table(first, [.Session])
+        by_time(mut mine)
+        let models = models_under(v.table(first, [.Session, .Model]), session_key)
+        out.sessions = .Some(mine.map { l => CostGroupJson { sessionID: .Some(l.session.clone()), lastActivity: l.active().map { move t => whole_second(t) }, ..group_json(l, models.lookup(l.session) ?? []) } })
+    }
+    out
+}
+priv fn CostView.summary(v: CostView) -> CostSummary {
+    let first = v.period.first.clone()
+    CostSummary {
+        updatedAt: whole_second(v.now), bucketTimeZone: v.zone_name.clone(), historyDays: v.period.days, historyCoverageIsEstablished: v.whole(first)
+        today: v.sum(v.today).window(v.whole(v.today)), history: v.sum(first).window(v.whole(first)), historyGaps: v.gaps(first)
+    }
+}
+
+// Whoever asks over SSH waits a minute at most, and the price list and the last scan take their time, too.
+priv const COST_PATIENCE: u64 = 40000000000
+/// What to print for these accounts, or why the flags cannot be used.
+pub fn cost_details(ids: Vec<str>, s: Settings, at: Place, f: CostFlags) -> Result<str, str> needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let until = std.sys.Clock.now() + COST_PATIENCE
+    let problem = cost_flags_problem(ids, f)
+    if !problem.is_empty() { return .Err(problem) }
+    let zone = zone_name()
+    refresh_prices(at.folder)
+    cost_answer(ids, s, at, f, std.sys.Clock.wall().ns.to_f64() / 1000000.0, zone, until)
+}
+priv fn cost_answer(ids: Vec<str>, s: Settings, at: Place, f: CostFlags, now: f64, zone: str, until: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let problem = cost_flags_problem(ids, f)
+    if !problem.is_empty() { return .Err(problem) }
+    let period = match cost_period(f, cost_day_name(now, zone)) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let views: Vec<CostView> = []
+    for id in ids { match cost_view(id, s, account_place(at, id, s), period, now, zone, until) { .Ok(v) => views.push(v), .Err(why) => return .Err(why) } }
+    if f.summary { let all = views.map { v => v.summary() }; return .Ok(cost_json(all, f.pretty)) }
+    if f.json { let all = views.map { v => v.json(f) }; return .Ok(cost_json(all, f.pretty)) }
+    .Ok(std.text.join(views.map { v => v.text(f) }, "\n"))
+}

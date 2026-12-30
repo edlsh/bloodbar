@@ -439,6 +439,7 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 ```sh
 bloodbar usage                                       # everything that is on; add --json for scripts
 bloodbar cost                                        # from the logs on this Mac, last 30 days
+bloodbar cost --period month-to-date --group-by project    # or --days 7, --group-by session, --breakdown
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar account add --provider factory --name Work

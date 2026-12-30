@@ -1,0 +1,77 @@
+namespace bloodbar
+
+// The window of a running agent, and keeping the Mac awake while one runs. native/windows.c talks to macOS.
+
+pub extern service AgentSystem {
+    fn may_raise() -> i32 = "bb_may_raise"
+    fn titles(pid: i32, @ptr mut out: [u8], size: u64, ms: u32) -> i64 = "bb_window_titles"
+    fn raise(pid: i32, title: std.ffi.CStr, ms: u32) -> bool = "bb_raise_window"
+    fn awake(on: bool) -> bool = "bb_keep_awake"
+}
+/// Asking the user for the permission. Apart from the rest, so that `AgentDesk.Mac`, which a click uses, cannot do it unless its
+/// header says so. Only `Hands.Mac`, the settings window, may.
+pub extern service AgentAsk {
+    fn ask() -> i32 = "bb_ask_to_raise"
+}
+/// In which other apps macOS lets BloodBar see and raise windows.
+@derive(Copy, Eq)
+pub enum Reach { Nowhere, Chosen, Everywhere }
+pub fn reach_of(code: i32) -> Reach { match code { 0 => .Nowhere, 1 => .Chosen, _ => .Everywhere } }
+/// A service, so that no test reaches the windows or the sleep of the Mac it runs on.
+pub service AgentDesk {
+    /// Whether macOS lets BloodBar see and raise windows of any other app. This never asks for it.
+    fn may_raise() -> bool
+    /// The titles of an app's windows, the front one first. None when the app does not give all of them within `ms` milliseconds.
+    fn titles(pid: i32, ms: u32) -> Vec<str>
+    fn raise(pid: i32, title: str, ms: u32) -> bool
+    /// Keeps the Mac from sleeping by itself, or stops that. Returns whether it is kept awake now.
+    fn awake(on: bool) -> bool
+}
+pub layer AgentDesk.Mac: AgentDesk needs { AgentSystem } {
+    fn may_raise() -> bool { reach_of(AgentSystem.may_raise()) != .Nowhere }
+    fn titles(pid: i32, ms: u32) -> Vec<str> {
+        let bytes = Vec.filled<u8>(65536, 0)
+        let n = AgentSystem.titles(pid, mut bytes.items.slice_mut(0, 65536), 65536, ms)
+        if n <= 0 || n > 65536 { return [] }
+        (std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "").split("\n").filter { x => !x.is_empty() }
+    }
+    fn raise(pid: i32, title: str, ms: u32) -> bool { provide { std.mem.Arena } { AgentSystem.raise(pid, std.ffi.CStr.from_str(title) ?? return false, ms) } }
+    fn awake(on: bool) -> bool { AgentSystem.awake(on) }
+}
+
+// Whether a title has these words, and not only as a part of a longer name: "app" is not in "my-app-2".
+priv fn title_has(title: str, words: str) -> bool {
+    let all = title.lower()
+    let want = words.lower()
+    if want.is_empty() { return false }
+    let from: u64 = 0
+    while seek(all, want, from) is .Some(i) {
+        let end = i + want.len()
+        if (i == 0 || !name_byte(all.byte(i - 1))) && (end == all.len() || !name_byte(all.byte(end))) { return true }
+        from = end
+    }
+    false
+}
+priv fn name_byte(b: u8) -> bool { std.text.is_ascii_alpha(b) || is_digit(b) || b == '-' || b == '_' || b >= 128 }
+/// The title of the agent's window: the only one with the name of its session, or else the only one with its folder. When
+/// several fit, nobody can tell which it is.
+pub fn window_for(titles: Vec<str>, a: Agent) -> Option<str> {
+    for words in [a.named.clone(), squeeze(a.info.projectName.clone() ?? "")] {
+        let fits = titles.filter { t => title_has(squeeze(plain_line(t)), words) }
+        if fits.len() == 1 { return .Some(fits[0].clone()) }
+        if fits.len() > 1 { return .None }
+    }
+    .None
+}
+// The menu waits for a click to end, so this is the limit for all questions to the app together.
+priv const CLICK_NS: u64 = 500000000
+priv fn ms_until(end: u64) -> u32 needs { std.sys.Clock } { let now = std.sys.Clock.now(); if now >= end { 0 } else { ((end - now) / 1000000).to_u32() } }
+/// Brings the agent's window in front of the app's others. Without the permission, a window that fits or an answer in time, all stay
+/// as they are.
+pub fn raise_window(a: Agent, pid: i32) -> bool needs { AgentDesk, std.sys.Clock } {
+    let end = std.sys.Clock.now() + CLICK_NS
+    if !AgentDesk.may_raise() { return false }
+    let title = window_for(AgentDesk.titles(pid, ms_until(end)), a) ?? return false
+    let left = ms_until(end)
+    left > 0 && AgentDesk.raise(pid, title, left)
+}

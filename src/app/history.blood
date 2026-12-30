@@ -18,6 +18,12 @@ pub struct Track {
 }
 priv const PAST: u64 = 30
 priv const POINTS: f64 = 120.0
+// More than a window ever has with a point every 120th of it, where two can be almost twice as close.
+priv const POINTS_MOST: u64 = 256
+/// The longest file that every version reads.
+pub const HISTORY_BYTES: u64 = 4194304
+// Until this limit was kept, longer ones were written. They fit again once they were read.
+priv const HISTORY_READ: u64 = 16777216
 
 pub fn peak(samples: Vec<Sample>) -> f64 { let top = 0.0; for s in samples { top = most(top, s.used) }; top }
 pub fn account_mark(kind: str, u: Snapshot) -> str {
@@ -42,6 +48,28 @@ priv fn mark_of(text: str) -> str {
     let out = ""
     for i in 0..6 { std.text.push_u64(mut out, sum[i].to_u64() + 100) }
     out
+}
+/// Leaves out the points that are older than the window, except for the last of them, where its line begins. A window whose end moves
+/// along with every check never starts anew, and would collect points for ever.
+pub fn Track.trim(mut t: Track) {
+    let start = t.reset - t.minutes * 60000.0
+    let from: u64 = 0
+    while from + 1 < t.samples.len() && t.samples[from + 1].at <= start { from += 1 }
+    if from > 0 { t.samples = t.samples.slice(from, t.samples.len()) }
+    if t.past.len() > PAST { t.past = t.past.slice(t.past.len() - PAST, t.past.len()) }
+    let n = t.samples.len()
+    if n <= POINTS_MOST { return }
+    // Every so many points, with the highest one, whose height stays when the window is over. Half of them, so that this is rare.
+    let top = peak(t.samples)
+    let step = n / (POINTS_MOST / 2) + 1
+    let kept: Vec<Sample> = []
+    let highest = false
+    for i in 0..n {
+        let best = !highest && t.samples[i].used == top
+        if best { highest = true }
+        if best || i % step == 0 || i + 1 == n { kept.push(t.samples[i].clone()) }
+    }
+    t.samples = kept
 }
 priv fn note_window(mut all: Vec<Track>, r: Report, account: str, label: str, w: Limit) {
     let minutes = w.windowMinutes ?? 0.0
@@ -68,6 +96,7 @@ priv fn note_window(mut all: Vec<Track>, r: Report, account: str, label: str, w:
     if n > 0 && at <= all[i].samples[n - 1].at { return }
     // The last point moves until it is far enough from the one before.
     if n > 1 && at - all[i].samples[n - 2].at < span / POINTS { all[i].samples[n - 1] = Sample { at, used } } else { all[i].samples.push(Sample { at, used }) }
+    all[i].trim()
 }
 /// Codex's charts were once filed by the email alone, always for the workspace of the sign-in. They go on there, and never under
 /// one that the user chose or that another app's sign-in is for. Claude's were for nobody in particular, so they go on under the
@@ -107,8 +136,9 @@ pub fn note_reports(mut all: Vec<Track>, reports: Vec<Report>) {
     }
 }
 pub fn load_history(folder: str) -> Vec<Track> needs { std.sys.Fs } {
-    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/history.json", 4194304) else { return [] }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/history.json", HISTORY_READ) else { return [] }
     let all = std.json.decode_bytes<Vec<Track>>(b) ?? []
+    for i in 0..all.len() { all[i].trim() }
     // Codex's 30-day limit once had the name of its place. Its chart goes on under the right one.
     for i in 0..all.len() {
         if kind_of(all[i].provider) != "codex" || all[i].minutes != 43200.0 || (all[i].label != "Session" && all[i].label != "Weekly") { continue }
@@ -118,7 +148,29 @@ pub fn load_history(folder: str) -> Vec<Track> needs { std.sys.Fs } {
     }
     all
 }
-pub fn save_history(folder: str, all: Vec<Track>) needs { std.sys.Fs } { let _ = try write_private("$folder/history.json", std.json.encode(all)) }
+pub fn save_history(folder: str, all: Vec<Track>) needs { std.sys.Fs } {
+    let text = std.json.encode(all)
+    // A longer file could not be read again, and then all charts were gone.
+    if text.len() > HISTORY_BYTES { text = std.json.encode(newest_charts(all, HISTORY_BYTES)) }
+    let _ = try write_private("$folder/history.json", text)
+}
+// The charts that were used last, as many as fit.
+priv fn newest_charts(all: Vec<Track>, room: u64) -> Vec<Track> {
+    let order: Vec<(f64, u64)> = []
+    for i in 0..all.len() { let t = all[i]; order.push((if t.samples.len() > 0 { t.samples[t.samples.len() - 1].at } else { t.reset }, i)) }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let keep: Vec<bool> = Vec.filled(all.len(), false)
+    // The brackets, and a comma after each.
+    let size: u64 = 2
+    for x in order {
+        size += std.json.encode(all[x.1]).len() + 1
+        if size > room { break }
+        keep[x.1] = true
+    }
+    let out: Vec<Track> = []
+    for i in 0..all.len() { if keep[i] { out.push(all[i].clone()) } }
+    out
+}
 
 // The current window from its start to its reset: what is left, with a thin line for an even pace.
 priv fn Scene.window_track(mut s: Scene, t: Track, now: f64, wall: Wall) needs { Ruler } {

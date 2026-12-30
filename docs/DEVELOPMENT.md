@@ -168,6 +168,9 @@ continued Codex session goes on after the log that it continues is gone, what is
 `CLAUDE_CONFIG_DIR` names a folder other than the usual one, that folder has a file of its own, so `cost_open` only takes what
 `cost_source` returns.
 
+A refresh first looks at the size and date of every log (`cost_sight`). When they are as they were at the last scan, and no log can be
+opened that could not be opened then, it reads only the sums, which are the first part of the file. After a year of use, the rest needs several times as much memory.
+
 Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
 form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
 older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.

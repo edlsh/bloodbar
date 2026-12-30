@@ -1,5 +1,5 @@
-// Trusted host. Never import a provider into Node. Even manifest evaluation runs
-// in an interruptible QuickJS/WASM context without host functions or a module loader.
+// Trusted host. Never import a provider into Node. Even manifest evaluation runs in an interruptible
+// QuickJS/WASM context without a module loader. The only host function computes dates and currencies.
 import {createHash} from "node:crypto";
 import {lookup} from "node:dns/promises";
 import {readFileSync, openSync, closeSync, readSync, fstatSync, constants} from "node:fs";
@@ -8,18 +8,19 @@ import https from "node:https";
 import net from "node:net";
 import * as module from "node:module";
 import variant from "@jitl/quickjs-singlefile-mjs-release-sync";
-import {newQuickJSWASMModuleFromVariant} from "quickjs-emscripten-core";
+import {newQuickJSWASMModuleFromVariant, newVariant} from "quickjs-emscripten-core";
+import * as calculations from "./calc.mjs";
+import {usage} from "./answer.mjs";
+import {Refusal, checkedText, isNobody, isPrivate, parsed, requireThat, reserved, validate} from "./manifest.mjs";
 
 const guest = readFileSync(new URL("./guest.js", import.meta.url), "utf8");
 const size = 1024 * 1024;
-function requireThat(ok) {
-  if (!ok) throw new Error("Invalid or unsupported plugin");
-}
-function checkedText(value, cap = 128) {
-  requireThat(typeof value === "string" && value.length > 0 && value.length <= cap &&
-              !/[\p{Cc}\p{Cf}]/u.test(value));
-  return value;
-}
+const TOTAL = 20000;
+// Every request that leaves in one run, with repeated and optional ones.
+const REQUESTS = 64;
+// What a script reads for the key that only the host attaches.
+const STAND_IN = "attached-by-bloodbar";
+
 function source(path) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -32,202 +33,311 @@ function source(path) {
   } finally { closeSync(fd); }
 }
 
-function urlFor(raw) {
-  const url = new URL(checkedText(raw, 4096));
-  requireThat(!url.username && !url.password && !url.hash);
-  requireThat(url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1"));
-  requireThat(!url.hostname.startsWith("[") && (!net.isIP(url.hostname) || url.hostname === "127.0.0.1"));
-  return url;
-}
-
-function validate(p) {
-  requireThat(p && /^[a-z][a-z0-9-]{0,63}$/.test(checkedText(p.id)));
-  const name = checkedText(p.name);
-  const capabilities = p.capabilities ?? [];
-  requireThat(Array.isArray(capabilities) && capabilities.every(c => c === "http-status"));
-  const settings = p.settings ?? [];
-  requireThat(Array.isArray(settings) && settings.length <= 32);
-  const keys = new Set();
-  const plain = [], secure = [];
-  for (const s of settings) {
-    requireThat(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(checkedText(s.key)) && !keys.has(s.key));
-    keys.add(s.key);
-    requireThat(["plain", "secure"].includes(s.type ?? "secure"));
-    (s.type === "plain" ? plain : secure).push(s.key);
-  }
-  requireThat(Array.isArray(p.endpoints) && p.endpoints.length >= 1 && p.endpoints.length <= 16);
-  const endpoints = p.endpoints.map(raw => {
-    const url = urlFor(raw);
-    requireThat(url.pathname === "/" && !url.search);
-    return url.origin;
-  });
-  let auth = null;
-  if (p.auth && p.auth.type !== "none") {
-    const {type, secret, header, scheme} = p.auth;
-    requireThat(secure.includes(secret) && endpoints.length === 1 && endpoints[0].startsWith("https://"));
-    if (type === "bearer") auth = {header: "Authorization", prefix: "Bearer ", secret};
-    else if (type === "x-api-key") auth = {header:"X-Api-Key", prefix:"", secret};
-    else if (type === "header" && /^x-[a-z0-9-]{1,60}$/i.test(checkedText(header))) auth = {header, prefix:"", secret};
-    else if (type === "authorization-scheme" && /^[a-zA-Z0-9_-]{1,32}$/.test(checkedText(scheme)))
-      auth = {header:"Authorization", prefix:scheme + " ", secret};
-    else throw new Error("Unsupported authentication");
-  }
-  requireThat(secure.length === (auth ? 1 : 0));
-  return {id:p.id, name, endpoints, auth, plain, capabilities};
-}
-
 // Resolve once and pin that address for the request. No redirects, credentials
 // from the caller's environment, private network targets or unapproved hosts.
-async function destination(url) {
-  if (url.hostname === "127.0.0.1") return url.hostname;
-  const {address} = await lookup(url.hostname, {family:4});
-  const [a,b] = address.split(".").map(Number);
-  requireThat(a > 0 && a !== 10 && a !== 127 && a < 224 &&
-    !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254) &&
-    !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && (b === 168 || b === 0)) &&
-    !(a === 198 && [18,19].includes(b)));
+// Only an address that the user entered may be in a private network.
+async function destination(url, entered) {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (net.isIP(host)) return host;
+  if (!entered) {
+    const {address} = await lookup(host, {family:4});
+    const [a,b] = address.split(".").map(Number);
+    requireThat(a > 0 && a !== 10 && a !== 127 && a < 224 &&
+      !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254) &&
+      !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && (b === 168 || b === 0)) &&
+      !(a === 198 && [18,19].includes(b)), "The address of the service is in a private network");
+    return address;
+  }
+  const all = (await lookup(host, {all:true})).map(x => x.address);
+  const address = all.find(x => net.isIPv4(x)) ?? all[0];
+  requireThat(!isNobody(address) && (url.protocol === "https:" || isPrivate(address)), "Without HTTPS the server must be in your own network");
   return address;
 }
 
-async function request(call, manifest, secret, until) {
-  const url = urlFor(call.url);
-  requireThat(manifest.endpoints.includes(url.origin) && ["GET","POST"].includes(call.method));
-  const headers = Object.create(null);
+function headersFor(call, manifest, secrets) {
+  const headers = {accept: "application/json", "user-agent": "BloodBar"};
   for (const [key, value] of Object.entries(call.options?.headers ?? {})) {
-    requireThat(/^(accept|content-type|x-[a-z0-9-]+)$/i.test(key) && key.toLowerCase() !== manifest.auth?.header.toLowerCase());
-    headers[key.toLowerCase()] = checkedText(value, 2048);
+    const name = key.toLowerCase();
+    requireThat((name === "content-type" || !reserved(name)) && name !== manifest.auth?.header.toLowerCase(), "The plugin set a header that it may not set");
+    // Without a key of its own a plugin has nothing to sign in with.
+    requireThat(name !== "authorization" || manifest.readableKeys, "The plugin set a header that it may not set");
+    headers[name] = checkedText(value, 8192);
   }
-  if (manifest.auth) headers[manifest.auth.header] = manifest.auth.prefix + checkedText(secret, 4096);
-  let body;
-  if (call.method === "POST") {
-    body = JSON.stringify(call.options.body);
-    requireThat(body && Buffer.byteLength(body) <= 65536);
-    headers["content-type"] = "application/json";
-  }
-  const address = await destination(url);
-  const transport = url.protocol === "https:" ? https : http;
-  const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, until - Date.now())));
-  return new Promise((resolve, reject) => {
-    const req = transport.request(url, {
-      headers, method: call.method, agent: false, signal, family:4,
-      lookup: (_host, _opts, cb) => cb(null, address, 4),
-    }, res => {
-      const bytes = [];
-      let count = 0;
-      res.on("data", raw => {
-        count += raw.length;
-        if (count > size) res.destroy(new Error("Maximum response size exceeded"));
-        else bytes.push(raw);
-      });
-      res.on("error", reject);
-      res.on("end", () => {
-        const status = res.statusCode;
-        if (!manifest.capabilities.includes("http-status") && (status < 200 || status >= 300))
-          return reject(new Error("Provider request failed"));
-        const bodyText = Buffer.concat(bytes).toString("utf8");
-        if (secret && bodyText.includes(secret)) return reject(new Error("Credential reflected"));
-        resolve({bodyText, status, url: url.href, headers: {"content-type":res.headers["content-type"] ?? ""}});
-      });
-    });
-    req.on("error", reject);
-    req.end(body);
-  });
+  headers["accept-encoding"] = "identity";
+  if (manifest.auth) headers[manifest.auth.header.toLowerCase()] = manifest.auth.prefix + checkedText(secrets[manifest.auth.secret], 4096);
+  return headers;
+}
+function bodyFor(call, headers) {
+  if (call.method !== "POST") return undefined;
+  const {form, body} = call.options;
+  const text = form ? Object.entries(form).map(pair => pair.map(encodeURIComponent).join("=")).join("&") : JSON.stringify(body);
+  requireThat(typeof text === "string" && Buffer.byteLength(text) <= 65536, "The plugin sent a request body that is missing or too long");
+  headers["content-type"] ??= form ? "application/x-www-form-urlencoded" : "application/json";
+  return text;
+}
+function seconds(value, least, most, otherwise) {
+  if (value === undefined) return otherwise * 1000;
+  requireThat(Number.isFinite(value) && value >= least && value <= most, `A time limit must be from ${least} through ${most} seconds`);
+  return value * 1000;
 }
 
-function snapshot(data) {
-  if (data?.snapshot) data = data.snapshot;
-  requireThat(data && typeof data === "object");
-  const out = {};
-  for (const key of ["primary", "secondary", "tertiary"]) {
-    const item = data[key];
-    if (!item) continue;
-    const {usedPercent, windowMinutes, title} = item;
-    requireThat(Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100);
-    const lane = {usedPercent};
-    if (title) lane.title = checkedText(title);
-    if (windowMinutes != null) {
-      requireThat(Number.isFinite(windowMinutes) && windowMinutes > 0);
-      lane.windowMinutes = windowMinutes;
-    }
-    if (item.resetsAt != null) {
-      const at = new Date(item.resetsAt).getTime();
-      requireThat(Number.isFinite(at));
-      lane.resetsAt = at;
-    }
-    out[key] = lane;
+// Foundation's names and numbers, which CodexBar's plugins compare with.
+function transport(error) {
+  const code = String(error?.code ?? "");
+  const [transportClass, transportCode, retryable] =
+    ["AbortError", "TimeoutError"].includes(error?.name) || code === "ETIMEDOUT" ? ["timeout", -1001, true]
+    : ["ENOTFOUND", "EAI_AGAIN"].includes(code) ? ["dns", -1003, true]
+    : ["ENETUNREACH", "ENETDOWN", "EHOSTUNREACH"].includes(code) ? ["offline", -1009, false]
+    : code === "ECONNREFUSED" ? ["connection", -1004, true]
+    : ["ECONNRESET", "EPIPE"].includes(code) ? ["connection", -1005, true]
+    : /TLS|SSL|CERT|SIGNED|VERIFY/.test(code) ? ["tls", -1200, false] : ["other", -1, false];
+  const message = {timeout: "The service did not answer in time.", dns: "The address of the service was not found.",
+    offline: "There is no connection to the service.", connection: "The connection to the service failed.",
+    tls: "The service has no valid certificate.", other: "The request failed."}[transportClass];
+  return {message, kind: "network-failure", transportClass, transportCode, retryable};
+}
+const transient = [408, 429, 500, 502, 503, 504];
+function refused(reply, replay) {
+  const {status} = reply;
+  const kind = status === 401 ? "authentication-expired" : status === 403 ? "permission-denied" : status === 429 ? "rate-limited"
+    : status === 408 || (status >= 500 && status < 600) ? "provider-unavailable" : "api-failure";
+  const retryable = transient.includes(status);
+  return {message: `The service answered with HTTP ${status}.`, kind, status, transportClass: "http", retryable,
+    retryAfter: retryable && replay ? delay(reply) / 1000 : undefined};
+}
+function delay(reply) {
+  const after = Number(reply?.headers["retry-after"] || NaN);
+  return Math.min(10, Number.isFinite(after) && after >= 0 ? after : 1) * 1000;
+}
+/** JSON can write the same text differently, such as "\/" for a slash. */
+const unescaped = text => text.replace(/\\(?:u([0-9a-f]{4})|(.))/gi, (_, code, sign) => code ? String.fromCharCode(parseInt(code, 16)) : sign);
+const rest = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** One plugin run: its approved addresses, its keys and the time it has left. */
+function network({manifest, entered}, secrets, until) {
+  const stop = new AbortController();
+  const secret = manifest.auth && secrets[manifest.auth.secret];
+  let sent = 0;
+
+  function prepare(call) {
+    const url = parsed(call.url);
+    requireThat(manifest.endpoints.includes(url.origin), `The plugin asked for ${url.origin}, which it does not declare`);
+    requireThat(["GET", "POST"].includes(call.method));
+    const headers = headersFor(call, manifest, secrets);
+    return {url, method: call.method, headers, body: bodyFor(call, headers), limit: seconds(call.options?.timeoutSeconds, 1, 90, 15)};
   }
-  if (data.cost) {
-    const {used, limit, currency} = data.cost;
-    requireThat(Number.isFinite(used) && (limit == null || Number.isFinite(limit)));
-    out.cost = {used, limit:limit ?? 0, currency:checkedText(currency ?? "USD", 16)};
-  }
-  if (data.details) {
-    requireThat(Array.isArray(data.details) && data.details.length <= 8);
-    out.details = data.details.map(s => {
-      requireThat(Array.isArray(s.rows) && s.rows.length <= 16);
-      return {title:s.title ? checkedText(s.title) : null, rows:s.rows.map(r => ({
-        label:checkedText(r.label), value:checkedText(r.value, 512),
-      }))};
+  async function send({url, method, headers, body, limit}) {
+    requireThat(++sent <= REQUESTS, `The plugin sent more than ${REQUESTS} requests`);
+    const address = await destination(url, entered.has(url.origin));
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(Math.max(1, Math.min(limit, until - Date.now())))]);
+    const family = net.isIP(address);
+    return new Promise((resolve, reject) => {
+      const req = (url.protocol === "https:" ? https : http).request(url, {
+        headers, method, agent: false, signal, family, lookup: (_host, _opts, cb) => cb(null, address, family),
+      }, res => {
+        const bytes = [];
+        let count = 0;
+        res.on("data", raw => {
+          count += raw.length;
+          if (count > size) res.destroy(new Refusal("The answer of the service is larger than 1 MiB"));
+          else bytes.push(raw);
+        });
+        res.on("error", reject);
+        res.on("end", () => {
+          if (!["", "identity"].includes(res.headers["content-encoding"] ?? "")) return reject(new Refusal("The service sent a compressed answer"));
+          const bodyText = Buffer.concat(bytes).toString("utf8");
+          if (secret && [bodyText, unescaped(bodyText), ...res.rawHeaders].some(text => text.includes(secret))) return reject(new Refusal("The service sent the key back"));
+          const headers = Object.fromEntries(Object.entries(res.headers).filter(([k]) => !/^set-cookie/.test(k)).map(([k, v]) => [k, String(v)]));
+          resolve({bodyText, status: res.statusCode, url: url.href, headers});
+        });
+      });
+      req.on("error", reject);
+      req.end(body);
     });
   }
-  requireThat(out.primary || out.secondary || out.tertiary || out.cost || out.details?.length);
+  const good = reply => reply.status >= 200 && reply.status < 300;
+  async function once(ready, again) {
+    let reply, error;
+    try { reply = await send(ready); } catch (e) {
+      if (e instanceof Refusal) throw e;
+      error = transport(e);
+    }
+    const wait = delay(reply);
+    if (!again || !(error ? error.retryable : transient.includes(reply.status)) || Date.now() + wait >= until) return {reply, error};
+    await rest(wait);
+    return once(ready, false);
+  }
+  async function answer(call) {
+    const {optional, optionalBudgetSeconds, retryPolicy} = call.options ?? {};
+    requireThat(retryPolicy === undefined || retryPolicy === "transientIdempotent", "Unknown retryPolicy");
+    const again = retryPolicy !== undefined && call.method === "GET";
+    const budget = seconds(optionalBudgetSeconds, 0, 5, 0.2);
+    // Both are checked before either starts.
+    const ready = prepare(call), second = optional && prepare(optional);
+    const spent = optional && rest(budget);
+    const extra = second && once({...second, limit: Math.min(second.limit, 5000)}, false).then(r => r.reply && good(r.reply) ? r.reply : null, () => null);
+    const {reply, error} = await once(ready, again);
+    if (error) return {error};
+    if (!good(reply) && !manifest.capabilities.includes("http-status")) return {error: refused(reply, !again)};
+    if (optional) reply.optional = good(reply) ? await Promise.race([extra, spent.then(() => null)]) : null;
+    return {reply};
+  }
+  return {answer, stop: () => stop.abort()};
+}
+
+/** The plugin's functions, called one at a time with a deadline each. */
+async function sandbox(js) {
+  // QuickJS does not count everything in its own limit, such as the contents of typed arrays. 512 pages are 32 MiB.
+  const wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 512});
+  const engine = await newQuickJSWASMModuleFromVariant(newVariant(variant, {wasmMemory}));
+  const c = engine.newContext();
+  c.runtime.setMemoryLimit(16 * size);
+  c.runtime.setMaxStackSize(256 * 1024);
+  let deadline;
+  c.runtime.setInterruptHandler(() => Date.now() >= deadline);
+  const value = result => {
+    if (result.error) { result.error.dispose(); throw new Error("Plugin failed"); }
+    return result.value;
+  };
+  const calc = c.newFunction("calc", (...args) => {
+    const [name, ...given] = args.map(x => ({number: () => c.getNumber(x), string: () => c.getString(x)})[c.typeof(x)]?.());
+    requireThat(["nextDailyReset", "addMonths", "currency"].includes(name));
+    const result = calculations[name](...given);
+    return typeof result === "string" ? c.newString(result) : c.newNumber(result);
+  });
+  deadline = Date.now() + 500;
+  const install = value(c.evalCode(guest, "bloodbar.js", {type:"global"}));
+  const entry = value(c.callFunction(install, c.undefined, calc));
+  value(c.evalCode(js, "provider.js", {type:"global"})).dispose();
+  return {
+    call(name, limit, text) {
+      deadline = Date.now() + limit;
+      const f = c.getProp(entry, name), given = text === undefined ? [] : [c.newString(text)];
+      try {
+        const result = value(c.callFunction(f, entry, ...given));
+        try {
+          if (c.typeof(result) !== "string") return undefined;
+          const json = c.getString(result);
+          requireThat(json.length <= 4 * size, "The plugin's answer is too long");
+          return JSON.parse(json);
+        } finally { result.dispose(); }
+      } finally { f.dispose(); given.forEach(x => x.dispose()); }
+    },
+    settle(limit) {
+      deadline = Date.now() + limit;
+      while (c.runtime.hasPendingJob()) {
+        if (Date.now() >= deadline) throw new Error("Plugin job failed");
+        const jobs = c.runtime.executePendingJobs(512);
+        if (jobs.error) { jobs.error.dispose(); throw new Error("Plugin job failed"); }
+      }
+    },
+  };
+}
+
+// The script shares its engine with guest.js and can change what that returns, so nothing from there is trusted.
+const KINDS = ["authentication-expired", "missing-credential", "permission-denied", "rate-limited", "provider-unavailable",
+  "parse-failure", "network-failure", "api-failure"];
+/** What a plugin may store: the limits of guest.js again, and none of its keys. */
+function storable(values, known) {
+  if (!values || typeof values !== "object" || Array.isArray(values)) return undefined;
+  const all = Object.entries(values);
+  const fits = all.length <= 64 && all.every(([k, v]) => k && typeof v === "string" && Buffer.byteLength(k) <= 128 && Buffer.byteLength(v) <= 16384) &&
+    all.reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v), 0) <= 65536;
+  return fits && !known.some(secret => all.some(pair => pair.some(text => text.includes(secret)))) ? values : undefined;
+}
+
+async function attempt(plugin, web, input, until) {
+  plugin.call("start", 2000, JSON.stringify(input));
+  const running = new Map();
+  for (;;) {
+    const left = () => Math.max(1, Math.min(2000, until - Date.now()));
+    plugin.settle(left());
+    const turn = plugin.call("next", left());
+    if (!turn.calls) return turn;
+    for (const {id, ...call} of turn.calls) {
+      running.set(id, web.answer(call).then(result => ({id, ...result}), stopped => ({id, stopped})));
+    }
+    requireThat(running.size && Date.now() < until, running.size ? "The plugin took longer than 20 seconds" : "The plugin never finished");
+    const done = await Promise.race(running.values());
+    running.delete(done.id);
+    if (done.stopped) throw done.stopped;
+    plugin.call("respond", left(), JSON.stringify(done));
+  }
+}
+
+async function fetchUsage(plugin, checked, {settings, secrets, values}) {
+  const {manifest} = checked, until = Date.now() + TOTAL;
+  const plain = Object.create(null), readable = Object.create(null);
+  for (const name of manifest.plain) if (Object.hasOwn(settings, name)) plain[name] = settings[name];
+  for (const name of manifest.readableKeys ?? []) if (Object.hasOwn(secrets, name)) readable[name] = secrets[name];
+  const secure = [...manifest.readableKeys ?? []];
+  if (manifest.auth) {
+    requireThat(Object.hasOwn(secrets, manifest.auth.secret));
+    secure.push(manifest.auth.secret);
+    readable[manifest.auth.secret] = STAND_IN;
+  }
+  const stores = manifest.capabilities.includes("persistent-storage");
+  const input = {settings: plain, secrets: readable, plain: manifest.plain, secure, values: stores ? values : {}, stores,
+    now: Date.now(), timeZone: zone()};
+  // Short values, such as a number that identifies an account, can occur anywhere by chance.
+  const known = Object.values(secrets).filter(secret => secret.length >= 8);
+  const clean = text => known.reduce((t, secret) => t.replaceAll(secret, "[key]"), String(text)).replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+  const web = network(checked, secrets, until);
+  const out = {};
+  try {
+    let turn = await attempt(plugin, web, input, until);
+    const wait = Math.min(10, Number(turn.failure?.retryAfter ?? NaN)) * 1000;
+    if (wait >= 0 && Date.now() + wait < until) {
+      await rest(wait);
+      turn = await attempt(plugin, web, {...input, now: Date.now()}, until);
+    }
+    if (turn.failure) {
+      const named = KINDS.includes(turn.failure.kind);
+      out.kind = named ? turn.failure.kind : "script";
+      out.error = named ? clean(turn.failure.message ?? "").slice(0, 240) || `The plugin reported ${out.kind}.` : "The plugin stopped with an error. Add --log to see it.";
+    } else {
+      out.usage = usage(turn.data);
+      const text = JSON.stringify(out.usage);
+      requireThat(Buffer.byteLength(text) <= size / 2, "The plugin's answer is too long");
+      requireThat(!known.some(secret => text.includes(JSON.stringify(secret).slice(1, -1))), "The plugin's answer contains a key");
+      out.overage = checked.overage;
+    }
+  } catch (error) {
+    out.usage = undefined;
+    out.kind = "script";
+    out.error = error instanceof Refusal ? clean(error.message) + "." : "The plugin stopped with an error or took too long.";
+  } finally { web.stop(); }
+  try {
+    const kept = plugin.call("kept", 500);
+    out.log = kept.log.slice(0, 100).map(line => clean(line).slice(0, 500));
+    if (stores) out.values = storable(kept.values, known);
+  } catch { /* A script stopped in the middle can leave nothing behind. */ }
   return out;
+}
+function zone() {
+  const name = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return !name || /^(Etc\/)?(GMT|UTC|Greenwich|Universal|Zulu)$/.test(name) ? "UTC" : name;
 }
 
 async function run() {
   const [path, mode, approval] = process.argv.slice(2);
   const raw = source(path);
   const js = path.endsWith(".ts") ? module.stripTypeScriptTypes(raw) : raw;
-  const engine = await newQuickJSWASMModuleFromVariant(variant);
-  const c = engine.newContext();
-  c.runtime.setMemoryLimit(16 * size);
-  c.runtime.setMaxStackSize(256 * 1024);
-  const until = Date.now() + 20000;
-  let deadline;
-  c.runtime.setInterruptHandler(() => Date.now() >= deadline);
-  function evaluate(code, output = false) {
-    deadline = Math.min(until, Date.now() + 500);
-    const result = c.evalCode(code, "provider.js", {type:"global"});
-    if (result.error) { result.error.dispose(); throw new Error("Plugin failed"); }
-    try {
-      if (output) {
-        requireThat(c.typeof(result.value) === "string");
-        const json = c.getString(result.value);
-        requireThat(Buffer.byteLength(json) <= 128 * 1024);
-        return JSON.parse(json);
-      }
-    } finally { result.value.dispose(); }
-  }
-  try {
-    evaluate(guest);
-    evaluate(js);
-    const manifest = validate(evaluate("bloodbar.manifest()", true));
-    const digest = createHash("sha256").update(JSON.stringify([raw, manifest])).digest("hex");
-    if (mode === "inspect") return {...manifest, digest};
-    requireThat(mode === "fetch" && digest === approval);
-    const {secret, settings} = JSON.parse(readFileSync(0, "utf8"));
-    const plain = Object.create(null);
-    for (const name of manifest.plain) if (Object.hasOwn(settings, name)) plain[name] = settings[name];
-    evaluate("bloodbar.start(JSON.parse(" + JSON.stringify(JSON.stringify(plain)) + "))");
-    for (let i = 0; i <= 8; ++i) {
-      deadline = Math.min(until, Date.now() + 500);
-      const jobs = c.runtime.executePendingJobs(512);
-      if (jobs.error) { jobs.error.dispose(); throw new Error("Plugin job failed"); }
-      const result = evaluate("bloodbar.next()", true);
-      if (result.snapshot) return snapshot(result.snapshot);
-      requireThat(result.call && i < 8 && Date.now() < until);
-      const reply = await request(result.call, manifest, secret, until);
-      evaluate("bloodbar.respond(JSON.parse(" + JSON.stringify(JSON.stringify(reply)) + "))");
-    }
-  } finally { c.dispose(); }
+  const given = JSON.parse(readFileSync(0, "utf8"));
+  const plugin = await sandbox(js);
+  const checked = validate(plugin.call("manifest", 500), given.settings);
+  const digest = createHash("sha256").update(JSON.stringify([raw, checked.manifest])).digest("hex");
+  if (mode === "inspect") return {...checked.manifest, digest};
+  requireThat(mode === "fetch" && digest === approval && !checked.manifest.missingSettings);
+  return fetchUsage(plugin, checked, given);
 }
 
 const timeout = setTimeout(() => process.exit(1), 25000);
 try {
   const output = JSON.stringify(await run());
-  requireThat(Buffer.byteLength(output) <= 128 * 1024);
-  process.stdout.write(output);
+  requireThat(Buffer.byteLength(output) <= 2 * size);
+  process.stdout.write(output, () => process.exit(0));
 } catch {
-  // Never emit plugin exceptions, source, URLs, or provider responses.
-  process.exitCode = 1;
+  // Never emit plugin exceptions, source, URLs, or provider responses. An unfinished request must not hold the process.
+  process.exit(1);
 } finally { clearTimeout(timeout); }

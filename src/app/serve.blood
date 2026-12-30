@@ -23,6 +23,8 @@ pub struct ServeOptions {
     leashed: bool = false
     // See BoardOptions.
     veiled: bool = false
+    // See ShellBoard.
+    since: f64 = 0.0
 }
 /// The options for one request. The web page follows "Hide personal information", whatever the server was told to show. A script with
 /// the token gets what the server was told.
@@ -118,7 +120,7 @@ priv fn account_list(s: Settings, o: BoardOptions) -> AccountList {
         let n: u64 = 0
         for id in accounts_of(kind, s) {
             n += 1
-            let who = account_of(id)
+            let who = shown_name(id, s.accountNames)
             out.push(AccountEntry { id: o.handle(id, s), provider: kind.clone(), label: if o.sight != .Full { "Account $n" } else if who.is_empty() { "Main account" } else { who }, active: s.providers.contains(id) })
         }
     }
@@ -162,7 +164,7 @@ pub fn serve_route(target: str, s: Settings, given: ServeOptions, now: f64) -> S
     }
     if view == .Cost {
         if o.want == .Quota { return .Now { reply: trouble_reply(403, "cost scanning is disabled") } }
-        ids = ids.filter { x => kind_of(x) == "codex" || kind_of(x) == "claude" }
+        ids = ids.filter { x => counts_logs(x, s) }
         return .Ask { ids, want: .Costs, view, page }
     }
     if view == .Board {
@@ -172,11 +174,13 @@ pub fn serve_route(target: str, s: Settings, given: ServeOptions, now: f64) -> S
     }
     .Ask { ids, want: o.want, view, page }
 }
-priv fn ServeOptions.board(o: ServeOptions) -> BoardOptions { BoardOptions { sight: o.sight, all_accounts: o.all_accounts, refresh_seconds: o.keep_seconds, veiled: o.veiled } }
-pub fn answer_of(view: ServeView, ids: Vec<str>, reports: Vec<Report>, s: Settings, o: ServeOptions, folder: str, now: f64) -> ServeReply needs { std.sys.Fs, std.sys.Clock } {
-    let b = o.board()
+priv fn ServeOptions.board(o: ServeOptions) -> BoardOptions { BoardOptions { sight: o.sight, all_accounts: o.all_accounts, refresh_seconds: o.keep_seconds, veiled: o.veiled, since: o.since } }
+pub fn answer_of(view: ServeView, ids: Vec<str>, all: Vec<Report>, s: Settings, o: ServeOptions, folder: str, now: f64) -> ServeReply needs { std.sys.Fs, std.sys.Clock } {
+    let reports = all.clone()
+    only_counted(mut reports, s)
+    let b = BoardOptions { zone: offset(now), ..o.board() }
     if b.nameless() { b.numbers = quota_numbers(folder, s, reports) }
-    let body = if view == .Board { std.json.encode(board(s, ids, reports, b, now)) } else { std.json.encode(reports.map { r => b.hide(with_switchers(r, s), s) }) }
+    let body = if view == .Board { std.json.encode(board(s, ids, reports, b, now)) } else { std.json.encode(without_details(reports).map { r => b.hide(with_switchers(r, s), s) }) }
     ServeReply { status: 200, body }
 }
 
@@ -233,6 +237,7 @@ priv fn hear_guest(mut g: Guest, mut h: Hall, folder: str, given: ServeOptions, 
     let .Some(o) = given.current(folder) else { g.stage = .Gone; return }
     let target = match serve_gate(all[0..end].clone(), o) { .Closed { reply } => { g.tell(reply, now); return }, .Open { target } => target.clone() }
     let .Some(s) = h.settings(folder, now) else { g.tell(trouble_reply(500, "could not read the settings"), now); return }
+    o.since = h.changed
     let target_parts = target.split("?")
     if target_parts.len() == 2 { g.force = target_parts[1].split("&").contains("refresh=1") }
     match serve_route(target, s, o, now) {
@@ -299,6 +304,7 @@ pub fn serve_board(program: str, given: Place, o: ServeOptions) -> u8 needs { Ho
     std.sys.Stdio.eprintln("BloodBar serves http://${if ip.octets()[0] == 0 { "127.0.0.1" } else { ip.text() }}:$port/ until you press Ctrl-C.")
 
     let h = Hall {}
+    let book = LogBook {}
     let guests = Vec.new_linear<Guest>()
     let errands = Vec.new_linear<Errand>()
     let events: Vec<std.sys.PollEvent> = []
@@ -324,17 +330,21 @@ pub fn serve_board(program: str, given: Place, o: ServeOptions) -> u8 needs { Ho
 
         // What the copies found.
         let busy: Vec<(str, AskFor)> = []
+        let done: Vec<Report> = []
         let running = Vec.new_linear<Errand>()
         errands.drain_with { move j =>
             let heard = hear(mut j.child, mut j.text, j.since, now)
             if heard is .More { busy.push((j.id.clone(), j.want)); running.push_linear(move j) } else {
                 let Errand { child, id, want, since, text } = move j
                 let _ = finish_copy(move child, heard)
+                let said = take_reports(text.view_of(), id, since)
+                // Costs come from files on this computer, so they are no check.
+                if want != .Costs { done.push(said[said.len() - 1].clone()) }
                 if since >= h.changed {
                     let one: Vec<Report> = []
                     for k in h.kept { if k.id == id && k.want == want { one.push(k.report.clone()) } }
                     // After a brief trouble the last good figures stay.
-                    merge(mut one, take_reports(text.view_of(), id, since), now)
+                    merge(mut one, said, now)
                     h.kept.retain { k => k.id != id || k.want != want }
                     h.kept.push(Kept { id: id.clone(), want, started: since, ended: now, report: one[one.len() - 1].clone() })
                 }
@@ -368,9 +378,11 @@ pub fn serve_board(program: str, given: Place, o: ServeOptions) -> u8 needs { Ho
             if start_copy_for(program, at, id, want) is .Some(c) { running.push_linear(Errand { child: move c, id, want, since: now, text: std.bytes.Bytes.new() }) } else {
                 h.kept.retain { k => k.id != id || k.want != want }
                 h.kept.push(Kept { id: id.clone(), want, started: now, ended: now, report: unfinished(id, now) })
+                if want != .Costs { done.push(unfinished(id, now)) }
             }
         }
         errands = move running
+        if done.len() > 0 { if load_settings(at.folder) is .Some(s) { book.add(at.folder, s, done) } }
     }
     guests.drain_with { move g => let Guest { fd, .. } = move g; std.sys.Net.close_quiet(move fd) }
     errands.drain_with { move j => let Errand { child, .. } = move j; std.sys.IoChild.abort(move child) }

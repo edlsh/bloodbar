@@ -6,7 +6,10 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -536,15 +539,153 @@ def verify_names(p):
     assert ask(entered, f"http://nas.local:{p.server.server_port}", ["127.0.0.1"]) == "answered"
 
 
+def serve(handle):
+    """Calls handle for every connection to a free port of this computer, and gives the port."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def guarded(client):
+        try:
+            handle(client)
+        except OSError:
+            pass
+        finally:
+            client.close()
+
+    def loop():
+        while True:
+            threading.Thread(target=guarded, args=(listener.accept()[0],), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+def read_to(client, end):
+    data = b""
+    while not data.endswith(end) and (more := client.recv(1)):
+        data += more
+    return data.decode("latin1")
+
+
+def pipe(a, b):
+    try:
+        while data := a.recv(65536):
+            b.sendall(data)
+    except OSError:
+        pass
+    for end in (a, b):
+        try:
+            end.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def verify_proxy(p):
+    """service.test exists only behind the invented proxies, so an answer proves the way it took."""
+    beside, home = Path(p.binary).parent, p.folder.parent
+    host = next(path for path in [beside / "../Resources/plugins/host.mjs", beside / "plugins/host.mjs"] if path.exists())
+    node = next(path for path in ["/usr/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"] if os.path.exists(path))
+    key, cert = home / "key.pem", home / "cert.pem"
+    names = "DNS:service.test,DNS:localhost,DNS:nas.lan,IP:192.0.2.7,IP:2001:db8::7"
+    subprocess.run([shutil.which("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=service.test",
+                    "-extensions", "own", "-keyout", key, "-out", cert, "-config", "/dev/stdin"], check=True, capture_output=True, text=True,
+                   input=f"[req]\ndistinguished_name=name\n[name]\n[own]\nsubjectAltName={names}\nbasicConstraints=critical,CA:TRUE\n")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    asked = []
+
+    def service(client):
+        with tls.wrap_socket(client, server_side=True) as safe:
+            head = read_to(safe, "\r\n\r\n".encode()).split("\r\n")
+            asked.append(head[0])
+            asked.append(next(line for line in head if line.lower().startswith("host:")))
+            safe.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{"used":17.5}')
+    behind = serve(service)
+
+    def join(client):
+        with socket.create_connection(("127.0.0.1", behind)) as other:
+            threading.Thread(target=pipe, args=(other, client), daemon=True).start()
+            pipe(client, other)
+
+    def connect(client, answer="200 Connection established"):
+        # Someone entered https:// for this proxy. It does not speak TLS and hangs up.
+        first = client.recv(1).decode("latin1")
+        if first == "\x16":
+            return
+        asked.append((first + read_to(client, b"\r\n\r\n")).split("\r\n")[0])
+        client.sendall(f"HTTP/1.1 {answer}\r\nX-Proxy: yes\r\n\r\n".encode())
+        join(client)
+
+    def secure(client):
+        with tls.wrap_socket(client, server_side=True) as safe:
+            connect(safe)
+
+    def socks(client, code=0):
+        assert client.recv(3) == b"\5\1\0"
+        client.sendall(b"\5\0")
+        kind = client.recv(4)[3]
+        size = {1: 4, 4: 16}.get(kind) or client.recv(1)[0]
+        to = client.recv(size)
+        to = to.decode() if kind == 3 else socket.inet_ntop(socket.AF_INET if kind == 1 else socket.AF_INET6, to)
+        asked.append(f"SOCKS {({1: 'IPv4', 3: 'name', 4: 'IPv6'})[kind]} {to} {int.from_bytes(client.recv(2), 'big')}")
+        client.sendall(bytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
+        join(client)
+
+    # These refuse and pass everything on all the same, so that only a look at their answer stops the request.
+    ports = {"http": serve(connect), "https": serve(secure), "socks5": serve(socks),
+             "refuses": serve(lambda c: connect(c, "407 No")), "unwilling": serve(lambda c: socks(c, 2))}
+    entered = [{"setting": "BASE_URL", "policy": "https-or-private-network-http"}]
+
+    def fetch(base, scheme, port, trusted=True):
+        p.make(f'const r = await ctx.http.getJSON("{base}/usage"); return {{primary: {{usedPercent: r.json.used}}}};', endpoints=entered,
+               settings=[{"key": "BASE_URL", "type": "plain"}])
+        asked.clear()
+
+        def run(mode, digest):
+            given = {"settings": {"BASE_URL": base}, "secrets": {}, "values": {}, "proxies": {base: {"scheme": scheme, "host": "localhost", "port": port}}}
+            env = {"PATH": "/usr/bin:/bin", **({"NODE_EXTRA_CA_CERTS": str(cert)} if trusted else {})}
+            return json.loads(subprocess.run([node, "--no-warnings", str(host.resolve()), str(p.source), mode, digest], text=True, capture_output=True,
+                                             env=env, timeout=30, input=json.dumps(given)).stdout)
+        answer = run("fetch", run("inspect", "")["digest"])
+        return answer["error"] if "error" in answer else answer["usage"]["primary"]["usedPercent"]
+
+    # A name, a name in the user's own network, and addresses. None is looked up here.
+    for place, plain in [("service.test", "name service.test"), ("nas.lan", "name nas.lan"), ("192.0.2.7", "IPv4 192.0.2.7"), ("[2001:db8::7]", "IPv6 2001:db8::7")]:
+        for scheme, first in [("http", f"CONNECT {place}:443 HTTP/1.1"), ("https", f"CONNECT {place}:443 HTTP/1.1"), ("socks5", f"SOCKS {plain} 443")]:
+            assert fetch(f"https://{place}", scheme, ports[scheme]) == 17.5, (place, scheme, asked)
+            assert asked == [first, "GET /usage HTTP/1.1", f"host: {place}"] or asked == [first, "GET /usage HTTP/1.1", f"Host: {place}"], (place, scheme, asked)
+    assert fetch("https://service.test:8443", "http", ports["http"]) == 17.5
+    assert asked[0] == "CONNECT service.test:8443 HTTP/1.1" and asked[2].split(": ")[1] == "service.test:8443", asked
+    # Never around a proxy that fails, and always with the same words, so that a plugin learns nothing about the proxy's network. Whoever
+    # runs the proxy could stand in for the service, so its certificate has to be one that this computer trusts.
+    failed = "The service could not be reached through the proxy."
+    for scheme, port, trusted, count in [("http", ports["refuses"], True, 1), ("socks5", ports["unwilling"], True, 1), ("http", 1, True, 0),
+                                         ("http", ports["http"], False, 1), ("https", ports["https"], False, 0), ("https", ports["http"], True, 0)]:
+        assert fetch("https://service.test", scheme, port, trusted) == failed, (scheme, port, trusted)
+        assert len(asked) == count, (scheme, port, trusted, asked)
+    # Without HTTPS a request never goes through a proxy, whatever the host is told.
+    assert "Without HTTPS" in fetch("http://nas.local", "http", ports["http"]) and not asked, asked
+
+    # The same through BloodBar itself, which has to hand the proxy on. A certificate of the test's own does not count there.
+    p.make('await ctx.http.get("https://service.test/usage"); return {primary: {usedPercent: 1}};', endpoints=["https://service.test"])
+    p.approve()
+    asked.clear()
+    p.env["https_proxy"] = f"http://127.0.0.1:{ports['refuses']}"
+    assert failed in p.refused("fetch", "unit")
+    assert asked == ["CONNECT service.test:443 HTTP/1.1"], asked
+    p.env["https_proxy"] = "http://me:hidden@127.0.0.1:1"
+    said = p.refused("fetch", "unit")
+    assert "No request was sent" in said and "hidden" not in said and len(asked) == 1, said
+    del p.env["https_proxy"]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Data) as server:
         server.received, server.requests = [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names]:
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names, verify_proxy]:
                 plugins.settings(TENANT="usage")
                 check(plugins)
         finally:
             server.shutdown()
-    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values and limits passed.")
+    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values, limits and proxies passed.")

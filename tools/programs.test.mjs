@@ -48,7 +48,7 @@ test("the rule finds the direct ways it knows, and allows a test's own folders",
 
 // BloodBar replaces email addresses before a snapshot leaves the program, but it does not recognize half of one. So a provider cuts what
 // a service says with `first_safe`. These few places cut something that is no such text, or replace the addresses first.
-const PLAIN = /\bfirst_chars\((?!stamp, 10\)|day, 9\)|email, 254\)|tail\[0\.\.end\], 4000\)|r\.body, 400\)\) \{ continue \}|redact_emails\(|s, 200\)\.len\(\))|groups\(r"\^\.\{/;
+const PLAIN = /\bfirst_chars\((?!stamp, 10\)|day, 9\)|email, 254\)|tail\[0\.\.end\], 4000\)|r\.body, 400\)\) \{ continue \}|r\.body, 65536\)\.lower\(\)\.contains\(|id, 8\)|redact_emails\(|s, 200\)\.len\(\))|groups\(r"\^\.\{/;
 
 test("providers cut a service's words with first_safe", () => {
   for (const line of ["fail api(first_chars(r.body, 500))", 'let g = groups(r"^.{200}", s)']) assert.ok(PLAIN.test(line));

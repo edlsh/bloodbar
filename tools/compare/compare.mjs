@@ -391,6 +391,7 @@ for (const id of wanted) {
       if (right.snapshot) {
         delete right.snapshot.planSeen;
         delete right.snapshot.quotasUnread;
+        delete right.snapshot.via;
         for (const w of [right.snapshot.primary, right.snapshot.secondary, right.snapshot.tertiary, ...(right.snapshot.extraWindows ?? []).map((e) => e.window)]) if (w) delete w.quotaUsed;
       }
       if (["transport", "invalid-snapshot"].includes(left.kind) || (left.kind === "error" && !left.message)) { delete left.message; delete right.message; }

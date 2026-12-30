@@ -524,7 +524,7 @@ priv fn codex_tool(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let s = codex_cli(ctx)?
     let want = ctx.setting(WORKSPACE).lower()
     if !want.is_empty() && (s.identity ?? Identity {}).accountID != .Some(want) { fail denied("The Codex command line tool is not signed in to the chosen workspace. Choose OAuth sign-in as the source, or another workspace.") }
-    s
+    s.by("cli")
 }
 priv fn codex_figures(ctx: Ctx, found: CodexFound) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
@@ -541,7 +541,7 @@ priv fn codex_figures(ctx: Ctx, found: CodexFound) -> Snapshot needs { Net } fai
             other = !want.is_empty() && !l.token && l.account.lower() != want
             if l.stale(ctx.now) { first = l.ended(false) } else {
                 match try codex_oauth(ctx, l) {
-                    .Ok(s) => return s
+                    .Ok(s) => return s.by(if l.token { "api" } else { "oauth" })
                     // Codex itself can still know what to do with an access token that BloodBar gets no answer for.
                     .Err(f) => { if f.kind != "authentication-expired" && (!l.token || brief_trouble(f.kind)) { fail f }; first = f }
                 }
@@ -738,35 +738,39 @@ priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Fail
         fail usual(r, message) ?? api(message)
     }
     let ud = r.json(garbled("Claude OAuth response was invalid."))?
-    let j = J.of(ud)
-    let plan = claude_plan(login_part.get("subscriptionType").str() ?? "", login_part.get("rateLimitTier").str() ?? "")
+    let out = claude_figures(J.of(ud), claude_plan(login_part.get("subscriptionType").str() ?? "", login_part.get("rateLimitTier").str() ?? ""), ctx.now, false)?
+    claude_owner(ctx, token).name(mut out)
+    out
+}
+/// The figures in an answer of Anthropic's API or, with `web`, of claude.ai, which may leave out that extra usage is on.
+priv fn claude_figures(j: J, plan: str, now: f64, web: bool) -> Snapshot needs { std.sys.Clock } fails { Failure } {
     let secondary = claude_window(j.get("seven_day"), 10080.0)
     if secondary.is_none() { secondary = claude_window(j.get("seven_day_oauth_apps"), 10080.0) }
     let tertiary = claude_window(j.get("seven_day_sonnet"), 10080.0)
     if tertiary.is_none() { tertiary = claude_window(j.get("seven_day_opus"), 10080.0) }
     let out = Snapshot { primary: claude_window(j.get("five_hour"), 300.0), secondary, tertiary, extraWindows: claude_extras(j), identity: login(plan), dataConfidence: EXACT }
-    if claude_resets(j.get("cedar_ember"), ctx.now) is .Some(x) { out.details.push(x) }
+    if claude_resets(j.get("cedar_ember"), now) is .Some(x) { out.details.push(x) }
     if claude_window(j.get("seven_day"), 10080.0).is_some() { if claude_products(j.get("seven_day_breakdown")) is .Some(x) { out.details.push(x) } }
-    if claude_cloud(j.get("iguana_necktie"), ctx.now) is .Some(x) { out.details.push(x) }
+    if claude_cloud(j.get("iguana_necktie"), now) is .Some(x) { out.details.push(x) }
     let windows = out.primary.is_some() || out.secondary.is_some() || out.tertiary.is_some()
     for e in out.extraWindows { if e.id.starts_with("claude-weekly-scoped-") { windows = true } }
     let extra = j.get("extra_usage")
-    let alone = !windows && extra.get("is_enabled").is_true()
+    let on = extra.get("is_enabled").is_true() || (web && extra.is_obj() && extra.get("is_enabled").absent())
+    let alone = !windows && on
     let cap = extra.get("monthly_limit").num()
     let code = (extra.get("currency").text() ?? "USD").upper()
     let sound = (extra.get("currency").absent() || extra.get("currency").is_str()) && has("^[A-Z]{3}$$", code)
     for name in ["monthly_limit", "utilization"] { if !extra.get(name).absent() && !extra.get(name).is_num() { sound = false } }
-    if extra.get("is_enabled").is_true() && sound && (cap.is_some() || alone) {
+    if on && sound && (cap.is_some() || alone) {
         if extra.get("used_credits").num() is .Some(used) {
             out.cost = .Some(Cost {
                 used: used / 100.0, limit: (cap ?? 0.0) / 100.0, currency: code
                 period: .Some(if alone && cap.is_none() { "This month" } else if alone || plan == "Claude Enterprise" { "Spend limit" } else { "Monthly cap" })
-                note: if (cap ?? 0.0) > 0.0 { .Some("Starts again around ${month_day(next_month(ctx.now))} (assumed)") } else { .None }
+                note: if (cap ?? 0.0) > 0.0 { .Some("Starts again around ${month_day(next_month(now))} (assumed)") } else { .None }
             })
         }
     }
     if !windows && (out.cost.is_none() || (cap ?? 1.0) <= 0.0) { fail garbled("Claude returned no session data.") }
-    claude_owner(ctx, token).name(mut out)
     out
 }
 priv fn claude_token(text: str) -> str { let .Ok(d) = try std.json.Doc.parse(text) else { return "" }; trim(J.of(d).get("claudeAiOauth").get("accessToken").str() ?? "") }
@@ -787,7 +791,7 @@ pub fn claude_line(text: str) -> Snapshot fails { Failure } {
 pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
-    if mode == "statusline" { return claude_line(line)? }
+    if mode == "statusline" { return claude_line(line)?.by("statusline") }
     let text = Tool.read("${ctx.setting("CLAUDE_CONFIG_DIR")}/.credentials.json", 1048576)
     if text.is_empty() { text = ctx.setting("CLAUDE_CREDENTIALS") }
     let own = trim(ctx.setting("BLOODBAR_CLAUDE_OAUTH_TOKEN"))
@@ -800,7 +804,7 @@ pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let first = missing(if ctx.setting("KEYCHAIN_LOCKED").is_empty() { "Claude Code is not signed in. Run `claude` in a terminal." } else { "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code." })
     if !text.is_empty() {
         match try claude_oauth(ctx, text) {
-            .Ok(s) => return s
+            .Ok(s) => return s.by("oauth")
             .Err(f) => {
                 // Claude Code gets a new token every few hours. If only the figures are missing, it is still worth asking whose it is.
                 let token = claude_token(text)
@@ -812,7 +816,7 @@ pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     }
     if mode == "oauth" || line.is_empty() { fail first }
     // It does not say whose figures these are: a session that began before another sign-in still writes it.
-    match try claude_line(line) { .Ok(s) => s, .Err(_) => fail first }
+    match try claude_line(line) { .Ok(s) => s.by("statusline"), .Err(_) => fail first }
 }
 
 // --- Factory ---
@@ -984,7 +988,7 @@ pub fn factory(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         for base in ["https://api.factory.ai", "https://app.factory.ai"] {
             let known = false
             match try factory_one(ctx, base, "", secret, mut known) {
-                .Ok(s) => return s
+                .Ok(s) => return s.by("api")
                 .Err(f) => { if last.is_none() || f.kind == "authentication-expired" { last = .Some(f) } }
             }
         }
@@ -993,7 +997,7 @@ pub fn factory(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     if mode == "api" { fail last ?? missing("Add a Factory API key for this account.") }
     for s in ctx.sessions {
         for base in ["https://api.factory.ai", "https://app.factory.ai"] {
-            match try droid_session(ctx, base, s.header) { .Ok(out) => return out, .Err(f) => { last = .Some(f) } }
+            match try droid_session(ctx, base, s.header) { .Ok(out) => return out.by("web"), .Err(f) => { last = .Some(f) } }
         }
     }
     if last is .Some(f) { fail f }
@@ -1091,7 +1095,7 @@ priv fn quota_date(j: J) -> Option<f64> {
 /// Why agy failed. Its own words never show, because they can hold addresses of the account, details of a proxy, or paths.
 pub fn agy_trouble(run: Ran) -> Failure {
     if run.late { return offline("agy did not answer in time.") }
-    if run.code == 126 || run.code == 127 { return api("agy could not be started.") }
+    if run.stuck() { return api("agy could not be started.") }
     let text = run.err.lower()
     // agy also says "not signed in" for a moment before it renews a sign-in by itself, so that alone means nothing.
     if has(r"select\s+login\s+method|you\s+are\s+not\s+logged\s+into\s+antigravity|keyring\s*auth\s*:\s*timed\s+out\b|not logged in|unauthenticated|authentication required|login required|please log in|please sign in|no credential is configured|invalid_grant|token has been expired or revoked", text) { return expired("agy is signed out. Run `agy login` in a terminal, then refresh.") }
@@ -1154,12 +1158,16 @@ pub fn antigravity_line(text: str, seen_at: f64) -> Snapshot fails { Failure } {
     let quota = J.of(d).get("quota")
     let list: Vec<BucketGroup> = []
     let amounts: Vec<Row> = []
+    let unread: Vec<str> = []
     let ids = quota.keys()
     ids.sort()
     for id in ids {
         let b = quota.get(id)
-        if id.is_empty() || id.len() > 100 || b.get("disabled").is_true() { continue }
+        if id.is_empty() || id.len() > 100 { continue }
+        let off = b.get("disabled").is_true()
         let left = b.either("remaining_fraction", "remainingFraction").num() ?? -1.0
+        if off || left < 0.0 || left > 1.0 { if unread.len() < 64 { unread.push(id.clone()) } }
+        if off { continue }
         if left < 0.0 || left > 1.0 {
             if b.either("remaining_amount", "remainingAmount").amount() is .Some(x) { if amounts.len() < 24 { amounts.push(text_row(id, number(x), x)) } }
             continue
@@ -1177,6 +1185,7 @@ pub fn antigravity_line(text: str, seen_at: f64) -> Snapshot fails { Failure } {
     if list.len() == 0 && amounts.len() == 0 { fail unset("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy.") }
     let out = if list.len() > 0 { quota_summary(list)? } else { Snapshot { dataConfidence: EXACT } }
     if amounts.len() > 0 { out.details.push(section("Remaining", amounts)) }
+    out.unread = unread
     out
 }
 pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
@@ -1184,16 +1193,16 @@ pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
     let seen_at = to_number(ctx.setting("STATUSLINE_AT"))
     // A file from the future comes from a clock that was wrong.
-    let seen: Option<f64> = if seen_at > 0.0 && seen_at < ctx.now { .Some(seen_at) } else { .None }
-    if mode == "statusline" { return Snapshot { seenAt: seen, ..antigravity_line(line, seen_at)? } }
+    let seen: Option<f64> = if seen_at > 0.0 { .Some(least(seen_at, ctx.now)) } else { .None }
+    if mode == "statusline" { return Snapshot { seenAt: seen, via: .Some("statusline"), ..antigravity_line(line, seen_at)? } }
     match try antigravity_cli(ctx) {
-        .Ok(s) => s
+        .Ok(s) => s.by("cli")
         .Err(f) => {
             if mode == "cli" || line.is_empty() { fail f }
             let s = match try antigravity_line(line, seen_at) { .Ok(s) => s, .Err(_) => fail f }
             // Nothing else would say that the figures stay as they are until then.
             if f.kind == "authentication-expired" { s.details.push(section("agy", [row("Signed out", "Sign in again")])) }
-            Snapshot { seenAt: seen, ..s }
+            Snapshot { seenAt: seen, via: .Some("statusline"), setback: .Some(Setback { kind: f.kind.clone(), message: f.message.clone() }), ..s }
         }
     }
 }

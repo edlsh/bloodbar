@@ -37,6 +37,22 @@ test("months end on their last day and keep the local time", () => {
     assert.throws(() => addMonths(from, months, zone));
 });
 
+test("a plugin gets few date and money formatters, and each is made once", async (t) => {
+  const made = { DateTimeFormat: 0, NumberFormat: 0 };
+  for (const name of Object.keys(made)) {
+    const real = Intl[name];
+    t.mock.method(Intl, name, function (...given) { made[name]++; return new real(...given); });
+  }
+  // A copy of its own, because the other tests share what theirs keeps.
+  const own = await import("../plugins/calc.mjs?few");
+  const tries = (count, one) => Array.from({ length: count }, (_, i) => { try { one(i); return true; } catch { return false; } }).filter(Boolean).length;
+  const spelled = (i) => [..."america/new_york"].map((c, n) => (i >> n) & 1 ? c.toUpperCase() : c).join("");
+  const letters = (i) => String.fromCharCode(65 + (i % 26), 65 + (Math.floor(i / 26) % 26), 88);
+  assert.equal(tries(64, (i) => own.addMonths(at("2026-01-15T12:00:00Z"), 1, spelled(i))), 32);
+  assert.equal(tries(100, (i) => own.currency(i, letters(i % 64))), 64);
+  assert.deepEqual(made, { DateTimeFormat: 32, NumberFormat: 32 });
+});
+
 test("money is rounded and written as in CodexBar", () => {
   for (const [value, code, expected] of [
     [49.585, "USD", "$49.58"], [49.595, "USD", "$49.60"], [-0, "USD", "-$0.00"], [1e-7, "USD", "$0.00"],

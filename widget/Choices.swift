@@ -23,7 +23,7 @@ struct AccountChoice: AppEntity {
     let id: String
     var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(Self.name(id, in: .shared()))") }
 
-    static func name(_ id: String, in all: Figures?) -> String { all?.account(id)?.title ?? "Account that is off" }
+    static func name(_ id: String, in all: Figures?) -> String { all?.account(id)?.title ?? "Account that is not in the list" }
 }
 struct AccountChoices: EntityQuery {
     func entities(for ids: [String]) async throws -> [AccountChoice] { ids.map(AccountChoice.init) }
@@ -41,7 +41,7 @@ struct ProviderChoice: AppEntity {
     let id: String
     var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(Self.name(id, in: .shared()))") }
 
-    static func name(_ id: String, in all: Figures?) -> String { all?.providers.first { $0.id == id }?.name ?? "Provider that is off" }
+    static func name(_ id: String, in all: Figures?) -> String { all?.providers.first { $0.id == id }?.name ?? "Provider that is not in the list" }
 }
 struct ProviderChoices: EntityQuery {
     func entities(for ids: [String]) async throws -> [ProviderChoice] { ids.map(ProviderChoice.init) }

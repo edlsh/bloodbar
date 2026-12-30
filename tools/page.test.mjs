@@ -64,6 +64,13 @@ test("an icon that would vanish in one appearance takes the text's colour there"
   assert.deepEqual(cards().map((c) => c.className), ["pale", "deep", ""]);
 });
 
+test("a colour or an ID from the server cannot become a style of its own", async () => {
+  const odd = 'a") b/../c';
+  const { cards } = await open([["codex", "red;background:url(//other.example)"], ["claude", "#49A3B0;"], [odd, "#49A3B0"]].map(([id, accentColor], sortKey) => row(id, { display: { accentColor, sortKey } })));
+  assert.deepEqual(cards().map((c) => c.style["--accent"]), [undefined, undefined, "#49A3B0"]);
+  assert.equal(icon(cards()[2]), 'url("/icons/a%22)%20b%2F..%2Fc.png")');
+});
+
 test("the chart has every day, and says which costs leave requests out and why", async () => {
   const daily = [{ date: "2026-12-26", costUSD: 0 }, { date: "2026-12-27", costUSD: null, unpricedRequestCount: 1 }, { date: "2026-12-28", costUSD: 4, unpricedRequestCount: 1200, incompleteRequestCount: 1 }, { date: "2026-12-29", costUSD: 2 }];
   const { cards, asked } = await open([row("claude", { cost: { todayUSD: 2, last30DaysUSD: 6, last30DaysUnpricedRequestCount: 1201, last30DaysIncompleteRequestCount: 1, daily } })]);

@@ -1,0 +1,98 @@
+namespace bloodbar
+
+// Which version of a provider's own tool is installed, for its page in Settings. Only the page of a provider that is on asks for it, and
+// a tool starts again when its file changed or its answer is a day old.
+
+/// The tool whose version a page shows, or "". Those are CodexBar's.
+pub fn version_tool(kind: str, s: Settings) -> str {
+    match kind {
+        "codex" | "claude" | "grok" | "kimi" => kind.clone()
+        "gemini" => if s.modes.lookup(kind) == .Some("web") { "" } else { "gemini" }
+        "kiro" => "kiro-cli"
+        "mistral" => "vibe"
+        _ => ""
+    }
+}
+/// The version in what a tool said, such as "codex-cli 0.98.0".
+pub fn said_version(text: str) -> str {
+    for line in text.lines() { if !trim(line).is_empty() { return pick(r"(?:^|[ v])([0-9]{1,6}[.][0-9]{1,6}(?:[.][0-9]{1,6})?(?:-[0-9A-Za-z.]{1,24})?)(?:[ ,(]|$)", trim(line)) ?? "" } }
+    ""
+}
+priv const VERSION_AGAIN: f64 = 3600000.0
+priv const VERSION_DAY: f64 = 86400000.0
+// Whether the file at this path is inside an app. An app's own program is not a tool to ask.
+priv fn inside_app(path: str) -> bool {
+    for part in path.lower().split("/") { if part.ends_with(".app") { return true } }
+    false
+}
+/// Asks the tool, or remembers what it said. A tool behind a version manager keeps the same link when it is updated, so its answer
+/// counts for a day. One that gave no answer gets another try after an hour.
+pub fn version_in(at: Place, tool: str, folders: Vec<str>, apps: Vec<str>, ask: AskShell, now: f64) -> str needs { Machine } {
+    // No apps are searched for versions: an app that contains a tool is not the user's copy of it.
+    let _ = apps
+    let found = look_for(at, tool, folders, [], ask) ?? return ""
+    let real = link_end(found.path)
+    if inside_app(real) { return "" }
+    // Claude Code is never started for this.
+    if tool == "claude" { return claude_code_at(found.path) }
+    let s = std.sys.Fs.stat(real) ?? return ""
+    let mark = feed_digest("$real ${s.len} ${s.modified.ns}")
+    provide { Memory.File(at.folder, "") } {
+        let kept = Memory.recall("version.$tool").split("|")
+        if kept.len() == 3 && kept[0] == mark && now >= to_number(kept[2]) {
+            let age = now - to_number(kept[2])
+            if kept[1].is_empty() { if age < VERSION_AGAIN { return "" } } else if age < VERSION_DAY { return kept[1].clone() }
+        }
+        let ran = run_found(at, found, ["--version"], 5, 65536)
+        // Some say it on the error output.
+        let version = if ran.code != 0 { "" } else { said_version(if trim(ran.out).is_empty() { ran.err } else { ran.out }) }
+        Memory.keep("version.$tool", "$mark|$version|${fixed(now, 0)}")
+        version
+    }
+}
+/// `BloodBar tool-version --provider ID`: a copy, because a tool or the login shell can take seconds.
+pub fn tool_version(at: Place, s: Settings, kind: str) -> str needs { Machine } {
+    let tool = version_tool(kind, s)
+    if tool.is_empty() || !provider_groups(s.providers).contains(kind) { return "" }
+    let place = at.with_choices(s)
+    version_in(place, tool, program_folders(place.person(), place.var("PATH")), [], .Daily, now_ms())
+}
+
+priv fn ask_version(program: str, at: Place, kind: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["tool-version", "--provider", kind.clone()]
+    cmd.env = .Some(at.env.clone())
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+/// The question of the page that shows, as the loop of the window sees it.
+pub linear struct VersionWork { page: str = "", since: f64 = 0.0, text: std.bytes.Bytes, child: Vec<std.sys.IoChild> }
+pub fn version_work() -> VersionWork { VersionWork { text: std.bytes.Bytes.new(), child: Vec.new_linear<std.sys.IoChild>() } }
+/// Asks once for each visit of a page, and takes in the answer. Returns whether the page has something new.
+pub fn VersionWork.step(mut w: VersionWork, mut d: Desk, now: f64) -> bool needs { std.sys.Process } {
+    let kind = kind_of(d.pane)
+    let page = if provider_groups(d.settings.providers).contains(kind) && !version_tool(kind, d.settings).is_empty() { kind } else { "" }
+    if page != w.page {
+        // An answer for a page that is gone would come under the wrong name.
+        if (try w.child.pop_linear()) is .Ok(c) { std.sys.IoChild.abort(move c) }
+        w.page = page.clone()
+        w.since = now
+        w.text.clear()
+        if !page.is_empty() { if ask_version(d.program, d.at, page) is .Some(c) { w.child.push_linear(move c) } }
+    }
+    let .Ok(c) = try w.child.pop_linear() else { return false }
+    let heard = hear(mut c, mut w.text, w.since, now)
+    if heard is .More { w.child.push_linear(move c); return false }
+    if !finish_copy(move c, heard) { return false }
+    let said = said_version(w.text.to_str() ?? "")
+    let old = d.versions.lookup(w.page) ?? ""
+    if said.is_empty() { let _ = d.versions.remove(w.page) } else { d.versions.insert(w.page.clone(), said.clone()) }
+    said != old
+}
+pub fn VersionWork.leave(move w: VersionWork) needs { std.sys.Process } { let VersionWork { child, .. } = move w; child.drain_with { move c => std.sys.IoChild.abort(move c) } }
+/// The line on the page.
+pub fn version_line(d: Desk, kind: str) -> Option<DeskLine> {
+    let version = d.versions.lookup(kind) ?? return .None
+    let tool = version_tool(kind, d.settings)
+    if tool.is_empty() || version.is_empty() { return .None }
+    .Some(DeskLine { key: "version", title: "Version of ${if tool == "claude" { "Claude Code" } else { tool }}", control: .Value { text: version } })
+}

@@ -300,8 +300,13 @@ icon means that the service reports trouble.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching
-identities, BloodBar flags the duplicate. Close the account’s sign-in windows before removing it. Removal deletes
+identities, BloodBar flags the duplicate. An added account can get another name at the end of its page. That changes only what is
+shown: its ID, keys, folder and history stay. Close the account’s sign-in windows before removing it. Removal deletes
 its BloodBar keys and private profile, not an existing profile or custom folder that you selected.
+
+The page of a provider that is on also says which source brought the current figures and, for Codex, Claude Code, Gemini CLI, Grok,
+Kimi, Kiro and Mistral Vibe, which version of the tool is installed. BloodBar runs the tool with `--version` for that, again only after
+an update of it. Claude Code is not started: its version comes from its files.
 
 </details>
 
@@ -428,6 +433,8 @@ figures. Both are off until you turn them on in **Settings → Claude → Option
   `~/.config/tcr.json` exists. It never opens that file, which holds sign-ins. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
   noncommercial use only.
 - When a limit has started again since the last figures, it shows as not known.
+- An added account can use one of claude-swap's folders as its **Sign-in folder**. BloodBar only reads there and never renews that sign-in.
+  Its checks use the same sign-in as claude-swap's own, so both can count toward Anthropic's limit on how often usage may be asked.
 - These are not BloodBar accounts: they have no history, no notifications and no place in the menu bar.
 - If a program isn't in a usual folder, enter its path in the same options.
 
@@ -521,6 +528,7 @@ bloodbar guard --provider claude --window session --min-remaining 20 --timeout 2
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
+bloodbar account rename --provider factory@Work --name Office   # changes only the name that is shown
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
 bloodbar usage --provider factory@Work
 bloodbar profiles                                    # available Mac browser profiles

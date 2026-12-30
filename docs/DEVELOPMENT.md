@@ -23,9 +23,11 @@ whether this Mac is light or dark.
 
 Tests can still write files in `/private/tmp` and other shared folders outside of your home folder. The sandbox also cannot protect your
 clipboard, because macOS has one service for all clipboards. A test or hidden preview must make its own with `pasteboardWithUniqueName`,
-and hand it to a function that would take yours. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
-line breaks this rule, so it needs Node. That follows calls by name. It misses a click or key that AppKit itself delivers, a function that
-is passed on without being called, and C code.
+and hand it to a function that would take yours. The hidden previews run outside of the sandbox, so they must not save a preference
+either, for example with `setFrameAutosaveName:`. The script reads the source with `tools/clipboard.mjs` first, and runs no test when a
+line breaks one of these rules, so it needs Node. A preview is every file or folder with "preview" in its name, and every program next to
+the app. The check follows calls by name. It misses a click or key that AppKit itself delivers, a function that is passed on without being
+called, and C code.
 
 After the tests, also after a failure or Ctrl-C, the script stops the programs that they started and that still run, and names them. A
 run whose tests passed fails then. It never touches a program of another run or of yours. A KILL without a TERM before it gives the
@@ -95,7 +97,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
-| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard, and checks the rule itself with invented source. |
+| `node --test tools/clipboard.test.mjs` | Fails when a test or preview can reach your clipboard or save a preference, and checks the rules themselves with invented source. |
 | `node --test tools/leftovers.test.mjs` | Leaves programs running on purpose, in a small project of its own, and fails when `tools/test.sh` does not stop and name them. |
 | `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
@@ -155,8 +157,8 @@ continued Codex session goes on after the log that it continues is gone, what is
 `cost_source` returns.
 
 Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
-form while a second copy stays as it was, the difference can count twice. When a continued session has two copies and one is deleted
-after the other was unused for days, an amount can go missing later.
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,

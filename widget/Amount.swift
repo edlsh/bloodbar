@@ -18,7 +18,7 @@ struct ChooseAmount: WidgetConfigurationIntent {
 
 struct AmountEntry: TimelineEntry {
     enum State {
-        /// `text` is nothing when the provider does not report this amount.
+        /// `text` is nothing when the provider does not report this amount, and never when it is only not known.
         case amount(text: String?, about: String, checked: Date)
         case switchedOff
         case other(QuotaEntry.State)
@@ -27,26 +27,37 @@ struct AmountEntry: TimelineEntry {
     let state: State
     var title: String?
 
-    /// Without a choice it is the first account in the menu that has this amount.
+    /// Without a choice it is the first account in the menu whose amount is known, or else one that at least reports it.
     static func amount(_ id: String?, _ kind: AmountKind, in all: Figures, date: Date, calendar: Calendar = .current) -> AmountEntry {
         guard all.amounts == true else { return AmountEntry(date: date, state: .switchedOff) }
         if let id, all.account(id) == nil { return AmountEntry(date: date, state: .other(all.missing)) }
-        guard let a = id.flatMap(all.account) ?? all.accounts.first(where: { $0.money?.text(kind) != nil }) ?? all.accounts.first else {
-            return AmountEntry(date: date, state: .other(.figures(WidgetData(items: []))))
+        func first(_ fits: (String) -> Bool) -> FigureAccount? { all.accounts.first { $0.money?.text(kind).map(fits) == true } }
+        guard let a = id.flatMap(all.account) ?? first({ $0 != FigureMoney.notKnown }) ?? first({ _ in true }) ?? all.accounts.first else {
+            return AmountEntry(date: date, state: .other(.noAmount))
         }
-        guard let at = a.at else { return AmountEntry(date: date, state: .other(.figures(WidgetData(items: []))), title: a.title) }
+        // Costs from the logs can be newer than the account's own figures.
+        guard let at = kind == .left ? a.at ?? a.money?.at : a.money?.at ?? a.at else { return AmountEntry(date: date, state: .other(.noAmount), title: a.title) }
         let checked = Date(timeIntervalSince1970: at / 1000)
         // After midnight the last check says nothing about the new day.
-        let isPast = kind == .today && !calendar.isDate(checked, inSameDayAs: date)
+        let isPast = kind == .today && (a.money?.day.map { $0 != day(date, calendar) } ?? !calendar.isDate(checked, inSameDayAs: date))
         let note = a.money?.listed == true && kind != .left ? " · list prices, not billed" : ""
         let about = switch kind {
         case .left: "Balance"
         case .today: isPast ? "Today · not checked yet" : "Today\(note)"
-        case .sum: a.money?.days.map { $0 == 1 ? "Last day\(note)" : "Last \($0) days\(note)" } ?? "Cost"
+        case .sum: a.money?.days.map { ($0 == 1 ? "Last day" : "Last \($0) days") + (a.money?.partial == true ? " so far" : "") + note } ?? "Cost of the last days"
         }
         let text = a.money?.text(kind)
         return AmountEntry(date: date, state: .amount(text: text == nil ? nil : isPast ? WidgetItem.unknown : text, about: about, checked: checked), title: a.title)
     }
+    /// As BloodBar writes it, whatever calendar the user prefers.
+    private static func day(_ date: Date, _ calendar: Calendar) -> String {
+        var days = Calendar(identifier: .gregorian)
+        days.timeZone = calendar.timeZone
+        let d = days.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", d.year!, d.month!, d.day!)
+    }
+    /// How old the amount is, once it is too old to pass for current.
+    var age: String? { if case .amount(_, _, let checked) = state { QuotaView.age(checked, now: date) } else { nil } }
     /// When the picture changes by itself before the file is read again.
     static func moments(from date: Date, checked: Date?, calendar: Calendar = .current) -> [Date] {
         let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: date))
@@ -71,17 +82,16 @@ struct AmountView: View {
         switch entry.state {
         case .other(let state): QuotaView(entry: QuotaEntry(date: entry.date, state: state, title: entry.title), size: .small)
         case .switchedOff: QuotaView.message("Amounts are off", "Turn on “Amounts in widgets” under General in BloodBar's settings.")
-        case .amount(let text, let about, let checked):
-            let stale = entry.date >= checked + WidgetData.stale
+        case .amount(let text, let about, _):
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.title ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
                 Text(text ?? WidgetItem.unknown).font(.system(size: 28, weight: .semibold)).monospacedDigit().lineLimit((text ?? "").count > 12 ? 2 : 1).minimumScaleFactor(0.5).widgetAccentable()
                 Text(text == nil ? "The provider does not report this amount." : about).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
                 Spacer(minLength: 0)
-                if stale { Text("Checked \(QuotaView.moment(checked, now: entry.date))").font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1) }
+                if let age = entry.age { Text(age).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1) }
             }
-            .opacity(stale ? 0.6 : 1)
+            .opacity(entry.age == nil ? 1 : 0.6)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .accessibilityElement(children: .combine)
         }

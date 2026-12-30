@@ -44,25 +44,28 @@ struct Burn: Equatable {
     struct Spot: Equatable { let time: Double, used: Double }
     /// From the start to the check.
     let line: [Spot]
-    /// Where the same speed leads: the moment when nothing is left, or the reset. Nothing right after the start, which says little.
+    /// Where the same speed leads: the moment when nothing is left, or the reset. Only when BloodBar forecasts it.
     let ahead: Spot?
-    /// When nothing is left, if that is clearly before the reset. The rule is the one of pace_of in src/app/quota.blood.
+    /// When nothing is left, if that is clearly before the reset.
     let empty: Date?
 
-    /// Nothing for a window that a longer one blocks, because it then ends with that one.
+    /// Nothing for a window that a longer one blocks, because its own course says nothing then.
     init?(_ w: FigureWindow, checked: Date) {
-        guard let minutes = w.minutes, let reset = w.reset else { return nil }
+        guard w.blockedBy == nil, let minutes = w.minutes, let reset = w.reset else { return nil }
         let span = Double(minutes) * 60
         let rest = reset.timeIntervalSince(checked)
         guard rest > 0, rest <= span * 1.05 else { return nil }
         let now = max(0, 1 - rest / span)
         let used = Double(w.used)
         line = [Spot(time: 0, used: 0)] + (w.points ?? []).map { Spot(time: Double($0[0]) / 1000, used: Double($0[1])) }.filter { $0.time > 0 && $0.time < now } + [Spot(time: now, used: used)]
-        let even = now * 100
-        guard even >= 3, used < 100 else { (ahead, empty) = (nil, nil); return }
-        let end = used > 0 ? now * 100 / used : .infinity
-        ahead = end <= 1 ? Spot(time: end, used: 100) : Spot(time: 1, used: used / now)
-        empty = end < 1 && used - even > 2 && (even >= 10 || used >= 25) ? checked + (end - now) * span : nil
+        switch w.forecast {
+        case "short" where used > 0:
+            let end = min(1, now * 100 / used)
+            (ahead, empty) = (Spot(time: end, used: 100), checked + (end - now) * span)
+        // As in the menu, a little less than an even pace needs still ends at the reset.
+        case "lasts" where now > 0: (ahead, empty) = (Spot(time: 1, used: min(100, used / now)), nil)
+        default: (ahead, empty) = (nil, nil)
+        }
     }
 }
 
@@ -108,6 +111,56 @@ struct ChartEntry: TimelineEntry {
     }
 }
 
+// What the charts say. The view below only draws it.
+extension ChartEntry {
+    private func moment(_ t: Date) -> String { QuotaView.moment(t, now: date) }
+    func isOver(_ w: FigureWindow) -> Bool { w.reset.map { $0 <= date } ?? false }
+    /// How old the figures are, once they are too old to pass for current.
+    var age: String? { if case .chart(_, let checked, _) = state { QuotaView.age(checked, now: date) } else { nil } }
+    /// The line next to the account: which quota it is, and how old. Two quotas have their names in the chart.
+    var corner: String {
+        guard case .chart(let windows, _, _) = state else { return "" }
+        return [kind == .two ? nil : windows[0].label, age].compactMap { $0 }.joined(separator: " · ")
+    }
+    /// After the reset the old figure is wrong, and the new one is not known yet.
+    func figure(_ w: FigureWindow) -> String { isOver(w) ? WidgetItem.unknown : w.figure }
+
+    /// What the course says in words, and the line below that.
+    func outlook(_ w: FigureWindow, _ checked: Date) -> (String, String) {
+        if isOver(w) { return ("Reset", "New figure not known yet") }
+        let resets = w.reset.map { "Resets \(moment($0))" } ?? ""
+        if let longer = w.blockedBy { return ("Blocked by \(longer)", resets) }
+        if w.used >= 100 { return ("Used up", resets) }
+        if let empty = Burn(w, checked: checked)?.empty { return (empty <= date ? "May be used up now" : "Runs out \(moment(empty))", resets) }
+        return (w.forecast == "start" ? "Just started" : w.forecast == "lasts" ? "Lasts until reset" : "", resets)
+    }
+
+    struct Past: Equatable {
+        /// The highest percentage of each window, the oldest first.
+        var bars: [Int]
+        /// Whether the last bar is the present window.
+        var isLast: Bool
+        var start: String
+        var now: String
+        var full: Int { bars.dropLast(isLast ? 1 : 0).filter { $0 >= 100 }.count }
+        var spoken: String { bars.enumerated().map { isLast && $0.offset == bars.count - 1 ? "now \($0.element)%" : "\($0.element)%" }.joined(separator: ", ") }
+    }
+    /// Every window that is over, and the present one. That one stays when its reset has passed, until BloodBar has the next figures.
+    func past(_ w: FigureWindow) -> Past {
+        let old = w.past ?? []
+        // A longer quota that blocks this one makes it count as used up. The chart is about what this one itself used.
+        let own = w.blockedBy == nil ? w.used : w.own
+        // BloodBar counts a window as over as soon as it checks after its reset.
+        let isCounted = w.reset.flatMap { reset in old.last.map { reset.timeIntervalSince1970 - Double($0[0]) * 60 < Double(w.minutes ?? 0) * 15 } } ?? false
+        let peak = isCounted ? nil : own.map { max($0, (w.points ?? []).map { $0[1] }.max() ?? 0) }
+        let isNow = peak != nil && !isOver(w)
+        let blocked = isOver(w) ? nil : w.blockedBy.map { "\(isNow ? "b" : "B")locked by \($0)" }
+        return Past(bars: old.map { $0[1] } + (peak.map { [$0] } ?? []), isLast: isNow,
+                    start: old.first.map { "Until \(moment(Date(timeIntervalSince1970: Double($0[0]) * 60)))" } ?? "",
+                    now: [isNow ? peak.map { "Now \($0)%" } : nil, blocked].compactMap { $0 }.joined(separator: " · "))
+    }
+}
+
 struct ChartView: View {
     let entry: ChartEntry
     let size: QuotaSize
@@ -116,12 +169,11 @@ struct ChartView: View {
         switch entry.state {
         case .other(let state): QuotaView(entry: QuotaEntry(date: entry.date, state: state, title: entry.title), size: size)
         case .chart(let windows, let checked, let showUsed):
-            let stale = entry.date >= checked + WidgetData.stale
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(entry.title ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
-                    Text(stale ? "Checked \(moment(checked))" : entry.kind == .two ? "" : windows[0].label).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+                    Text(entry.corner).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
                 }
                 Group {
                     switch entry.kind {
@@ -130,42 +182,28 @@ struct ChartView: View {
                     case .past: past(windows[0])
                     }
                 }
-                .opacity(stale ? 0.6 : 1)
+                .opacity(entry.age == nil ? 1 : 0.6)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
-    private func moment(_ t: Date) -> String { QuotaView.moment(t, now: entry.date) }
-    private func isOver(_ w: FigureWindow) -> Bool { w.reset.map { $0 <= entry.date } ?? false }
-
-    /// What the course says in words, and the line below that.
-    private func outlook(_ w: FigureWindow, _ checked: Date) -> (String, String) {
-        guard let reset = w.reset else { return ("", "") }
-        let resets = "Resets \(moment(reset))"
-        if isOver(w) { return ("Reset", "New figure not known yet") }
-        if w.used >= 100 { return ("Used up", resets) }
-        guard let b = Burn(w, checked: checked) else { return ("", resets) }
-        guard b.ahead != nil else { return ("Just started", resets) }
-        guard let empty = b.empty else { return ("Lasts until reset", resets) }
-        return (empty <= entry.date ? "May be used up now" : "Runs out \(moment(empty))", resets)
-    }
     private func number(_ w: FigureWindow, _ showUsed: Bool, _ size: CGFloat) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 3) {
-            Text(isOver(w) ? WidgetItem.unknown : w.figure).font(.system(size: size, weight: .semibold)).monospacedDigit()
-            if !isOver(w) { Text(showUsed ? "used" : "left").font(.system(size: 10)).foregroundStyle(.secondary) }
+            Text(entry.figure(w)).font(.system(size: size, weight: .semibold)).monospacedDigit()
+            if !entry.isOver(w) { Text(showUsed ? "used" : "left").font(.system(size: 10)).foregroundStyle(.secondary) }
             // Also a sign, because tinted and clear widgets have no red.
-            if w.late && !isOver(w) { Image(systemName: "exclamationmark.circle.fill").font(.system(size: 9)).foregroundStyle(.red) }
+            if w.late && !entry.isOver(w) { Image(systemName: "exclamationmark.circle.fill").font(.system(size: 9)).foregroundStyle(.red) }
         }
         .lineLimit(1).fixedSize()
     }
     private func spoken(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> String {
-        let (first, second) = outlook(w, checked)
-        return [isOver(w) ? "" : "\(w.figure) \(showUsed ? "used" : "left")", first, second].filter { !$0.isEmpty }.joined(separator: ", ")
+        let (first, second) = entry.outlook(w, checked)
+        return [entry.isOver(w) ? "" : "\(w.figure) \(showUsed ? "used" : "left")", first, second].filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     private func burn(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> some View {
-        let (first, second) = outlook(w, checked)
+        let (first, second) = entry.outlook(w, checked)
         return HStack(alignment: .bottom, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 number(w, showUsed, 28)
@@ -174,12 +212,12 @@ struct ChartView: View {
                 Text(second).font(.system(size: 9)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: 108, alignment: .leading)
-            BurnChart(burn: isOver(w) ? nil : Burn(w, checked: checked), late: w.late)
+            BurnChart(burn: entry.isOver(w) ? nil : Burn(w, checked: checked), late: w.late)
         }
         .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(spoken(w, checked, showUsed))
     }
     private func row(_ w: FigureWindow, _ checked: Date, _ showUsed: Bool) -> some View {
-        let (first, second) = outlook(w, checked)
+        let (first, second) = entry.outlook(w, checked)
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
@@ -190,42 +228,39 @@ struct ChartView: View {
                 Text(first.isEmpty ? "" : second).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(width: 136, alignment: .leading)
-            BurnChart(burn: isOver(w) ? nil : Burn(w, checked: checked), late: w.late)
+            BurnChart(burn: entry.isOver(w) ? nil : Burn(w, checked: checked), late: w.late)
         }
         .accessibilityElement(children: .ignore).accessibilityLabel(w.label).accessibilityValue(spoken(w, checked, showUsed))
     }
 
-    /// The highest percentage of each window that is over, and last the present one.
     private func past(_ w: FigureWindow) -> some View {
-        let old = w.past ?? []
-        let now = max(w.used, (w.points ?? []).map { $0[1] }.max() ?? 0)
-        let bars = old.map { $0[1] } + (isOver(w) ? [] : [now])
-        let full = old.filter { $0[1] >= 100 }.count
+        let p = entry.past(w)
+        let times = p.full == 0 ? "never used up" : p.full == 1 ? "used up once" : "used up \(p.full) times"
         return VStack(alignment: .leading, spacing: 4) {
-            Text(old.isEmpty ? "The chart grows with each window that ends." : "Used per window · \(full == 0 ? "never used up" : full == 1 ? "used up once" : "used up \(full) times")")
+            Text(p.bars.count == (p.isLast ? 1 : 0) ? "The chart grows with each window that ends." : "Used per window · \(times)")
                 .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             GeometryReader { g in
-                let step = min(28, g.size.width / CGFloat(max(1, bars.count)))
-                ForEach(bars.indices, id: \.self) { i in
-                    let isNow = !isOver(w) && i == bars.count - 1
-                    let high = max(1.5, g.size.height * CGFloat(bars[i]) / 100)
+                let step = min(28, g.size.width / CGFloat(max(1, p.bars.count)))
+                ForEach(p.bars.indices, id: \.self) { i in
+                    let isNow = p.isLast && i == p.bars.count - 1
+                    let high = max(1.5, g.size.height * CGFloat(p.bars[i]) / 100)
                     RoundedRectangle(cornerRadius: min(2, step / 4))
-                        .fill(bars[i] >= 100 ? AnyShapeStyle(.red) : AnyShapeStyle(.primary.opacity(isNow ? 0.35 : 0.75)))
+                        .fill(p.bars[i] >= 100 ? AnyShapeStyle(.red) : AnyShapeStyle(.primary.opacity(isNow ? 0.35 : 0.75)))
                         .frame(width: max(1, step - 3), height: high)
-                        .position(x: g.size.width - step * (CGFloat(bars.count - i) - 0.5), y: g.size.height - high / 2)
+                        .position(x: g.size.width - step * (CGFloat(p.bars.count - i) - 0.5), y: g.size.height - high / 2)
                 }
             }
             .widgetAccentable()
             Rectangle().fill(.primary.opacity(0.14)).frame(height: 1)
             HStack {
-                if let first = old.first { Text("Until \(moment(Date(timeIntervalSince1970: Double(first[0]) * 60)))") }
+                Text(p.start)
                 Spacer(minLength: 0)
-                Text(isOver(w) ? "" : "Now \(now)%")
+                Text(p.now)
             }
             .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
         }
         .accessibilityElement(children: .ignore).accessibilityLabel("\(w.label), used per window")
-        .accessibilityValue(bars.map { "\($0)%" }.joined(separator: ", "))
+        .accessibilityValue([p.spoken, p.isLast ? "" : p.now].filter { !$0.isEmpty }.joined(separator: ", "))
     }
 }
 

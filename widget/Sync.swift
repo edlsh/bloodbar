@@ -9,12 +9,12 @@ final class WidgetSync: NSObject {
     /// 0 when the widget has these figures, 1 when they could not be written, 2 when this build may not share any.
     @objc(publish:figures:) static func publish(_ text: NSString, figures: NSString) -> Int {
         guard let copy = SharedCopy() else { return 2 }
-        // Before the redraw. When this one fails, the quotas still go out.
+        // Before the redraw. When one of the two fails, the other still goes out.
         let before = copy.figures()
         let whole = try? copy.write(figures: Data((figures as String).utf8))
-        guard let change = try? copy.write(Data((text as String).utf8)) else { return 1 }
+        let change = try? copy.write(Data((text as String).utf8))
         let now = copy.figures()
-        let possible = WidgetData.redrawn(quotas: change, figures: whole ?? .none, money: now.map { n in before.map(n.costsLike) != true } ?? false, large: true)
+        let possible = WidgetData.redrawn(quotas: change ?? .none, written: whole, from: before, to: now, large: true)
         if !possible.isEmpty {
             // Without an answer, all of them. An empty one may be no answer either.
             let all = placed().map(Placed.init)
@@ -23,7 +23,7 @@ final class WidgetSync: NSObject {
             // The request leaves on a connection of its own. An answer to a second one means that the first is out.
             if !kinds.isEmpty { _ = placed() }
         }
-        return whole == nil ? 1 : 0
+        return whole == nil || change == nil ? 1 : 0
     }
 
     /// The widgets on the desktop, or none when macOS does not answer.

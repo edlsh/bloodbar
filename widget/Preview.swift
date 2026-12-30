@@ -101,6 +101,16 @@ struct Preview {
         blocked.accounts[1].windows[0].resetsAt = blocked.accounts[1].windows[1].resetsAt
         blocked.accounts[1].windows[0].used = 100
         blocked.accounts[1].windows[0].figure = "0%"
+        blocked.accounts[1].windows[0].blockedBy = "Weekly"
+        blocked.accounts[1].windows[0].own = 20
+        blocked.accounts[1].windows[0].points = nil
+        blocked.accounts[1].windows[0].forecast = nil
+        blocked.accounts[1].windows[1].used = 100
+        blocked.accounts[1].windows[1].figure = "0%"
+        blocked.accounts[1].windows[1].forecast = nil
+        // The first minutes of a session, in which much was used at once.
+        var early = all
+        early.accounts[1].windows[0] = FigureWindow(label: "Session", figure: "80%", used: 20, late: false, minutes: 300, resetsAt: (now.timeIntervalSince1970 + 286 * 60) * 1000, forecast: "start", points: [[20, 8]])
         func tile(_ e: ChartEntry, _ size: QuotaSize = .medium) -> some View {
             ChartView(entry: e, size: size).padding(16).frame(width: 329, height: size == .large ? 345 : 155)
                 .background(scheme == .dark ? Color(white: 0.13) : .white, in: RoundedRectangle(cornerRadius: 20))
@@ -121,7 +131,15 @@ struct Preview {
                 tile(.quota("\(all.accounts[1].id)|Session", .past, in: all, date: now))
                 tile(.quota("factory|Weekly", .past, in: all, date: now))
             }
-            tile(.quota("codex|Weekly", .past, in: long, date: now), .large)
+            VStack(spacing: 16) {
+                tile(.quota("codex|Weekly", .past, in: long, date: now), .large)
+                tile(.quota("\(all.accounts[1].id)|Session", .burn, in: early, date: now))
+            }
+            VStack(spacing: 16) {
+                tile(.quota("\(all.accounts[1].id)|Session", .past, in: blocked, date: now))
+                tile(.quota("\(all.accounts[1].id)|Session", .past, in: all, date: now + 95 * 60))
+                tile(.quota("\(all.accounts[1].id)|Session", .burn, in: all, date: now + 95 * 60))
+            }
         }
         .padding(16).background(Color(white: scheme == .dark ? 0.3 : 0.8)).environment(\.colorScheme, scheme)
         let renderer = ImageRenderer(content: sheet)

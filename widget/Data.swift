@@ -23,6 +23,12 @@ struct WidgetItem: Codable, Equatable {
 extension WidgetData {
     init(items: [WidgetItem]) { version = 1; showUsed = false; more = 0; self.items = items }
 
+    /// The kinds of widgets that can look different after a copy. `written` is nothing when the figures could not be written, and `now` is
+    /// nothing when they had to go.
+    static func redrawn(quotas: SharedCopy.Change, written: SharedCopy.Change?, from before: Figures?, to now: Figures?, large: Bool) -> [String] {
+        let isGone = before != nil && now == nil
+        return redrawn(quotas: quotas, figures: isGone ? .visible : written ?? .none, money: isGone || now.map { n in before.map(n.costsLike) != true } ?? false, large: large)
+    }
     /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
     /// does not count here, so a change of one account also redraws the widgets of the others.
     static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, money: Bool = false, large: Bool) -> [String] {

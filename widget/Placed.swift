@@ -61,7 +61,7 @@ private extension QuotaEntry.State {
     func looksLike(_ other: Self) -> Bool {
         switch (self, other) {
         case (.figures(let a), .figures(let b)): a.looksLike(b)
-        case (.off, .off), (.unlisted, .unlisted), (.noChart, .noChart), (.waiting, .waiting), (.unsupported, .unsupported): true
+        case (.off, .off), (.unlisted, .unlisted), (.noChart, .noChart), (.noAmount, .noAmount), (.waiting, .waiting), (.unsupported, .unsupported): true
         default: false
         }
     }
@@ -75,8 +75,14 @@ private extension QuotaEntry {
 private extension ChartEntry {
     func looksLike(_ other: ChartEntry) -> Bool {
         func pointless(_ all: [FigureWindow]) -> [FigureWindow] { all.map { var w = $0; w.points = nil; return w } }
+        /// The time of the reset is not in this chart, so a small move of it does not count.
+        func samePast(_ a: FigureWindow, _ b: FigureWindow) -> Bool {
+            let moved = a.reset.flatMap { x in b.reset.map { abs($0.timeIntervalSince(x)) } }
+            return a.label == b.label && past(a) == other.past(b) && (moved.map { $0 < 300 } ?? (a.reset == b.reset))
+        }
         guard title == other.title else { return false }
         switch (state, other.state) {
+        case (.chart(let a, _, _), .chart(let b, _, _)) where kind == .past: return samePast(a[0], b[0])
         case (.chart(let a, _, let used), .chart(let b, _, let otherUsed)): return used == otherUsed && pointless(a) == pointless(b)
         case (.other(let a), .other(let b)): return a.looksLike(b)
         default: return false

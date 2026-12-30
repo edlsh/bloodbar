@@ -2,7 +2,7 @@ import SwiftUI
 import WidgetKit
 
 struct QuotaEntry: TimelineEntry {
-    enum State { case figures(WidgetData), off, unlisted, noChart, waiting, unsupported }
+    enum State { case figures(WidgetData), off, unlisted, noChart, noAmount, waiting, unsupported }
     let date: Date
     let state: State
     /// Whose quotas these are, when the widget shows only one account or provider.
@@ -55,16 +55,7 @@ struct QuotaView: View {
     }
 
     @ViewBuilder private var content: some View {
-        switch entry.state {
-        case .figures(let data) where !data.items.isEmpty: figures(data)
-        case .figures where entry.title != nil: Self.message("No quota", "There is nothing to show yet, or the provider has no quota.")
-        case .noChart: Self.message("No chart", "This account has no such quota now, or its quota has no fixed length.")
-        case .unlisted: Self.message("Not in the list", "It is turned off, or BloodBar has too many accounts to share them all.")
-        case .off: Self.message("Turned off", "Turn it on in BloodBar, or edit this widget and choose another one.")
-        case .figures: Self.message("No quotas", "No provider that is on has a quota to show.")
-        case .waiting: Self.message("Waiting for BloodBar", "Open BloodBar to see your quotas here.")
-        case .unsupported: Self.message("Not in this build", "The widget needs a signed release of BloodBar.")
-        }
+        if case .figures(let data) = entry.state, !data.items.isEmpty { figures(data) } else { Self.message(entry.words.0, entry.words.1) }
     }
 
     private func figures(_ data: WidgetData) -> some View {
@@ -146,6 +137,9 @@ struct QuotaView: View {
         return far < 6 * 86400 ? t.formatted(.dateTime.weekday(.abbreviated).hour().minute()) : t.formatted(.dateTime.day().month(.abbreviated))
     }
 
+    /// "Checked 9:30 AM", once figures are too old to pass for current. They are pale then, too.
+    static func age(_ checked: Date, now: Date) -> String? { now >= checked + WidgetData.stale ? "Checked \(moment(checked, now: now))" : nil }
+
     static func message(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.system(size: 12, weight: .semibold))
@@ -155,6 +149,20 @@ struct QuotaView: View {
     }
 }
 
+extension QuotaEntry {
+    /// What the widget says when it has no quota to draw.
+    var words: (String, String) {
+        switch state {
+        case .figures: title == nil ? ("No quotas", "No provider that is on has a quota to show.") : ("No quota", "There is nothing to show yet, or the provider has no quota.")
+        case .noChart: ("No chart", "This account has no such quota now, or its quota has no fixed length.")
+        case .noAmount: ("No amount", "BloodBar has no figures to show here yet.")
+        case .unlisted: ("Not in the list", "It is turned off, or BloodBar has too many accounts to share them all.")
+        case .off: ("Turned off", "Turn it on in BloodBar, or edit this widget and choose another one.")
+        case .waiting: ("Waiting for BloodBar", "Open BloodBar to see your quotas here.")
+        case .unsupported: ("Not in this build", "The widget needs a signed release of BloodBar.")
+        }
+    }
+}
 extension Figures {
     /// Why a chosen account is not there. When some had no room, nobody can tell whether it is one of them.
     var missing: QuotaEntry.State { more > 0 ? .unlisted : .off }

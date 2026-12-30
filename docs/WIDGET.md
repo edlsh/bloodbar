@@ -17,7 +17,7 @@ A quota that is nearly used up, or that ends before its reset, is red and has a 
 
 ## How the figures get there
 
-1. After a refresh or a change of settings, the menu app starts `BloodBar widget-sync`, a short-lived copy of itself. There is never more than one.
+1. After a refresh or a change of settings, the menu app starts `BloodBar widget-sync`, a short-lived copy of itself. The settings window starts one too as soon as **Hide personal information** changes, because the menu can take half a minute to notice. The copies take turns, and each reads the settings when its turn comes, so an older one cannot bring back names that were just hidden.
 2. That copy loads `Contents/PlugIns/BloodBarWidgetSync.bundle`, writes `widget.json` and `figures.json` to the App Group folder, and asks macOS for a redraw when something visible changed. Only this copy loads Swift and WidgetKit; the menu app stays as it was.
 3. `Contents/PlugIns/BloodBarWidget.appex` reads them. It runs in the sandbox, has no network access and cannot reach BloodBar's own folder.
 
@@ -27,9 +27,11 @@ macOS limits how often a widget is redrawn, so a new time of checking alone does
 
 There are two files. Both are readable by the user only. The Switcher keeps the ID of the account that it shows in a third one, `page.txt`; all Switchers show the same.
 
-**`widget.json`** is for the small and medium widget with the most urgent quotas. `src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account, BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
+**`widget.json`** is for the small and medium widget with the most urgent quotas. `src/app/widget.blood` writes, for up to four accounts: the provider's short name, the name the user gave an added account (or "Account 2" while **Hide personal information** is on), BloodBar's own label for the window, the percentage, whether it needs attention, the reset and the time of the check. `widget/sample.json` is a complete example.
 
 **`figures.json`** is for all others. `src/app/widget_figures.blood` writes every account that is on, in menu order, with up to eight quotas each. Besides the same facts as above it has an ID of the account that has a fingerprint instead of the name of an added one, such as `claude@30d071d20d62`, the length of each window, up to 60 points of how the current window was used, and the peaks of up to 30 windows before it. `widget/figures.json` is a complete example. The file has at most 256 KB. When that is not enough, the histories of the last accounts go first, and then whole accounts, which `more` counts.
+
+macOS keeps the ID of the account that a widget is set to, so the ID never has the account's name in it. It comes from the provider and the name alone. It stays the same when names are hidden or shown, and when other accounts are added, moved or removed. Someone who can guess the name can check the guess.
 
 The two are separate so that a widget and an app of different versions get along: an older widget still finds its four lines in `widget.json`, and a newer one that finds no `figures.json` says that it waits for BloodBar. New keys must be optional, because each version ignores those it does not know and refuses a file that lacks one it needs.
 

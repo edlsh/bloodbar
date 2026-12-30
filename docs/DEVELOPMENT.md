@@ -35,6 +35,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 - `src/app`: menu, command line, settings, sign-ins, browser cookies and local storage.
   - `logins`: account-specific sign-in actions. For an added account, never inherit the main account's provider keys.
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
+  - `switchers`: Claude accounts of claude-swap and tcr, read only.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap

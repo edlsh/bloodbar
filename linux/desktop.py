@@ -255,6 +255,10 @@ class Desktop(Gtk.Application):
                 costs = label(spend(row["spending"]))
                 costs.get_style_context().add_class("bloodbar-secondary")
                 content.add(costs)
+            for text in row.get("managed", []):
+                line = label(text)
+                line.get_style_context().add_class("bloodbar-secondary")
+                content.add(line)
             if row["note"]:
                 content.add(label(row["note"]))
             panel = Gtk.Frame()

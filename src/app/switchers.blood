@@ -1,0 +1,285 @@
+namespace bloodbar
+
+// Claude accounts that another program on this computer manages: claude-swap, which changes the sign-in of Claude Code, and tcr, a proxy
+// that shares requests between accounts. They are a part of Claude's report and none of BloodBar's own accounts, so they have no
+// history, no notifications and no place in the menu bar.
+
+pub const SWAP: str = "claude-swap"
+pub const TCR: str = "tcr"
+priv const SWITCHER_ROOM: u64 = 262144
+
+@derive(std.Json)
+pub struct Managed {
+    // Its place in the program's list. Places are used again, so it never stands for a person.
+    number: u64
+    email: str = ""
+    alias: str = ""
+    // The organization's name and ID, and the person's ID. Empty when the program does not say.
+    group: str = ""
+    space: str = ""
+    person: str = ""
+    // Claude Code uses this account now, and BloodBar is certain of it.
+    active: bool = false
+    // Has the email of Claude's own figures, so it can be the same account a second time.
+    same: bool = false
+    // The program leaves it out when it chooses an account by itself.
+    paused: bool = false
+    // When the program measured the limits; 0 when it does not say.
+    at: f64 = 0.0
+    limits: Vec<Extra> = []
+    note: str = ""
+}
+@derive(std.Json)
+pub struct Switcher {
+    source: str
+    // What is true for the whole list, such as why there are no figures.
+    note: str = ""
+    // Whether BloodBar knows this version of the program, so that a click may start it.
+    known: bool = false
+    accounts: Vec<Managed> = []
+}
+
+priv fn switcher_setting(s: Settings, name: str) -> str { clean(s.values.lookup(secret_name("claude", name)) ?? "") }
+pub fn switcher_on(s: Settings, source: str) -> bool { switcher_setting(s, if source == SWAP { "CLAUDE_SWAP" } else { "CLAUDE_TCR" }) == "on" }
+/// The program to start: the user's path, or the name to look for in the usual folders.
+pub fn switcher_program(s: Settings, at: Place, source: str) -> str {
+    let own = at.path(switcher_setting(s, if source == SWAP { "CLAUDE_SWAP_PATH" } else { "CLAUDE_TCR_PATH" }))
+    if own.is_empty() { if source == SWAP { "cswap" } else { "tcr" } } else { own }
+}
+/// The lists that may show with these settings. A kept report can still have one that was turned off since.
+pub fn switchers_of(r: Report, s: Settings) -> Vec<Switcher> { if r.provider == "claude" { r.switchers.filter { x => switcher_on(s, x.source) } } else { [] } }
+
+/// Where claude-swap keeps its files.
+pub fn swap_folder(at: Place, linux: bool) -> str {
+    if !linux { return "${at.home}/.claude-swap-backup" }
+    let own = at.path(at.var("XDG_DATA_HOME"))
+    "${if own.starts_with("/") { own } else { "${at.home}/.local/share" }}/claude-swap"
+}
+
+// The two programs name the same fields in two ways.
+priv fn managed_limit(j: J, id: str, title: str, minutes: Option<f64>) -> Extra {
+    let used = j.get("pct").amount()
+    Extra { id: id.clone(), title: title.clone(), usageKnown: used.is_some(), window: Limit { usedPercent: used ?? 0.0, windowMinutes: minutes, resetsAt: timestamp(j.either("resets_at", "resetsAt").str() ?? "") } }
+}
+priv fn managed_limits(u: J) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    for (first, second, id, title, minutes) in [("five_hour", "fiveHour", "session", "Session", 300.0f64), ("seven_day", "sevenDay", "weekly", "Weekly", 10080.0)] {
+        let w = u.either(first, second)
+        if w.is_obj() { out.push(managed_limit(w, id, title, .Some(minutes))) }
+    }
+    for w in u.get("scoped").list() {
+        let name = plain_line(w.get("name").text() ?? continue)
+        let id = "weekly-${slug(name)}"
+        let seen = out.filter { x => x.id == id }
+        if id == "weekly-" || out.len() >= 12 || seen.len() > 0 { continue }
+        out.push(managed_limit(w, id, "$name only", .Some(10080.0)))
+    }
+    let m = u.get("spend")
+    let cap = m.get("limit").amount() ?? 0.0
+    let code = (m.get("currency").text() ?? "USD").upper()
+    if cap > 0.0 && has("^[A-Z]{3}$$", code) { if m.get("used").amount() is .Some(used) {
+        let e = managed_limit(m, "spend", "Monthly cap", .None)
+        e.window.resetDescription = .Some("${currency(used, code)} of ${currency(cap, code)}")
+        out.push(e)
+    } }
+    out
+}
+/// The limits as they stand now. When one has started again since it was measured, nobody knows how much of the new one is used.
+pub fn Managed.now(a: Managed, now: f64) -> Vec<Extra> {
+    a.limits.map { e =>
+        let x = e.clone()
+        let ends = e.window.resetsAt ?? if a.at <= 0.0 { std.f64.INFINITY } else if e.window.windowMinutes is .Some(m) { a.at + m * 60000.0 } else { next_month(a.at) }
+        if ends <= now || !e.usageKnown { x.usageKnown = false; x.window.resetDescription = .Some(if ends <= now { "Not known since its reset" } else { "Not known" }) }
+        x
+    }
+}
+/// "5m ago", or why nobody can tell.
+pub fn Managed.aged(a: Managed, now: f64) -> str { if a.limits.is_empty() { "" } else if a.at <= 0.0 { "age not known" } else { age(most(0.0, now - a.at)) } }
+/// What to call an account. Two can have one email, and then the organization or the place in the list tells them apart.
+pub fn Switcher.name(s: Switcher, a: Managed) -> str {
+    if !a.alias.is_empty() { return a.alias.clone() }
+    if a.email.is_empty() { return "Account ${a.number}" }
+    let twins = s.accounts.filter { x => x.number != a.number && x.email.lower() == a.email.lower() }
+    if twins.is_empty() { return a.email.clone() }
+    let alike = twins.filter { x => x.group == a.group }
+    let shared = a.group.is_empty() || alike.len() > 0
+    "${a.email} · ${if shared { "Account ${a.number}" } else { a.group }}"
+}
+/// What is special about an account, in the order that matters.
+pub fn Managed.state(a: Managed, figures: bool) -> str {
+    let parts: Vec<str> = []
+    if a.active { parts.push(if figures { "in use, shown above" } else { "in use" }) } else if a.same && figures { parts.push("same email as above") }
+    if a.paused { parts.push("paused") }
+    std.text.join(parts, " · ")
+}
+
+/// "Session 60% left · Weekly not known"
+pub fn Managed.figures(a: Managed, now: f64, show_used: bool) -> str {
+    let word = if show_used { "used" } else { "left" }
+    std.text.join(a.now(now).map { e => if e.usageKnown { "${e.title} ${percent_text(e.window.usedPercent, show_used)} $word" } else { "${e.title} not known" } }, " · ")
+}
+/// The lists as plain rows, for a terminal.
+pub fn switcher_sections(r: Report, now: f64, show_used: bool) -> Vec<Section> {
+    r.switchers.map { x =>
+        let out = Section { title: .Some("${x.source} accounts") }
+        if !x.note.is_empty() { out.rows.push(row("Note", x.note)) }
+        for a in x.accounts {
+            let parts: Vec<str> = []
+            for p in [a.figures(now, show_used), a.aged(now), a.state(r.usage.is_some()), a.note.clone()] { if !p.is_empty() { parts.push(p.clone()) } }
+            out.rows.push(row(x.name(a), if parts.is_empty() { "No figures" } else { std.text.join(parts, " · ") }))
+        }
+        out
+    }
+}
+/// A list as someone who may not see everything gets it. The limits stay.
+pub fn hide_switcher(x: Switcher, sight: Sight) -> Switcher {
+    let out = x.clone()
+    if sight == .Full { return out }
+    if x.note.starts_with("$TCR: ") { out.note = "tcr could not list its accounts." }
+    for i in 0..out.accounts.len() {
+        out.accounts[i].email = if sight == .Hidden { "" } else { redact_emails(x.accounts[i].email) }
+        out.accounts[i].alias = ""
+        out.accounts[i].group = ""
+        out.accounts[i].space = ""
+        out.accounts[i].person = ""
+    }
+    out
+}
+/// A report without the lists that are turned off.
+pub fn with_switchers(r: Report, s: Settings) -> Report { let out = r.clone(); out.switchers = switchers_of(r, s); out }
+
+// --- claude-swap ---
+
+priv const SWAP_NEWER: str = "This version of claude-swap isn’t supported yet."
+priv const SWAP_OLDER: str = "BloodBar needs claude-swap 0.17 or newer."
+/// The accounts in claude-swap's list, and the one it last switched to. Nothing when the list has another form.
+priv fn swap_accounts(text: str) -> Option<(u64, Vec<Managed>)> {
+    let .Ok(d) = try std.json.Doc.parse(text) else { return .None }
+    let list = J.of(d).get("accounts")
+    if !list.is_obj() { return .None }
+    let out: Vec<Managed> = []
+    for key in list.keys() {
+        let number = std.num.parse_u64(key) ?? return .None
+        let a = list.get(key)
+        let email = a.get("email").str() ?? return .None
+        if number == 0 || number > 99999 { return .None }
+        out.push(Managed {
+            number, email, alias: plain_line(a.get("alias").text() ?? ""), group: plain_line(a.get("organizationName").text() ?? ""), space: a.get("organizationUuid").str() ?? ""
+            person: a.get("uuid").text() ?? "", paused: a.get("disabled").is_true(), note: if a.get("kind").str() == .Some("api_key") { "An API key has no limits." } else { "" }
+        })
+    }
+    out.sort_by { a, b => if a.number < b.number { .Less } else { .Greater } }
+    .Some(((J.of(d).get("activeAccountNumber").count() ?? 0.0).to_u64(), out))
+}
+// A row counts only for the person it was measured for: claude-swap gives the number of a removed account to the next one.
+priv fn swap_figures(mut a: Managed, row: J, now: f64) {
+    if row.get("email").str() != .Some(a.email.clone()) || (row.get("organizationUuid").str() ?? "") != a.space { return }
+    let error = row.get("lastError").text() ?? ""
+    if error == "invalid_grant" || error == "no_refresh_token" { a.note = "claude-swap could not renew this sign-in." }
+    let at = (row.get("fetchedAt").amount() ?? 0.0) * 1000.0
+    if at <= 0.0 || at > now + AHEAD { return }
+    a.at = at
+    a.limits = managed_limits(row.get("lastGood"))
+}
+/// Reads the two files that claude-swap keeps about its accounts and nothing else of it. Its program is not started: it would renew
+/// sign-ins and could make macOS ask for the Keychain.
+pub fn read_swap(folder: str, now: f64) -> Switcher needs { Tool } {
+    let out = Switcher { source: SWAP }
+    let list = match try Tool.find("$folder/sequence.json", SWITCHER_ROOM) {
+        .Ok(.Some(text)) => text
+        .Ok(.None) => { out.note = "claude-swap has no accounts here yet."; return out }
+        .Err(_) => { out.note = "claude-swap’s account list could not be read."; return out }
+    }
+    let .Some((active, accounts)) = swap_accounts(list) else { out.note = SWAP_NEWER; return out }
+    out.accounts = accounts
+    for i in 0..out.accounts.len() { out.accounts[i].active = out.accounts[i].number == active }
+    match try Tool.find("$folder/cache/usage.json", SWITCHER_ROOM) {
+        .Ok(.None) => { out.known = true }
+        .Err(_) => { out.known = true; out.note = "claude-swap’s figures could not be read." }
+        .Ok(.Some(text)) => {
+            let .Ok(d) = try std.json.Doc.parse(text) else { out.known = true; out.note = "claude-swap’s figures could not be read."; return out }
+            let version = J.of(d).get("schemaVersion")
+            if version.num() != .Some(2.0) { out.note = if version.absent() { SWAP_OLDER } else { SWAP_NEWER }; return out }
+            out.known = true
+            for i in 0..out.accounts.len() { swap_figures(mut out.accounts[i], J.of(d).get("accounts").get("${out.accounts[i].number}"), now) }
+        }
+    }
+    if out.accounts.is_empty() { out.note = "claude-swap has no accounts here yet." }
+    out
+}
+/// Leaves the mark on the account in use only when claude-swap and Claude's own check name the same one. Another program can change the
+/// sign-in without claude-swap.
+pub fn check_active(mut s: Switcher, r: Report) {
+    let i = Identity {}
+    if r.usage is .Some(u) { i = u.identity.clone() ?? Identity {} }
+    let who = (i.accountID.clone() ?? trim(r.owner.split("|")[0])).lower()
+    let email = (i.email.clone() ?? "").lower()
+    let certain = false
+    for k in 0..s.accounts.len() {
+        let a = s.accounts[k].clone()
+        let mine = if a.person.is_empty() { !email.is_empty() && a.email.lower() == email && !a.space.is_empty() && who.ends_with("/${a.space.lower()}") } else { who == (if a.space.is_empty() { a.person.lower() } else { "${a.person}/${a.space}".lower() }) }
+        s.accounts[k].active = a.active && mine
+        s.accounts[k].same = !s.accounts[k].active && !email.is_empty() && a.email.lower() == email
+        if s.accounts[k].active { certain = true }
+    }
+    if s.source == SWAP && !certain && s.accounts.len() > 0 && s.note.is_empty() { s.note = "It isn’t certain which of these Claude Code uses." }
+}
+
+// --- tcr ---
+
+/// What `tcr list --json` printed.
+pub fn read_tcr(ran: Ran) -> Switcher {
+    let out = Switcher { source: TCR }
+    if !ran.found { out.note = "tcr was not found. Enter its path in Settings."; return out }
+    let odd = if ran.code == 255 && ran.out.is_empty() { "tcr did not answer." } else { "tcr gave an answer BloodBar does not understand." }
+    let .Ok(d) = try std.json.Doc.parse(ran.out) else { out.note = odd; return out }
+    let j = J.of(d)
+    if j.get("schemaVersion").num() != .Some(1.0) { out.note = odd; return out }
+    if j.get("error").is_obj() { out.note = "tcr: ${no_tokens(j.get("error").get("message").text() ?? "unknown error")}"; return out }
+    if !j.get("accounts").is_list() { out.note = odd; return out }
+    out.known = true
+    let silent = true
+    for a in j.get("accounts").list() {
+        let number = (a.get("number").count() ?? 0.0).to_u64()
+        let seen = out.accounts.filter { x => x.number == number }
+        if number == 0 || seen.len() > 0 { continue }
+        let one = Managed {
+            number, email: plain_line(a.get("email").text() ?? ""), alias: plain_line(a.get("alias").text() ?? ""), group: plain_line(a.get("organizationName").text() ?? ""), space: a.get("organizationUuid").str() ?? ""
+            paused: a.get("disabled").is_true(), at: timestamp(a.get("usageFetchedAt").str() ?? "") ?? 0.0, limits: managed_limits(a.get("usage"))
+        }
+        let status = a.get("usageStatus").str() ?? ""
+        if status == "relogin_required" { one.note = "tcr needs a new sign-in for this account." }
+        if status != "unavailable" || one.limits.len() > 0 { silent = false }
+        out.accounts.push(one)
+    }
+    if out.accounts.is_empty() { out.note = "tcr has no Claude accounts yet." } else if silent { out.note = "No figures now. tcr has them only while its proxy runs." }
+    out
+}
+/// Text of another program without anything that looks like a key or token of Anthropic, on one line.
+pub fn no_tokens(s: str) -> str {
+    let text = plain_line(s)
+    let out = ""
+    let from: u64 = 0
+    while seek(text, "sk-ant-", from) is .Some(at) {
+        out.push(text[from..at])
+        out.push("…")
+        from = at
+        while from < text.len() && (std.text.is_ascii_alpha(text.byte(from)) || is_digit(text.byte(from)) || text.byte(from) == '-' || text.byte(from) == '_') { from += 1 }
+    }
+    out.push(text[from..text.len()])
+    first_chars(out, 300)
+}
+
+/// The accounts of the programs that are turned on. Neither is looked for before that.
+pub fn claude_switchers(r: Report, s: Settings, at: Place) -> Vec<Switcher> needs { Tool } {
+    let out: Vec<Switcher> = []
+    if r.provider != "claude" { return out }
+    if switcher_on(s, SWAP) { out.push(read_swap(swap_folder(at, std.os.target_os() == 0u8), r.at)) }
+    if switcher_on(s, TCR) {
+        // Without this file tcr would create an empty one.
+        let config = try Tool.find("${at.home}/.config/tcr.json", 4194304)
+        out.push(if config is .Ok(.None) { Switcher { source: TCR, note: "tcr is not set up here: ~/.config/tcr.json is missing." } } else { read_tcr(Tool.run(switcher_program(s, at, TCR), ["list", "--json"], 15, SWITCHER_ROOM)) })
+    }
+    for i in 0..out.len() { check_active(mut out[i], r) }
+    out
+}

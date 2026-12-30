@@ -11,6 +11,7 @@ answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new o
 ## `bloodbar cards`
 
 Prints one card per provider, in as many columns as fit. `--brief` prints one table with the quota that needs attention first.
+Accounts of claude-swap and tcr get cards of their own when they are on, but no line in that table.
 
 | Flag | Meaning |
 | --- | --- |
@@ -86,7 +87,8 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
   (`todayUSD`, `last30DaysUSD`), `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
   own `reason`), `updatedAt`, and `accounts` with `--all-accounts`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used.
-- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`.
+- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`. Claude also lists the accounts of claude-swap
+  and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
 `redacted` replaces the part before the @ of email addresses. `none` leaves out identities, error texts and free-text details. Both
 replace the name of an added account, also in its ID; that ID works in `?provider=`.

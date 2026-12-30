@@ -261,6 +261,28 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 
 </details>
 
+## Accounts of claude-swap and tcr
+
+If you manage Claude accounts with [claude-swap](https://github.com/realiti4/claude-swap) or
+[tcr](https://github.com/dhkts1/teamclaude-rs), BloodBar can show them below your Claude figures, each with the age of its
+figures. Both are off until you turn them on in **Settings → Claude → Options**.
+
+<details>
+<summary><strong>What BloodBar reads and starts</strong></summary>
+
+- **claude-swap** 0.17 or newer.
+  BloodBar reads its account list (`sequence.json`) and its last figures (`cache/usage.json`), and nothing else in its folder. A
+  refresh and **Check Now** never start it, so the figures are as old as its own last check.
+- An account counts as **in use** only when claude-swap and BloodBar's own check of Claude agree.
+- **tcr**: BloodBar runs `tcr list --json` at each check, if
+  `~/.config/tcr.json` exists. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
+  noncommercial use only.
+- When a limit has started again since the last figures, it shows as not known.
+- These are not BloodBar accounts: they have no history, no notifications and no place in the menu bar.
+- If a program isn't in a usual folder, enter its path in the same options.
+
+</details>
+
 ## Claude API spending
 
 **Claude** shows the limits of your subscription. **Claude API** is a provider of its own for an organization in the Claude

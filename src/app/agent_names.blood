@@ -8,47 +8,47 @@ priv const NAME_HEAD: u64 = 65536
 priv const NAME_TAIL: u64 = 262144
 // A line with a name is short. Longer ones are what was said, and are not looked into.
 priv const NAME_LINE: u64 = 4096
+// Codex's list of names can only be read from its end.
+priv const NAME_INDEX: u64 = 1048576
+priv const NAMES_KEPT: u64 = 200
+// Of what a log gained since the last look.
+priv const NAME_GAIN: u64 = 4194304
 
-priv fn short_lines(path: str, head: u64, tail: u64) -> Vec<str> needs { std.sys.Fs } {
+priv fn short_lines(fd: std.os.Fd, from: u64, room: u64) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let .Ok(st) = try std.sys.Fs.stat(path) else { return out }
-    if st.kind != .File { return out }
-    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return out }
-    let parts: Vec<(u64, u64)> = if st.len <= head + tail { [(0, st.len)] } else { [(0, head), (st.len - tail, tail)] }
-    for (from, room) in parts {
-        let b = std.bytes.Bytes.new()
-        while b.len() < room { if (std.sys.Fs.read_at(fd, from + b.len(), room - b.len(), mut b) ?? 0) == 0 { break } }
-        let start: u64 = 0
-        // The first line of the last part has lost its beginning.
-        let whole = from == 0
-        for i in 0..b.len() {
-            if b.view_of()[i] != '\n' { continue }
-            if whole && i > start && i - start <= NAME_LINE { if (try std.text.from_utf8_slice(b.view_of()[start..i])) is .Ok(line) { out.push(line) } }
-            whole = true
-            start = i + 1
-        }
+    let b = std.bytes.Bytes.new()
+    while b.len() < room { if (std.sys.Fs.read_at(fd, from + b.len(), room - b.len(), mut b) ?? 0) == 0 { break } }
+    let start: u64 = 0
+    // Further on in a log, the first line has lost its beginning.
+    let whole = from == 0
+    for i in 0..b.len() {
+        if b.view_of()[i] != '\n' { continue }
+        if whole && i > start && i - start <= NAME_LINE { if (try std.text.from_utf8_slice(b.view_of()[start..i])) is .Ok(line) { out.push(line) } }
+        whole = true
+        start = i + 1
     }
-    std.sys.Fs.close_quiet(move fd)
     out
 }
-/// A name on one line, without anything that a terminal would obey, of at most 64 characters.
-pub fn tidy_name(text: str) -> str {
+/// A text on one line, with single spaces and without anything that a terminal would obey.
+priv fn even_line(text: str) -> str {
     for line in text.split("\n") {
         let words = squeeze(plain_line(line))
-        if !words.is_empty() { return first_chars(words, 64) }
+        if !words.is_empty() { return words }
     }
     ""
 }
-// The value of the last line of a kind. An empty one takes the name back.
-priv fn last_name(lines: Vec<str>, kind: str, field: str) -> str {
+/// A name as it is shown, of at most 64 characters.
+pub fn tidy_name(text: str) -> str { first_chars(even_line(text), 64) }
+// The value of the last line of a kind. An empty one takes the name back; without such a line there is nothing to say.
+priv fn last_name(lines: Vec<str>, kind: str, field: str) -> Option<str> {
     let i = lines.len()
     while i > 0 {
         i -= 1
         if !lines[i].contains("\"$kind\"") { continue }
         let .Ok(d) = try std.json.Doc.parse(lines[i]) else { continue }
-        if J.of(d).get("type").str() == .Some(kind.clone()) { return tidy_name(J.of(d).get(field).str() ?? "") }
+        if J.of(d).get("type").str() == .Some(kind.clone()) { return .Some(even_line(J.of(d).get(field).str() ?? "")) }
     }
-    ""
+    .None
 }
 // Codex keeps the names of all sessions in one file next to its folder of logs. The last line for a session counts.
 priv fn codex_index(log: str) -> str {
@@ -57,49 +57,71 @@ priv fn codex_index(log: str) -> str {
     let _ = part.pop() ?? ""
     "${std.text.join(part, "/sessions/")}/session_index.jsonl"
 }
-priv fn codex_name(index: str, id: str) -> str needs { std.sys.Fs } {
-    let out = ""
-    for line in short_lines(index, 0, 1048576) {
+priv fn codex_name(lines: Vec<str>, id: str) -> Option<str> {
+    let out: Option<str> = .None
+    for line in lines {
         if !line.contains(id) { continue }
         let .Ok(d) = try std.json.Doc.parse(line) else { continue }
-        if J.of(d).get("id").str() == .Some(id.clone()) { out = tidy_name(J.of(d).get("thread_name").str() ?? "") }
+        if J.of(d).get("id").str() == .Some(id.clone()) { out = .Some(even_line(J.of(d).get("thread_name").str() ?? "")) }
     }
     out
 }
-priv fn omp_name(log: str) -> str needs { std.sys.Fs } {
-    let lines = short_lines(log, NAME_HEAD, 0)
-    let name = last_name(lines, "title", "title")
-    if name.is_empty() { last_name(lines, "session", "title") } else { name }
+// The name that counts, and the one to use when there is none. Claude Code goes on writing its own title after the user chose a name.
+priv fn names_in(tool: str, lines: Vec<str>, id: str) -> (Option<str>, Option<str>) {
+    match tool {
+        "codex" => (codex_name(lines, id), .None)
+        "claude" => (last_name(lines, "custom-title", "customTitle"), last_name(lines, "ai-title", "aiTitle"))
+        "omp" => (last_name(lines, "title", "title"), last_name(lines, "session", "title"))
+        _ => (last_name(lines, "session_info", "name"), .None)
+    }
 }
-priv fn claude_name(log: str) -> str needs { std.sys.Fs } {
-    let lines = short_lines(log, NAME_HEAD, NAME_TAIL)
-    // Claude Code goes on writing its own title after the user chose a name.
-    let own = last_name(lines, "custom-title", "customTitle")
-    if own.is_empty() { last_name(lines, "ai-title", "aiTitle") } else { own }
+priv fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+/// What a file said at the last look: how long it was, a mark of that part, and the names in it.
+priv struct KnownName { at: f64 = 0.0, len: u64 = 0, mark: u64 = 0, own: Option<str> = .None, other: Option<str> = .None }
+priv fn KnownName.name(k: KnownName) -> str { let own = k.own.clone() ?? ""; if own.is_empty() { k.other.clone() ?? "" } else { own } }
+priv fn KnownName.read(old: KnownName, path: str, tool: str, id: str) -> Option<KnownName> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return .None }
+    if st.kind != .File { return .None }
+    let at = st.modified.ns.to_f64() / 1000000.0
+    if old.len > 0 && old.at == at { return .Some(old.clone()) }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    let most_read = if tool == "codex" { NAME_INDEX } else { NAME_TAIL }
+    // OMP's names are at the beginning, where it writes them again.
+    let from: u64 = if tool == "omp" || st.len <= NAME_HEAD + most_read { 0 } else { st.len - most_read }
+    let grown = old.len > 0 && st.len >= old.len && cost_mark(fd, old.len) == old.mark
+    // All that is new, from the last line on, which may have been cut.
+    if grown && from > 0 {
+        let since: u64 = if old.len > NAME_LINE { old.len - NAME_LINE - 1 } else { 0 }
+        if since < from { from = if st.len - since > NAME_GAIN { st.len - NAME_GAIN } else { since } }
+    }
+    let end = names_in(tool, short_lines(fd, from, if tool == "omp" { NAME_HEAD } else { st.len - from }), id)
+    // While a log only grows, the names that it had still count when the end has none: the last of them can be in the part
+    // that stays unread, and an older one at the beginning.
+    let start = if grown { (old.own.clone(), old.other.clone()) } else { names_in(tool, if from == 0 || tool == "codex" { [] } else { short_lines(fd, 0, NAME_HEAD) }, id) }
+    let mark = cost_mark(fd, st.len)
+    std.sys.Fs.close_quiet(move fd)
+    .Some(KnownName { at, len: st.len, mark, own: either(end.0, start.0), other: either(end.1, start.1) })
 }
-/// The names of the last look, by file and session, so that only a file that changed is read again. They stay in memory.
-pub struct NameBook { priv seen: Map<str, (f64, str)> = Map.new() }
+/// The names of the last looks, by file and session. A file that did not change is not read again. They stay in memory.
+pub struct NameBook { priv seen: Map<str, KnownName> = Map.new() }
 /// Gives the agents whose log is known their names.
 pub fn NameBook.name(mut book: NameBook, mut all: Vec<Agent>) needs { std.sys.Fs } {
-    let next: Map<str, (f64, str)> = Map.new()
+    let now: Map<str, KnownName> = Map.new()
     for i in 0..all.len() {
         let log = all[i].log.clone()
         if log.is_empty() { continue }
-        let codex = all[i].info.provider == "codex"
-        if codex && all[i].session.is_empty() { all[i].session = (codex_opening(log) ?? continue).session }
-        let file = if codex { codex_index(log) } else { log.clone() }
-        let at = if file.is_empty() { 0.0 } else { agent_stamp(file) }
-        if at == 0.0 { continue }
+        let tool = all[i].info.dialect ?? all[i].info.provider
+        if tool == "codex" && all[i].session.is_empty() { all[i].session = (codex_opening(log) ?? continue).session }
+        let file = if tool == "codex" { codex_index(log) } else { log.clone() }
+        if file.is_empty() { continue }
         let key = "$file\t${all[i].session}"
-        let old = book.seen.lookup(key) ?? (0.0, "")
-        let name = if old.0 == at { old.1.clone() } else { match all[i].info.dialect ?? all[i].info.provider {
-            "codex" => codex_name(file, all[i].session)
-            "claude" => claude_name(file)
-            "omp" => omp_name(file)
-            _ => last_name(short_lines(file, NAME_HEAD, NAME_TAIL), "session_info", "name")
-        } }
-        if !name.is_empty() { all[i].info.sessionName = .Some(name.clone()) }
-        next.insert(key, (at, name))
+        let k = (book.seen.lookup(key) ?? KnownName {}).read(file, tool, all[i].session) ?? continue
+        all[i].named = k.name()
+        if !all[i].named.is_empty() { all[i].info.sessionName = .Some(tidy_name(all[i].named)) }
+        now.insert(key.clone(), k.clone())
+        // Also those of other agents stay, because it can be uncertain for a while whose log is whose.
+        book.seen.insert(key, k)
     }
-    book.seen = next
+    if book.seen.len() > NAMES_KEPT { book.seen = now }
 }

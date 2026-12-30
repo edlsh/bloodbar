@@ -245,8 +245,9 @@ The tile shows the account you chose last, and any other one that runs out early
 For Droid, Command Code, Venice, Xiaomi MiMo and Groq, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
 **Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
 For Groq, **Automatic** uses the browser when there is no key or the key gives no figures, but only if another provider that is on
-already reads your browsers, or you turn on **Use browser sign-in** for Groq. Only Enterprise keys give live rates; the browser
-session shows spend, tokens and models of the last 30 days (UTC) for every account.
+already reads your browsers, or you turn on **Use browser sign-in** for Groq. Command Code and Xiaomi MiMo count only with
+**Browser session** as their source, because with a key they read no browser. Only Enterprise keys give live rates; the browser session
+shows spend, tokens and models of the last 30 days (UTC) for every account.
 
 Kilo's settings list your organizations after **Check Now**. Turn one on to see its credits next to your personal account.
 

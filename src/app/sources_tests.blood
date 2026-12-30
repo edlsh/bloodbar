@@ -36,7 +36,7 @@ layer Keys.Shut(folder: str, saved: bool): Keys needs { std.sys.Fs } {
     }
     fn internet(server: str, prompt: bool) -> Secret { .Missing }
 }
-priv struct SrcTry { id: str, mode: str = "auto", env: Vec<str> = [], replies: Vec<CaseReply> = [], files: Vec<CaseHeader> = [], shut: bool = false, also: Vec<str> = [], cookies: str = "" }
+priv struct SrcTry { id: str, mode: str = "auto", env: Vec<str> = [], replies: Vec<CaseReply> = [], files: Vec<CaseHeader> = [], shut: bool = false, also: Vec<str> = [], cookies: str = "", keeps: bool = false }
 /// One check as the app makes it. Returns the report and the requests.
 priv fn SrcTry.at(c: SrcTry, folder: str) -> (Report, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
     let _ = try std.sys.write_text("$folder/sent.txt", "")
@@ -47,7 +47,11 @@ priv fn SrcTry.at(c: SrcTry, folder: str) -> (Report, str) needs { std.sys.Env, 
     if !c.cookies.is_empty() { s.cookies.insert(c.id.clone(), c.cookies.clone()) }
     assert set_mode(mut s, wiring(c.id) ?? Wiring { id: "", name: "", labels: [] }, c.mode)
     let _ = try std.sys.write_text("$folder/looked.txt", "")
-    let r = provide { Http.Sourced(folder, c.replies), Keys.Shut(folder, c.shut), Tool.Fixed(c.files, []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(c.id, s, at, "", false, mut k) }
+    let k = BrowserKeys {}
+    let r = provide { Http.Sourced(folder, c.replies), Keys.Shut(folder, c.shut), Tool.Fixed(c.files, []) } {
+        // With `keeps`, this check knows what the ones before it noted.
+        if c.keeps { provide { Memory.File(folder, "") } { fetch_report(c.id, s, at, "", false, mut k) } } else { provide { Memory.Fixed([]) } { fetch_report(c.id, s, at, "", false, mut k) } }
+    }
     (r, file_text("$folder/sent.txt"))
 }
 /// The same for other test files, which cannot reach a method of this one.
@@ -454,4 +458,56 @@ priv fn src_as(folder: str, route: str, name: str, value: str, replies: Vec<Case
     let sessions: Vec<Session> = if name.is_empty() { [Session { id: "Chrome/Default/x", header: value.clone() }] } else { [] }
     let set: Vec<(str, str)> = if name.is_empty() { [] } else { [(name.clone(), value.clone())] }
     provide { Http.Sourced(folder, replies), Tool.Fixed([], []), Memory.File(folder, "") } { try run_provider(route, SRC_NOW, "UTC", set_of(set), sessions) }
+}
+/// Refuses every request with one of these words in a header or in its body, and answers the others like `Http.Sourced`.
+layer Http.Ended(folder: str, ended: Vec<str>, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } { src_note(folder, a); if src_ended(a, ended) { Reply { status: 401, body: "{}", url: a.url.clone() } } else { src_reply(a, replies)? } }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { src_note(folder, a); out.push(if src_ended(a, ended) { .Ok(Reply { status: 401, body: "{}", url: a.url.clone() }) } else { try src_reply(a, replies) }) }; out }
+}
+priv fn src_ended(a: Ask, ended: Vec<str>) -> bool { ended.any { word => a.body.contains(word) || a.headers.any({ h => h.value.contains(word) }) } }
+/// One check with several sign-ins, of which some have ended.
+priv fn src_many(folder: str, route: str, set: Vec<(str, str)>, cookies: Vec<str>, files: Vec<CaseHeader>, ended: Vec<str>, replies: Vec<CaseReply>) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let sessions: Vec<Session> = []
+    for c in cookies { sessions.push(Session { id: "Chrome/Profile ${sessions.len()}/x", header: c.clone() }) }
+    provide { Http.Ended(folder, ended, replies), Tool.Fixed(files, []), Memory.File(folder, "") } { try run_provider(route, SRC_NOW, "UTC", set_of(set), sessions) }
+}
+test "a short outage keeps the figures also when another sign-in is tried before the one that brought them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sources")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let summary = src_answer("/api/usage-summary", 200, "{\"membershipType\":\"pro\",\"individualUsage\":{\"plan\":{\"totalPercentUsed\":41}}}")
+        // Cookies of an ended sign-in, of the one that works, and of a new one.
+        let cases: Vec<(str, str, str, str, str, Vec<CaseReply>)> = [
+            ("groq-web", "groq", "stytch_session=ended", "stytch_session=works", "stytch_session=fresh", [groq_trade(groq_mine()), groq_used()])
+            ("cursor", "cursor", "wos-session=ended", "wos-session=works", "wos-session=fresh", [summary])
+            ("augment", "augment", "_session=ended", "_session=works", "_session=fresh", aug_site(200, "{}"))
+        ]
+        for (route, kind, ended_one, works_one, fresh_one, answers) in cases {
+            let (ended, works, fresh) = (ended_one.clone(), works_one.clone(), fresh_one.clone())
+            for trouble in [CaseReply { matches: "https://", error: "no answer" }, src_answer("https://", 503, "")] {
+                let good = src_many(f, route, [], [ended.clone(), works.clone()], [], ["ended"], answers)
+                // The first one tried cannot be told to have ended now.
+                assert src_stays(good, src_many(f, route, [], [ended.clone(), works.clone()], [], [], [trouble.clone()]), kind)
+                assert src_stays(good, src_many(f, route, [], [works.clone()], [], [], [trouble.clone()]), kind)
+                // Another account in the place of either of them.
+                assert !src_stays(good, src_many(f, route, [], [ended.clone(), fresh.clone()], [], [], [trouble.clone()]), kind)
+                assert !src_stays(good, src_many(f, route, [], [fresh.clone(), works.clone()], [], [], [trouble.clone()]), kind)
+                assert !src_stays(good, src_many(f, route, [], [ended.clone()], [], [], [trouble.clone()]), kind)
+                assert !src_stays(good, src_many(f, route, [], [ended.clone(), fresh.clone()], [], ["ended"], [trouble.clone()]), kind)
+            }
+        }
+        // Kilo's key has ended, and its tool is signed in.
+        let tool: fn(str) -> Vec<CaseHeader> = { who => [CaseHeader { name: "/home/ada/.local/share/kilo/auth.json", value: "{\"kilo\":{\"access\":\"$who\"}}" }] }
+        let set: Vec<(str, str)> = [("HOME", "/home/ada"), ("KILO_API_KEY", "ended")]
+        let good = src_many(f, "kilo", set, [], tool("works"), ["ended"], [src_answer("https://app.kilo.ai", 200, kilo_batch(8, 20, "{\"subscription\":null}"))])
+        let gone: Vec<CaseReply> = [src_answer("https://", 503, "")]
+        assert src_stays(good, src_many(f, "kilo", set, [], tool("works"), [], gone), "kilo")
+        assert !src_stays(good, src_many(f, "kilo", set, [], tool("fresh"), [], gone), "kilo")
+        assert !src_stays(good, src_many(f, "kilo", [("HOME", "/home/ada"), ("KILO_API_KEY", "fresh")], [], tool("works"), [], gone), "kilo")
+        let api = set.clone()
+        api.push(("SOURCE_MODE", "api"))
+        assert !src_stays(good, src_many(f, "kilo", api, [], tool("works"), [], gone), "kilo")
+        assert !file_text("$f/state.json").contains("works") && !file_text("$f/state.json").contains("ended")
+    }
 }

@@ -21,9 +21,9 @@ Item {
         }
         function figures(more) {
             return JSON.stringify(Object.assign({version: 1, busy: false, failed: false, providers: [
-                {id: "codex", name: "Codex", icon: "codex", figure: "76% left", summary: "76% left", note: "", old: false, quotas: [quota("Session", 24), quota("Weekly", 60, {warn: true, reset: "4d 9h", forecast: "Runs out in 3d 18h, 14h 21m early"})]},
-                {id: "claude", name: "Claude", icon: "claude", figure: "38% left", summary: "38% left", note: "", old: false, quotas: [quota("Session", 62), quota("Weekly", 31)]},
-                {id: "exa", name: "Exa", icon: "no-such-icon", figure: "$7.00", summary: "$7.00", note: "", old: false, quotas: []}]}, more || {}));
+                {id: "codex", name: "Codex", icon: "codex", figure: "76% left", summary: "76% left", note: "", old: false, kept: false, quotas: [quota("Session", 24), quota("Weekly", 60, {warn: true, reset: "4d 9h", forecast: "Runs out in 3d 18h, 14h 21m early"})]},
+                {id: "claude", name: "Claude", icon: "claude", figure: "38% left", summary: "38% left", note: "", old: false, kept: false, quotas: [quota("Session", 62), quota("Weekly", 31)]},
+                {id: "exa", name: "Exa", icon: "no-such-icon", figure: "$7.00", summary: "$7.00", note: "", old: false, kept: false, quotas: []}]}, more || {}));
         }
         function all(item, found) {
             found = found || [];
@@ -111,6 +111,15 @@ Item {
             compare(one.opened, true);
             keyClick(Qt.Key_Escape);
             compare(one.opened, false);
+        }
+        function test_asks_one_question_at_a_time() {
+            compare(reader().starts, 1);
+            one.poll();
+            one.open();
+            compare(reader().starts, 1);
+            reader().answer(figures(), 0);
+            one.poll();
+            compare(reader().starts, 2);
         }
         function test_asks_rarely_while_closed() {
             function pauses() { return Array.from(one.data).filter(x => x.repeat === true && x.running).map(x => x.interval); }

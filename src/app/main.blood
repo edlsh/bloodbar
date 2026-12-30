@@ -12,8 +12,9 @@ bloodbar hooks watch [--provider ID] [--interval SECONDS] [--json]
 bloodbar plugins list|inspect ID|approve ID DIGEST [ADDRESS...]|disable ID|fetch ID [--json] [--log]
 bloodbar plugin secret set|unset ID KEY             reads a plugin key from standard input
 bloodbar sessions [--json|--json-v2] | sessions focus ID    running Codex, Claude Code, Pi and OMP agents
+bloodbar sessions --remote [--json]                those on the computers named in Settings, through your SSH
 bloodbar cards [--brief] [--provider ID|both|all] [--no-cost] [--no-color]     quotas as cards, or as one short table
-               [--account NAME|--account-index N|--all-accounts] [--source auto|api|cli|...]
+               [--account NAME|--account-index N|--all-accounts] [--source auto|api|cli|...] [--timeout SECONDS]
 bloodbar dashboard [--pretty] [--all-accounts] [--identity full|redacted|none] [--no-cost] [--timeout 30] [--output FILE]
                                                    one snapshot as JSON for other programs
 bloodbar serve [--port 8080] [--host 127.0.0.1] [--allow-plain-http] [--refresh-interval 60] [--request-timeout 30]
@@ -24,6 +25,7 @@ bloodbar guard --provider ID [--min-remaining 10] [--window session|weekly] [--f
                [--account NAME|--account-index N] [--source auto|api|cli|...] [--timeout SECONDS]
 bloodbar diagnose [--provider ID|both|all] [--json] [--pretty] [--output FILE]     asks now and says what was tried, without
                                                    keys, account names or answers, so you can send it to someone
+                                                   --verbose with usage, guard or diagnose says each step at once
 bloodbar providers [--json]                        every provider, and what it needs
 bloodbar enable|disable --provider ID
 bloodbar source --provider ID --set auto|api|cli|oauth|web|...
@@ -36,7 +38,9 @@ bloodbar login --provider ID [--with tool|github|app|web|switch]   signs in; an 
 bloodbar profiles                                  the browser profiles that an account can use as its BROWSER_PROFILE
 bloodbar allow --provider ID --name ITEM            approve one locked item listed by usage
 bloodbar settings [PANE|PROVIDER]                  opens the settings window
-bloodbar cost [--provider codex|claude|both] [--json]   what the session logs on this Mac add up to
+bloodbar cost [--provider ID|both] [--json] [--pretty]   what the session logs on this Mac add up to
+               [--days N|--period month-to-date|all] [--group-by project|session|--breakdown] [--summary-only]
+               [--remote HOST]                     also the Codex costs of another computer, through your SSH
 bloodbar feed set|off                              quotas for T3 Code at http://127.0.0.1:59744/limits, while the menu
                                                    bar app runs; set reads the token from standard input
 bloodbar claude-statusline | antigravity-statusline [--provider ID]   save a status line for one account
@@ -61,7 +65,7 @@ priv fn options(args: Vec<str>) -> Option<Options> {
     let o = Options {}
     let i: u64 = 0
     while i < args.len() {
-        let a = args[i].clone()
+        let a = if args[i] == "-v" { "--verbose" } else { args[i].clone() }
         i += 1
         if !a.starts_with("--") {
             if o.command.is_empty() { o.command = a } else if o.verb.is_empty() && (o.command == "key" || o.command == "feed" || o.command == "web" || o.command == "update" || o.command == "settings" || o.command == "account" || o.command == "window") { o.verb = a } else { return .None }
@@ -69,15 +73,19 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         }
         let name = a[2..a.len()].clone()
         match name {
-            "json" | "pretty" | "fresh" | "fail-open" | "lines" | "no-cost" | "brief" | "no-color" | "all-accounts" | "allow-plain-http" => o.flags.insert(name, "1")
-            "provider" | "min-remaining" | "window" | "set" | "name" | "value" | "with" | "identity" | "timeout" | "output" | "host" | "port" | "refresh-interval" | "request-timeout" | "account" | "account-index" | "source" => {
+            "json" | "pretty" | "fresh" | "verbose" | "fail-open" | "lines" | "no-cost" | "brief" | "no-color" | "all-accounts" | "allow-plain-http" | "breakdown" | "summary-only" => o.flags.insert(name, "1")
+            "provider" | "min-remaining" | "window" | "set" | "name" | "value" | "with" | "identity" | "timeout" | "output" | "host" | "port" | "refresh-interval" | "request-timeout" | "account" | "account-index" | "source" | "days" | "period" | "group-by" | "remote" => {
                 if i >= args.len() { return .None }
-                o.flags.insert(name, args[i].clone())
+                // Two of them must not look like one.
+                let value = if name == "remote" && o.on(name) { "${o.flag(name)},${args[i]}" } else { args[i].clone() }
+                o.flags.insert(name, value)
                 i += 1
             }
             _ => return .None
         }
     }
+    // diagnose names the option that it refuses, see stray_in_diagnose.
+    if o.command != "cost" && o.command != "diagnose" { for name in COST_FLAGS { if o.on(name) { return .None } } }
     if o.on("provider") { o.flags.insert("provider", providers_named(o.flag("provider"))) }
     .Some(o)
 }
@@ -187,6 +195,7 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
                 let problem = add_account(mut s, id, o.flag("name"))
                 if !problem.is_empty() { return refuse(o, problem) }
             } else if o.verb == "rename" {
+                if !o.on("name") { return refuse(o, "Give the new name with --name. Use --name \"\" to clear it.") }
                 let problem = rename_account(mut s, id, o.flag("name"))
                 if !problem.is_empty() { return refuse(o, problem) }
             } else { return refuse(o, "Use bloodbar account add, rename or remove.") }
@@ -230,50 +239,67 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
         news = "Keychain access is off. The account's saved keys stay in the Keychain and will be deleted when you turn access back on under Settings, Advanced."
     }
     if !save_settings(folder, s) { return refuse(o, "Could not save the settings.") }
+    if o.command == "set" && o.flag("name") == LOCAL_COSTS && !counts_logs(id, s) { let _ = drop_more_costs(folder, id, more_folders(id, s, account_place(at, id, s)), 3) }
     // Not on standard output, which the Linux desktop reads as JSON.
     if !news.is_empty() { std.sys.Stdio.eprintln(news) }
     if before is .Some(old) { drop_details(folder, old, target) }
-    if removing && !drop_own_folder(folder, target) { return refuse(o, "The account was removed, but some of its private files could not be deleted.") }
+    if removing { let left = forget_account(folder, target); if !left.is_empty() { return refuse(o, left) } }
     0
 }
 
-priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+/// The line for today in the plain text of `bloodbar cost`. A scan that did not finish says nothing about today.
+priv fn cost_today_line(h: History, today: f64, short_today: bool) -> str {
+    if h.historyLabel == COSTS_SO_FAR { "  Today: not known  ·  not all logs were read yet" } else { "  Today: ${cost_words(.Some(today), short_today, h.currency)}" }
+}
+priv fn cost_command(s: Settings, at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     let named = o.flag("provider")
     let ids: Vec<str> = []
-    if named.is_empty() { ids = s.providers.filter { x => kind_of(x) == "codex" || kind_of(x) == "claude" } } else {
+    if named.is_empty() { ids = s.providers.filter { x => counts_logs(x, s) } } else {
         for x in named.split(",") {
-            if !is_known(x, s) || (kind_of(x) != "codex" && kind_of(x) != "claude") { return refuse(o, "Costs are for codex and claude.") }
+            if !is_known(x, s) || !counts_logs(x, s) { return refuse(o, "Costs are for codex and claude, and for antigravity, grok and muse once you turn that on in their settings.") }
             if !ids.contains(x) { ids.push(x.clone()) }
         }
     }
     let all: Vec<Report> = []
+    let rules = proxy_rules(s.proxy, at)
+    let f = CostFlags { days: o.flags.lookup("days"), period: o.flags.lookup("period"), group: o.flags.lookup("group-by"), remote: o.flags.lookup("remote"), breakdown: o.on("breakdown"), summary: o.on("summary-only"), json: o.on("json"), pretty: o.on("pretty") }
+    if f.any() { return match provide { Http.Curl(at.folder, rules) } { cost_details(ids, s, at, f) } { .Ok((text, code)) => { if !text.is_empty() { say(text) }; code }, .Err(why) => refuse(o, why) } }
     for x in ids {
         let r = Report { provider: x.clone(), at: std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
-        provide { Http.Curl(at.folder) } { scan_costs(mut r, account_place(at, x, s)) }
+        provide { Http.Curl(at.folder, rules) } { scan_costs(mut r, account_place(at, x, s), at, s) }
         all.push(r)
     }
-    if o.on("lines") { for r in all { say(std.json.encode(r)) }; return 0 }
-    if o.on("json") { say(std.json.encode(all)); return 0 }
+    if o.on("lines") { for r in all { say(cost_json(r, false)) }; return 0 }
+    if o.on("json") { say(cost_json(all, o.on("pretty"))); return 0 }
     for r in all {
         say(shown_names(s).name(r.provider))
-        let .Some(h) = shown_costs(r) else { say("  No sessions in the last 30 days"); continue }
+        // The entries that are shown leave these out.
+        let unfinished: u64 = 0
+        if r.costs is .Some(all) { for e in all.entries { unfinished += e.incompleteRequestCount ?? 0 } }
+        let rest = if unfinished > 0 { "  ·  ${requests_text(unfinished.to_f64(), "unfinished")}" } else { "" }
+        let .Some(h) = shown_costs(r) else { say(if unfinished > 0 { "  Last 30 days: cost not known$rest" } else if !costs_note(r).is_empty() { "  ${costs_note(r)}" } else if r.hint.is_empty() { "  No sessions in the last 30 days" } else { "  ${r.hint}" }); continue }
         let today = 0.0
         let tokens = 0.0
         let total = 0.0
-        let names: Vec<(str, f64)> = []
+        let short = h.short == .Some(true)
+        let short_today = false
+        let names: Vec<(str, f64, bool)> = []
         for e in h.entries {
             total += e.cost
             tokens += e.inputTokens + e.outputTokens
-            if e.date == h.windowEnd { today += e.cost }
+            let unpriced = e.unpriced()
+            short = short || unpriced
+            if e.date == h.windowEnd { today += e.cost; short_today = short_today || unpriced }
             let name = e.model ?? "unknown"
             let known = false
-            for i in 0..names.len() { if names[i].0 == name { names[i].1 += e.cost; known = true } }
-            if !known { names.push((name.clone(), e.cost)) }
+            for i in 0..names.len() { if names[i].0 == name { names[i].1 += e.cost; names[i].2 = names[i].2 || unpriced; known = true } }
+            if !known { names.push((name.clone(), e.cost, unpriced)) }
         }
         names.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
-        say("  Today: ${money_in(today, h.currency)}")
-        say("  ${h.historyLabel}: ${money_in(total, h.currency)}  ·  ${compact(tokens)} tokens")
-        for (name, cost) in names { say("    $name: ${money_in(cost, h.currency)}") }
+        say(cost_today_line(h, today, short_today))
+        say("  ${h.historyLabel}: ${cost_words(.Some(total), short, h.currency)}  ·  ${compact(tokens)} tokens$rest")
+        for (name, cost, unpriced) in names { say("    ${plain_line(name)}: ${cost_words(.Some(cost), unpriced, h.currency)}") }
+        if h.note is .Some(t) { say("  $t") }
     }
     0
 }
@@ -310,10 +336,18 @@ priv fn keep_line(folder: str, name: str) -> u8 needs { std.sys.Stdio, std.sys.F
 }
 
 priv fn call_flags(o: Options) -> CallFlags { CallFlags { provider: o.flag("provider"), account: o.flags.lookup("account"), number: o.flags.lookup("account-index"), all: o.on("all-accounts"), source: o.flags.lookup("source") } }
-priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, Crypt, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Family, Keys, Http, Crypt, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let reports: Vec<Report> = []
+    let code = query_for(saved, at, o, mut reports)
+    let book = LogBook {}
+    if !o.on("lines") { book.add(at.folder, saved, reports) }
+    code
+}
+priv fn query_for(saved: Settings, at: Place, o: Options, mut reports: Vec<Report>) -> u8 needs { Family, Keys, Http, Crypt, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     let id = o.flag("provider")
     let guard_mode = o.command == "guard"
     let diagnoses = o.command == "diagnose"
+    let loud = o.on("verbose")
     if diagnoses { let stray = stray_in_diagnose(o.flags.keys_view()); if !stray.is_empty() { return refuse(o, stray) } }
     // Raw reports, which have the service's words and account names in them, so never for diagnose.
     let lines = o.on("lines") && !diagnoses
@@ -322,7 +356,6 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
     let ids = call.ids.clone()
     if guard_mode && o.on("all-accounts") { return refuse(o, "guard checks one account. Name it with --account or --account-index.") }
     if guard_mode && (id.is_empty() || id == "all" || ids.len() != 1) { return refuse(o, "Choose one provider. Run bloodbar providers.") }
-    let reports: Vec<Report> = []
     let item = if o.command == "allow" { o.flag("name") } else { "" }
     if o.command == "allow" && !valid_approval(id, item, s) { return refuse(o, "Choose one --provider and --name from bloodbar usage. Bulk approval is not supported.") }
     // Don't queue another dialog behind one that is already open in another process.
@@ -332,10 +365,12 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
     let keys = BrowserKeys {}
     let limit = if o.command == "allow" { 0.0 } else { limit_of(o.flag("timeout")) ?? return refuse(o, LIMITS) }
     let until = end_after(limit)
-    // Each provider then has a program of its own that can be stopped.
+    // With a limit each provider has a copy of its own, which can be stopped whatever it waits for. A copy takes time to start, and
+    // scripts call guard often, so there is none without a limit.
     let apart = limit > 0.0 && !lines
+    if !apart { mind_signals() }
     if apart {
-        let ask = CopyAsk { want: if o.on("no-cost") || diagnoses { .Quota } else { .All }, check: guard_mode, fresh: o.on("fresh"), source: o.flags.lookup("source") }
+        let ask = CopyAsk { want: if o.on("no-cost") || diagnoses { .Quota } else { .All }, check: guard_mode, fresh: o.on("fresh"), loud, source: o.flags.lookup("source") }
         reports = collect_with(std.sys.Process.self_path() ?? "", at, ids, ask, limit) ?? return 130
     }
     for x in if apart { [] } else { ids.clone() } {
@@ -348,17 +383,19 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
             if login_tool(kind_of(x)) is .Some((tool, _)) { let _ = find_tool(place, tool, ask) }
             if x == "claude" && switcher_on(s, SWAP) { let _ = find_tool(place, switcher_program(s, place, SWAP), ask) }
         }
-        let r = provide { Tool.Mac(place, ask), Memory.File(at.folder, account_of(x)) } { provide { Http.Until(until), Memory.Until(until) } { fetch_report(x, s, place, item, o.on("fresh"), mut keys) } }
+        let r = provide { Tool.Mac(place, ask), Memory.File(at.folder, account_of(x)) } { provide { Http.Until(until), Memory.Until(until) } { if loud { provide { Notes.Aloud(log_who(x, s)) } { fetch_aloud(x, s, place, item, o.on("fresh"), mut keys) } } else { fetch_report(x, s, place, item, o.on("fresh"), mut keys) } } }
+        if r.usage.is_none() && (login_tool(kind_of(x)).is_some() || kind_of(x) == "bedrock") { r.error.push(no_tools_words(at.folder, until)) }
         // What was tried until then says what took so long.
         if r.usage.is_none() && time_over(until) { r = Report { details: r.details.clone(), ..timed_out(x, r.at) } }
         if !guard_mode { add_programs(mut r, place) }
+        if loud { say_programs(log_who(x, s), r) }
         // Whoever set the limit has at least the quota when the rest takes too long.
         if lines && until > 0 && !guard_mode { say(std.json.encode(r)) }
         if !guard_mode && !diagnoses && !time_over(until) {
-            if !o.on("no-cost") { provide { Http.Until(until) } { scan_costs(mut r, place) } }
+            if !o.on("no-cost") { provide { Http.Until(until) } { scan_costs(mut r, place, at, s) } }
             r.switchers = provide { Tool.Mac(place, ask) } { claude_switchers(r, s, place) }
             if s.incidents {
-                let status = provide { Http.Curl(at.folder), Memory.File(at.folder, "") } { provide { Http.Until(until), Memory.Until(until) } { service_status(x, r.at) } }
+                let status = provide { Memory.File(at.folder, "") } { provide { Http.Until(until), Memory.Until(until) } { service_status(x, r.at) } }
                 r.statusKnown = status.0
                 r.trouble = status.1
             }
@@ -418,7 +455,7 @@ priv fn login_github(home: str, id: str, s: Settings) -> str needs { Hands, Http
     }
     "The code has expired. Start again."
 }
-priv fn login_command(s: Settings, at: Place, program: str, o: Options) -> u8 needs { Hands, Keys, Http, Crypt, KeychainItems, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+priv fn login_command(s: Settings, at: Place, program: str, o: Options) -> u8 needs { Family, Hands, Keys, Http, Crypt, KeychainItems, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     let id = o.flag("provider")
     let .Some(w) = wiring(id) else { return refuse(o, "Unknown provider. Run bloodbar providers.") }
     if !is_known(id, s) { return refuse(o, "There is no account $id. Add it with bloodbar account add.") }
@@ -454,7 +491,7 @@ priv fn login_command(s: Settings, at: Place, program: str, o: Options) -> u8 ne
 }
 
 // Only a provider's own tool can sign in or out on Linux. It asks its questions in this terminal.
-priv fn linux_sign(s: Settings, at: Place, program: str, o: Options) -> u8 needs { Keys, Http, Crypt, KeychainItems, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+priv fn linux_sign(s: Settings, at: Place, program: str, o: Options) -> u8 needs { Family, Keys, Http, Crypt, KeychainItems, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     let id = o.flag("provider")
     let .Some(w) = wiring(id) else { return refuse(o, "Unknown provider. Run bloodbar providers.") }
     if !is_known(id, s) { return refuse(o, "There is no account $id. Add it with bloodbar account add.") }
@@ -494,7 +531,7 @@ priv fn here() -> Place needs { std.sys.Env } {
     at
 }
 pub fn main() -> u8 {
-    provide { std.sys.Host, Security, Crypt } { provide { KeychainGate.Mine(here().folder) } {
+    provide { std.sys.Host, Security, Crypt, Family } { provide { KeychainGate.Mine(here().folder) } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") || args.contains("help") {
             let whole = HELP.clone()
@@ -511,8 +548,10 @@ pub fn main() -> u8 {
         }
         if args.contains("--version") { say("BloodBar $VERSION"); return 0 }
         if std.os.target_os() == 1u8 && is_notice(args) { return provide { Cocoa, Canvas, Notices } { notify() } }
+        if std.os.target_os() == 1u8 && is_banner(args) { return provide { Cocoa, Canvas, Kit, Banner } { show_banner(settings_folder(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("BLOODBAR_HOME") ?? ""), args) } }
         if args.get_cloned(0) == .Some("sessions") {
             let at = here()
+            if args.contains("--remote") { return remote_command(args, at, load_settings(at.folder) ?? Settings {}) }
             return provide { LocalAgents, Cocoa, AgentSystem, AgentDesk.Mac } { sessions_command(args, at, load_settings(at.folder) ?? Settings {}) }
         }
         if args.get_cloned(0) == .Some("plugins") || args.get_cloned(0) == .Some("plugin") {
@@ -526,7 +565,7 @@ pub fn main() -> u8 {
         if !stray.is_empty() { std.sys.Stdio.eprintln(stray); return 64 }
         let at = here()
         let .Some(s) = load_settings(at.folder) else { return refuse(o, "Could not read ${at.folder}/config.json.") }
-        if !s.keychainOff && s.keysToDelete.len() > 0 && sweep_keys(at.home, at.folder) { if load_settings(at.folder) is .Some(later) { s = later.clone() } }
+        if !keychain_is_off(s) && s.keysToDelete.len() > 0 && sweep_keys(at.home, at.folder) { if load_settings(at.folder) is .Some(later) { s = later.clone() } }
         if o.command == "claude-statusline" || o.command == "antigravity-statusline" {
             let kind = if o.command == "claude-statusline" { "claude" } else { "antigravity" }
             let id = if o.on("provider") { o.flag("provider") } else { kind.clone() }
@@ -548,15 +587,15 @@ pub fn main() -> u8 {
             if o.command == "tool-version" { say(tool_version(at, s, kind_of(o.flag("provider")))); return 0 }
             if o.command == "first-start" { let _ = first_start(at); return 0 }
             if o.command == "widget-sync" { return provide { Cocoa, Notices, Widgets } { widget_sync(program, at) } }
-            if o.command == "settings" { return provide { Cocoa, Canvas, Kit, LocalAgents, AgentSystem, AgentAsk } { settings_app(at, program, o.verb) } }
+            if o.command == "settings" { return provide { Cocoa, Canvas, Kit, LocalAgents, AgentSystem, AgentAsk, KeySystemC, KeySystem.Mac, KeyEvents } { settings_app(at, program, o.verb) } }
             // Settings opens instead when nothing else could.
-            if o.command == "start-sign-in" { return provide { Cocoa, Canvas, Kit, LocalAgents, AgentSystem, AgentAsk } { provide { Hands.Mac(at.home) } { if begin_sign_in(at, program, s, o.flag("provider"), o.flag("with")) { 0 } else { settings_app(at, program, o.flag("provider")) } } } }
-            if o.command == "menu" || (args.is_empty() && program.ends_with(".app/Contents/MacOS/BloodBar")) { return provide { Cocoa, Canvas, LocalAgents, AgentSystem } { provide { Power.Mac, AgentDesk.Mac } { menu_app(at, program, s) } } }
+            if o.command == "start-sign-in" { return provide { Cocoa, Canvas, Kit, LocalAgents, AgentSystem, AgentAsk, KeySystemC, KeySystem.Mac, KeyEvents } { provide { Hands.Mac(at.home) } { if begin_sign_in(at, program, s, o.flag("provider"), o.flag("with")) { 0 } else { settings_app(at, program, o.flag("provider")) } } } }
+            if o.command == "menu" || (args.is_empty() && program.ends_with(".app/Contents/MacOS/BloodBar")) { return provide { Cocoa, Canvas, LocalAgents, AgentSystem, KeySystemC, KeySystem.Mac, KeyEvents } { provide { Power.Mac, AgentDesk.Mac, HotKeys.Mac } { menu_app(at, program, s) } } }
         } else {
             if o.command == "window" && o.verb != "figures" && o.verb != "refresh" && o.verb != "quit" && o.verb != "background" && o.verb != "small" { return refuse(o, "Use bloodbar window figures, refresh, quit, background or small.") }
             if o.command == "settings" || o.command == "menu" || o.command == "window" { return provide { std.sys.ProcSys } { linux_desktop(program, o) } }
             if o.command == "desktop-choices" { say(desktop_choices(s)); return 0 }
-            if o.command == "desktop-setup" { let (tools, lost) = sign_in_tools(at, s); say(desktop_setup(s, tools, starts_at_login(at, program), has_keyring(), lost)); return 0 }
+            if o.command == "desktop-setup" { let (tools, lost) = sign_in_tools(at, s); say(desktop_setup(s, all_reports(at.folder), tools, starts_at_login(at, program), has_keyring(), lost)); return 0 }
             if o.command == "desktop-change" { let problem = desktop_change(at, program, o.flag("name"), o.flag("value")); return if problem.is_empty() { 0 } else { refuse(o, problem) } }
             if o.command == "desktop-data" {
                 let how = o.flag("set")
@@ -565,24 +604,25 @@ pub fn main() -> u8 {
             }
             if o.command == "login" || o.command == "logout" {
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
-                return provide { Keys.Login(at.home), Http.Curl(at.folder) } { linux_sign(s, at, program, o) }
+                return provide { Keys.Login(at.home), Http.Curl(at.folder, proxy_rules(s.proxy, at)) } { linux_sign(s, at, program, o) }
             }
             if o.command == "profiles" || o.command == "browser" {
                 return refuse(o, "Browser and app sign-in are Mac-only. Use a provider CLI, an environment variable, or bloodbar key set.")
             }
         }
+        if o.on("verbose") && !["", "usage", "guard", "diagnose"].any({ x => x == o.command }) { return refuse(o, "--verbose is only for usage, guard and diagnose.") }
         if is_headless(o.command) { return headless_command(o.command, program, at, s, headless_flags(o)) }
         match o.command {
             "" | "usage" | "guard" | "allow" | "diagnose" => {
                 sweep_requests(at.folder, std.sys.Clock.wall().ns)
                 sweep_switches(at, std.sys.Clock.wall().ns)
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
-                provide { Keys.Login(at.home), Http.Curl(at.folder) } { query(s, at, o) }
+                provide { Keys.Login(at.home), Http.Curl(at.folder, proxy_rules(s.proxy, at)) } { query(s, at, o) }
             }
             "login" => {
                 if std.os.target_os() != 1u8 { return 64 }
                 let _ = try std.sys.Fs.make_dir_all(at.folder)
-                provide { Cocoa, Canvas, Kit, LocalAgents, AgentSystem, AgentAsk } { provide { Keys.Login(at.home), Http.Curl(at.folder), Hands.Mac(at.home) } { login_command(s, at, program, o) } }
+                provide { Cocoa, Canvas, Kit, LocalAgents, AgentSystem, AgentAsk, KeySystemC, KeySystem.Mac } { provide { Keys.Login(at.home), Http.Curl(at.folder, proxy_rules(s.proxy, at)), Hands.Mac(at.home) } { login_command(s, at, program, o) } }
             }
             "providers" => { list_providers(s, at, o); 0 }
             "feed" => feed_command(at.folder, o)

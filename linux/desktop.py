@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -99,7 +100,7 @@ def taken(row):
     """When the figures are from, in the time of this computer."""
     seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
     day = "" if seen.date() == datetime.now().date() else "%d %b "
-    return seen.strftime(("Figures from " if row["seen"] or row["old"] else "Checked ") + day + "%H:%M")
+    return seen.strftime(("Figures from " if row["seen"] or row["old"] or row["kept"] else "Checked ") + day + "%H:%M")
 
 
 def draw_tray(path, quotas, accent, old):
@@ -214,9 +215,10 @@ class Desktop(Gtk.Application):
         self.icons = Path(GLib.get_user_runtime_dir()) / "bloodbar-tray"
         self.drawn = []
         self.choices_revision = 0
-        self.loading = False
-        # What to do after the load that is running: None, "draw" or "ask".
-        self.queued = None
+        # Whether a check runs, whether another one is wanted after it, and whether what is known is being read.
+        self.loading = self.queued = self.reading = False
+        # Grows with each saved setting and each check that ended. What was read before that may be out of date.
+        self.news = 0
         self.asked = self.due = 0
         self.by_hand = False
         self.focus_id = ""
@@ -255,7 +257,7 @@ class Desktop(Gtk.Application):
         """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
         frame = self.frame or {"rows": [], "text": ""}
         return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
-                "providers": [{key: row[key] for key in ("id", "name", "icon", "figure", "summary", "note", "at", "seen", "old", "quotas")}
+                "providers": [{key: row[key] for key in ("id", "name", "icon", "figure", "summary", "note", "at", "seen", "old", "kept", "quotas")}
                               for row in frame["rows"]]}
 
     def build(self):
@@ -350,48 +352,65 @@ class Desktop(Gtk.Application):
         self.load(True)
 
     def load(self, live):
-        """Draws what is known. Only a live load asks the providers."""
-        if self.loading:
-            if live or not self.queued:
-                self.queued = "ask" if live else "draw"
+        """Draws what is known, also beside a check that is running. Only a live load asks the providers."""
+        if live and self.loading:
+            self.queued = True
             return
-        self.loading = True
-        self.reload.set_sensitive(False)
+        if not live and self.reading:
+            self.news += 1
+            return
         if live:
+            self.loading = True
+            self.reload.set_sensitive(False)
             self.status.set_text("Refreshing…")
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
+            self.unplan()
+        else:
+            self.reading = True
+        began = self.news
 
         def done(ok, frame):
-            self.loading = False
-            self.reload.set_sensitive(True)
-            self.failed = not (ok and frame)
+            works = bool(ok and frame)
+            # Otherwise this can still have the names that the user hides meanwhile, or figures from before a check.
+            current = began == self.news
             if live:
+                self.loading = False
+                self.reload.set_sensitive(True)
                 self.asked = clock()
-            if not self.failed:
+                self.news += 1
+            else:
+                self.reading = False
+            # Reading what is known already does not make up for a check that failed.
+            if live or not works:
+                self.failed = not works
+            if works and current:
                 self.frame = frame
             for row in self.frame["rows"] if self.failed and self.frame else []:
-                if row["oldAt"]:
+                row["kept"] = row["old"] or bool(row["oldAt"])
+                if row["oldAt"] and row["oldAt"] / 1000 <= time.time():
                     row.update(old=True, summary="–")
             # Before anything is drawn, so that a mistake there cannot end the checks. A redraw in between does not put off the next one.
-            self.due = self.asked + (300 if self.failed else frame["seconds"])
-            self.plan()
-            for title, body in [] if self.failed else frame["notices"]:
+            if not self.loading:
+                self.due = self.asked + (frame["seconds"] if works else 300)
+                self.plan()
+            for title, body in frame["notices"] if works and current else []:
                 notice = Gio.Notification.new(title)
                 notice.set_body(body)
                 self.send_notification(None, notice)
             try:
-                if self.frame:
+                if self.frame and (current or not works):
                     self.draw_frame()
-                if self.failed:
+                if self.loading:
+                    self.status.set_text("Refreshing…")
+                elif self.failed:
                     self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
-                else:
+                if works and current:
                     self.serve_feed(frame["feed"])
             finally:
-                queued, self.queued = self.queued, None
-                if queued:
-                    self.load(queued == "ask")
+                if not current:
+                    self.load(False)
+                if live and self.queued:
+                    self.queued = False
+                    self.load(True)
 
         how = "fresh" if self.by_hand else "refresh"
         self.by_hand &= not live
@@ -405,7 +424,13 @@ class Desktop(Gtk.Application):
         """In how many seconds each of the figures will be too old to look like new ones."""
         return [row["oldAt"] / 1000 - time.time() for row in self.frame["rows"] if row["oldAt"] and not row["old"]] if self.frame else []
 
+    def unplan(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+
     def plan(self):
+        self.unplan()
         # A timer stands still while the computer sleeps, so none is long.
         self.timer = GLib.timeout_add_seconds(max(1, int(min(60, self.due - clock(), *self.ages())) + 1), self.tick)
 
@@ -533,9 +558,9 @@ class Desktop(Gtk.Application):
         path, words = ROOT / "icon.png", "BloodBar"
         if quotas:
             try:
-                path = self.quota_icon(quotas, rows[0]["old"])
+                path = self.quota_icon(quotas, rows[0]["old"] or rows[0]["kept"])
                 words = rows[0]["name"] + ": " + ", ".join(f"{q['label']} {q['figure']}" for q in quotas)
-                if rows[0]["old"]:
+                if rows[0]["old"] or rows[0]["kept"]:
                     words += ". " + self.standing(rows[0])
             except OSError:
                 pass  # No room or no folder for a picture. BloodBar's own icon is better than an old one.
@@ -562,7 +587,7 @@ class Desktop(Gtk.Application):
 
     def standing(self, row):
         """What is wrong with a provider or its figures, or nothing."""
-        return " · ".join(x for x in (row["note"], taken(row) if row["old"] else "") if x)
+        return " · ".join(x for x in (row["note"], taken(row) if row["old"] or row["kept"] else "") if x)
 
     def open_small(self):
         if not self.small:
@@ -705,7 +730,7 @@ class Desktop(Gtk.Application):
             row = Gtk.ListBoxRow()
             row.provider = p
             row.set_border_width(5)
-            row.add(label(p["name"] if "lines" in p else ("● " if p["on"] else "○ ") + p["name"]))
+            row.add(label(p["name"] if p["id"] == "general" else ("● " if p["on"] else "○ ") + p["name"]))
             listing.add(row)
             if p["id"] == self.focus_id:
                 focus = row
@@ -719,8 +744,8 @@ class Desktop(Gtk.Application):
         message = label(self.problem)
         self.problem = ""
         detail.add(message)
-        if "lines" in p:
-            self.general(detail, p["lines"])
+        if p["id"] == "general":
+            self.general(detail, "general", p["lines"])
         else:
             self.configure(detail, p, message)
         detail.show_all()
@@ -734,18 +759,34 @@ class Desktop(Gtk.Application):
             self.problem = "" if ok else "Not saved. " + (why or "Check the configuration with bloodbar providers.")
             self.settings(page)
             if ok:
-                self.load(ask)
+                # At once, because someone who hides the names may be about to share the screen.
+                self.news += 1
+                self.load(False)
+                if ask:
+                    self.load(True)
         self.run_cli(["desktop-change", "--json", "--name", key, "--value", text], done)
 
-    def general(self, detail, lines):
+    def general(self, detail, page, lines):
         for line in lines:
             key = line["key"]
-            if line["options"]:
+            if line.get("hint") is not None:
+                control = box()
+                field = Gtk.Entry(text=line["now"], placeholder_text=line["hint"])
+                control.pack_start(field, True, True, 0)
+
+                def store(k=key, entry=field):
+                    self.change(detail, page, k, entry.get_text())
+                field.connect("activate", lambda _, run=store: run())
+                control.add(button("Save", store))
+                title = label(line["title"])
+                title.set_mnemonic_widget(field)
+                detail.add(title)
+            elif line["options"]:
                 control = Gtk.ComboBoxText()
                 for value, title in line["options"]:
                     control.append(value, title)
                 control.set_active_id(line["now"])
-                control.connect("changed", lambda sel, k=key: self.change(detail, "general", k, sel.get_active_id()))
+                control.connect("changed", lambda sel, k=key: self.change(detail, page, k, sel.get_active_id()))
                 title = label(line["title"])
                 title.set_mnemonic_widget(control)
                 detail.add(title)
@@ -753,13 +794,14 @@ class Desktop(Gtk.Application):
                 control = Gtk.CheckButton(label=line["title"], active=line["now"] == "on")
                 # Only these change what the providers are asked. Without incidents there is nothing new to ask.
                 control.connect("toggled", lambda sel, k=key: self.change(
-                    detail, "general", k, "on" if sel.get_active() else "off",
+                    detail, page, k, "on" if sel.get_active() else "off",
                     k == "extra" or (k == "incidents" and sel.get_active())))
             detail.add(control)
-            note = label(line["note"])
-            note.set_margin_bottom(8)
-            note.get_style_context().add_class("bloodbar-secondary")
-            detail.add(note)
+            if line["note"]:
+                note = label(line["note"])
+                note.set_margin_bottom(8)
+                note.get_style_context().add_class("bloodbar-secondary")
+                detail.add(note)
 
     def configure(self, detail, p, message):
         ident = p["id"]
@@ -789,7 +831,7 @@ class Desktop(Gtk.Application):
             detail.add(line)
         if p.get("sign"):
             line = box()
-            for name, able, action in [("Sign In…", p["sign"]["ready"], lambda: self.sign("login", ident, message)),
+            for name, able, action in [("Sign In…", p["sign"]["ready"], lambda: self.sign("login", p, message)),
                                        ("Sign Out…", p["sign"]["leaves"], lambda: self.sign_out(p, message))]:
                 if able or name == "Sign In…":
                     act = button(name, action)
@@ -820,15 +862,16 @@ class Desktop(Gtk.Application):
                 if value:
                     save(["key", "set", "--name", k], value)
             detail.add(button("Save key", store))
+        self.general(detail, ident, p["lines"])
         if "@" not in ident:
             name = Gtk.Entry(placeholder_text="New account name")
             detail.add(name)
             detail.add(button("Add account", lambda: save(["account", "add", "--name", name.get_text()])))
 
-    def sign(self, command, ident, message):
+    def sign(self, command, p, message):
         """Runs the provider's own tool in a terminal, where it can ask its questions."""
         own = os.environ.get("BLOODBAR_HOME")
-        run = [*(["env", "BLOODBAR_HOME=" + own] if own else []), "/bin/sh", "-c", IN_TERMINAL, CLI, command, "--provider", ident]
+        run = [*(["env", "BLOODBAR_HOME=" + own] if own else []), "/bin/sh", "-c", IN_TERMINAL, CLI, command, "--provider", p["id"]]
         for terminal in TERMINALS:
             path = shutil.which(terminal[0])
             if not path:
@@ -839,7 +882,7 @@ class Desktop(Gtk.Application):
                 continue
             message.set_text("Go on in the terminal. BloodBar checks again when it is done.")
             return
-        message.set_text(f"No terminal program was found. Run this in one: bloodbar {command} --provider '{ident}'")
+        message.set_text(p["sign"]["manual"].replace("LOGIN", command))
 
     def sign_out(self, p, message):
         ask = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.QUESTION,
@@ -851,7 +894,7 @@ class Desktop(Gtk.Application):
         def answered(_, answer):
             ask.destroy()
             if answer == Gtk.ResponseType.OK:
-                self.sign("logout", p["id"], message)
+                self.sign("logout", p, message)
         ask.connect("response", answered)
         ask.show()
 
@@ -860,8 +903,9 @@ class Desktop(Gtk.Application):
             shutil.rmtree(self.icons, ignore_errors=True)
         if self.feed:
             self.feed.stdin.close()
+        # Asked, not killed: a check then sees to the programs that it started.
         for child in self.processes:
-            child.force_exit()
+            child.send_signal(signal.SIGTERM)
         Gtk.Application.do_shutdown(self)
 
 

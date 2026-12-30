@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 const F = createRequire(import.meta.url)("./Figures.js");
 const quota = (label, used, more = {}) => ({ label, used, percent: 100 - used, figure: `${100 - used}% left`, reset: "3h", warn: false, forecast: "", ...more });
-const row = (name, quotas, more = {}) => ({ id: name.toLowerCase(), name, icon: name.toLowerCase(), figure: quotas.length ? quotas[0].figure : "–", summary: "–", note: "", at: 1, seen: 0, old: false, quotas, ...more });
+const row = (name, quotas, more = {}) => ({ id: name.toLowerCase(), name, icon: name.toLowerCase(), figure: quotas.length ? quotas[0].figure : "–", summary: "–", note: "", at: 1, seen: 0, old: false, kept: false, quotas, ...more });
 const answer = (providers, more = {}) => ({ version: 1, busy: false, failed: false, text: "", spending: null, providers, ...more });
 const some = answer([row("Codex", [quota("Session", 24), quota("Weekly", 95, { warn: true })]), row("Exa", [], { figure: "$7.00", summary: "$7.00" }), row("Droid", [quota("Standard", 35)])]);
 
@@ -42,6 +42,9 @@ test("old figures are a dash in the bar, and have their age and the reason in th
   assert.equal(F.standing(old, seen + 7200000), "Not reachable · Figures from 09:05");
   assert.equal(F.standing({ ...old, note: "", at: seen + 60000, seen }, seen + 86400000), "Figures from Dec 28 09:05");
   assert.equal(F.standing({ ...old, old: false }, seen), "Not reachable");
+  // Right after a failed check the figure stays in the bar, and the panel already says since when.
+  const kept = { ...old, old: false, kept: true };
+  assert.deepEqual([F.segments(answer([kept]), 2)[0].text, F.standing(kept, seen)], ["5%", "Not reachable · Figures from 09:05"]);
   // Without quotas the figure stands alone. An exclamation mark is none, when a note says why.
   assert.deepEqual([old, { ...old, quotas: [] }, row("Exa", [], { figure: "!", note: "Sign-in needed" }), row("Exa", [], { figure: "Waiting…" })].map(F.alone), ["", "5% left", "", "Waiting…"]);
 });

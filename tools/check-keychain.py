@@ -63,7 +63,9 @@ def check(cli, node):
                 path = bins / tool
                 path.write_text(f'#!/bin/sh\necho "{tool} $*" >> "{case}/started"\necho "{tool} 1.2.3"\n')
                 path.chmod(0o700)
-            config = {"providers": ["claude", "zai", "cursor", "muse"], "accounts": ["zai@Work"], "keychainOff": off}
+            config = {"providers": ["claude", "zai", "cursor", "muse"], "accounts": ["zai@Work"]}
+            if off:
+                config["keychainOff"] = True
             if extra:
                 config.update(extra)
             if not no_config:

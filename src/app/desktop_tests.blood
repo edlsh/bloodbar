@@ -1,0 +1,97 @@
+namespace bloodbar
+
+priv const LINUX_NOW: f64 = 1798468215000.0
+priv fn setup_of(s: Settings) -> DesktopSetup fails { std.json.Bad } { std.json.decode<DesktopSetup>(desktop_choices(s))? }
+priv fn on_places(s: DesktopSetup) -> str {
+    let out: Vec<str> = []
+    for p in s.providers { if p.on { out.push("${p.id} ${p.place}/${p.places}") } }
+    std.text.join(out, ", ")
+}
+
+test "the Linux window lists the providers that are on in their order and moves one with all its accounts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar linux order")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, Settings { providers: ["zai", "claude", "claude@Work", "codex"], accounts: ["claude@Work", "zai@Old"] })
+        let first = setup_of(load_settings(folder) ?? Settings {})?
+        assert on_places(first) == "zai 1/3, claude 2/3, claude@Work 2/3, codex 3/3"
+        // The others follow, without a place.
+        assert first.providers.len() > 100 && first.providers[4].place == 0 && !first.providers[4].on
+        assert first.providers.any { p => p.id == "zai@Old" && !p.on }
+        assert desktop_change(folder, "up/claude@Work", "") == ""
+        assert on_places(setup_of(load_settings(folder) ?? Settings {})?) == "claude 1/3, claude@Work 1/3, zai 2/3, codex 3/3"
+        assert desktop_change(folder, "down/zai", "") == ""
+        // Already last.
+        assert desktop_change(folder, "down/zai", "") == ""
+        assert (load_settings(folder) ?? Settings {}).providers == ["claude", "claude@Work", "codex", "zai"]
+    }
+}
+
+test "the general settings of the Linux window are saved, and nothing else can be changed through them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar linux general")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let begin = Settings { providers: ["codex"], refreshSeconds: 420 }
+        assert save_settings(folder, begin)
+        let lines = setup_of(begin)?.general
+        assert lines.map({ l => "${l.key}=${l.now}" }) == ["every=420", "used=left", "extra=on", "incidents=on", "notify=on"]
+        // An interval from the file has its place between the usual ones.
+        assert lines[0].options.map({ o => o[0].clone() }) == ["60", "300", "420", "900", "1800", "3600"] && lines[0].options[2][1] == "Every 7 minutes"
+        for (key, text) in [("every", "900"), ("used", "used"), ("extra", "off"), ("incidents", "off"), ("notify", "off")] { assert desktop_change(folder, key, text) == "" }
+        let s = load_settings(folder) ?? Settings {}
+        assert s.refreshSeconds == 900 && s.showUsed && !s.optionalUsage && !s.incidents && !s.notify
+        assert setup_of(s)?.general.map({ l => l.now.clone() }) == ["900", "used", "off", "off", "off"]
+        let saved = file_text("$folder/config.json")
+        for (key, text) in [("every", "0"), ("every", "59"), ("every", "soon"), ("used", "both"), ("notify", ""), ("theme", "color"), ("on/claude", "on"), ("value/claude/CLAUDE_SWAP", "on"), ("", "")] {
+            assert !desktop_change(folder, key, text).is_empty()
+        }
+        assert file_text("$folder/config.json") == saved
+        // Settings that cannot be read are never replaced.
+        std.sys.write_text("$folder/config.json", "{ broken")?
+        assert desktop_change(folder, "notify", "on") == UNREADABLE && file_text("$folder/config.json") == "{ broken"
+    }
+}
+
+priv fn linux_limit(used: f64, minutes: f64, rest: f64) -> Option<Limit> { .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: .Some(LINUX_NOW + rest) }) }
+priv fn linux_frame(s: Settings) -> DesktopFrame {
+    let who: Option<Identity> = .Some(Identity { email: .Some("someone@example.com"), organization: .Some("Example Org"), loginMethod: .Some("Max"), accountID: .Some("acct-1") })
+    let reports: Vec<Report> = [
+        Report { provider: "claude", at: LINUX_NOW, usage: .Some(Snapshot {
+            // Half of the session is gone after an hour of five; a quarter of the week after half of it.
+            primary: linux_limit(50.0, 300.0, 14400000.0), secondary: linux_limit(25.0, 10080.0, 302400000.0), identity: who
+            extraWindows: [
+                Extra { id: "opus", title: "Opus", window: Limit { usedPercent: 95.0, windowMinutes: .Some(10080.0), resetsAt: .Some(LINUX_NOW + 302400000.0) } }
+                Extra { id: "hint", title: "Overage", window: Limit { usedPercent: 0.0, resetDescription: .Some("Off") }, usageKnown: false }
+            ]
+            details: [Section { title: .Some("Keys of someone@example.com"), rows: [Row { label: "ci", value: "$$4.00", secondaryValue: .Some("12 requests"), progress: .Some(0.25) }] }]
+            cost: .Some(Cost { used: 5.0, limit: 20.0, period: .Some("Extra usage") }), subscriptionRenewsAt: .Some(LINUX_NOW + 172800000.0)
+        }) }
+        Report { provider: "exa", at: LINUX_NOW - 3600000.0, kind: "authentication-expired", error: "The key of someone@example.com was refused.", retry: .Some(LINUX_NOW + 600000.0) }
+    ]
+    desktop_frame(s, reports, LINUX_NOW)
+}
+test "the Linux window says in words when a quota ends early" {
+    let quotas = linux_frame(Settings { providers: ["claude"] }).rows[0].quotas
+    assert quotas.len() == 2 && quotas[0].warn && quotas[0].forecast == "Runs out in 1h, 3h early"
+    assert !quotas[1].warn && quotas[1].forecast.is_empty()
+}
+test "the Linux window has a provider's plan, limits, keys and errors, but not who is signed in" {
+    let f = linux_frame(Settings { providers: ["claude", "exa", "codex"], showUsed: true })
+    let flat: Vec<str> = []
+    for r in f.rows { for p in r.details { flat.push("[${r.id}] ${p.title} ${p.note}"); for x in p.rows { flat.push("${x.label} = ${x.value} | ${x.more} | ${if x.share is .Some(n) { fixed(n, 2) } else { "-" }}${if x.warn { " !" } else { "" }}") } } }
+    assert flat == [
+        "[claude]  ", "Plan = Max |  | -", "Renews = in 2d |  | -", "Extra usage = $$5.00 of $$20.00 |  | -"
+        "[claude] Limits ", "Weekly = Lasts until reset |  | -", "Opus = 95% used · 3d 12h | Runs out in 4h 26m, 3d 7h early | 0.95 !", "Overage = Off |  | -"
+        "[claude] Keys of redacted@example.com ", "ci = $$4.00 | 12 requests | 0.25"
+        "[exa] Sign-in needed The key of redacted@example.com was refused. Next try in 10m."
+    ]
+    let text = std.json.encode(f)
+    for x in ["someone", "Example Org", "acct-1"] { assert !text.contains(x) }
+}
+test "the summary to copy from the Linux window has quotas, resets and forecasts in the user's order" {
+    let f = linux_frame(Settings { providers: ["exa", "claude", "codex"] })
+    assert f.text == "Exa\nSign-in needed\nChecked 1h ago\n\nClaude\nSession: 50% left, resets in 4h. Runs out in 1h, 3h early\nWeekly: 75% left, resets in 3d 12h\n\nCodex\nWaiting…"
+    assert linux_frame(Settings { providers: [] }).text.is_empty()
+}

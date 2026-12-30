@@ -361,6 +361,8 @@ class Desktop(Gtk.Application):
                     self.send_notification(None, notice)
             else:
                 self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
+                if self.tray and self.frame:
+                    self.draw_icon()
             queued, self.queued = self.queued, None
             if queued:
                 self.load(queued == "ask")

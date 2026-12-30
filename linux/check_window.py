@@ -28,9 +28,11 @@ asked = scratch / "asked"
 asked.write_text("")
 standin = scratch / "bloodbar"
 signed = scratch / "signed"
+# While this file exists, every check fails.
+broken = scratch / "broken"
 standin.write_text(f"""#!/bin/bash
 if [[ $1 = login || $1 = logout ]]; then printf '%s\\n' "$BLOODBAR_HOME" "$@" >'{signed}'; exit; fi
-if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; fi
+if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1; fi
 exec '{root}/bloodbar' "$@"
 """)
 standin.chmod(standin.stat().st_mode | stat.S_IXUSR)
@@ -302,10 +304,15 @@ def checks():
         assert bar_at(second, 14, 42) and not bar_at(second, 24, 42)
         # The one before may still be loading in the panel. Older ones are gone.
         assert os.path.exists(first)
-        app.failed = True
-        app.draw_icon()
-        assert not os.path.exists(first) and os.path.exists(second) and app.tray.get_icon().endswith("old.png")
-        app.failed = False
+        broken.touch()
+        app.refresh()
+        until("a failed check", lambda: settled() and app.failed)
+        grey = app.tray.get_icon()
+        assert grey != second and not bar_at(grey, 10, 18) and not os.path.exists(first) and os.path.exists(second), grey
+        broken.unlink()
+        app.refresh()
+        until("a check that works again", lambda: settled() and not app.failed)
+        assert app.tray.get_icon() == second and bar_at(second, 10, 18)
         app.settings()
         until("the page again", lambda: shown("Percentages show"))
         press(app.prefs, "Show quotas in the tray icon", Gtk.CheckButton)

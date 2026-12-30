@@ -47,7 +47,7 @@ The bottom line of the menu stays as it is until there is something to say.
 |---|---|
 | **Update to X** | A click installs it now. Without one, **Install when idle** waits for a quiet moment |
 | **Updating…** | The drop is as full as the download. It then stays full while BloodBar verifies and installs |
-| **Update waiting** | You clicked, but Settings, a sign-in or a Keychain request is open. BloodBar installs once it is closed |
+| **Update waiting** | You clicked, but Settings, the spending window, a sign-in or a Keychain request is open. BloodBar installs once it is closed |
 | **Updated to X** | Shown until you have opened the menu once |
 | **Update failed** | Opens Settings with the reason and **Try Again** |
 | **Update check failed** | Checks that used to work have failed for three days, at least three in a row |

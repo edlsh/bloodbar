@@ -49,10 +49,13 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit. `desk_view` and `desk_app` are the
     window, which runs in its own process.
+  - `spending_window` is the spending window without AppKit, and `spending_app` its process, `BloodBar spending`. It draws with the same
+    functions as the page in the menu. `ledger_files` reads the cost files for it, and reads session logs to the end in another copy,
+    `BloodBar spending read`, that says after each round how far it is.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
-- `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
+- `src/preview`, `src/settings_preview`: save any card, any settings pane or the spending window as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap.
 
 ## Tools
@@ -71,6 +74,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
+| `node tools/session_logs.mjs FOLDER [MB]` | Writes invented logs of Codex and Claude Code into a home folder, for the hidden spending window. With MB each log is that much longer. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |

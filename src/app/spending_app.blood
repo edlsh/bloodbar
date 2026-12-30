@@ -1,0 +1,175 @@
+namespace bloodbar
+
+// The spending window's process: `BloodBar spending`. It ends when the window closes. Like Settings it is a program of its own, so the
+// menu stays small: only this one loads the cost files.
+
+/// The window, with the parts that desk_app.blood knows how to bring to the front.
+pub struct SpendView { frame: DeskView, canvas: Obj }
+priv const SHEET_HIGH: f64 = 720.0
+
+priv fn spend_door(folder: str) -> Obj needs { Cocoa } { ns("sh.edl.bloodbar.spending $folder") }
+priv fn spend_menus(app: Obj) needs { DeskKit } {
+    edit_menu(app)
+    let bar = Kit.main_menu(app) ?? return
+    let menu = Kit.later(Cocoa.new_obj(Cocoa.menu()))
+    let holder = Kit.later(Kit.menu_item(Cocoa.alloc(Cocoa.item()), ns("BloodBar"), .None, ns("")))
+    Cocoa.sub(holder, menu)
+    Kit.insert(bar, holder, 0)
+    for (title, act, letter) in [("Minimize", c"performMiniaturize:", "m"), ("Close", c"performClose:", "w"), ("Close Spending", c"performClose:", "q")] { let _ = Cocoa.add(menu, ns(title), .Some(Cocoa.selector(act)), ns(letter)) }
+}
+/// Builds the window without showing it.
+pub fn build_spending(app: Obj) -> Option<SpendView> needs { DeskKit } {
+    let target = Cocoa.new_obj(desk_target() ?? return .None)
+    let window_class = Cocoa.subclass(Kit.window_class(), c"BloodBarSpending", 0) ?? return .None
+    if !Kit.told(window_class, Cocoa.selector(c"cancelOperation:"), Kit.closed_fn(), c"v@:@") { return .None }
+    Cocoa.register(window_class)
+    // Titled, closable, can shrink to the Dock, resizable.
+    let window = Kit.window(Cocoa.alloc(window_class), Rect { x: 0.0, y: 0.0, width: SHEET, height: SHEET_HIGH }, 0xF, 2, true)
+    let queue = Kit.later(Cocoa.new_obj(Kit.array_class()))
+    for x in [target, window] { Canvas.attach(x, Cocoa.selector(QUEUE), .Some(queue), 1) }
+    Kit.free_on_close(window, false)
+    Kit.delegate(window, target)
+    Cocoa.title(window, ns("Spending"))
+    let canvas = canvas_view(canvas_class() ?? return .None, Scene { width: SHEET, height: SHEET_HIGH })
+    keep_clicks(canvas)
+    let scroll = scroll_of()
+    Kit.fixed(scroll, true)
+    Kit.document(scroll, canvas)
+    Kit.content(window, controller(scroll))
+    // As wide as the drawing. Only its height can change.
+    Kit.least_size(window, Spot { x: SHEET, y: 320.0 })
+    Kit.most_size(window, Spot { x: SHEET, y: 10000.0 })
+    Kit.content_size(window, Spot { x: SHEET, y: SHEET_HIGH })
+    spend_menus(app)
+    .Some(SpendView { frame: DeskView { app, window, target, table: canvas, scroll, search: canvas, page_class: canvas }, canvas })
+}
+pub fn SpendView.show(v: SpendView, x: SpendDesk) needs { DeskKit } { draw_again(v.canvas, provide { Ruler.System } { x.scene() }) }
+/// Does what was clicked since the last look. Returns what is left for the loop, or 0.
+pub fn SpendView.clicks(v: SpendView, mut x: SpendDesk) -> u64 needs { DeskKit } {
+    let hit = kept_click(v.canvas) ?? return 0
+    let act = x.click(hit)
+    v.show(x)
+    act
+}
+
+// The copy that reads the logs of one account to the end. It prints a line after each round.
+priv fn start_reading(x: SpendDesk, id: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(x.program)
+    cmd.args = ["spending", "read", "--provider", id.clone()]
+    cmd.env = .Some(x.at.env.clone())
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+/// The whole lines at the start of `text`, which are taken out of it.
+pub fn take_steps(mut text: std.bytes.Bytes) -> Vec<ScanStep> {
+    let out: Vec<ScanStep> = []
+    let from: u64 = 0
+    let all = text.view_of()
+    for i in 0..all.len() {
+        if all[i] != '\n' { continue }
+        if (try std.json.decode<ScanStep>(std.text.from_utf8_slice(all[from..i]) ?? "")) is .Ok(x) { out.push(x) }
+        from = i + 1
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(text.view_of()[from..text.len()])
+    text = rest
+    out
+}
+/// Reads the logs of the accounts in the queue, one after the other, without holding up the window. True when something new is to be shown.
+pub fn read_on(mut x: SpendDesk, mut jobs: Vec<std.sys.IoChild>, mut text: std.bytes.Bytes, now: f64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try jobs.pop_linear()) is .Ok(c) {
+        // Stopped. What it read until the last round is saved.
+        if x.queue.is_empty() { std.sys.IoChild.abort(move c); text.clear(); x.load(now); return true }
+        let heard = hear(mut c, mut text, now, now)
+        let steps = take_steps(mut text)
+        for s in steps { x.heard(s) }
+        if heard is .More { jobs.push_linear(move c); return steps.len() > 0 }
+        let whole = finish_copy(move c, heard)
+        let id = x.queue[0].clone()
+        x.queue = x.queue.slice(1, x.queue.len())
+        text.clear()
+        x.load(now)
+        if !whole || x.steps.any({ a => a.id == id && !a.over }) { x.queue = []; x.note = CANT_READ.clone() }
+        return true
+    }
+    if x.queue.is_empty() { return false }
+    if start_reading(x, x.queue[0]) is .Some(c) { jobs.push_linear(move c) } else { x.queue = []; x.note = CANT_READ.clone() }
+    true
+}
+
+/// Opens the window as a process that stays when this one ends. Returns why not, or "".
+pub fn open_spending(program: str, at: Place) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["spending"]
+    cmd.env = .Some(at.env.clone())
+    let .Ok(c) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return "BloodBar could not open the spending window." }
+    match move std.sys.IoChild.detach(move c) { .Ok(_) => "", .Err(std.sys.IoDetachError { child, .. }) => { std.sys.IoChild.abort(move child); "BloodBar could not open the spending window." } }
+}
+/// Shows the window until it closes. A second start brings the first window to the front and ends.
+pub fn spending_app(at: Place, program: str) -> u8 needs { DeskKit, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(at.folder)
+    match try std.sys.Fs.try_lock_path("${at.folder}/spending.lock") {
+        .Ok(.None) => {
+            let pool = Cocoa.pool()
+            defer Cocoa.drain(pool)
+            Kit.post(Kit.center_of(Kit.center_class()), spend_door(at.folder), ns(""), .None, true)
+            0
+        }
+        .Ok(.Some(lock)) => {
+            defer std.sys.Fs.Lock.release(move lock)
+            run_spending(at, program)
+        }
+        // Without a lock there may be two windows, which is better than none.
+        .Err(_) => run_spending(at, program)
+    }
+}
+priv fn run_spending(at: Place, program: str) -> u8 needs { DeskKit, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let outer = Cocoa.pool()
+    defer Cocoa.drain(outer)
+    let app = Cocoa.shared(Cocoa.application())
+    let _ = Cocoa.policy(app, 1)
+    Cocoa.finish(app)
+    let v = build_spending(app) ?? return 1
+    Kit.observe(Kit.center_of(Kit.center_class()), v.frame.target, Cocoa.selector(c"bloodbarSummoned:"), spend_door(at.folder), .None)
+    let x = SpendDesk { settings: Settings {}, at: at.clone(), program: program.clone() }
+    x.load(wall())
+    v.show(x)
+    Kit.center(v.frame.window)
+    let _ = Kit.remember(v.frame.window, ns("BloodBarSpending"))
+    raise(v.frame)
+    spending_loop(v, mut x, true, 0.0)
+    0
+}
+/// Works until the window closes. Checks run it with `visible` off, and until a time in milliseconds.
+pub fn spending_loop(v: SpendView, mut x: SpendDesk, visible: bool, until: f64) needs { DeskKit, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // At most one copy reads.
+    let jobs = Vec.new_linear<std.sys.IoChild>()
+    let text = std.bytes.Bytes.new()
+    let stamp = x.stamp()
+    let look_again = wall() + 2000.0
+    let raised = wall()
+    let wakes: u64 = 0
+    let open = true
+    while open {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let now = wall()
+        for (key, _, _) in taken(v.frame.target) {
+            if key == "close" { open = false }
+            if key == "summon" && visible { raise(v.frame); raised = wall(); wakes = 0 }
+        }
+        let _ = v.clicks(mut x)
+        if read_on(mut x, mut jobs, mut text, now) { stamp = x.stamp(); v.show(x) }
+        // The menu, Settings and the command line change the same files.
+        if now >= look_again {
+            look_again = now + 2000.0
+            let new = x.stamp()
+            if new != stamp && jobs.len() == 0 { stamp = new; x.load(now); v.show(x) }
+        }
+        if until > 0.0 && now >= until { open = false }
+        if !open { break }
+        let drowsy = visible && wakes < WAKE_MOST && wall() - raised < WAKE_WATCH && asleep(v.frame)
+        let _ = pump(v.frame.app, if jobs.len() > 0 || drowsy { 0.1 } else { 2.0 })
+        if drowsy && asleep(v.frame) && wall() - raised > 300.0 { wakes += 1; wake(v.frame) }
+    }
+    jobs.drain_with { move c => std.sys.IoChild.abort(move c) }
+}

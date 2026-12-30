@@ -1,0 +1,143 @@
+namespace bloodbar
+
+// The spending window with invented reports and logs. Today is 2026-11-10 in New York, see NOV10.
+
+priv fn sheet_desk(folder: str) -> SpendDesk { SpendDesk { settings: spent_both(), at: Place { home: folder.clone(), folder: folder.clone(), env: ["HOME=$folder"] } } }
+priv fn sheet_scene(x: SpendDesk) -> Scene { provide { Ruler.Even } { x.scene() } }
+priv fn sheet_place(s: Scene, act: u64) -> Option<Zone> { for z in s.zones { if z.turn is .Do(n) { if n == act { return .Some(z) } } }; .None }
+priv fn sheet_report(id: str, move entries: Vec<Entry>) -> Report { Report { provider: id.clone(), at: NOV10 - 1000.0, usage: .Some(Snapshot { empty: true }), costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-11-10", entries }) } }
+priv fn sheet_line(at: str, id: str, model: str, tokens: i64) -> str { cl(at, id, "r-$id", model, [tokens, 0, 0, 0], "") }
+
+test "the table has every day, the newest first, and never shows an unknown cost as zero" {
+    let x = SpendDesk { settings: spent_both(), at: Place { home: "", folder: "" }, reports: spent_two() }
+    x.reports[0] = spent_report("codex", [spent_use("2026-12-20", "gpt-a", 30.0, 600.0), spent_unpriced("2026-12-20", "gpt-new", 50.0), spent_unpriced(SPENT_LAST, "gpt-new", 70.0)])
+    let l = x.ledger() ?? return
+    let rows = day_rows(l, 0)
+    assert rows.len() == 9 && day_text(rows[0].day) == SPENT_LAST && day_text(rows[8].day) == "2026-12-20"
+    assert rows[0].cost() == NO_PRICE && rows[0].names == ["Codex"]
+    // A cost without some of the requests is a lower limit. The most expensive source comes first.
+    assert rows[8].cost() == "≥ $$75.00" && rows[8].names == ["Claude", "Codex"] && rows[8].spent.requests == 4.0
+    assert rows[7].cost() == "$$19.00" && rows[1].cost() == "–" && rows[1].names.is_empty()
+    let words = spent_rest(sheet_scene(x))
+    for w in ["Day", "Providers", "Tokens", "Requests", "Cost", "≥ $$75.00", "Claude, Codex", "No use", "Most expensive day"] { assert words.contains(w) }
+    assert !words.contains("$$0.00")
+    // Only one source.
+    let codex = day_rows(l, if l.sources[0].id == "codex" { 1 } else { 2 })
+    assert codex[7].names.is_empty() && codex[8].cost() == "≥ $$30.00"
+}
+
+test "a click in the window narrows it to a day or a source, and the cross goes back" {
+    let x = SpendDesk { settings: spent_both(), at: Place { home: "", folder: "" }, reports: spent_two() }
+    let day: Option<Zone> = .None
+    for z in sheet_scene(x).zones { if z.turn is .Pick(what) { if what is .Days { from, days } { if days == 1 && day_text(from) == "2026-12-20" { day = .Some(z) } } } }
+    assert x.click(day ?? return) == 0
+    let words = spent_rest(sheet_scene(x))
+    assert words.contains("Dec 20  ·  $$75.00  ·  1.5K tokens  ·  2 requests") && words.contains("Models  ·  Dec 20") && !words.contains("gpt-b")
+    // The table keeps all days, so that another one can be chosen.
+    assert words.contains("Dec 21") && words.contains("Dec 28")
+    assert x.click(day ?? return) == 0 && x.picked.days == 0
+    for z in sheet_scene(x).zones { if z.turn is .Pick(what) { if what is .Source(place) { if place == 2 { let _ = x.click(z); break } } } }
+    assert x.picked.source == "codex" && spent_rest(sheet_scene(x)).contains("Daily cost  ·  Codex")
+}
+
+test "everything the window draws is inside it, whatever is picked" {
+    let x = SpendDesk { settings: spent_both(), at: Place { home: "", folder: "" }, reports: spent_two(), steps: [ScanStep { id: "codex", read: 1e9, size: 3e9, logs: 20, left: 9 }] }
+    x.reports.push(spent_map()[0].clone())
+    x.reports[2].provider = "codex@Work"
+    x.settings.providers.push("codex@Work")
+    x.settings.accounts.push("codex@Work")
+    for unit in [0u64, BY_WEEK, BY_MONTH] { for mode in [MAP_DAYS, MAP_WEEKS, MAP_TOTAL] { for days in [0u64, 1] {
+        x.picked = Picked { unit, map: mode, days, from: spent_day("2026-12-20"), parts: [PART_ALL] }
+        let s = sheet_scene(x)
+        assert s.items.len() > 200
+        for i in s.items { if box_of(i.shape) is .Some(b) { assert b.x >= 0.0 && b.y >= 0.0 && b.w >= 0.0 && b.x + b.w <= SHEET + 0.01 && b.y + b.h <= s.height + 0.01 } }
+        for z in s.zones { assert z.at.x >= 0.0 && z.at.x + z.at.w <= SHEET + 0.01 && z.at.y + z.at.h <= s.height + 0.01 }
+        // What one part shows while the pointer is on it never hides the title of another.
+        for z in 0..s.zones.len() { assert shown_words(s, z + 1).contains("Requests") }
+    } } }
+}
+
+test "the window takes the figures of the cost files and knows the models of every day" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let log = "$home/.claude/projects/-tmp-app/s1.jsonl"
+        // 60 days before today, older than the chart, and today.
+        costs_put(log, [sheet_line("2026-09-11T16:00:00.000Z", "m1", "claude-opus-4-6", 1000000), sheet_line("2026-11-10T15:00:00.000Z", "m2", "claude-opus-4-6", 2000000), sheet_line("2026-11-10T15:01:00.000Z", "m3", "claude-unheard-of-9", 500)])?
+        let x = sheet_desk(home)
+        x.settings.providers = ["claude", "exa"]
+        assert save_settings(home, x.settings)
+        // What the last refresh left behind is older, and the file is not whole yet.
+        let kept: Vec<Report> = [sheet_report("claude", [spent_use("2026-11-09", "claude-old", 7.0, 10.0)]), sheet_report("exa", [spent_use("2026-11-08", "exa-search", 2.0, 0.0)])]
+        std.sys.write_text("$home/reports.json", std.json.encode(kept))?
+        x.load(NOV10)
+        assert x.files.is_empty() && x.steps.len() == 1 && !x.steps[0].over && x.steps[0].id == "claude"
+        assert (x.ledger() ?? return).sum((x.ledger() ?? return).whole(), 0).cost == 9.0
+        let _ = cost_scan("claude", "", home, home, logs_env(x.at), NOV10, "UTC", ACTIVITY_DAYS, 60000.0)
+        x.load(NOV10)
+        assert x.files.len() == 1 && x.steps[0].over && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+        let l = x.ledger() ?? return
+        // $5 per million tokens. The report's old figure is gone, that of the other provider stays.
+        let all = l.sum(l.whole(), 0)
+        assert all.cost == 12.0 && all.unpriced == 1.0 && l.sum(l.whole(), 0).missing() == "Not in the cost: 1 request without a known price."
+        assert l.uses.len() == ACTIVITY_DAYS
+        let old = Stretch { from: spent_day("2026-09-11") }
+        assert l.models(old, 0).map { m => m.name.clone() } == ["claude-opus-4-6"] && l.sum(old, 0).cost == 5.0
+    }
+}
+
+test "a long scan says how far it is, can be finished or stopped, and says when it cannot go on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        for i in 1..5 { costs_put("$home/.claude/projects/-tmp-app/s$i.jsonl", [sheet_line("2026-11-09T1$i:00:00.000Z", "m$i", "claude-opus-4-6", 1000000)])? }
+        let x = sheet_desk(home)
+        x.settings.providers = ["claude"]
+        assert save_settings(home, x.settings)
+        std.sys.write_text("$home/reports.json", "[]")?
+        // One log per round, because the time is over at once.
+        let _ = cost_scan("claude", "", home, home, [], NOV10, "UTC", ACTIVITY_DAYS, 0.001)
+        x.load(NOV10)
+        let half = x.steps[0].clone()
+        assert half.logs == 4 && half.left == 3 && half.read > 0.0 && half.read < half.size && !half.over
+        let s = sheet_scene(x)
+        assert spent_rest(s).contains("Some session logs are not read yet") && spent_rest(s).contains("3 logs are left. Until then the costs are too low.") && spent_rest(s).contains("${size_text(half.read)} of ${size_text(half.size)}")
+        assert x.click(sheet_place(s, SHEET_READ) ?? return) == SHEET_READ && x.queue == ["claude"]
+        let busy = sheet_scene(x)
+        assert spent_rest(busy).contains("Reading session logs…") && sheet_place(busy, SHEET_READ).is_none()
+        assert x.click(sheet_place(busy, SHEET_STOP) ?? return) == SHEET_STOP && x.queue.is_empty()
+        // The copy reads to the end and tells after each round, as whole lines.
+        let lines = std.bytes.Bytes.new()
+        assert read_logs("claude", x.settings, x.at, 0.001, { step => lines.push_str("${std.json.encode(step)}\n") })
+        lines.push_str("{\"id\":\"cla")
+        let steps = take_steps(mut lines)
+        assert steps.len() == 4 && steps[3].over && steps[3].left == 0 && steps[1].left == 2 && lines.to_str()? == "{\"id\":\"cla"
+        for i in 1..steps.len() { assert steps[i].read > steps[i - 1].read && !steps[i].stuck }
+        for a in steps { x.heard(a) }
+        assert x.steps[0].over && x.note.is_empty() && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+        x.heard(ScanStep { id: "claude", read: 1.0, size: 2.0, logs: 2, left: 1, stuck: true })
+        assert spent_rest(sheet_scene(x)).contains(CANT_READ)
+    }
+}
+test "an account without its own folder is never read from the main one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        costs_put("$home/.claude/projects/-tmp-app/s1.jsonl", [sheet_line("2026-11-09T10:00:00.000Z", "m1", "claude-opus-4-6", 1000000)])?
+        let x = sheet_desk(home)
+        x.settings = Settings { providers: ["claude@Work"], accounts: ["claude@Work"] }
+        assert save_settings(home, x.settings)
+        x.load(NOV10)
+        assert x.steps.is_empty() && !read_logs("claude@Work", x.settings, x.at, 1000.0, { _ => () })
+        assert !read_logs("exa", x.settings, x.at, 1000.0, { _ => () })
+        // Another folder has a file of its own.
+        let there = Place { home: home.clone(), folder: home.clone(), env: ["HOME=$home", "CLAUDE_CONFIG_DIR=$home/elsewhere"] }
+        assert logs_file("claude", x.settings, there) != logs_file("claude", x.settings, x.at)
+    }
+}
+test "sizes are short" {
+    assert size_text(1234567890.0) == "1.2 GB" && size_text(999999.0) == "1 MB" && size_text(4200.0) == "5 KB" && size_text(0.0) == "0 KB"
+}

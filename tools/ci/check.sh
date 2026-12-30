@@ -29,4 +29,8 @@ python3 -I tools/desk_home.py "$temp/home"
 "$desk/MacOS/preview" "$temp/home" fill dark
 "$desk/MacOS/preview" "$temp/home" drive 2>&1 | tee "$temp/controls"
 awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 39)}' "$temp/controls"
+node tools/samples.mjs "$temp/spending"
+node tools/session_logs.mjs "$temp/spending"
+"$desk/MacOS/preview" "$temp/spending" spending-drive build/BloodBar.app/Contents/MacOS/BloodBar 2>&1 | tee "$temp/window"
+awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 10)}' "$temp/window"
 git diff --exit-code -- package.lock

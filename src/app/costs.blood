@@ -1,19 +1,23 @@
 namespace bloodbar
 
 // What Codex and Claude Code used per day and model, from the session logs they keep on this Mac. The logs are gigabytes, so
-// they are read in blocks, most lines are dropped after a look at their first bytes, and a small cache file remembers every
-// file's sums and where reading stopped. cost_codex.blood and cost_claude.blood hold the counting rules of the two programs.
+// they are read in blocks, most lines are dropped after a look at their first bytes, and a cache file remembers the sums and where
+// reading stopped, see cost_book.blood. cost_codex.blood and cost_claude.blood hold the counting rules of the two programs.
 
 /// One model on one day. `input` leaves out cached and written tokens, so the tokens of a day are input + cached + written +
 /// output; `reasoning` is a part of output. `cost` is an API list price estimate in dollars; nothing = no known price.
-pub struct CostDay { day: str, model: str, input: f64, cached: f64, written: f64, output: f64, reasoning: f64, requests: f64, cost: Option<f64> }
+/// `cost` does not hold two kinds of requests. `left_out`: Claude's whose log has only a first estimate; neither `requests` nor the tokens
+/// include them. `unpriced`: those without a known price; `requests` and the tokens do include them.
+pub struct CostDay { day: str, model: str, input: f64, cached: f64, written: f64, output: f64, reasoning: f64, requests: f64, cost: Option<f64>, left_out: f64 = 0.0, unpriced: f64 = 0.0 }
+pub fn CostDay.tokens(d: CostDay) -> f64 { d.input + d.cached + d.written + d.output }
 /// `partial`: the time ran out before all files were read; the next scan goes on from there.
 pub struct CostReport { days: Vec<CostDay> = [], partial: bool = false, note: str = "" }
 
 priv const COST_BLOCK: u64 = 262144
-priv const COST_CACHE: str = "bloodbar costs 1"
 // Resume points of files that were touched this recently are kept; an older file that grows is read again from its start.
 priv const COST_WARM: f64 = 172800000.0
+// The sums of days that have left the period stay for a longer one, but never for more than this.
+priv const COST_LONGEST: f64 = 34560000000.0
 
 /// `mark` is the name of an added account, whose sums have a file of their own.
 /// Adds up the last `days` days, today included, for "codex" or "claude". `env` holds CODEX_HOME and CLAUDE_CONFIG_DIR when they
@@ -21,37 +25,56 @@ priv const COST_WARM: f64 = 172800000.0
 pub fn cost_scan(provider: str, mark: str, home: str, folder: str, env: Vec<Header>, now: f64, zone: str, days: u64, budget_ms: f64) -> CostReport needs { std.sys.Fs, std.sys.Clock } {
     if provider != "codex" && provider != "claude" { return CostReport { note: "Costs are not available for $provider." } }
     if home.is_empty() || !home.starts_with("/") { return CostReport { note: "The home folder is unknown." } }
-    let budget = (clamp(budget_ms, 0.0, 86400000.0) * 1000000.0).to_u64()
-    let run = CostRun { zone: cost_zone(zone), until: std.sys.Clock.now() + budget, least: budget / 4 }
-    let today = run.zone.day(now)
-    let since = today - (if days == 0 { 0 } else { days.to_i64() - 1 })
-    run.since = since
-    // The day before is read too, as CodexBar does, so files are kept for one more day than they are shown.
-    run.oldest = run.zone.start(since - 1)
+    let source = "$provider${if mark.is_empty() { "" } else { "@$mark" }}"
     let roots = if provider == "codex" { codex_roots(home, env) } else { claude_roots(home, env) }
-    let path = "$folder/costs-$provider${if mark.is_empty() { "" } else { "@$mark" }}.bin"
-    let sign = "$provider|$zone|${std.text.join(roots, "|")}"
-    let store = cost_load(path, sign)
-    // Claude's rows from before the period were not kept.
-    if provider == "claude" && since < store.since { store = CostStore {} }
-    store.since = since
-    run.now = now
-    run.names = store.names.clone()
-    if budget_ms > 0.0 {
-        if provider == "codex" { codex_scan(mut run, mut store, roots) } else { claude_scan(mut run, mut store, roots) }
-        if run.changed && !folder.is_empty() { store.names = run.names.clone(); let _ = try cost_save(path, sign, store) }
-    } else { run.partial = true }
+    let z = cost_zone(zone)
+    let today = z.day(now)
+    let since = today - (if days == 0 { 0 } else { days.to_i64() - 1 })
+    let path = cost_path(folder, source)
+    // Only one scan of a source at a time, or the slower one would write older sums over newer ones.
+    let busy = false
+    let lock: Option<std.sys.Fs.Lock> = .None
+    if budget_ms > 0.0 && !folder.is_empty() && (try std.sys.Fs.make_dir_all(folder)).is_ok() {
+        free_settings(move lock)
+        lock = match try std.sys.Fs.lock_path_within(path, std.time.seconds(10)) { .Ok(x) => .Some(move x), .Err(e) => { busy = e.kind is .TimedOut; .None } }
+    }
+    defer free_settings(move lock)
+    let budget = (clamp(budget_ms, 0.0, 86400000.0) * 1000000.0).to_u64()
+    // The day before is read too, as CodexBar does, so files are kept for one more day than they are shown.
+    let run = CostRun { home: home.clone(), until: std.sys.Clock.now() + budget, least: budget / 4, now, oldest: z.start(since - 1) }
+    let book = cost_load(path, roots) ?? CostBook { source: source.clone(), from: run.oldest }
+    let old: Option<CostBook> = if book.whole { .None } else { cost_old(folder, source, provider, roots) }
+    if book.from < run.oldest { run.oldest = most(book.from, least(run.oldest, now - COST_LONGEST)) }
+    run.first = z.day(run.oldest)
+    run.models = std.mem.take(mut book.models)
+    if budget_ms > 0.0 && !busy {
+        if provider == "codex" { codex_scan(mut run, mut book, roots, old) } else { claude_scan(mut run, mut book, roots) }
+        run.changed = run.changed || book.whole == run.partial || book.from != run.oldest
+        book.whole = book.whole || !run.partial
+        book.from = run.oldest
+        book.models = run.models.clone()
+        if run.changed && !folder.is_empty() { let _ = try cost_save(path, roots, mut book) }
+    } else { run.partial = true; book.models = run.models.clone() }
     let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
-    let report = CostReport { days: cost_days(provider, store, run.names, list, since, today), partial: run.partial || store.partial }
-    if store.lost > 0 { report.note = "${store.lost} continued Codex ${if store.lost == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if store.lost == 1 { "it continues" } else { "they continue" }} is missing." }
+    let lost = book.lost
+    let report = CostReport { partial: run.partial || book.partial }
+    let ask = CostAsk { from: iso_day(since.to_f64() * DAY), to: iso_day(today.to_f64() * DAY), zone: z, by: [.Day, .Model], served: [provider.clone()] }
+    let whole = book.whole
+    book.flatten()
+    report.days = cost_days([book], list, ask)
+    if !whole { if old is .Some(x) { x.flatten(); report.days = cost_higher(report.days, cost_days([x], list, ask)) } }
+    if lost > 0 { report.note = "$lost continued Codex ${if lost == 1 { "session is" } else { "sessions are" }} not counted, because the log ${if lost == 1 { "it continues" } else { "they continue" }} is missing." }
     report
 }
+priv fn cost_days(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<CostDay> {
+    cost_table(books, list, ask).map { l => CostDay { day: l.day.clone(), model: l.model.clone(), input: l.input, cached: l.cached, written: l.written, output: l.output, reasoning: l.reasoning, requests: l.requests, cost: l.cost, left_out: l.left_out, unpriced: l.unpriced } }
+}
 
-/// The state of one scan.
+/// The state of one scan. Requests before `oldest` are of no interest; `first` is its day.
 pub struct CostRun {
-    zone: CostZone, until: u64, least: u64, now: f64 = 0.0, since: i64 = 0, oldest: f64 = 0.0
+    home: str, until: u64 = 0, least: u64 = 0, now: f64 = 0.0, oldest: f64 = 0.0, first: i64 = 0
     stop: bool = false, read: bool = false, partial: bool = false, changed: bool = false
-    names: Vec<str> = [], last: u32 = 0
+    models: Vec<CostName> = [], last: u32 = 0, repos: Map<str, str> = Map.new()
 }
 /// Called when the files are listed: a quarter of the time is always left for reading.
 pub fn CostRun.begin(mut r: CostRun) needs { std.sys.Clock } {
@@ -60,91 +83,13 @@ pub fn CostRun.begin(mut r: CostRun) needs { std.sys.Clock } {
 }
 /// Whether the time is over. Every scan works on at least one file, or a home with very many files would never get done.
 pub fn CostRun.over(r: CostRun) -> bool needs { std.sys.Clock } { r.read && std.sys.Clock.now() >= r.until }
-pub fn CostRun.name(mut r: CostRun, s: str) -> u32 {
-    if r.last.to_u64() < r.names.len() && r.names[r.last.to_u64()] == s { return r.last }
-    for i in 0..r.names.len() { if r.names[i] == s { r.last = i.to_u32(); return r.last } }
-    r.names.push(s.clone())
-    r.last = (r.names.len() - 1).to_u32()
+/// The place of a model in `models`.
+pub fn CostRun.model(mut r: CostRun, m: CostName) -> u32 {
+    if r.last.to_u64() < r.models.len() && r.models[r.last.to_u64()].is(m) { return r.last }
+    for i in 0..r.models.len() { if r.models[i].is(m) { r.last = i.to_u32(); return r.last } }
+    r.models.push(m.clone())
+    r.last = (r.models.len() - 1).to_u32()
     r.last
-}
-
-// ---- Sums. Prices are applied when a report is made, so a new price list needs no new scan. A price depends on more than the
-// model: on the tier, on how long the prompt was and on the date. Requests with the same answers to those are added up.
-
-priv const COST_BANDS: [f64; 5] = [128000.0, 200000.0, 256000.0, 272000.0, 512000.0]
-// The moments at which a rule or price changed, oldest first.
-priv const COST_CUTS: [f64; 5] = [COST_CLAUDE_CUT, COST_TERRA_LUNA_CUT, COST_SOL_CUT, COST_REVIEW_CUT, COST_ULTRA_CUT]
-
-@derive(Copy)
-pub struct CostSum {
-    day: i64 = 0, model: u32 = 0, tier: u8 = 0, band: u8 = 0, era: u8 = 0
-    input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, hour: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0, requests: f64 = 0.0
-}
-pub fn CostSum.placed(s: CostSum, at: f64) -> CostSum {
-    let x = s
-    let prompt = s.input + s.cached + s.written
-    x.band = 0
-    x.era = 0
-    for b in COST_BANDS { if prompt > b { x.band += 1 } }
-    for c in COST_CUTS { if at >= c { x.era += 1 } }
-    x
-}
-pub struct CostSums { list: Vec<CostSum> = [], at: Map<u64, u64> = Map.new() }
-pub fn CostSums.add(mut s: CostSums, x: CostSum) {
-    let key = ((x.day + 1000000).to_u64() << 40) | (x.model.to_u64() << 16) | (x.tier.to_u64() << 8) | (x.band.to_u64() << 4) | x.era.to_u64()
-    let i = s.at.lookup(key) ?? s.list.len()
-    if i == s.list.len() { s.at.insert(key, i); s.list.push(x); return }
-    let y = s.list[i]
-    y.input += x.input
-    y.cached += x.cached
-    y.written += x.written
-    y.hour += x.hour
-    y.output += x.output
-    y.reasoning += x.reasoning
-    y.requests += x.requests
-    s.list[i] = y
-}
-
-priv fn cost_days(provider: str, store: CostStore, names: Vec<str>, list: CostPrices, from: i64, to: i64) -> Vec<CostDay> {
-    let all = CostSums {}
-    for x in store.total { if x.day >= from && x.day <= to { all.add(x) } }
-    for f in store.files { for x in f.sums { if x.day >= from && x.day <= to { all.add(x) } } }
-    let models: Vec<CostModel> = []
-    for n in names { models.push(cost_model(provider, n, list)) }
-    let at: Map<u64, u64> = Map.new()
-    let out: Vec<CostDay> = []
-    for x in all.list {
-        let name = names[x.model.to_u64()].clone()
-        if provider == "codex" && cost_foreign(name) { continue }
-        let key = ((x.day + 1000000).to_u64() << 32) | x.model.to_u64()
-        let i = at.lookup(key) ?? out.len()
-        if i == out.len() {
-            at.insert(key, i)
-            out.push(CostDay { day: iso_day(x.day.to_f64() * DAY), model: name, input: 0.0, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, requests: 0.0, cost: .None })
-        }
-        let prompt = if x.band == 0 { 0.0 } else { COST_BANDS[x.band.to_u64() - 1] + 1.0 }
-        let when = if x.era == 0 { 0.0 } else { COST_CUTS[x.era.to_u64() - 1] }
-        let cost = models[x.model.to_u64()].cost(when, x.tier, prompt, CostTokens { input: x.input, cached: x.cached, written: x.written, written_hour: x.hour, output: x.output })
-        out[i].input += x.input
-        out[i].cached += x.cached
-        out[i].written += x.written
-        out[i].output += x.output
-        out[i].reasoning += x.reasoning
-        out[i].requests += x.requests
-        if cost is .Some(c) { out[i].cost = .Some((out[i].cost ?? 0.0) + c) }
-    }
-    out.sort_by { a, b =>
-        let by = a.day.cmp(b.day)
-        let x = a.cost ?? -1.0
-        let y = b.cost ?? -1.0
-        if by != .Equal { by } else if x > y { .Less } else if x < y { .Greater } else { a.model.cmp(b.model) }
-    }
-    out
-}
-// Models that another subscription served through Codex, such as "deepseek/x".
-priv fn cost_foreign(name: str) -> bool {
-    let i = seek(name, "/", 0) ?? return false
-    name[0..i].lower() != "openai"
 }
 
 // ---- Days. The offsets of a zone come from the system's own zone files.
@@ -152,7 +97,8 @@ priv fn cost_foreign(name: str) -> bool {
 pub struct CostZone { at: Vec<f64> = [], by: Vec<f64> = [], first: f64 = 0.0, lo: f64 = 0.0, hi: f64 = 0.0, off: f64 = 0.0 }
 priv fn cost_u32(d: [u8], at: u64) -> u64 { (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64() }
 priv fn cost_i32(d: [u8], at: u64) -> f64 { let v = cost_u32(d, at).to_f64(); if v >= 2147483648.0 { v - 4294967296.0 } else { v } }
-priv fn cost_zone(name: str) -> CostZone needs { std.sys.Fs } {
+/// The rules of a time zone; an unknown one is UTC.
+pub fn cost_zone(name: str) -> CostZone needs { std.sys.Fs } {
     let z = CostZone {}
     if name.is_empty() || name.starts_with("/") || name.contains("..") { return z }
     let .Ok(b) = try std.sys.Fs.read_regular_bounded("/usr/share/zoneinfo/$name", 262144) else { return z }
@@ -486,6 +432,12 @@ priv fn cost_walk(dir: str, deep: u64, mut out: Vec<str>) needs { std.sys.Fs } {
         if e.kind == .Dir { if deep > 0 { cost_walk("$dir/${e.name}", deep - 1, mut out) } } else if e.name.lower().ends_with(".jsonl") { out.push("$dir/${e.name}") }
     }
 }
+/// The name of a log file without its folder and ending.
+priv fn cost_log_name(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.lower().ends_with(".jsonl") { name[0..name.len() - 6].clone() } else { name }
+}
 /// Identifies the part of a file that was read, so that a rewritten file is not mistaken for a longer one.
 priv fn cost_mark(fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } {
     let b = std.bytes.Bytes.new()
@@ -495,18 +447,7 @@ priv fn cost_mark(fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } {
     std.hash.xxh64(b, at)
 }
 
-// ---- The cache file: whole numbers in 7-bit groups, 8-byte marks and a checksum at the end. A damaged one is ignored.
-
-/// One log file. `sums` is Codex only; `blob` holds what is needed to go on reading: Codex' counters, or Claude's requests.
-pub struct CostFile {
-    path: str, size: u64 = 0, time: i64 = 0, inode: u64 = 0
-    at: u64 = 0, mark: u64 = 0, done: bool = false
-    session: str = "", mates: u64 = 0
-    wait: str = "", kin: str = "", kin_size: u64 = 0
-    sums: Vec<CostSum> = [], blob: Vec<u8> = []
-}
-pub struct CostStore { since: i64 = 0, names: Vec<str> = [], files: Vec<CostFile> = [], total: Vec<CostSum> = [], partial: bool = false, lost: u64 = 0 }
-pub fn CostFile.same(f: CostFile, s: CostStat) -> bool { f.done && f.size == s.size && f.time == s.time && f.inode == s.inode }
+// ---- Whole numbers in 7-bit groups, 8-byte marks and texts, for the cache file.
 
 pub struct CostOut { b: std.bytes.Bytes = std.bytes.Bytes.new() }
 pub fn CostOut.u(mut o: CostOut, x: u64) {
@@ -519,12 +460,6 @@ pub fn CostOut.n(mut o: CostOut, x: f64) { o.i(x.to_i64()) }
 pub fn CostOut.h(mut o: CostOut, x: u64) { o.b.push_u64_le(x) }
 pub fn CostOut.flag(mut o: CostOut, x: bool) { o.b.push_byte(if x { 1 } else { 0 }) }
 pub fn CostOut.s(mut o: CostOut, x: str) { o.u(x.len()); o.b.push_str(x) }
-pub fn CostOut.sum(mut o: CostOut, x: CostSum) {
-    o.i(x.day)
-    o.u(x.model.to_u64())
-    o.b.push_byte((x.tier << 6) | (x.band << 3) | x.era)
-    for v in [x.input, x.cached, x.written, x.hour, x.output, x.reasoning, x.requests] { o.n(v) }
-}
 pub struct CostIn { b: Vec<u8>, at: u64 = 0, bad: bool = false }
 pub fn CostIn.byte(mut c: CostIn) -> u8 {
     if c.at >= c.b.len() { c.bad = true; return 0 }
@@ -559,77 +494,5 @@ pub fn CostIn.raw(mut c: CostIn) -> Vec<u8> {
 pub fn CostIn.s(mut c: CostIn) -> str { std.text.from_utf8(c.raw()) ?? "" }
 // A count of things that take at least one byte each.
 pub fn CostIn.size(mut c: CostIn) -> u64 { let n = c.u(); if n > c.b.len() - c.at { c.bad = true; 0 } else { n } }
-pub fn CostIn.sum(mut c: CostIn) -> CostSum {
-    let x = CostSum { day: c.i(), model: c.u().to_u32() }
-    let k = c.byte()
-    x.tier = k >> 6
-    x.band = (k >> 3) & 7
-    x.era = k & 7
-    x.input = c.n()
-    x.cached = c.n()
-    x.written = c.n()
-    x.hour = c.n()
-    x.output = c.n()
-    x.reasoning = c.n()
-    x.requests = c.n()
-    if x.band > 5 || x.era > 5 { c.bad = true }
-    x
-}
-
-priv fn cost_save(path: str, sign: str, s: CostStore) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let o = CostOut {}
-    o.s(COST_CACHE)
-    o.s(sign)
-    o.i(s.since)
-    o.flag(s.partial)
-    o.u(s.lost)
-    o.u(s.names.len())
-    for n in s.names { o.s(n) }
-    o.u(s.total.len())
-    for x in s.total { o.sum(x) }
-    o.u(s.files.len())
-    for f in s.files {
-        o.s(f.path)
-        o.u(f.size)
-        o.i(f.time)
-        o.h(f.inode)
-        o.u(f.at)
-        o.h(f.mark)
-        o.flag(f.done)
-        o.s(f.session)
-        o.u(f.mates)
-        o.s(f.wait)
-        o.s(f.kin)
-        o.u(f.kin_size)
-        o.u(f.sums.len())
-        for x in f.sums { o.sum(x) }
-        o.u(f.blob.len())
-        o.b.push_bytes(f.blob)
-    }
-    o.h(std.hash.xxh64(o.b, 1))
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
-    write_private(path, o.b.view_of())?
-}
-priv fn cost_load(path: str, sign: str) -> CostStore needs { std.sys.Fs } {
-    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456) else { return CostStore {} }
-    let c = CostIn { b: raw.into_vec() }
-    let len = c.b.len()
-    if len < 32 { return CostStore {} }
-    c.at = len - 8
-    if c.h() != std.hash.xxh64(c.b.view_of()[0..len - 8], 1) { return CostStore {} }
-    c.at = 0
-    if c.s() != COST_CACHE || c.s() != sign { return CostStore {} }
-    let s = CostStore { since: c.i(), partial: c.flag(), lost: c.u() }
-    for _ in 0..c.size() { s.names.push(c.s()) }
-    for _ in 0..c.size() { s.total.push(c.sum()) }
-    for _ in 0..c.size() {
-        let f = CostFile { path: c.s(), size: c.u(), time: c.i(), inode: c.h(), at: c.u(), mark: c.h(), done: c.flag(), session: c.s(), mates: c.u(), wait: c.s(), kin: c.s(), kin_size: c.u() }
-        for _ in 0..c.size() { f.sums.push(c.sum()) }
-        f.blob = c.raw()
-        s.files.push(f)
-        if c.bad { return CostStore {} }
-    }
-    let known = s.names.len().to_u32()
-    if c.bad || s.total.any({ x => x.model >= known }) || s.files.any({ f => f.sums.any({ x => x.model >= known }) }) { return CostStore {} }
-    s
-}
+/// A place in a list.
+pub fn CostIn.place(mut c: CostIn) -> u32 { let x = c.u(); if x > 4294967295 { c.bad = true; 0 } else { x.to_u32() } }

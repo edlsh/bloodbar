@@ -1,0 +1,210 @@
+namespace bloodbar
+
+// The stored sums, with invented logs in a temporary folder. The line builders are in costs_tests.blood.
+
+priv const NOV9_15: f64 = 1794236400000.0   // 2026-11-09 15:00 UTC
+
+priv fn book_of(d: str, source: str) -> CostBook needs { std.sys.Fs } { cost_open("$d/data", source) ?? CostBook { source: "missing" } }
+priv fn book_ask(by: Vec<CostBy>, zone: str) -> CostAsk needs { std.sys.Fs } { CostAsk { by: by.clone(), zone: cost_zone(zone) } }
+priv fn book_mode(path: str) -> u16 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { s.mode % 512 } else { 0 } }
+
+test "Codex: worktrees of a repository are one project, and hours follow the time zone without a new scan" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        std.sys.Fs.make_dir_all("$d/code/app/.git/worktrees/two")?
+        std.sys.Fs.make_dir_all("$d/code/two/deep")?
+        std.sys.write_text("$d/code/two/.git", "gitdir: $d/code/app/.git/worktrees/two\n")?
+        let turn = cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5")
+        costs_put(cx_file(d, "a"), [cx_meta("2026-11-09T15:00:00.000Z", "a", ",\"cwd\":\"$d/code/app\",\"title\":\"SECRET TITLE\""), turn.clone(), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0]), cx_count("2026-11-09T16:20:00.000Z", [300, 0, 0, 0], [200, 0, 0, 0])])?
+        costs_put(cx_file(d, "b"), [cx_meta("2026-11-09T15:00:00.000Z", "b", ",\"cwd\":\"$d/code/two/deep\""), turn.clone(), cx_count("2026-11-09T15:20:00.000Z", [30, 0, 0, 0], [30, 0, 0, 0])])?
+        costs_put(cx_file(d, "c"), [cx_meta("2026-11-09T15:00:00.000Z", "c", ""), turn, cx_count("2026-11-09T15:20:00.000Z", [7, 0, 0, 0], [7, 0, 0, 0])])?
+        assert costs_days(costs_ask("codex", d)) == "2026-11-09=337"
+        let b: Vec<CostBook> = [book_of(d, "codex")]
+        let projects = cost_table(b, NONE, book_ask([.Project], "UTC"))
+        assert projects.len() == 2 && projects[0].project.ends_with("/code/app") && projects[0].input == 330.0
+        // A chat without a project.
+        assert projects[1].project.is_empty() && projects[1].input == 7.0
+        let chats = cost_table(b, NONE, book_ask([.Session], "UTC"))
+        assert chats.map({ l => "${l.session}=${show_num(l.input)}" }) == ["a=300", "b=30", "c=7"]
+        assert chats[0].log == cx_file(d, "a") || chats[0].log.ends_with(cx_file("", "a"))
+        // The quarter hour of 16:20 ends at 16:30.
+        assert chats[0].last == NOV9_15 + 5400000.0
+        assert cost_table(b, NONE, book_ask([.Hour], "UTC")).map({ l => "${show_num(l.hour - NOV9_15)}=${show_num(l.input)}" }) == ["0=137", "3600000=200"]
+        // In Kolkata an hour begins at half past: 20:31 and 20:50 there, then 21:50.
+        assert cost_table(b, NONE, book_ask([.Hour], "Asia/Kolkata")).map({ l => "${show_num(l.hour - NOV9_15)}=${show_num(l.input)}" }) == ["-1800000=137", "1800000=200"]
+        assert cost_table(b, NONE, book_ask([.Day], "Pacific/Auckland")).map({ l => l.day.clone() }) == ["2026-11-10"]
+        assert book_mode(cost_path("$d/data", "codex")) == 384
+        assert std.bytes.rfind(std.sys.Fs.read(cost_path("$d/data", "codex"))?, "SECRET").is_none()
+    }
+}
+
+test "the main repository is not looked for where macOS would ask the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        for x in ["code/app/.git", "code/app/src", "Documents/notes/.git", "plain"] { std.sys.Fs.make_dir_all("$d/$x")? }
+        std.sys.Fs.symlink("$d/Documents/notes", "$d/code/link")?
+        assert cost_repo("$d/code/app/src", d).ends_with("/code/app")
+        assert cost_repo("$d/Documents/notes", d).is_empty() && cost_repo("$d/DOCUMENTS/notes", d).is_empty()
+        assert cost_repo("$d/code/link", d).is_empty() && cost_repo("$d/code/app/../link", d).is_empty()
+        assert cost_repo("$d/gone", d).is_empty() && cost_repo("/Volumes/x", d).is_empty() && cost_repo("", d).is_empty()
+        // A worktree that points somewhere odd.
+        std.sys.write_text("$d/plain/.git", "gitdir: /somewhere/else\n")?
+        assert cost_repo("$d/plain", d).is_empty()
+        assert cost_folder_name(" ~/code/./app/ ", "/Users/ada") == "/Users/ada/code/app" && cost_folder_name("code/app", "/Users/ada").is_empty()
+    }
+}
+
+test "Claude: who served a request, unfinished ones, and one session in several logs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5"
+        costs_put("$d/.claude/projects/p/s1.jsonl", [
+            cl(at, "m1", "q1", m, [100, 0, 0, 0], ",\"cwd\":\"/work/one\""), cl(at, "m2", "q2", "claude-odd", [10, 0, 0, 0], ",\"cwd\":\"/work/later\"")
+            "{\"type\":\"assistant\",\"timestamp\":\"$at\",\"requestId\":\"q4\",\"sessionId\":\"s1\",\"message\":{\"id\":\"m4\",\"model\":\"$m\",\"stop_reason\":null,\"usage\":{\"input_tokens\":77777,\"output_tokens\":0}}}"
+            cl(at, "msg_vrtx_1", "q6", m, [5000, 0, 0, 0], "")
+        ])?
+        costs_put("$d/.claude/projects/p/s1/subagents/agent-1.jsonl", [cl(at, "m9", "q9", m, [1, 0, 0, 0], ",\"cwd\":\"/work/sub\",\"isSidechain\":true")])?
+        let r = costs_ask("claude", d)
+        assert costs_text(r) == "2026-11-09 claude-haiku-4-5 101 0 0 0 2 0.000101; 2026-11-09 claude-odd 10 0 0 0 1 none"
+        assert r.days[0].left_out == 1.0 && r.days[0].unpriced == 0.0 && r.days[1].unpriced == 1.0 && r.days[1].left_out == 0.0
+        let b: Vec<CostBook> = [book_of(d, "claude")]
+        // The session's own log decides about its folder, and there the first answer.
+        let all = cost_table(b, NONE, CostAsk { by: [.Session], served: ["claude"] })
+        assert all.len() == 1 && all[0].session == "s1" && all[0].project == "/work/one" && all[0].log.ends_with("/p/s1.jsonl") && all[0].input == 111.0
+        assert cost_table(b, NONE, CostAsk { by: [.Session], served: ["vertex"] })[0].input == 5000.0
+    }
+}
+
+test "a stated cost, also of $0, stays apart from list prices, and what can have no price is counted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let one = CostRow { input: 100000.0, requests: 1.0 }
+        let sums = CostSums {}
+        sums.add(one.placed(NOV9_15))
+        sums.add(CostRow { marks: COST_STATED, cost: 0.0, ..one }.placed(NOV9_15))
+        sums.add(CostRow { marks: COST_STATED, cost: 0.07, ..one }.placed(NOV9_15))
+        sums.add(CostRow { marks: COST_UNPRICED, ..one }.placed(NOV9_15))
+        sums.add(CostRow { speed: 1, ..one }.placed(NOV9_15))
+        // Known by day only: in no hour, and on the same day everywhere.
+        sums.add(CostRow { marks: COST_DAILY, slot: 20766 * 96, input: 5.0, requests: 1.0 })
+        assert sums.list.len() == 5
+        // A log can have any name, and its bytes come back as they were.
+        let b = CostBook { source: "xyz", models: [CostName { whose: "codex", name: "gpt-5.5", by: "litellm" }], logs: [CostLog { name: "database#7", kept: true, sessions: [CostSession { id: "seven", folder: "/w" }], rows: sums.list.clone(), blob: [1, 2, 3] }] }
+        cost_save(cost_path("$d/data", "xyz"), ["/root"], mut b)?
+        let again = cost_load(cost_path("$d/data", "xyz"), ["/root"]) ?? CostBook {}
+        assert again.logs[0].name == "database#7" && again.logs[0].kept && again.logs[0].blob == [1, 2, 3] && again.logs[0].rows.len() == 5 && again.logs[0].sessions[0].folder == "/w"
+        assert cost_load(cost_path("$d/data", "xyz"), ["/other"]).is_none()
+        let all = cost_table([book_of(d, "xyz")], NONE, book_ask([.Hour, .Speed], "UTC"))
+        // Standard: $0.50 at the list price, $0.07 and $0 as stated. Fast: 2.5 times the list price.
+        assert all.len() == 2 && near(all[0].cost, 1.25) && near(all[1].cost, 0.57) && all[1].requests == 4.0 && all[1].unpriced == 1.0
+        for zone in ["Pacific/Auckland", "America/New_York"] { let days = cost_table([book_of(d, "xyz")], NONE, book_ask([.Day], zone)); assert days[0].day == "2026-11-09" && days[0].input >= 5.0 }
+        // One wrong bit anywhere in the first part.
+        let good = std.sys.Fs.read(cost_path("$d/data", "xyz"))?
+        for i in 0..COST_FRONT + cost_number(good, 16) + 8 {
+            let raw = good.clone()
+            raw[i] = raw[i] ^ 1
+            std.sys.Fs.write_atomic(cost_path("$d/data", "xyz"), raw)?
+            assert cost_open("$d/data", "xyz").is_none()
+        }
+    }
+}
+
+// ---- The cache of BloodBar 0.11, written as that version did.
+priv struct OldSum { day: i64, model: u64, kind: u8 = 0, input: i64 }
+priv fn book_old_sum(mut o: CostOut, x: OldSum) {
+    o.i(x.day)
+    o.u(x.model)
+    o.b.push_byte(x.kind)
+    for v in [x.input, 0, 0, 0, 0, 0, 1] { o.i(v) }
+}
+priv fn book_before(path: str, sign: str, names: Vec<str>, total: Vec<OldSum>, logs: Vec<(str, OldSum)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = CostOut {}
+    o.s("bloodbar costs 1")
+    o.s(sign)
+    o.i(20600)
+    o.flag(false)
+    o.u(0)
+    o.u(names.len())
+    for n in names { o.s(n) }
+    o.u(total.len())
+    for x in total { book_old_sum(mut o, x) }
+    o.u(logs.len())
+    for (name, x) in logs {
+        o.s(name)
+        o.u(10)
+        o.i(5)
+        o.h(1)
+        o.u(10)
+        o.h(2)
+        o.flag(true)
+        o.s("old")
+        o.u(1)
+        o.s("")
+        o.s("")
+        o.u(0)
+        o.u(1)
+        book_old_sum(mut o, x)
+        o.u(0)
+    }
+    o.h(std.hash.xxh64(o.b, 1))
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, o.b.view_of())?
+}
+
+test "the sums of an older BloodBar stay in view until the logs were read, and compressed Codex logs move over" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put(cx_file(d, "a"), [cx_meta("2026-11-09T15:00:00.000Z", "a", ""), cx_turn("2026-11-09T15:00:01.000Z", "t1", "gpt-5.5"), cx_count("2026-11-09T15:01:00.000Z", [100, 0, 0, 0], [100, 0, 0, 0])])?
+        let roots = codex_roots(d, [])
+        let packed = "${roots[0]}/2026/11/08/rollout-old.jsonl"
+        costs_put("$packed.zst", ["packed"])?
+        let path = "$d/data/costs-codex.bin"
+        // Day 20766 is 2026-11-09. One request of the packed log was Fast, 200000 tokens long: tier 1, band 1.
+        book_before(path, "codex|$NY|${std.text.join(roots, "|")}", ["gpt-5.5"], [], [(cx_file(roots[0].replace("/.codex/sessions", ""), "a"), OldSum { day: 20766, model: 0, input: 100 }), (packed, OldSum { day: 20765, model: 0, kind: 72, input: 200000 }), ("${roots[0]}/deleted.jsonl", OldSum { day: 20765, model: 0, input: 9 })])?
+        let before = std.sys.Fs.read(path)?
+        // Nothing was read yet, so the old sums show as they were.
+        assert costs_days(costs_run("codex", d, NOV10, NY, 30, 0.0)) == "2026-11-08=200009 2026-11-09=100"
+        // $5 x 0.2 x 2.5 for the packed one. The deleted one is gone, as in an older BloodBar.
+        for _ in 0..2 { assert costs_text(costs_ask("codex", d)) == "2026-11-08 gpt-5.5 200000 0 0 0 1 2.500000; 2026-11-09 gpt-5.5 100 0 0 0 1 0.000500" }
+        assert std.sys.Fs.read(path)? == before
+        // Sums made from other folders say nothing here.
+        assert cost_old("$d/data", "codex", "codex", ["/other"]).is_none() && cost_old("$d/data", "codex", "codex", roots).is_some()
+        // Claude's old sums give way as soon as the logs were read.
+        book_before("$d/data/costs-claude.bin", "claude|$NY|${std.text.join(claude_roots(d, []), "|")}", ["claude-haiku-4-5"], [OldSum { day: 20766, model: 0, input: 55 }], [])?
+        assert costs_days(costs_run("claude", d, NOV10, NY, 30, 0.0)) == "2026-11-09=55"
+        assert costs_ask("claude", d).days.is_empty()
+    }
+}
+
+test "clearing forgets the sums of all sources and accounts, but nothing else, and not under a running scan" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costs_put("$d/.claude/projects/p/one.jsonl", [cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [5, 0, 0, 0], "")])?
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
+        for name in ["costs2-codex@Work.bin", "costs-codex.bin", "costs-claude@Home.bin", "prices.txt", "config.json", "costs-notes.txt"] { std.sys.write_text("$d/data/$name", "x")? }
+        let lock = std.sys.Fs.lock_path(cost_path("$d/data", "claude"))?
+        assert clear_costs_within("$d/data", 0).contains("Try again")
+        assert cost_open("$d/data", "claude").is_some()
+        std.sys.Fs.Lock.release(move lock)
+        assert clear_costs("$d/data").is_empty()
+        let left: Vec<str> = []
+        for e in std.sys.Fs.list("$d/data")? { if !e.name.ends_with(".lock") { left.push(e.name.clone()) } }
+        left.sort()
+        assert left == ["config.json", "costs-notes.txt", "prices.txt"]
+        assert clear_costs("$d/nowhere").is_empty()
+        assert costs_days(costs_ask("claude", d)) == "2026-11-09=5"
+    }
+}

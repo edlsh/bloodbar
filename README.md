@@ -279,8 +279,8 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 <details>
 <summary><strong>Antigravity: agy and its status line</strong></summary>
 
-- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. **Command line tool** and
-  **Status line** use only the one.
+- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. If BloodBar already has
+  newer figures, those stay, with their age and the reason why `agy` failed. **Command line tool** and **Status line** use only the one.
 - When `agy` fails, BloodBar says whether time was up, the network failed, the account is not eligible, or `agy` is signed out. It never
   shows `agy`'s own words, because they can hold addresses of your account. For anything else, `agy usage` in a terminal tells more.
 - `agy` cannot use a check to update itself.

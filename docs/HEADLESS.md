@@ -1,6 +1,6 @@
-# Cards, dashboard and serve
+# Cards, costs, dashboard and serve
 
-Three commands show quotas without the menu. They read the same settings and ask the same providers as the app.
+Four commands show quotas and costs without the menu. They read the same settings and ask the same providers as the app.
 
 They change no settings and no sign-ins, and never open a Keychain prompt. An item that needs approval shows as an error until you
 allow it in the app or with `bloodbar allow`. As with `bloodbar usage`, some providers are asked through their own command-line
@@ -28,6 +28,37 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 `BLOODBAR_CARDS_ENHANCED=1` or `0` turns 24-bit colours on or off. Emails are shown in full.
 
 Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
+
+## `bloodbar cost`
+
+Adds up the session logs of Codex and Claude on this computer, at list prices. Without the flags below it shows the last 30 days, and its
+JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
+
+| Flag | Meaning |
+| --- | --- |
+| `--provider codex\|claude\|both` | One of them, both, or an account such as `codex@Work`. Otherwise those that are on. |
+| `--days N` | The last 1 to 365 days, today included. |
+| `--period month-to-date\|all` | This month so far, or everything that the logs still have. |
+| `--breakdown` | A line per day as well. |
+| `--group-by project\|session` | A line per project, or per session. Only this shows names of folders or session IDs. |
+| `--json`, `--pretty` | JSON, and with line breaks. |
+| `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
+
+With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
+`projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
+`totalTokens` counts each token once. `lastActivity` is exact to the quarter hour. The project "Not known" has costs that an older
+BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` and `sources[]`. `--summary-only` prints CodexBar's summary, version 1.
+
+- **When a price is missing,** the text says "no known price", or "over $4.00" for a sum of which only a part is known.
+- **A cost that is not known is `null`,** never 0. `unpricedRequestCount` has the requests without a known price; their tokens count.
+  `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
+- **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
+  `historyGaps`: `unfinished-scan` (run it again), `missing-logs` (a session continues one that is gone, or an account's folder is a link),
+  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many) and `deleted-logs`
+  (always with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log that BloodBar is not
+  allowed to read is left out without a word.
+
+Exit code: 0, 1 for a wrong value, 64 for an unknown flag.
 
 ## `bloodbar dashboard`
 
@@ -64,12 +95,22 @@ line. The server compares SHA-256 digests, never logs the token, and does not pa
 | `--request-timeout SECONDS` | How long a request waits, 30 by default. 0 means no limit. |
 | `--identity`, `--all-accounts`, `--no-cost` | As for `dashboard`, but `redacted` by default. |
 
+### From the Mac app
+
+Settings › Advanced › Web Dashboard runs the same server while BloodBar is in the menu bar. It is off until you turn it on.
+
+- BloodBar makes the access key and keeps it in your login Keychain. `config.json` has only its SHA-256 digest. **Copy Key** puts the
+  key on the clipboard, marked so that clipboard managers can leave it out. After **New Key**, the old one stops working at once.
+- It listens on `127.0.0.1:8080`. Another address needs **Allow unencrypted access** too, and a new address asks again.
+- Emails and account names are hidden by default. The choice counts for the page and for every script with the key.
+- A change of the key, the names or the switch counts from the next request on. A new address or port needs a few seconds.
+
 | Route | Token | Answer |
 | --- | --- | --- |
 | `GET /` | no | The page. It asks for the token and holds no data itself. |
 | `GET /icons/ID.png` | no | A provider's icon, the same for everybody. Black where it is solid; the page gives it the provider's colour. |
 | `GET /health` | no | `{"status":"ok","version":"…"}` |
-| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. |
+| `GET /dashboard/v1/snapshot` | yes | The snapshot. `?provider=ID` gives one row; `?detail=shell` gives names and order at once, without asking anyone. Its `settingsSince` changes when the settings do: forget older answers then, because the same ID can stand for another account. |
 | `GET /usage` | yes | The raw reports, as in `usage --json`. `?provider=ID`, and with it `&allAccounts=true`. |
 | `GET /cost` | yes | Costs from the session logs of Codex and Claude. Disabled (403) with `--no-cost`. |
 | `GET /accounts`, `/accounts/ID` | yes | The accounts of providers that have more than one. |
@@ -97,13 +138,28 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When
   every request of a day is of these kinds, its cost is `null`, not 0.
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
-- `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used.
+- `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used. `blocked`
+  says that a longer window is used up, so nothing is left of this one until `blockedUntil`, if that is known; `usedPercent` stays what the service said.
 - `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
-`redacted` replaces the part before the @ of email addresses. The names of keys, models and the like in `pluginDetails` stay visible, so
-give a key a name that others may see, or use `none`. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
+`redacted` replaces the part before the @ of email addresses. Other names in `pluginDetails` stay visible, as in CodexBar: those of keys
+and models, but also of teams and computers. Use `none` when others must not see them. Accounts of claude-swap and tcr have only their number then. `none` leaves out identities, error texts and free-text details. Both
 replace the name of an added account, also in its ID; that ID works in `?provider=`.
+
+**With `redacted`, the ID of an added account is worked out from its name.** It always stays the same, but whoever can read the answers can
+try simple names, such as "Work", and see which one fits. With `none`, the ID has the account's number instead, as in `claude@2`: the main
+account is 1, and the added ones follow in the order of the settings, also those that are off. When you remove an account, the later ones
+move up. `?provider=` then takes these IDs and no names.
+
+People name some quotas themselves, such as a spend cap of Cloudflare, a budget of Copilot or Bifrost, or a service behind LLM Proxy. With
+`none` they are called "Budget 1" or the like, and their ID (`kind` in the snapshot, `id` in `/usage`) is `quota-1`. **So these IDs differ from
+those with `redacted` or `full`.** A quota keeps its number: `quota-numbers.json` in the settings folder has the list. Without that file the
+numbers start again. IDs without a chosen name, such as `session` and `weekly`, are the same in every view.
+
+The page adds `page=1` to its requests. While **Hide personal information** is on in the app's settings, those answers never have names of
+people, teams, projects or quotas, whatever `--identity` says, and accounts and quotas have numbers in their IDs as with `none`. Other
+requests with the token get what the server was told to show.
 
 ### Not the same as CodexBar
 
@@ -135,5 +191,5 @@ cost --lines --provider ID
 With `--timeout`, `usage` prints a report as soon as it has the quota and again with the costs. The last one counts.
 
 The other files: `collect.blood` asks the providers, `dashboard.blood` makes and redacts the snapshot, `term_cards.blood` draws,
-`serve.blood` is the server, `serve_page.blood` its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
+`serve.blood` is the server, `web.blood` runs it for the Mac app, `serve_page.blood` is its page and `serve_icons.blood` the icons. `board_more.blood` has the costs and details of
 the snapshot.

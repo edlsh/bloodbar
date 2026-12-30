@@ -61,25 +61,33 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
   - `safari_storage`: Droid's access token in Safari. It never looks there unless Safari's cookies can be opened.
   - `key_pages`: the buttons to the page where a key is made and to a tool's sign-in file.
+  - `claude_web` in `src/providers`: claude.ai as Claude's source. An error there has only BloodBar's own words, never an answer's.
   - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
+    `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
     `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
-  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane. `desk_view` and `desk_app` are the
+    `bar_view` puts the result on the button, as a plain title unless a look was chosen.
+  - `check_steps`, `check_notes`, `check_text`, `check_page`: what a check tried. A step is `Copy`, so Blood refuses text in it. A new
+    provider needs nothing, but a new source, browser, program or server shows as "another" until it is in `check_names`.
+  - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
     `updates_itself` is the only gate: nothing but the app in Applications may contact GitHub without a click.
   - `wiring_data`, `looks_data` and `masks_data` are generated.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times.
+- `choose` leaves figures out of the menu by a stable name, `outage` reads the parts of a status page, and `again` has the way back
+  to a sign-in, the credits page and the changelogs.
 
 ## Tools
 
@@ -102,9 +110,12 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
+| `tools/ci/musl.sh` | Packages the static program for Alpine and other musl systems. `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine. |
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON or the file. `--show` prints the output. |
+| `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
 | `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
@@ -141,9 +152,20 @@ from the logs in its own sign-in folder.
 The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
 quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
 and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
-loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+loads these files; the short-lived copies do. `cost_details.blood` has the other periods, groups and totals of `bloodbar cost`, and
+decides when a period is incomplete. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
+
+When a log is deleted, its sums stay for `COST_KEPT_DAYS`, counted in whole days (`CostLog.kept`). The same requests in another
+log count once: Claude's are recognized by the hash of each answer, Codex' by session, where whichever has more tokens counts. When a
+continued Codex session goes on after the log that it continues is gone, what is new is added to its old sum. When `CODEX_HOME` or
+`CLAUDE_CONFIG_DIR` names a folder other than the usual one, that folder has a file of its own, so `cost_open` only takes what
+`cost_source` returns.
+
+Two rare cases with copies of a Codex session can come out wrong. When the beginning of one log is rewritten in Codex's newer record
+form while a second copy stays as it was, the difference can count twice. When the longer of two copies is deleted and the other one is
+older, an amount can go missing: once the older copy is touched, moved or copied, only its own sum may count.
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,
@@ -156,7 +178,9 @@ OpenCode writes cost and tokens together, so an answer without a cost is left ou
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which
-BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it.
+BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it, or its number while **Hide personal information**
+is on. The ID then has a part of a SHA-256 in place of the name. It is worked out from the name, so somebody who has the ID can find
+a simple name, such as "Work", by trying.
 
 ## Memory
 

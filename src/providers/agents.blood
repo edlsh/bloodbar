@@ -96,9 +96,9 @@ priv fn CodexLogin.stale(l: CodexLogin, now: f64) -> bool {
 // What to do about a sign-in that has ended. Only its owner may renew it.
 priv fn CodexLogin.ended(l: CodexLogin, refused: bool) -> Failure {
     if l.token { return expired("The service refused the access token in Codex's auth.json. Sign in to Codex with a new one.") }
-    if l.from == OPENCODE { return expired("OpenCode's ChatGPT sign-in has ended. Use OpenCode once to renew it, or run `codex login`.") }
+    if l.from == OPENCODE { return idle("OpenCode's ChatGPT sign-in has ended. Use OpenCode once to renew it, or run `codex login`.") }
     if !l.from.is_empty() { return expired("The sign-in in ${l.from} has ended. Run `codex login` to sign in again.") }
-    if !refused { return expired("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") }
+    if !refused { return idle("Codex auth.json needs refresh. Use Codex once, or run `codex login`.") }
     expired(if l.renews { "Codex OAuth token expired or invalid. Run `codex login` to re-authenticate." } else { "Renew this access token in its app or run `codex login` in the same Codex home." })
 }
 priv fn codex_window(j: J) -> Option<Limit> {
@@ -440,7 +440,7 @@ priv fn codex_listed(all: J, credits: J) -> Option<Cost> {
     for x in all.values() {
         let c = codex_cost(x.get("individualLimit"), credits, true) ?? continue
         if c.limit <= 0.0 { continue }
-        let name = first_chars(x.get("limitName").text() ?? "", 80)
+        let name = first_safe(x.get("limitName").text() ?? "", 80)
         found.push((if name.is_empty() { x.get("limitId").text() ?? "" } else { name.clone() }, name, c))
     }
     found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
@@ -712,7 +712,7 @@ priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Fail
     let login_part = J.of(d).get("claudeAiOauth")
     let token = trim(login_part.get("accessToken").str() ?? "")
     if token.is_empty() { fail missing("Claude Code's saved sign-in has no token. Run `claude` to sign in.") }
-    if (login_part.get("expiresAt").num() ?? 0.0) <= ctx.now { fail expired("Claude Code's sign-in has expired. Open Claude Code once to renew it.") }
+    if (login_part.get("expiresAt").num() ?? 0.0) <= ctx.now { fail idle("Claude Code's sign-in has expired. Open Claude Code once to renew it.") }
     let allowed = false
     for scope in login_part.get("scopes").list() { if scope.str() == .Some("user:profile") { allowed = true } }
     if !allowed { fail denied("This Claude sign-in may not read usage: it lacks the user:profile permission. Run `claude` and sign in again.") }
@@ -734,45 +734,49 @@ priv fn claude_oauth(ctx: Ctx, text: str) -> Snapshot needs { Net } fails { Fail
     }
     if r.status != 200 {
         let body = trim(r.body.replace("\n", " "))
-        let message = "Claude OAuth error: HTTP ${r.status}${if body.is_empty() { "" } else { " – ${first_chars(body, 400)}${if units(body) > 400 { "…" } else { "" }}" }}"
+        let message = "Claude OAuth error: HTTP ${r.status}${if body.is_empty() { "" } else { " – ${first_safe(body, 400)}${if units(body) > 400 { "…" } else { "" }}" }}"
         fail usual(r, message) ?? api(message)
     }
     let ud = r.json(garbled("Claude OAuth response was invalid."))?
-    let j = J.of(ud)
-    let plan = claude_plan(login_part.get("subscriptionType").str() ?? "", login_part.get("rateLimitTier").str() ?? "")
+    let out = claude_figures(J.of(ud), claude_plan(login_part.get("subscriptionType").str() ?? "", login_part.get("rateLimitTier").str() ?? ""), ctx.now, false)?
+    claude_owner(ctx, token).name(mut out)
+    out
+}
+/// The figures in an answer of Anthropic's API or, with `web`, of claude.ai, which may leave out that extra usage is on.
+priv fn claude_figures(j: J, plan: str, now: f64, web: bool) -> Snapshot needs { std.sys.Clock } fails { Failure } {
     let secondary = claude_window(j.get("seven_day"), 10080.0)
     if secondary.is_none() { secondary = claude_window(j.get("seven_day_oauth_apps"), 10080.0) }
     let tertiary = claude_window(j.get("seven_day_sonnet"), 10080.0)
     if tertiary.is_none() { tertiary = claude_window(j.get("seven_day_opus"), 10080.0) }
     let out = Snapshot { primary: claude_window(j.get("five_hour"), 300.0), secondary, tertiary, extraWindows: claude_extras(j), identity: login(plan), dataConfidence: EXACT }
-    if claude_resets(j.get("cedar_ember"), ctx.now) is .Some(x) { out.details.push(x) }
+    if claude_resets(j.get("cedar_ember"), now) is .Some(x) { out.details.push(x) }
     if claude_window(j.get("seven_day"), 10080.0).is_some() { if claude_products(j.get("seven_day_breakdown")) is .Some(x) { out.details.push(x) } }
-    if claude_cloud(j.get("iguana_necktie"), ctx.now) is .Some(x) { out.details.push(x) }
+    if claude_cloud(j.get("iguana_necktie"), now) is .Some(x) { out.details.push(x) }
     let windows = out.primary.is_some() || out.secondary.is_some() || out.tertiary.is_some()
     for e in out.extraWindows { if e.id.starts_with("claude-weekly-scoped-") { windows = true } }
     let extra = j.get("extra_usage")
-    let alone = !windows && extra.get("is_enabled").is_true()
+    let on = extra.get("is_enabled").is_true() || (web && extra.is_obj() && extra.get("is_enabled").absent())
+    let alone = !windows && on
     let cap = extra.get("monthly_limit").num()
     let code = (extra.get("currency").text() ?? "USD").upper()
     let sound = (extra.get("currency").absent() || extra.get("currency").is_str()) && has("^[A-Z]{3}$$", code)
     for name in ["monthly_limit", "utilization"] { if !extra.get(name).absent() && !extra.get(name).is_num() { sound = false } }
-    if extra.get("is_enabled").is_true() && sound && (cap.is_some() || alone) {
+    if on && sound && (cap.is_some() || alone) {
         if extra.get("used_credits").num() is .Some(used) {
             out.cost = .Some(Cost {
                 used: used / 100.0, limit: (cap ?? 0.0) / 100.0, currency: code
                 period: .Some(if alone && cap.is_none() { "This month" } else if alone || plan == "Claude Enterprise" { "Spend limit" } else { "Monthly cap" })
-                note: if (cap ?? 0.0) > 0.0 { .Some("Starts again around ${month_day(next_month(ctx.now))} (assumed)") } else { .None }
+                note: if (cap ?? 0.0) > 0.0 { .Some("Starts again around ${month_day(next_month(now))} (assumed)") } else { .None }
             })
         }
     }
     if !windows && (out.cost.is_none() || (cap ?? 1.0) <= 0.0) { fail garbled("Claude returned no session data.") }
-    claude_owner(ctx, token).name(mut out)
     out
 }
 priv fn claude_token(text: str) -> str { let .Ok(d) = try std.json.Doc.parse(text) else { return "" }; trim(J.of(d).get("claudeAiOauth").get("accessToken").str() ?? "") }
 /// What Claude Code last told BloodBar through its status line.
 pub fn claude_line(text: str) -> Snapshot fails { Failure } {
-    let d = read(text, missing("Waiting for Claude Code's status line. Set it to `bloodbar claude-statusline`."))?
+    let d = read(text, unset("Waiting for Claude Code's status line. Set it to `bloodbar claude-statusline`."))?
     let limits = J.of(d).get("rate_limits")
     let out = Snapshot { dataConfidence: EXACT }
     for (name, minutes) in [("five_hour", 300.0f64), ("seven_day", 10080.0)] {
@@ -781,7 +785,7 @@ pub fn claude_line(text: str) -> Snapshot fails { Failure } {
         let w: Option<Limit> = .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: if raw.is_num() { .Some((raw.num() ?? 0.0) * 1000.0) } else { timestamp(raw.str() ?? "") } })
         if minutes == 300.0 { out.primary = w } else { out.secondary = w }
     }
-    if out.primary.is_none() && out.secondary.is_none() { fail missing("Claude Code's status line has not reported limits yet.") }
+    if out.primary.is_none() && out.secondary.is_none() { fail unset("Claude Code's status line has not reported limits yet.") }
     out
 }
 pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
@@ -847,7 +851,7 @@ priv fn factory_check(r: Result<Reply, Failure>, first: bool) -> Reply fails { F
     if r.status == 401 || (r.status == 403 && !first) { fail expired("No usable Droid session found. Log in to app.factory.ai, then refresh Droid.") }
     if r.status != 200 {
         let body = trim(r.body)
-        fail api("Factory API error: HTTP ${r.status}${if r.status == 403 { " Forbidden" } else { "" }}${if body.is_empty() { "" } else { ": ${first_chars(body, 200)}" }}")
+        fail api("Factory API error: HTTP ${r.status}${if r.status == 403 { " Forbidden" } else { "" }}${if body.is_empty() { "" } else { ": ${first_safe(body, 200)}" }}")
     }
     r
 }
@@ -883,7 +887,7 @@ priv fn factory_computers(ctx: Ctx, allowance: Result<Reply, Failure>, computers
     let ld = lr.doc() ?? return
     let rows: Vec<Row> = []
     for x in J.of(ld).get("computers").list() {
-        let name = first_chars(x.get("name").str() ?? "", 40)
+        let name = first_safe(x.get("name").str() ?? "", 40)
         let state = x.get("providerStatus").str() ?? x.get("status").str() ?? ""
         if name.is_empty() || state.is_empty() || rows.len() >= 6 { continue }
         rows.push(Row { label: name, value: title_words(state) })
@@ -1091,7 +1095,7 @@ priv fn quota_date(j: J) -> Option<f64> {
 /// Why agy failed. Its own words never show, because they can hold addresses of the account, details of a proxy, or paths.
 pub fn agy_trouble(run: Ran) -> Failure {
     if run.late { return offline("agy did not answer in time.") }
-    if run.code == 126 || run.code == 127 { return api("agy could not be started.") }
+    if run.stuck() { return api("agy could not be started.") }
     let text = run.err.lower()
     // agy also says "not signed in" for a moment before it renews a sign-in by itself, so that alone means nothing.
     if has(r"select\s+login\s+method|you\s+are\s+not\s+logged\s+into\s+antigravity|keyring\s*auth\s*:\s*timed\s+out\b|not logged in|unauthenticated|authentication required|login required|please log in|please sign in|no credential is configured|invalid_grant|token has been expired or revoked", text) { return expired("agy is signed out. Run `agy login` in a terminal, then refresh.") }
@@ -1117,7 +1121,7 @@ priv fn antigravity_cli(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         if root.get("status").is_str() { fail garbled("Could not parse Antigravity quota: Missing CLI usage command") }
         let code = root.get("code")
         let fine = code.absent() || code.int64() == .Some(0.0) || has("(?i)^(?:ok|success|0)$$", code.str() ?? "")
-        if !fine { fail api("Antigravity reported an error: ${if code.is_str() { first_chars(code.str() ?? "", 80) } else { show_num(code.num() ?? 0.0) }}.") }
+        if !fine { fail api("Antigravity reported an error: ${if code.is_str() { first_safe(code.str() ?? "", 80) } else { show_num(code.num() ?? 0.0) }}.") }
         if root.either("response", "summary").is_obj() { place = root.either("response", "summary") }
     }
     let list: Vec<BucketGroup> = []
@@ -1150,16 +1154,20 @@ pub fn agy_quota_event(text: str) -> bool {
 }
 /// What agy last told BloodBar through its status line.
 pub fn antigravity_line(text: str, seen_at: f64) -> Snapshot fails { Failure } {
-    let d = read(text, missing("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy."))?
+    let d = read(text, unset("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy."))?
     let quota = J.of(d).get("quota")
     let list: Vec<BucketGroup> = []
     let amounts: Vec<Row> = []
+    let unread: Vec<str> = []
     let ids = quota.keys()
     ids.sort()
     for id in ids {
         let b = quota.get(id)
-        if id.is_empty() || id.len() > 100 || b.get("disabled").is_true() { continue }
+        if id.is_empty() || id.len() > 100 { continue }
+        let off = b.get("disabled").is_true()
         let left = b.either("remaining_fraction", "remainingFraction").num() ?? -1.0
+        if off || left < 0.0 || left > 1.0 { if unread.len() < 64 { unread.push(id.clone()) } }
+        if off { continue }
         if left < 0.0 || left > 1.0 {
             if b.either("remaining_amount", "remainingAmount").amount() is .Some(x) { if amounts.len() < 24 { amounts.push(text_row(id, number(x), x)) } }
             continue
@@ -1174,9 +1182,10 @@ pub fn antigravity_line(text: str, seen_at: f64) -> Snapshot fails { Failure } {
         if at == list.len() { list.push(BucketGroup { title, buckets: [] }) }
         list[at].buckets.push(bucket)
     }
-    if list.len() == 0 && amounts.len() == 0 { fail missing("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy.") }
+    if list.len() == 0 && amounts.len() == 0 { fail unset("Waiting for an agy statusLine quota. Configure bloodbar antigravity-statusline and open agy.") }
     let out = if list.len() > 0 { quota_summary(list)? } else { Snapshot { dataConfidence: EXACT } }
     if amounts.len() > 0 { out.details.push(section("Remaining", amounts)) }
+    out.unread = unread
     out
 }
 pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
@@ -1184,7 +1193,7 @@ pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
     let seen_at = to_number(ctx.setting("STATUSLINE_AT"))
     // A file from the future comes from a clock that was wrong.
-    let seen: Option<f64> = if seen_at > 0.0 && seen_at < ctx.now { .Some(seen_at) } else { .None }
+    let seen: Option<f64> = if seen_at > 0.0 { .Some(least(seen_at, ctx.now)) } else { .None }
     if mode == "statusline" { return Snapshot { seenAt: seen, ..antigravity_line(line, seen_at)? } }
     match try antigravity_cli(ctx) {
         .Ok(s) => s
@@ -1193,7 +1202,7 @@ pub fn antigravity(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
             let s = match try antigravity_line(line, seen_at) { .Ok(s) => s, .Err(_) => fail f }
             // Nothing else would say that the figures stay as they are until then.
             if f.kind == "authentication-expired" { s.details.push(section("agy", [row("Signed out", "Sign in again")])) }
-            Snapshot { seenAt: seen, ..s }
+            Snapshot { seenAt: seen, setback: .Some(Setback { kind: f.kind.clone(), message: f.message.clone() }), ..s }
         }
     }
 }

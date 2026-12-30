@@ -26,8 +26,9 @@ class Element {
   querySelectorAll(tag) { return [...this.all()].filter((x) => x.tag === tag); }
 }
 
-/** Opens the page with these rows as the server's answers. */
-async function open(rows) {
+/** Opens the page with these rows as the server's answers. `next` changes them, and `slow` has the IDs that get no answer in time. */
+async function open(rows, settings = "a") {
+  let slow = [];
   const fixed = Object.fromEntries(["note", "mode", "again", "out", "door", "token", "rows"].map((id) => [id, Object.assign(new Element("div"), { id })]));
   const page = {
     hidden: false, activeElement: null, addEventListener() {},
@@ -43,13 +44,15 @@ async function open(rows) {
     fetch: async (path) => {
       asked.push(path);
       const id = new URLSearchParams(path.split("?")[1]).get("provider");
+      if (slow.includes(id)) return { ok: false, status: 504 };
       const some = id ? rows.filter((r) => r.id === id) : rows.map(({ id, name, display }) => ({ id, name, display }));
-      return { ok: true, json: async () => ({ host: {}, staleAfterSeconds: 180, providers: structuredClone(some) }) };
+      return { ok: true, json: async () => ({ host: {}, staleAfterSeconds: 180, ...(id ? {} : { settingsSince: settings }), providers: structuredClone(some) }) };
     },
   });
   const settle = async () => { for (let i = 0; i < 200 && !/^Updated/.test(fixed.note.textContent); i++) await new Promise((r) => setImmediate(r)); assert.match(fixed.note.textContent, /^Updated/); };
   await settle();
-  return { asked, cards: () => fixed.rows.children, again: async () => { fixed.again.listeners.click(); await settle(); }, page };
+  const next = (now) => { ({ rows = rows, settings = settings, slow = slow } = now); };
+  return { asked, next, note: () => fixed.note.textContent, door: fixed.door, out: fixed.out, cards: () => fixed.rows.children, again: async () => { fixed.again.listeners.click(); await settle(); }, page };
 }
 const row = (id, more) => ({ id, name: id, display: { accentColor: "#49A3B0", sortKey: 0 }, windows: [], ...more });
 const icon = (card) => card.children[0].children[0].style.maskImage;
@@ -87,6 +90,7 @@ test("the chart has every day, and says which costs leave requests out and why",
   const text = cards()[0].textContent;
   assert.ok(text.includes("Today$2.00") && text.includes("Last 30 daysover $6.00") && text.includes("Not counted: 1,201 requests without a known price and 1 request that never finished."));
   assert.ok(asked.every((p) => p.startsWith("/dashboard/v1/snapshot")), "the costs must not need another scan");
+  assert.ok(asked.every((p) => new URLSearchParams(p.split("?")[1]).get("page") === "1"), "the server must know that the page asks, because it hides names while the menu does");
 });
 
 test("costs that are not known are not shown as zero", async () => {
@@ -109,4 +113,62 @@ test("details are there on request, as text, and stay open when the page paints 
   box().open = false;
   await web.again();
   assert.equal(box().open, false);
+});
+
+const quota = (usedPercent) => [{ kind: "session", label: "Session", usedPercent }];
+test("after a change of the settings, no card keeps what it showed before, even when the provider is slow", async () => {
+  const mail = { accountEmail: "ada@example.com" };
+  const cases = [
+    // Account 2 is removed, and account 3 gets its number. Then a new account does, so that not even the list of IDs changes.
+    ["claude@2", [row("claude@2", { windows: quota(10) }), row("claude@3", { windows: quota(70) })], [row("claude@2", { windows: quota(70) })]],
+    ["claude@2", [row("claude@2", { windows: quota(10) })], [row("claude@2", { windows: quota(70) })]],
+    // The same with all accounts in one card, whose ID never changes.
+    ["claude", [row("claude", { accounts: [10, 70].map((n, i) => ({ id: "bloodbar:claude@" + (i + 2), label: "Account " + (i + 2), windows: quota(n) })) })], [row("claude")]],
+    // The user starts to hide personal information.
+    ["claude", [row("claude", { identity: mail, windows: quota(10) })], [row("claude", { windows: quota(10) })]],
+  ];
+  for (const [slow, before, after] of cases) {
+    const web = await open(before);
+    assert.match(web.cards()[0].textContent, /90% left/);
+    web.next({ rows: after, settings: "b", slow: [slow] });
+    await web.again();
+    assert.equal(web.cards()[0].textContent, slow + "Still waiting for an answer.");
+  }
+});
+
+test("while the settings stay the same, a card keeps its figures until the next answer", async () => {
+  const web = await open([row("claude@2", { windows: quota(10) })]);
+  web.next({ slow: ["claude@2"] });
+  await web.again();
+  assert.match(web.cards()[0].textContent, /Still waiting for an answer\..*90% left/);
+});
+
+test("the page calls the access key by the name of its field", async () => {
+  const label = /<label for="token">([^<]*)<\/label>/.exec(source)[1];
+  const said = [...script.matchAll(/(?:door\(true, |sign_out\()'([^']*)'/g)].map((m) => m[1]).filter((x) => x !== "Signed out.");
+  assert.equal(said.length, 2);
+  for (const x of said) assert.ok(x.includes(label.toLowerCase()) && !/token/i.test(x), x);
+});
+
+test("a window that a used-up longer one blocks has nothing left, until that one starts again", async () => {
+  const later = (hours) => new Date(Date.now() + hours * 3600000 + 60000).toISOString();
+  const windows = [{ kind: "session", label: "Session", usedPercent: 20, remainingPercent: 80, resetAt: later(2), blocked: true, blockedUntil: later(50) }, { kind: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0, resetAt: later(50) }];
+  const { cards } = await open([row("codex", { windows }), row("claude", { windows: [{ ...windows[0], blocked: undefined, blockedUntil: undefined }] }), row("kimi", { windows: [{ ...windows[0], blockedUntil: undefined }] })]);
+  const [blocked, free, unknown] = cards().map((c) => c.textContent);
+  assert.ok(blocked.includes("Session0% leftResets in 2d 2h") && !blocked.includes("80%"));
+  assert.ok(free.includes("Session80% leftResets in 2h"));
+  // Nobody knows when, so it does not name the wrong time.
+  assert.ok(unknown.includes("Session0% left") && !unknown.includes("Resets"));
+});
+
+test("an account's forecast is left out while a longer window blocks that one", async () => {
+  const pace = { primary: { willLastToReset: false, summary: "Runs out in 1h" }, secondary: { willLastToReset: false, summary: "Runs out on Friday" } };
+  const session = { kind: "session", label: "Session", usedPercent: 60, remainingPercent: 40 };
+  const weekly = { kind: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0 };
+  const account = (id, blocked) => ({ id, label: id, identity: {}, pace, windows: [{ ...session, blocked }, weekly] });
+  const { cards } = await open([row("codex", { accounts: [account("a", true), account("b", undefined)] })]);
+  const text = cards()[0].textContent;
+  assert.equal(text.split("Runs out in 1h").length, 2, "only the account whose session is not blocked");
+  assert.ok(text.indexOf("Runs out in 1h") > text.lastIndexOf("Session"));
+  assert.equal(text.split("Runs out on Friday").length, 3);
 });

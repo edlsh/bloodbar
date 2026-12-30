@@ -625,7 +625,7 @@ def verify_proxy(p):
         size = {1: 4, 4: 16}.get(kind) or client.recv(1)[0]
         to = client.recv(size)
         to = to.decode() if kind == 3 else socket.inet_ntop(socket.AF_INET if kind == 1 else socket.AF_INET6, to)
-        asked.append(f"SOCKS {to} {int.from_bytes(client.recv(2), 'big')}")
+        asked.append(f"SOCKS {({1: 'IPv4', 3: 'name', 4: 'IPv6'})[kind]} {to} {int.from_bytes(client.recv(2), 'big')}")
         client.sendall(bytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
         join(client)
 
@@ -648,7 +648,7 @@ def verify_proxy(p):
         return answer["error"] if "error" in answer else answer["usage"]["primary"]["usedPercent"]
 
     # A name, a name in the user's own network, and addresses. None is looked up here.
-    for place, plain in [("service.test", "service.test"), ("nas.lan", "nas.lan"), ("192.0.2.7", "192.0.2.7"), ("[2001:db8::7]", "2001:db8::7")]:
+    for place, plain in [("service.test", "name service.test"), ("nas.lan", "name nas.lan"), ("192.0.2.7", "IPv4 192.0.2.7"), ("[2001:db8::7]", "IPv6 2001:db8::7")]:
         for scheme, first in [("http", f"CONNECT {place}:443 HTTP/1.1"), ("https", f"CONNECT {place}:443 HTTP/1.1"), ("socks5", f"SOCKS {plain} 443")]:
             assert fetch(f"https://{place}", scheme, ports[scheme]) == 17.5, (place, scheme, asked)
             assert asked == [first, "GET /usage HTTP/1.1", f"host: {place}"] or asked == [first, "GET /usage HTTP/1.1", f"Host: {place}"], (place, scheme, asked)

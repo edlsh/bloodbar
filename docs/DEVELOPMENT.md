@@ -66,6 +66,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/test.sh [ARGUMENTS OF blood test]` | Runs the tests where no installed program, real sign-in or other computer is in reach. |
 | `tools/check-logins.sh PATH_TO_BINARY` | Tests account-specific status lines and cancellation of a tool login in a temporary home. A sandbox keeps installed programs from starting. |
 | `node --test tools/programs.test.mjs` | Fails when a test directly calls one of the few functions it knows that find or start installed programs. It misses every other way, so it is a reminder and no proof. The protection is `tools/test.sh`. |
+| `node --test tools/folders.test.mjs` | Runs copies of scripts that get no temporary folder, and fails when one deletes the project around it. |
 | `node --test tools/page.test.mjs` | Runs the script of the web page against invented answers, without a browser. It checks what the page says, not how it looks. |
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |

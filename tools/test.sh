@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "Only macOS has this sandbox. Without it a test could start an installed program." >&2; exit 1; }
-real() { (cd "$1" && pwd -P); }
+# `cd ""` stays where it is, and the name of the project would come back.
+real() { [ -n "$1" ] && (cd "$1" && pwd -P); }
 repo=$(pwd -P)
 home=$(real "$HOME")
 # The version that package.blood names, because Blood would look for it in the home folder.
@@ -24,9 +25,12 @@ tools=$(real "$chosen")
 # Xcode is an app itself, and the compiler reads files next to its developer folder.
 around=$tools
 case "$tools" in *.app/Contents/Developer) around=$(dirname "$tools") ;; esac
-temp=$(real "$(mktemp -d)")
+made=$(mktemp -d) || exit 1
+temp=$(real "$made") || { echo "There is no temporary folder." >&2; exit 1; }
+trap 'rm -rf "$temp"' EXIT
 # A folder that no rule names, for the stand-in of an installed program.
-strange=$(real "$(mktemp -d)")
+made=$(mktemp -d) || exit 1
+strange=$(real "$made") || { echo "There is no temporary folder." >&2; exit 1; }
 trap 'rm -rf "$temp" "$strange"' EXIT
 mkdir -p "$temp/tmp" "$temp/home/Library/Keychains" "$temp/home/Library/Preferences"
 

@@ -140,34 +140,38 @@ priv fn opencodego_query(path: str, sql: str, limit: u64) -> (str, str) needs { 
     if run.code == 0 { (run.out.clone(), "") } else { ("", if run.err.contains("no such table") { "no table" } else { "failed" }) }
 }
 priv const OPENCODEGO_MESSAGES: str = r#"SELECT id AS messageID, CAST(COALESCE(json_extract(data, '$.time.created'), time_created) AS INTEGER) AS createdMs, CAST(json_extract(data, '$.cost') AS REAL) AS cost,
-  json_type(data, '$.cost') IN ('integer', 'real') AS hasCost, json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens, json_extract(data, '$.time.completed') AS done FROM message
+  json_type(data, '$.cost') IN ('integer', 'real') AS hasCost, json_extract(data, '$.modelID') AS model, json_extract(data, '$.tokens') AS tokens, json_extract(data, '$.tokens.input', '$.tokens.output', '$.tokens.reasoning', '$.tokens.cache.read', '$.tokens.cache.write') AS counts,
+  json_extract(data, '$.time.completed') AS done FROM message
   WHERE json_valid(data) AND json_extract(data, '$.providerID') = 'opencode-go' AND json_extract(data, '$.role') = 'assistant'"#
-// A forked session starts with copies of the old answers under new IDs. Start, end, model and cost stay the same.
+// A forked session starts with copies of the old answers under new IDs. Everything else stays the same: start, end, model, cost and the counts
+// of tokens. An answer that has not ended is no copy.
 // Without the CAST sqlite3 makes no index for the ID, and the newer table takes seconds.
-priv const OPENCODEGO_ONCE: str = "SELECT CAST(min(messageID) AS TEXT) AS messageID, createdMs, cost, hasCost, model, tokens, done FROM (MESSAGES) WHERE createdMs >= SINCE GROUP BY createdMs, done, model, cost, CASE WHEN done IS NULL THEN messageID END"
+priv const OPENCODEGO_ONCE: str = "SELECT CAST(min(messageID) AS TEXT) AS messageID, createdMs, cost, hasCost, model, tokens, counts, done FROM (MESSAGES) WHERE createdMs >= SINCE GROUP BY createdMs, done, model, cost, counts, CASE WHEN done IS NULL THEN messageID END"
 // Finished steps carry the cost when there are any; otherwise the message does. Copied steps have the time of the fork, which is after the answer's end.
 priv const OPENCODEGO_STEPS: str = r#"SELECT CASE WHEN p.message_id IS NULL THEN m.createdMs ELSE CAST(COALESCE(json_extract(p.data, '$.time.created'), min(p.time_created, m.done), p.time_created, m.createdMs) AS INTEGER) END AS createdMs,
   CASE WHEN p.message_id IS NULL THEN m.cost ELSE CAST(json_extract(p.data, '$.cost') AS REAL) END AS cost, m.messageID AS messageID,
-  m.model AS model, CASE WHEN p.message_id IS NULL THEN m.tokens ELSE json_extract(p.data, '$.tokens') END AS tokens, m.createdMs AS made, m.done AS done
+  m.model AS model, CASE WHEN p.message_id IS NULL THEN m.tokens ELSE json_extract(p.data, '$.tokens') END AS tokens, m.createdMs AS made, m.done AS done, m.cost AS paid, m.counts AS counts
   FROM (MESSAGES) m LEFT JOIN part p ON m.messageID = p.message_id AND CASE WHEN substr(p.data, 1, 15) IN ('{"type":"tool",', '{"type":"text",') THEN 0
     WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') = 'step-finish' AND json_type(p.data, '$.cost') IN ('integer', 'real') ELSE 0 END
   WHERE p.message_id IS NOT NULL OR m.hasCost"#
 // Newer versions write another table. It can have the same messages, which count once.
 priv const OPENCODEGO_NEWER: str = r#"SELECT s.id AS messageID, CAST(COALESCE(json_extract(s.data, '$.time.created'), s.time_created) AS INTEGER) AS createdMs, CAST(json_extract(s.data, '$.cost') AS REAL) AS cost,
-    json_extract(s.data, '$.model.id') AS model, json_extract(s.data, '$.tokens') AS tokens, json_extract(s.data, '$.time.completed') AS done, s.type AS type FROM session_message s
+    json_extract(s.data, '$.model.id') AS model, json_extract(s.data, '$.tokens') AS tokens, json_extract(s.data, '$.tokens.input', '$.tokens.output', '$.tokens.reasoning', '$.tokens.cache.read', '$.tokens.cache.write') AS counts,
+    json_extract(s.data, '$.time.completed') AS done, s.type AS type FROM session_message s
   WHERE s.type IN ('assistant', 'compaction') AND json_valid(s.data) AND json_extract(s.data, '$.model.providerID') = 'opencode-go' AND json_type(s.data, '$.cost') IN ('integer', 'real')
     AND NOT EXISTS (SELECT 1 FROM OLD WHERE messageID = s.id AND GOOD)"#
-// Copies in that table. A compaction has no end.
-priv const OPENCODEGO_NEWER_ONCE: str = r#"SELECT min(messageID), createdMs, cost, model, tokens FROM (NEWER) n WHERE createdMs >= SINCE AND NOT EXISTS (SELECT 1 FROM old WHERE old.made = n.createdMs AND old.done = n.done AND GOOD)
-  GROUP BY createdMs, done, model, cost, CASE WHEN done IS NULL AND type != 'compaction' THEN messageID END"#
+// Copies in that table. Moving a database there gives a copy the time of the fork as its end, so the end tells nothing here. A compaction
+// has none. An answer in the old table is compared by its own cost and counts, not by those of its steps.
+priv const OPENCODEGO_NEWER_ONCE: str = r#"SELECT min(messageID), createdMs, cost, model, tokens FROM (NEWER) n WHERE createdMs >= SINCE AND NOT EXISTS (SELECT 1 FROM old WHERE old.made = n.createdMs AND old.counts = n.counts AND old.paid = n.cost AND old.model IS n.model AND old.done IS NOT NULL AND n.done IS NOT NULL AND GOOD)
+  GROUP BY createdMs, model, cost, counts, CASE WHEN done IS NULL AND type != 'compaction' THEN messageID END"#
 // A count of tokens; anything but a positive number is 0.
 priv fn opencodego_count(name: str) -> str { "CASE WHEN json_valid(tokens) THEN max(0, CAST(COALESCE(json_extract(tokens, '$$.$name'), 0) AS INTEGER)) ELSE 0 END" }
 /// Prints the first use ever, then "time|cost" since `from`, then "time|cost|input|output|requests|model" for each quarter of an hour, which
 /// is enough to split days in every time zone, then "end". sqlite3 keeps only the answers since `from` in memory, as the history can be years long.
 priv fn opencodego_sql(tables: Vec<str>, from: f64) -> str {
     let good = "createdMs > 0 AND cost BETWEEN 0 AND 1.7976931348623157e308"
-    let none = "SELECT NULL AS createdMs, NULL AS cost, NULL AS messageID, NULL AS model, NULL AS tokens, NULL AS made, NULL AS done WHERE 0"
-    let plain = "SELECT createdMs, cost, messageID, model, tokens, createdMs AS made, done FROM (MESSAGES) WHERE hasCost"
+    let none = "SELECT NULL AS createdMs, NULL AS cost, NULL AS messageID, NULL AS model, NULL AS tokens, NULL AS made, NULL AS done, NULL AS paid, NULL AS counts WHERE 0"
+    let plain = "SELECT createdMs, cost, messageID, model, tokens, createdMs AS made, done, cost AS paid, counts FROM (MESSAGES) WHERE hasCost"
     let rows = if !tables.contains("message") { none } else if tables.contains("part") { OPENCODEGO_STEPS } else { plain }
     let every = rows.replace("MESSAGES", OPENCODEGO_MESSAGES)
     let first = "SELECT createdMs, cost FROM ($every)"

@@ -317,3 +317,64 @@ test "OpenCode Go: a forked session brings its old answers along under new names
         assert (s.primary ?? fail garbled("no quota")).usedPercent == 12.5
     }
 }
+
+/// An answer as OpenCode stores it. `later`: how much later it began. `end` 0: it has not ended.
+@derive(Copy)
+priv struct GoAnswer { newer: bool = false, later: f64 = 0.0, end: f64 = 9000.0, kimi: bool = false, dear: bool = false, n: [i64; 5] = [10, 20, 30, 40, 50] }
+priv fn go_answer(id: str, a: GoAnswer) -> str {
+    let at = LOGS_NOW - 3600000.0
+    let model = if a.kimi { "kimi-x" } else { "glm" }
+    let time = "\"time\":{\"created\":${show_num(at + a.later)}${if a.end > 0.0 { ",\"completed\":${show_num(at + a.end)}" } else { "" }}}"
+    let paid = "\"cost\":${if a.dear { "2" } else { "0.5" }},${go_tokens(a.n)}"
+    if a.newer { return "INSERT INTO session_message VALUES('$id','s','assistant',${show_num(at)},'{$time,$paid,\"model\":{\"id\":\"$model\",\"providerID\":\"opencode-go\"}}');" }
+    "INSERT INTO message VALUES('$id','s',${show_num(at)},'{\"role\":\"assistant\",\"providerID\":\"opencode-go\",\"modelID\":\"$model\",$time,$paid}');"
+}
+/// Requests, cost and tokens of a database with these rows, and the share of $12 in the last five hours.
+priv fn go_counted(rows: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError, Failure } {
+    let t = std.r#test.TempDir.with_prefix("logs")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let d = t.path().clone()
+    go_db(d, std.text.join(rows, ""))
+    let s = logs_ask("opencodego", d, [])?
+    let sum = LocalUse {}
+    if s.costUsage is .Some(h) { for e in h.entries { sum.requests += e.requests; sum.cost += e.cost; sum.input += e.inputTokens + e.outputTokens } }
+    "${show_num(sum.requests)} ${fixed(sum.cost, 2)} ${show_num(sum.input)} ${show_num((s.primary ?? fail garbled("no quota")).usedPercent)}%"
+}
+test "OpenCode Go: forks still count once after OpenCode 2 has moved the database" {
+    provide { std.sys.Host } {
+        // The move keeps the IDs and the old rows. The end becomes the row's last change, for a copy the time of the fork.
+        let moved = GoAnswer { newer: true, end: 9007.0 }
+        let copy = GoAnswer { newer: true, end: 3000000.0 }
+        let plain: Vec<str> = [go_answer("a", GoAnswer {}), go_answer("b", GoAnswer {}), go_answer("a", moved), go_answer("b", copy)]
+        assert go_counted(plain)? == "1 0.50 150 4.2%"
+        // With two steps, whose cost and tokens are not those of the message.
+        let steps = plain.clone()
+        for (id, m) in [("p1", "a"), ("p2", "a"), ("p3", "b"), ("p4", "b")] { steps.push(go_step(id, LOGS_NOW - 3592000.0, "0.25", [1, 2, 3, 4, 5]).replace("'m1'", "'$m'")) }
+        assert go_counted(steps)? == "2 0.50 30 4.2%"
+        // Forked in the newer version, and a database that has only the newer rows.
+        assert go_counted([go_answer("a", GoAnswer {}), go_answer("a", moved), go_answer("c", moved)])? == "1 0.50 150 4.2%"
+        assert go_counted([go_answer("a", moved), go_answer("b", copy)])? == "1 0.50 150 4.2%"
+        // Tokens that are no object take nothing else away.
+        assert go_counted([go_answer("a", GoAnswer {}), go_answer("b", GoAnswer { kimi: true }).replace(go_tokens([10, 20, 30, 40, 50]), "\"tokens\":\"text\"")])? == "2 1.00 150 8.3%"
+    }
+}
+test "OpenCode Go: answers that differ in anything are all counted" {
+    provide { std.sys.Host } {
+        for (first, second) in [(false, false), (true, true), (false, true)] {
+            let a = go_answer("a", GoAnswer { newer: first })
+            assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, kimi: true })])? == "2 1.00 300 8.3%"
+            assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, later: 1.0 })])? == "2 1.00 300 8.3%"
+            assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, dear: true })])? == "2 2.50 300 20.8%"
+            for i in 0..5 {
+                let n: [i64; 5] = [10, 20, 30, 40, 50]
+                n[i] += 100
+                assert go_counted([a.clone(), go_answer("b", GoAnswer { newer: second, n })])? == "2 1.00 400 8.3%"
+            }
+            // One of them, or neither, has ended.
+            let ends: Vec<(f64, f64)> = [(0.0, 0.0), (9000.0, 0.0), (0.0, 9000.0)]
+            for (x, y) in ends { assert go_counted([go_answer("a", GoAnswer { newer: first, end: x }), go_answer("b", GoAnswer { newer: second, end: y })])? == "2 1.00 300 8.3%" }
+        }
+        // In the old table a fork keeps the end, so another end is another answer.
+        assert go_counted([go_answer("a", GoAnswer {}), go_answer("b", GoAnswer { end: 9001.0 })])? == "2 1.00 300 8.3%"
+    }
+}

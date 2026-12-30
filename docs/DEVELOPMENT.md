@@ -163,6 +163,8 @@ continued Codex session goes on after the log that it continues is gone, what is
 `CLAUDE_CONFIG_DIR` names a folder other than the usual one, that folder has a file of its own, so `cost_open` only takes what
 `cost_source` returns.
 
+Each real folder of local logs has one owner (`cost_owner.blood`): the main account owns its own folders, an added account owns the folders it uses as sign-in folders (the first added one when two share a folder), and the deepest folder wins. The main account counts a claude-swap folder only when no added account owns it. An added account whose folders all belong to another account shows a short note instead of costs. Costs of an added account that shares the main history stay with the main account.
+
 A refresh first looks at the size and date of every log (`cost_sight`). When they are as they were at the last scan, and no log can be
 opened that could not be opened then, it reads only the sums, which are the first part of the file. After a year of use, the rest needs several times as much memory.
 

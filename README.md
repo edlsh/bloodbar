@@ -371,7 +371,7 @@ bloodbar usage --provider factory@Work
 bloodbar profiles                                    # available Mac browser profiles
 bloodbar cards --brief                               # compact terminal table
 bloodbar dashboard --identity none --pretty          # JSON snapshot without identities
-bloodbar sessions --json-v2                          # local Codex, Claude, Pi and OMP processes
+bloodbar sessions                                    # running Codex, Claude, Pi and OMP agents, working or waiting
 bloodbar hooks list                                  # local event rules, disabled by default
 bloodbar plugins list                                # local JavaScript and TypeScript providers
 bloodbar help
@@ -393,7 +393,7 @@ bloodbar help
 | --- | --- | --- |
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
-| Session monitoring | `sessions` lists local agents and can activate their Mac app | Remote SSH hosts and richer session metadata |
+| Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app | Remote SSH hosts and richer session metadata |
 | Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 

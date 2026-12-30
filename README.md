@@ -108,6 +108,14 @@ company set for you.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
+**Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
+organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
+Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
+you typed in Settings.
+It is off at first.
+
+**Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
+
 **Made for scripts.** Everything as JSON, and `bloodbar guard` stops a job before a quota runs dry.
 
 <br clear="right">
@@ -241,11 +249,17 @@ For Grok Build (Cursor), the list of browser profiles shows the account of each 
 Augment: **Refresh Session** in the menu asks its site about your browser session at once. **Keep the browser session alive** does so
 during the usual checks, at most every 30 minutes. It is off by default.
 
+In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies. It uses
+that token last, when no other browser sign-in works.
+
+For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
+the other region, so that your key isn't sent there.
+
 Muse Code: when macOS does not let BloodBar read Muse's sign-in, **Automatic** asks the installed `muse` for its usage instead.
-**Command line tool** always does that, and **OAuth sign-in** never does.
+**Command line tool** always does that, and **OAuth sign-in** never does. While your login Keychain is locked, BloodBar never starts `muse`.
 
 Gemini CLI: **Use another Google account** signs in in an empty folder first. The present account is replaced only when the new
-sign-in is complete, so cancelling changes nothing.
+sign-in is complete, so cancelling changes nothing. Quit Gemini CLI first: one that is still open could save its old sign-in again.
 
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
 dashboard.
@@ -272,10 +286,50 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
   The command line tool and an access token only know their own workspace.
 - **Use another app's sign-in** is off by default and for the main account only. When Codex has no sign-in in `~/.codex`,
   BloodBar then uses the one in `~/.config/codex`, or OpenCode's ChatGPT sign-in, and Settings says which.
-- BloodBar looks for the Codex program at `CODEX_CLI_PATH`, in the usual folders, inside the ChatGPT and Codex apps, and last in
-  your login shell's `PATH`. It starts that shell at most once a day, or when you check by hand.
 - When the week suddenly drops to almost nothing before its reset, BloodBar asks again. It keeps the last figures for one more
   check at most.
+
+</details>
+
+<details>
+<summary><strong>Antigravity: agy and its status line</strong></summary>
+
+- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. **Command line tool** and
+  **Status line** use only the one.
+- When `agy` fails, BloodBar says whether time was up, the network failed, the account is not eligible, or `agy` is signed out. It never
+  shows `agy`'s own words, because they can hold addresses of your account. For anything else, `agy usage` in a terminal tells more.
+- `agy` cannot use a check to update itself.
+- Figures from the status line are as old as `agy`'s last message with a quota, and BloodBar shows that age. A message without a quota
+  changes nothing. `bloodbar guard` doesn't count on figures older than 15 minutes.
+- **Weekly limit reached** next to the five hours means that they can't be used before the week starts again.
+
+</details>
+
+<details>
+<summary><strong>Where BloodBar looks for command line tools</strong></summary>
+
+Some providers need an installed tool, such as `codex`, `agy`, `grok` or `gcloud`. BloodBar looks in this order:
+
+1. The program that you chose yourself.
+2. The folders in its own `PATH` and the usual ones, such as `~/.local/bin` and `/opt/homebrew/bin`. Also `~/.grok/bin` for Grok, and
+   `~/.claude/local` and `~/.claude/bin` for Claude Code.
+3. Inside apps: ChatGPT and Codex for `codex`, Gemini for `agy`.
+4. The `PATH` of your login shell, for example for tools installed with nvm.
+
+BloodBar starts that shell only when a tool of a provider that is on is found nowhere else. One answer counts for all tools for a day.
+After you installed something, **Refresh Now** and **Check Now** ask again. The shell runs its start-up files and gets three seconds.
+
+| Tool | Choose it in | If the chosen program can't run |
+| --- | --- | --- |
+| `agy` | **Settings → Antigravity → Options**, or `ANTIGRAVITY_CLI_PATH` | Error |
+| `grok` | **Settings → Grok → Options**, or `GROK_CLI_PATH` | Error |
+| `claude` | `CLAUDE_CLI_PATH` | Error |
+| `codex` | `CODEX_CLI_PATH` | The search goes on |
+| `aws` | `AWS_CLI_PATH` | The search goes on |
+
+Settings counts before the variable, and a choice is for all accounts. Apps opened from Finder usually don't get variables that you set
+in your shell's files. During a check, a tool gets no program that opens a browser, so no sign-in page appears by itself.
+**Sign In…** can open one.
 
 </details>
 

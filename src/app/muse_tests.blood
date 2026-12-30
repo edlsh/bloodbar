@@ -62,6 +62,24 @@ test "a locked Keychain never starts Muse by itself" {
         defer t.close_quiet()
         let (r, calls, _) = MuseTry { open: false }.at(t.path())
         assert r.usage.is_none() && r.error == ACCESS_HINT && r.approvals == ["muse-login"] && calls.is_empty()
+        // Not even when the tool is the chosen source. The card says what to do.
+        for item in [Secret.Locked, .Missing, .Found { value: "{\"access_token\":\"dca:invented\"}" }] {
+            let (shut, none, sent) = MuseTry { mode: "cli", open: false, item: item.clone() }.at(t.path())
+            assert shut.usage.is_none() && shut.kind == "api-failure" && shut.error.contains("Unlock it") && shut.approvals.is_empty() && none.is_empty() && sent.is_empty()
+        }
+    }
+}
+priv fn muse_time(more: str) -> Option<f64> fails { Failure } { muse_said("{\"schemaVersion\":1,\"allowance\":{\"weekly\":{\"usedPercent\":5}$more}}", DESK_NOW)?.seenAt }
+test "Muse's figures have the time that the tool gives them" {
+    let old = DESK_NOW - 7200000.0
+    assert muse_time(",\"asOfMs\":${show_num(old)}")? == .Some(old)
+    // Without a time, or with one that a wrong clock gave, they count as new.
+    for more in ["", ",\"asOfMs\":null", ",\"asOfMs\":0", ",\"asOfMs\":-5", ",\"asOfMs\":${show_num(DESK_NOW + 60000.0)}"] { assert muse_time(more)?.is_none() }
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar muse")?
+        defer t.close_quiet()
+        let (r, _, _) = MuseTry { usage: ran(0, MUSE_QUOTA.replace("1798468000000", "1000000000000"), "") }.at(t.path())
+        assert r.seen() == 1000000000000.0 && r.at > r.seen()
     }
 }
 test "the chosen source of Muse decides who is asked" {
@@ -83,6 +101,9 @@ test "the chosen source of Muse decides who is asked" {
         assert !w.modes.contains("cli") && !set_mode(mut s, w, "cli")
         let (work, still, _) = MuseTry { id: "muse@Work" }.at(f)
         assert work.usage.is_none() && still.is_empty()
+        // Also when somebody wrote that into the settings file.
+        let (forced, never, nothing) = MuseTry { id: "muse@Work", mode: "cli" }.at(f)
+        assert forced.usage.is_none() && forced.error.contains("main account") && never.is_empty() && nothing.is_empty()
     }
 }
 test "an older Muse never gets the word usage, which it would take for a question to the model" {
@@ -125,14 +146,15 @@ test "what the Muse tool says about the account is never passed on" {
     }
 }
 test "Muse's figures are taken only from an answer of the known form" {
-    let idle = muse_said("{\"schemaVersion\":1,\"allowance\":{\"weekly\":{\"usedPercent\":0,\"resetsAtMs\":0}}}")?
+    let idle = muse_said("{\"schemaVersion\":1,\"allowance\":{\"weekly\":{\"usedPercent\":0,\"resetsAtMs\":0}}}", DESK_NOW)?
     assert idle.primary.is_none() && (idle.secondary ?? Limit { usedPercent: 9.0 }).usedPercent == 0.0 && (idle.secondary ?? Limit { usedPercent: 9.0 }).resetsAt.is_none()
-    let long = muse_said("{\"schemaVersion\":1,\"allowance\":{\"window\":{\"usedPercent\":250,\"windowDurationMins\":120},\"weekly\":{\"usedPercent\":-1}}}")?
+    let long = muse_said("{\"schemaVersion\":1,\"allowance\":{\"window\":{\"usedPercent\":250,\"windowDurationMins\":120},\"weekly\":{\"usedPercent\":-1}}}", DESK_NOW)?
     assert (long.primary ?? Limit { usedPercent: 0.0 }).usedPercent == 100.0 && (long.primary ?? Limit { usedPercent: 0.0 }).windowMinutes == .Some(120.0) && row_of(long, "2h") == "100%" && row_of(long, "Weekly") == "0%"
     for text in [
         "{}", "{\"schemaVersion\":1}", "{\"schemaVersion\":1,\"allowance\":{}}", "{\"schemaVersion\":2,\"allowance\":{\"window\":{\"usedPercent\":10}}}", "{\"schemaVersion\":1,\"allowance\":{\"window\":{\"usedPercent\":\"27\"}}}"
         "{\"schemaVersion\":1,\"allowance\":{\"window\":{\"usedPercent\":true}}}", "{\"schemaVersion\":1,\"allowance\":{\"window\":{\"usedPercent\":1}},\"reason\":\"not_logged_in\"}", "{\"schemaVersion\":1,\"allowance\":{\"weekly\":{\"usedPercent\":33,\"windowDurationMins\":0}}}"
-    ] { match try muse_said(text) { .Ok(_) => { assert false }, .Err(x) => { assert x.kind == "parse-failure" } } }
+        "{\"schemaVersion\":1,\"allowance\":{\"weekly\":{\"usedPercent\":33},\"asOfMs\":\"now\"}}"
+    ] { match try muse_said(text, DESK_NOW) { .Ok(_) => { assert false }, .Err(x) => { assert x.kind == "parse-failure" } } }
 }
 test "Muse's team is chosen by its name" {
     let d = desk_with(["muse"])
@@ -167,5 +189,24 @@ test "connecting Muse's browser session turns away from a source that would igno
     for mode in ["auto", "cli", "oauth"] {
         let s = Settings { providers: ["muse"] }
         assert set_mode(mut s, w, mode) && select_login(mut s, "muse", "tool") && mode_of(w, s) == mode
+    }
+}
+test "the browser teams of Muse have numbers while names are hidden" {
+    let r = Report { provider: "muse", at: DESK_NOW, usage: .Some(Snapshot { details: [section("Browser teams", [row("Night Club", "1001"), row("Day Club", "1002")])] }) }
+    for on in [false, true] {
+        let d = desk_with(["muse"])
+        d.pane = "muse"
+        d.settings.hidePersonal = on
+        d.reports = [r.clone()]
+        for (saved, name, hidden) in [("1002", "Day Club (1002)", "Team 2"), ("2002", "2002 (not in this browser)", "Another team")] {
+            d.settings.values.insert("muse/$MUSE_TEAM", saved.clone())
+            let line = desk_need(line_of(desk_page(d, DESK_NOW), "pick/muse/$MUSE_TEAM"))?
+            let .Choice { options, now } = line.control else { assert false; return }
+            // The choice itself stays, and with it the ID that is saved.
+            assert now == saved && (options.filter { o => o.0 == saved })[0].1 == (if on { hidden } else { name })
+            for o in options { assert !on || (!o.1.contains("Club") && !has("[0-9]{4}", o.1)) }
+        }
+        // The menu has the same numbers.
+        if on { let u = veil_of(d.settings).report(r).usage ?? Snapshot {}; assert u.details[0].rows[1].label == "Team 2" }
     }
 }

@@ -60,7 +60,8 @@ rules() { cat <<END
 END
 }
 rules "$compiler" > "$temp/rules"
-clean() { env -i PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen" "$@"; }
+environment=(PATH="$compiler:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$temp/home" TMPDIR="$temp/tmp" USER="${USER:-}" LANG=en_US.UTF-8 BLOOD_CACHE_DIR="$cache" DEVELOPER_DIR="$chosen")
+clean() { env -i "${environment[@]}" "$@"; }
 inside() { clean /usr/bin/sandbox-exec -f "$temp/rules" "$@"; }
 
 # The tests start only when the most important rules hold. The stand-in for an installed program leaves a trace whenever it runs.
@@ -114,4 +115,81 @@ END
 inside blood --version >/dev/null || { echo "Blood does not start from $compiler. Install the version that package.blood names." >&2; exit 1; }
 echo "Installed programs, the home folder with its Keychain and other computers are out of the tests' reach."
 
-inside blood test "$@"
+# Runs the tests and stops what they left running: a detached program would go on after its folder is gone. All of it is in this sandbox,
+# which lets no signal out, so whatever takes one from here was started by these tests.
+cat > "$temp/watch" <<'END'
+import os, signal, subprocess, sys, time
+
+def running():
+    found = {}
+    # pgrep leaves out itself and this program.
+    listed = subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), "-fl", "."], capture_output=True)
+    for line in listed.stdout.decode(errors="replace").splitlines():
+        pid, _, name = line.partition(" ")
+        try:
+            os.kill(int(pid), 0)
+            found[int(pid)] = name
+        except (ValueError, OSError):
+            pass
+    return found
+
+def stop(how, seconds):
+    until = time.monotonic() + seconds
+    while (left := running()) and time.monotonic() < until:
+        for pid in left if how else ():
+            try:
+                os.kill(pid, how)
+            except OSError:
+                pass
+        time.sleep(0.05)
+    return left
+
+class Stopped(Exception):
+    pass
+
+def give_up(number, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Stopped
+
+# The shell hears Ctrl-C and passes it on as this one signal.
+for x in (signal.SIGINT, signal.SIGHUP):
+    signal.signal(x, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, give_up)
+tests = None
+interrupted = False
+try:
+    tests = subprocess.Popen(sys.argv[1:])
+    code = tests.wait()
+    code = code if code >= 0 else 128 - code
+    # Nothing interrupts the clean-up, which takes a few seconds at most.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+except Stopped:
+    interrupted = True
+    code = 1
+    if tests:
+        tests.kill()
+        tests.wait()
+# What is just about to end is not left behind.
+if left := stop(0, 2):
+    print("Still running after the tests, and stopped now:", file=sys.stderr)
+    for pid, name in left.items():
+        print(f"  {pid} {name}", file=sys.stderr)
+    if stop(signal.SIGTERM, 1) and (stubborn := stop(signal.SIGKILL, 5)):
+        print("These could not be stopped:", *stubborn, file=sys.stderr)
+    if not interrupted:
+        print("A test must end what it starts, and a stand-in must end by itself.", file=sys.stderr)
+    code = code or 1
+sys.exit(code)
+END
+# In the background, because this shell would hear a signal only after the tests.
+env -i "${environment[@]}" /usr/bin/sandbox-exec -f "$temp/rules" /usr/bin/python3 -I "$temp/watch" blood test "$@" &
+tests=$!
+ended=
+trap 'ended=130; kill -TERM "$tests" 2>/dev/null || true' INT
+trap 'ended=143; kill -TERM "$tests" 2>/dev/null || true' TERM
+trap 'ended=129; kill -TERM "$tests" 2>/dev/null || true' HUP
+code=0
+wait "$tests" || code=$?
+# A signal ends the waiting, but not the clean-up.
+while kill -0 "$tests" 2>/dev/null; do code=0; wait "$tests" || code=$?; done
+exit "${ended:-$code}"

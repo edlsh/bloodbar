@@ -23,17 +23,21 @@ struct Tests {
         check("refuses a long file", WidgetData(text: text + Data(repeating: 32, count: WidgetData.mostBytes)) == nil)
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bloodbar-widget-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let copy = SharedCopy(folder: folder)
-        check("has nothing before the first copy", copy.read() == nil)
-        check("asks for a redraw at first", try copy.write(text) == .visible && copy.read() == sample)
-        check("leaves the same figures alone", try copy.write(text) == .none)
-        let later = changed("\"at\":1798468215000", "\"at\":1798468515000")
-        check("keeps a newer time without a redraw", try copy.write(later) == .unseen && copy.read()?.items[0].at == 1798468515000)
-        check("asks for a redraw when a figure changes", try copy.write(changed("\"used\":31", "\"used\":42")) == .visible)
-        check("keeps the last good copy", (try? copy.write(Data("{}".utf8))) == nil && copy.read()?.items[1].used == 42)
-        let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("widget.json").path)[.posixPermissions] as? Int
-        check("is readable by this user only", mode == 0o600)
+        do {
+            // Not at the end of main, which exit() never reaches.
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let copy = SharedCopy(folder: folder)
+            check("has nothing before the first copy", copy.read() == nil)
+            check("asks for a redraw at first", try copy.write(text) == .visible && copy.read() == sample)
+            check("leaves the same figures alone", try copy.write(text) == .none)
+            let later = changed("\"at\":1798468215000", "\"at\":1798468515000")
+            check("keeps a newer time without a redraw", try copy.write(later) == .unseen && copy.read()?.items[0].at == 1798468515000)
+            check("asks for a redraw when a figure changes", try copy.write(changed("\"used\":31", "\"used\":42")) == .visible)
+            check("keeps the last good copy", (try? copy.write(Data("{}".utf8))) == nil && copy.read()?.items[1].used == 42)
+            let mode = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("widget.json").path)[.posixPermissions] as? Int
+            check("is readable by this user only", mode == 0o600)
+        }
+        check("leaves no folder behind", !FileManager.default.fileExists(atPath: folder.path))
 
         check("is current for two hours", sample.staleSince(checked + 7199) == nil && sample.staleSince(checked + 7200) == checked)
         // Claude's window resets 5385 seconds after the check, and the figures turn old at 7200.

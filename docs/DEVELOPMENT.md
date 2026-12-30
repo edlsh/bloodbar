@@ -61,6 +61,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     A selected profile is filtered before the session is read, not after duplicate cookies are removed.
   - `safari_storage`: Droid's access token in Safari. It never looks there unless Safari's cookies can be opened.
   - `key_pages`: the buttons to the page where a key is made and to a tool's sign-in file.
+  - `claude_web` in `src/providers`: claude.ai as Claude's source. An error there has only BloodBar's own words, never an answer's.
   - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
@@ -110,6 +111,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
+| `tools/ci/musl.sh` | Packages the static program for Alpine and other musl systems. `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine. |
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |

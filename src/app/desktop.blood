@@ -14,6 +14,8 @@ priv struct Choice {
     @std.Json(omit_empty) places: Option<u64> = .None
     // The sign-in with the provider's own tool. Missing when there is none.
     @std.Json(omit_empty) sign: Option<ChoiceSign> = .None
+    // Why no key can be saved, in a build without a keyring.
+    @std.Json(omit_empty) keyless: Option<str> = .None
 }
 // A general setting: a switch, "on" or "off", when there are no options. Options are pairs of value and title.
 @derive(std.Json)
@@ -33,7 +35,12 @@ priv fn desktop_general(s: Settings, at_login: bool) -> Vec<DesktopLine> {
         DesktopLine { key: "incidents", title: "Show service incidents", note: "What a provider's own status page reports.", now: on_off(s.incidents) }
         DesktopLine { key: "notify", title: "Notify when a session is used up or back", note: "Your desktop shows the message.", now: on_off(s.notify) }
         DesktopLine { key: "login", title: "Start at login", note: "BloodBar then starts in the tray. Without a tray, open it like any other app.", now: on_off(at_login) }
+        DesktopLine { key: "tray", title: "Show quotas in the tray icon", note: "Two bars for the first provider in the list, instead of BloodBar's own icon.", now: on_off(s.trayQuota) }
     ]
+}
+/// What to do in a build without a keyring. `names` are the environment names of the key, best first.
+pub fn without_keyring(names: Vec<str>) -> str {
+    "This build of BloodBar cannot save keys. ${if names.is_empty() { "Use the build for glibc systems with a desktop keyring." } else { "Set ${names[0]} in the environment instead." }}"
 }
 priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
 priv fn choice_of(id: str, s: Settings) -> Option<Choice> {
@@ -49,8 +56,8 @@ pub fn desktop_choices(s: Settings) -> str {
     std.json.encode(choices)
 }
 /// The settings that the window can change: the general ones, then the providers that are on in their order, then the others.
-/// `tools` are the sign-in tools that this computer has.
-pub fn desktop_setup(s: Settings, tools: Vec<str>, at_login: bool, lost: Vec<(str, str)> = []) -> str {
+/// `tools` are the sign-in tools that this computer has, and `keyring` says whether this build can save keys.
+pub fn desktop_setup(s: Settings, tools: Vec<str>, at_login: bool, keyring: bool, lost: Vec<(str, str)> = []) -> str {
     let ids = s.providers.clone()
     for kind in provider_ids() { for id in accounts_of(kind, s) { if !ids.contains(id) { ids.push(id.clone()) } } }
     let groups = provider_groups(s.providers)
@@ -63,6 +70,7 @@ pub fn desktop_setup(s: Settings, tools: Vec<str>, at_login: bool, lost: Vec<(st
         }
         for x in sign_ins(wiring(id) ?? continue, tools, [], "", s) { if x.way == "tool" { c.sign = .Some(ChoiceSign { note: x.note.replace(" in Terminal", " in a terminal"), ready: x.ready, leaves: x.ready && logout_words(kind_of(id)).is_some() }) } }
         if login_tool(kind_of(id)) is .Some((tool, _)) { for (name, why) in lost { if name == tool && c.sign.is_some() { c.sign = .Some(ChoiceSign { note: why.clone(), ready: false, leaves: false }) } } }
+        if !keyring { if main_secret(wiring(id) ?? continue) is .Some(f) { c.keyless = .Some(without_keyring(f.env)); c.keys = [] } }
         choices.push(c)
     }
     std.json.encode(DesktopSetup { general: desktop_general(s, at_login), providers: choices })
@@ -73,7 +81,7 @@ pub fn desktop_change(at: Place, program: str, key: str, text: str) -> str needs
     let folder = at.folder.clone()
     let unknown = "The Linux window has no such setting."
     match key.split("/")[0] {
-        "login" | "extra" | "incidents" | "notify" => if text != "on" && text != "off" { return "Use on or off." }
+        "login" | "tray" | "extra" | "incidents" | "notify" => if text != "on" && text != "off" { return "Use on or off." }
         "used" => if text != "used" && text != "left" { return "Use left or used." }
         // 0 follows the use of the Mac's menu.
         "every" => if text == "0" { return "Choose between 1 minute and 1 hour." }
@@ -81,11 +89,15 @@ pub fn desktop_change(at: Place, program: str, key: str, text: str) -> str needs
         _ => return unknown
     }
     if key == "login" { return set_autostart(at, program, text == "on") }
-    let .Some(.Edit(change)) = wanted(key, text == "on", text) else { return unknown }
+    let asked = wanted(key, text == "on", text)
     let held = hold_settings(folder)
     defer free_settings(move held)
     let .Some(s) = load_settings(folder) else { return UNREADABLE }
-    let problem = apply_change(mut s, change)
+    let problem = ""
+    if key == "tray" { s.trayQuota = text == "on" } else {
+        let .Some(.Edit(change)) = asked else { return unknown }
+        problem = apply_change(mut s, change)
+    }
     if problem.is_empty() && !save_settings(folder, s) { "Could not save the settings." } else { problem }
 }
 
@@ -99,13 +111,19 @@ priv struct DesktopFact { label: str, value: str = "", more: str = "", share: Op
 priv struct DesktopPart { title: str = "", note: str = "", rows: Vec<DesktopFact> = [] }
 @derive(std.Json)
 priv struct DesktopRow {
-    id: str, name: str, icon: str, summary: str = "", note: str = "", at: f64 = 0.0
+    id: str, name: str, icon: str
+    // The most important figure, or "!" without any. `summary` is the same for the tray, but "–" once it is old.
+    figure: str = "", summary: str = "", note: str = "", at: f64 = 0.0
     // When the figures were noted, if that is before the check.
     seen: f64 = 0.0
+    // Whether the figures are too old to look like new ones, or from before a check that failed. If not, when they will be too old.
+    old: bool = false, oldAt: f64 = 0.0
     quotas: Vec<DesktopQuota> = []
     details: Vec<DesktopPart> = []
     charts: Vec<DesktopChart> = []
     spending: Option<Lately> = .None
+    // The same in words, or "".
+    spent: str = ""
     // Accounts of claude-swap and tcr, as lines of text.
     managed: Vec<str> = []
 }
@@ -113,8 +131,9 @@ priv struct DesktopRow {
 priv struct DesktopFrame {
     rows: Vec<DesktopRow> = []
     spending: Option<Lately> = .None
+    spent: str = ""
     charts: Vec<DesktopChart> = []
-    seconds: u64, notify: bool, feed: bool
+    seconds: u64, notify: bool, feed: bool, tray: bool = false
     notices: Vec<Vec<str>> = []
     // All of it as plain text, for the clipboard.
     text: str = ""
@@ -185,28 +204,39 @@ priv fn desktop_text(rows: Vec<DesktopRow>, now: f64) -> str {
             if !q.forecast.is_empty() { line.push(". ${q.forecast}") }
             lines.push(line)
         }
-        if r.quotas.is_empty() && r.summary != "!" && r.summary != "–" { lines.push(r.summary.clone()) }
+        if r.quotas.is_empty() && r.figure != "!" && r.figure != "–" { lines.push(r.figure.clone()) }
         if !r.note.is_empty() { lines.push(r.note.clone()) }
-        if r.seen > 0.0 { lines.push("Figures from ${age(now - r.seen)}") }
+        if r.seen > 0.0 || r.old { lines.push("Figures from ${age(now - (if r.seen > 0.0 { r.seen } else { r.at }))}") }
         else if r.at > 0.0 && now - r.at > 900000.0 { lines.push("Checked ${age(now - r.at)}") }
         out.push(std.text.join(lines, "\n"))
     }
     std.text.join(out, "\n\n")
 }
+// A sum that leaves requests out says so, and one that nobody knows is never $0.00.
+priv fn spent_words(l: Option<Lately>) -> str {
+    let c = l ?? return ""
+    "Today  ${c.sum(0).money()}     7 days  ${c.sum(1).money()}     30 days  ${c.sum(2).money()}"
+}
 priv fn desktop_frame(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64, zone: f64) -> DesktopFrame {
     let today = mac_day(now, zone)
-    let out = DesktopFrame { seconds: s.refreshSeconds, feed: !s.feedKey.is_empty(), notify: s.notify, spending: spent_lately(counted_ids(s), reports, today), charts: desktop_spending(counted_ids(s), reports, today) }
+    let out = DesktopFrame { seconds: s.refreshSeconds, feed: !s.feedKey.is_empty(), notify: s.notify, tray: s.trayQuota, spending: spent_lately(counted_ids(s), reports, today), charts: desktop_spending(counted_ids(s), reports, today) }
+    out.spent = spent_words(out.spending)
     for id in s.providers {
         let w = wiring(id) ?? continue
-        let row = DesktopRow { id: id.clone(), name: w.name.clone(), icon: look(id).icon.clone(), summary: "Waiting…" }
+        let row = DesktopRow { id: id.clone(), name: w.name.clone(), icon: look(id).icon.clone(), figure: "Waiting…" }
         for whole in reports {
             if whole.provider != id { continue }
             // Before anything is cut to size: half an email address would no longer be recognized.
             let r = shown_report(whole)
             row.at = r.at
             if r.at - r.seen() >= 60000.0 { row.seen = r.seen() }
-            row.summary = headline(r, now, s.showUsed)
+            row.figure = main_figure(r, now, s.showUsed)
+            if r.usage.is_some() {
+                row.old = now - r.seen() > OLD_AFTER || !r.kind.is_empty()
+                if !row.old { row.oldAt = r.seen() + OLD_AFTER }
+            }
             row.spending = spent_lately([id.clone()], reports, today)
+            row.spent = spent_words(row.spending)
             row.details = desktop_details(r, w, now, s.showUsed)
             // The whole report, because the history belongs to the account that `r` no longer names.
             row.charts = desktop_charts(r, tracks_of(history, whole), zone, today)
@@ -218,10 +248,11 @@ priv fn desktop_frame(s: Settings, reports: Vec<Report>, history: Vec<Track>, no
                     if (q.limit.resetsAt ?? std.f64.INFINITY) <= now { continue }
                     row.quotas.push(DesktopQuota { label: q.label.clone(), percent: shown_share(q.limit, s.showUsed), figure: q.figure(s.showUsed), reset: q.rest(now), warn: q.late, forecast: q.forecast(), used: q.limit.usedPercent, resetsAt: q.limit.resetsAt })
                 }
-                if row.quotas.len() > 0 { row.summary = row.quotas[0].figure.clone() }
-                else if u.primary.is_some() { row.summary = "Waiting for reset" }
+                if row.quotas.len() > 0 { row.figure = row.quotas[0].figure.clone() }
+                else if u.primary.is_some() { row.figure = "Waiting for reset" }
             }
         }
+        row.summary = if row.old { "–" } else { row.figure.clone() }
         out.rows.push(row)
     }
     out.text = desktop_text(out.rows, now)

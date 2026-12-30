@@ -1,0 +1,285 @@
+namespace bloodbar
+
+// Claude's figures from claude.ai, with the session of a browser. BloodBar only reads there. It sends nothing but the session key, only
+// to claude.ai, and does not use a new key that an answer may bring. No text of an answer gets into an error.
+
+/// The route, and with it the source that a report names.
+pub const CLAUDE_WEB: str = "claude-web"
+/// The setting with the ID of the organization to show; empty follows the sign-in.
+pub const CLAUDE_ORG: str = "CLAUDE_ORGANIZATION"
+priv const CLAUDE_SITE: str = "https://claude.ai/api"
+priv const CLAUDE_CHECK: str = "claude.ai asks for a check that only a browser can pass, often because of a VPN or a company network. Your sign-in is not the problem. Try another network, or choose OAuth sign-in as the source."
+priv const CLAUDE_ODD: str = "claude.ai gave an answer BloodBar does not understand."
+pub const CLAUDE_BALANCE: str = "Prepaid balance"
+priv const CLAUDE_NONE: str = "claude.ai shows no limits for this organization."
+// Browser profiles to try, and organizations of one sign-in.
+priv const CLAUDE_MOST: u64 = 5
+
+/// What claude.ai last said. `mark` is a hash of the session key and `who` the account and organization of the figures, written as in
+/// ClaudeOwner, but as "/organization" while the account is not known. `lost` is the chosen organization if the sign-in no longer has it,
+/// so that its name still shows.
+@derive(std.Json)
+pub struct ClaudeWebKnown { mark: str = "", who: str = "", email: str = "", plan: str = "", orgs: Vec<CodexSpace> = [], lost: Option<CodexSpace> = .None }
+priv const CLAUDE_WEB_KEY: str = "claude.web"
+priv const CLAUDE_WEB_PAUSE: str = "claude.web.blocked"
+pub fn claude_web_known() -> ClaudeWebKnown needs { Memory } { std.json.decode<ClaudeWebKnown>(Memory.recall(CLAUDE_WEB_KEY)) ?? ClaudeWebKnown {} }
+/// The organizations to choose from, in the form that Codex's workspaces have.
+pub fn claude_spaces() -> CodexSpaces needs { Memory } { let k = claude_web_known(); CodexSpaces { list: k.orgs, lost: k.lost } }
+priv fn claude_org(all: Vec<CodexSpace>, id: str) -> Option<CodexSpace> { CodexSpaces { list: all.clone() }.find(id) }
+
+/// The session key among the cookies, or "".
+priv fn claude_key(header: str) -> str {
+    let key = cookie(header, "sessionKey")
+    if key.starts_with("sk-ant-") && has(r"^[A-Za-z0-9_.~=-]+$", key) { key } else { "" }
+}
+priv fn claude_ask(path: str, key: str, seconds: u64) -> Ask { ask("$CLAUDE_SITE/$path").within(seconds).with("Cookie", "sessionKey=$key") }
+/// Cloudflare stops programs with a page that only a browser can answer. BloodBar says so and never tries to pass it.
+priv fn claude_stopped(r: Reply) -> bool {
+    (r.status == 403 || r.status == 503) && (trim(r.header("cf-mitigated") ?? "").lower() == "challenge" || first_chars(r.body, 65536).lower().contains("just a moment"))
+}
+/// Why an answer has no figures, in BloodBar's own words.
+priv fn claude_fault(r: Reply, now: f64) -> Option<Failure> {
+    if r.status == 200 { return .None }
+    if claude_stopped(r) { return .Some(down(CLAUDE_CHECK)) }
+    .Some(match r.status {
+        401 | 403 => expired("claude.ai has ended this sign-in. Sign in at claude.ai in your browser, then refresh.")
+        429 => limited("claude.ai limits how often BloodBar may ask.").after(clamp(r.wait(now) ?? 300.0, 60.0, 21600.0))
+        s if s >= 500 => down("claude.ai has a problem at the moment (HTTP $s).")
+        // Another server must not get the key, so no redirect is followed.
+        s if s >= 300 && s < 400 => api("claude.ai points to another page, which BloodBar does not follow.")
+        s => api("claude.ai refused the question (HTTP $s).")
+    })
+}
+priv fn claude_answer(r: Result<Reply, Failure>, now: f64) -> Reply fails { Failure } {
+    let .Ok(x) = r else { fail offline("Could not reach claude.ai.") }
+    if claude_fault(x, now) is .Some(f) { fail f }
+    x.clone()
+}
+
+/// The organizations of a sign-in that can have limits, those with Claude's chat first, and the IDs of all.
+priv fn claude_orgs(j: J) -> (Vec<CodexSpace>, Vec<str>) {
+    let chat: Vec<CodexSpace> = []
+    let other: Vec<CodexSpace> = []
+    let all: Vec<str> = []
+    for x in j.list() {
+        let id = (x.get("uuid").text() ?? "").lower()
+        // The ID becomes part of an address.
+        if !is_uuid(id) || all.contains(id) { continue }
+        all.push(id.clone())
+        let can: Vec<str> = x.get("capabilities").list().map { c => (c.str() ?? "").lower() }
+        let name = claude_org_name(x.get("name"))
+        let one = CodexSpace { id, name: if name.is_empty() { "Organization ${first_chars(id, 8)}" } else { name } }
+        if can.contains("chat") { chat.push(one) } else if !can.contains("api") { other.push(one) }
+    }
+    for x in other { chat.push(x.clone()) }
+    (chat, all)
+}
+priv fn claude_org_name(j: J) -> str { first_safe(trim(std.text.join(all_groups(r"[^\x00-\x1f\x7f]+", j.str() ?? "").map { g => g[0].clone() }, " ")), 80) }
+
+/// Whom claude.ai knows by this session, and the plan in one organization.
+priv struct ClaudeMember { account: str = "", email: str = "", plan: str = "" }
+priv fn claude_member(j: J, org: str) -> ClaudeMember {
+    let out = ClaudeMember {}
+    let id = (j.get("uuid").text() ?? "").lower()
+    if is_uuid(id) { out.account = id }
+    let email = trim(j.get("email_address").str() ?? "")
+    if email.contains("@") && !has(r"[\s|\x00-\x1f\x7f]", email) { out.email = first_chars(email, 254) }
+    for m in j.get("memberships").list() {
+        let o = m.get("organization")
+        if (o.get("uuid").text() ?? "").lower() != org { continue }
+        out.plan = claude_seat(o.get("rate_limit_tier").str() ?? "", o.get("billing_type").str() ?? "", m.get("seat_tier").str() ?? "")
+        break
+    }
+    out
+}
+/// The plan, with the kind of seat for a team.
+priv fn claude_seat(tier: str, billing: str, seat: str) -> str {
+    let plan = claude_plan("", tier)
+    if plan.is_empty() && billing.lower().contains("stripe") && tier.lower().contains("claude") { plan = "Claude Pro" }
+    if !plan.is_empty() && plan != "Claude Team" { return plan }
+    match trim(seat).lower() { "team_standard" => "Claude Team Standard", "team_tier_1" => "Claude Team Premium", _ => plan }
+}
+
+/// A credit for each week of Claude Duet. It ends at its reset or with the offer, whichever comes first.
+priv fn claude_duet(j: J, now: f64) -> Option<Section> needs { std.sys.Clock } {
+    let cap = j.get("limit_dollars").num() ?? return .None
+    let left = j.get("remaining_dollars").num() ?? return .None
+    let reset = timestamp(j.get("resets_at").str() ?? "") ?? return .None
+    let end = timestamp(j.get("ends_at").str() ?? "") ?? return .None
+    if !j.get("started").is_true() || cap <= 0.0 || left < 0.0 || left > cap || least(reset, end) <= now { return .None }
+    .Some(section("Duet credit", [Row {
+        label: "Duet credit", value: "${usd(left)} of ${usd(cap)} remaining", usageValue: .Some(left)
+        secondaryValue: .Some("${if reset < end { "Resets" } else { "Expires" }} ${moment_text(least(reset, end))}")
+    }]))
+}
+// A day without a time counts as its noon, UTC, which is the same day almost everywhere.
+priv fn claude_day(j: J) -> Result<Option<f64>, ()> {
+    if j.is_null() { return .Ok(.None) }
+    let s = j.str() ?? return .Err(())
+    let g = groups(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})$", s)
+    if g.len() < 4 { return if timestamp(s) is .Some(t) { .Ok(.Some(t)) } else { .Err(()) } }
+    let t = utc(to_number(g[1]).to_i64(), to_number(g[2]).to_i64(), to_number(g[3]).to_i64())
+    if iso_day(t) == s { .Ok(.Some(t + 43200000.0)) } else { .Err(()) }
+}
+/// When the plan renews, or ends if that is planned. An answer of another form says nothing.
+priv fn claude_dates(mut out: Snapshot, j: J) {
+    let state = j.get("status").str() ?? ""
+    if state != "active" && state != "trialing" && state != "canceled" { return }
+    let days: Vec<Option<f64>> = []
+    for name in ["plan_ending_at", "plan_ending_before", "next_charge_at", "next_charge_date"] {
+        // One that is missing altogether is no null.
+        let .Ok(t) = claude_day(j.get(name)) else { return }
+        days.push(t)
+    }
+    let end = or(days[0], days[1])
+    if end.is_some() { out.subscriptionExpiresAt = end } else if state != "canceled" { out.subscriptionRenewsAt = or(days[2], days[3]) }
+}
+/// Bought credit that is left. Next to a monthly limit it has a line of its own, or it would look like the rest of that limit.
+priv fn claude_prepaid(mut out: Snapshot, j: J) {
+    let left = (j.get("amount").num() ?? return) / 100.0
+    let code = trim(j.get("currency").str() ?? "").upper()
+    if left < 0.0 || !has("^[A-Z]{3}$$", code) { return }
+    if out.cost.is_none() { out.cost = .Some(Cost { used: left, currency: code, period: .Some(CLAUDE_BALANCE.clone()), balance: .Some(left) }) } else {
+        let line = row(CLAUDE_BALANCE, currency(left, code))
+        line.usageValue = .Some(left)
+        out.details.push(Section { rows: [line] })
+    }
+}
+/// The balance and its currency, if it has a line of its own next to a monthly limit.
+pub fn claude_balance(u: Snapshot) -> Option<(f64, str)> {
+    let c = u.cost ?? return .None
+    for d in u.details { for x in d.rows {
+        let left = x.usageValue ?? continue
+        // The line does not name its currency, so only that of the limit is certain.
+        if x.label == CLAUDE_BALANCE && x.value == currency(left, c.currency) { return .Some((left, c.currency.clone())) }
+    } }
+    .None
+}
+priv fn claude_overage(mut out: Snapshot, j: J) {
+    let used = j.get("used_credits").num() ?? return
+    let cap = j.get("monthly_credit_limit").num() ?? return
+    let code = (j.get("currency").str() ?? "").upper()
+    if out.cost.is_some() || !j.get("is_enabled").is_true() || cap <= 0.0 || used < 0.0 || !has("^[A-Z]{3}$$", code) { return }
+    out.cost = .Some(Cost { used: used / 100.0, limit: cap / 100.0, currency: code, period: .Some("Monthly cap") })
+}
+
+/// Whether an answer says clearly that there are no limits. Anything else without figures cannot be read.
+priv fn claude_unlimited(j: J) -> bool {
+    for name in ["five_hour", "seven_day", "seven_day_oauth_apps", "seven_day_sonnet", "seven_day_opus"] { if !j.get(name).absent() { return false } }
+    j.keys().contains("five_hour") || j.keys().contains("seven_day")
+}
+/// The limits of one organization. Fails with CLAUDE_NONE when it has none.
+priv fn claude_web_usage(ctx: Ctx, key: str, org: str, plan: str) -> Snapshot needs { Net } fails { Failure } {
+    let first = try ctx.send(claude_ask("organizations/$org/usage?cedar_ember=1", key, 15))
+    // Without the question for saved resets, if that is what was refused.
+    if first is .Ok(r) { if r.status != 200 && r.status != 401 && r.status != 429 && !claude_stopped(r) { first = try ctx.send(claude_ask("organizations/$org/usage", key, 15)) } }
+    // The list of organizations came, so the sign-in works.
+    if first is .Ok(r) { if r.status == 403 && !claude_stopped(r) { fail garbled("claude.ai does not show this sign-in the usage of the organization. Choose another one in BloodBar's Settings.") } }
+    let r = claude_answer(first, ctx.now)?
+    let d = r.json(garbled(CLAUDE_ODD))?
+    let j = J.of(d)
+    if !j.is_obj() { fail garbled(CLAUDE_ODD) }
+    let duet = claude_duet(j.get("maple_sundial"), ctx.now)
+    let out = Snapshot { dataConfidence: EXACT }
+    if (try claude_figures(j, plan, ctx.now, true)) is .Ok(x) { out = x } else if duet.is_none() { fail garbled(if claude_unlimited(j) { CLAUDE_NONE } else { CLAUDE_ODD }) }
+    if duet is .Some(x) { out.details.push(x) }
+    out
+}
+/// What one session shows. Fails with "permission-denied" when it works but does not have the chosen organization.
+priv fn claude_web_one(ctx: Ctx, key: str) -> Snapshot needs { Net } fails { Failure } {
+    let mark = codex_print(key)
+    let old = claude_web_known()
+    let all = ctx.send_all([claude_ask("organizations", key, 15), claude_ask("account", key, 15)])
+    let list = claude_answer(all[0], ctx.now)?
+    let ld = list.json(garbled(CLAUDE_ODD))?
+    if !J.of(ld).is_list() { fail garbled(CLAUDE_ODD) }
+    let (fit, ids) = claude_orgs(J.of(ld))
+    let want = ctx.setting(CLAUDE_ORG).lower()
+    let tries: Vec<CodexSpace> = []
+    if want.is_empty() { for x in fit { if tries.len() < CLAUDE_MOST { tries.push(x.clone()) } } } else if ids.contains(want) { tries.push(claude_org(fit, want) ?? CodexSpace { id: want.clone() }) }
+    if tries.is_empty() {
+        if want.is_empty() { fail denied("This claude.ai account has no organization with limits.") }
+        let gone = claude_org(old.orgs, want) ?? old.lost.clone() ?? CodexSpace { id: want.clone() }
+        if gone.id != want { gone = CodexSpace { id: want.clone() } }
+        // Another browser profile may have it. What is known of that one stays, or its last figures would be nobody's.
+        let elsewhere = old.mark != mark && old.who.ends_with("/$want") && claude_keys(ctx).any({ k => codex_print(k) == old.mark })
+        if !elsewhere { Memory.keep(CLAUDE_WEB_KEY, std.json.encode(ClaudeWebKnown { mark, orgs: fit, lost: .Some(gone.clone()) })) }
+        fail denied("The browser's sign-in does not have the chosen organization${if gone.name.is_empty() { "" } else { " “${gone.name}”" }}. Choose another one in BloodBar's Settings.")
+    }
+    let person: Option<Reply> = if (try claude_answer(all[1], ctx.now)) is .Ok(r) { .Some(r) } else { .None }
+    let about = (if person is .Some(r) { r.body.clone() } else { "{}" })
+    let ad = read(about, garbled(CLAUDE_ODD)) catch { _ => read("{}", garbled(CLAUDE_ODD))? }
+    for org in tries {
+        let me = claude_member(J.of(ad), org.id)
+        match try claude_web_usage(ctx, key, org.id, me.plan) {
+            .Ok(s) => {
+                let out = s.clone()
+                claude_web_more(ctx, key, org.id, mut out)
+                // A session never changes its account, so an earlier answer still counts.
+                if me.account.is_empty() && old.mark == mark && old.who.ends_with("/${org.id}") { me = ClaudeMember { account: old.who.split("/")[0].clone(), email: old.email.clone(), plan: old.plan.clone() } }
+                let who = "${me.account}/${org.id}"
+                out.identity = .Some(Identity { email: some(me.email), loginMethod: some(me.plan), organization: if fit.len() > 1 { some(org.name) } else { .None }, accountID: .Some(who.clone()) })
+                Memory.keep(CLAUDE_WEB_KEY, std.json.encode(ClaudeWebKnown { mark, who, email: me.email, plan: me.plan, orgs: fit }))
+                return out
+            }
+            .Err(f) => {
+                // Only an organization that surely has no limits lets the next one answer.
+                if f.message != CLAUDE_NONE { fail f }
+            }
+        }
+    }
+    Memory.keep(CLAUDE_WEB_KEY, std.json.encode(ClaudeWebKnown { mark, orgs: fit }))
+    // Another browser profile would not help, so this is not "permission-denied".
+    fail garbled(CLAUDE_NONE)
+}
+/// What has requests of its own. The limits do not depend on it.
+priv fn claude_web_more(ctx: Ctx, key: str, org: str, mut out: Snapshot) needs { Net } {
+    let asks: Vec<Ask> = [claude_ask("organizations/$org/subscription_details", key, 5)]
+    if ctx.wants_extra() {
+        asks.push(claude_ask("organizations/$org/prepaid/credits", key, 5))
+        if out.cost.is_none() { asks.push(claude_ask("organizations/$org/overage_spend_limit", key, 5)) }
+    }
+    let got = ctx.send_all(asks)
+    // The monthly amount before the balance, whose place depends on it.
+    for i in [0u64, 2, 1] {
+        if i >= got.len() { continue }
+        let .Ok(r) = try claude_answer(got[i], ctx.now) else { continue }
+        let d = r.doc() ?? continue
+        match i { 0 => claude_dates(mut out, J.of(d)), 1 => claude_prepaid(mut out, J.of(d)), _ => claude_overage(mut out, J.of(d)) }
+    }
+}
+/// The keys to try: one for each browser profile, best first.
+priv fn claude_keys(ctx: Ctx) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in ctx.sessions { let key = claude_key(s.header); if !key.is_empty() && !out.contains(key) && out.len() < CLAUDE_MOST { out.push(key) } }
+    out
+}
+pub fn claude_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last = missing("BloodBar found no claude.ai sign-in in your browsers. Sign in at claude.ai, or choose Automatic as the source.")
+    let blocked = Memory.recall(CLAUDE_WEB_PAUSE).split(" ")
+    let want = ctx.setting(CLAUDE_ORG).lower()
+    // Whether `last` is about the session that the last figures are from. Then no other one has more to say.
+    let held = false
+    for key in claude_keys(ctx) {
+        let mark = codex_print(key)
+        let until = if blocked.len() == 2 && blocked[0] == mark { to_number(blocked[1]) } else { 0.0 }
+        let r: Result<Snapshot, Failure> = if until > ctx.now { .Err(limited("claude.ai limits how often BloodBar may ask.").after((until - ctx.now) / 1000.0)) } else { try claude_web_one(ctx, key) }
+        match r {
+            .Ok(s) => return s
+            .Err(f) => {
+                if f.kind == "rate-limited" && until <= ctx.now { Memory.keep(CLAUDE_WEB_PAUSE, "$mark ${show_num(ctx.now + (f.retry ?? 300.0) * 1000.0)}") }
+                // Earlier figures may stay only if they are of this very session and of the organization that is chosen now. The "-"
+                // before them keeps check_active from taking the browser's account for Claude Code's.
+                let known = claude_web_known()
+                let mine = known.mark == mark && !known.who.is_empty() && (want.is_empty() || known.who.ends_with("/$want"))
+                let owner = if mine { "-|${known.who}" } else { "-" }
+                // A session that works says more than one that has ended.
+                let next = f.kind == "authentication-expired" || f.kind == "permission-denied"
+                if !held && (mine || last.kind != "permission-denied" || f.kind != "authentication-expired") { last = Failure { owner, ..f } }
+                if mine { held = true }
+                if !next { break }
+            }
+        }
+    }
+    fail last
+}

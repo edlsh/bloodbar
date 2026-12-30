@@ -37,7 +37,7 @@ Email addresses, organizations, account IDs, keys, error messages and titles tha
 
 ### Amounts of money
 
-Balances and costs are in neither file until the user turns on **Amounts in widgets** under General in the settings (`widgetAmounts` in `config.json`). Then `figures.json` also has, for each account that reports them: the balance, what today and the last days cost, and whether these costs are only session logs added up at list prices. They are finished texts, such as "$42.18", without names of models or projects. Turning the switch off removes them with the next copy. The menu app starts it when it notices the change, which can take half a minute, and after a refresh that is under way. `widget.json` never has any.
+Balances and costs are in neither file until the user turns on **Amounts in widgets** under General in the settings (`widgetAmounts` in `config.json`). Then `figures.json` also has, for each account that reports them: the balance, what today and the last days cost, and whether these costs are only session logs added up at list prices. They are finished texts, such as "$42.18", without names of models or projects. When a cost leaves out requests that have no known price or never finished, it is "over $42.18", and "Not known" when it leaves out all of them. Turning the switch off removes them with the next copy. The menu app starts it when it notices the change, which can take half a minute, and after a refresh that is under way. `widget.json` never has any.
 
 ## Choices
 

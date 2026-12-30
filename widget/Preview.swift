@@ -134,7 +134,7 @@ struct Preview {
     @MainActor static func amounts(_ all: Figures, _ now: Date, _ scheme: ColorScheme, _ out: URL) throws {
         var rich = all
         rich.amounts = true
-        rich.accounts[2].money = FigureMoney(left: "1,234,567.89 credits", today: "$1.25", sum: "$1,280.40", days: 30, listed: true)
+        rich.accounts[2].money = FigureMoney(left: "1,234,567.89 credits", today: "$1.25", sum: "over $1,280.40", days: 30, listed: true)
         rich.accounts[3].money = FigureMoney(left: "$42.18")
         let states: [AmountEntry] = [
             .amount("openrouter", .left, in: rich, date: now), .amount("codex", .today, in: rich, date: now), .amount("codex", .sum, in: rich, date: now), .amount("codex", .left, in: rich, date: now),

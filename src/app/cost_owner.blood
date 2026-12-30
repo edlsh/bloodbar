@@ -2,9 +2,11 @@ namespace bloodbar
 
 // One owner for each real folder that holds local session logs. A folder read twice would count its costs twice.
 
-pub struct OwnerClaim { root: str = "", id: str = "", own: bool = false, added: bool = false }
-/// `main` is the provider's main account, such as "claude". `own` marks its own folders: they always belong to it. Other folders belong to
-/// the first added account that has them as a sign-in folder; without one they stay with the main account. The deepest folder wins.
+pub struct OwnerClaim { root: str = "", id: str = "", own: bool = false, added: bool = false, enabled: bool = false }
+/// `main` is the provider's main account, such as "claude". `own` marks its own folders: while it is on, they always belong to it. Other
+/// folders belong to the first added account that has them as a sign-in folder; without one they stay with the main account. An enabled
+/// account wins over a disabled one; then the deepest folder, then the first added account. A disabled added account still reserves its
+/// folder against the main account, so turning it off does not pass its costs to main.
 pub struct CostOwn { main: str = "", claims: Vec<OwnerClaim> = [] }
 
 /// Where a path leads, with links followed, `..` gone and case ignored on macOS.
@@ -20,23 +22,34 @@ priv fn owner_text(path: str) -> str {
 /// A number for a real folder, for reports to tell whether they counted the same folder.
 pub fn owner_tag(path: str) -> u64 needs { std.sys.Fs } { let h = std.hash.xxh64(owner_key(path), 7); if h == 0 { 1 } else { h } }
 
-pub fn CostOwn.add(mut o: CostOwn, id: str, root: str, own: bool, added: bool) needs { std.sys.Fs } {
+pub fn CostOwn.add(mut o: CostOwn, id: str, root: str, own: bool, added: bool, enabled: bool) needs { std.sys.Fs } {
     if root.is_empty() { return }
-    o.claims.push(OwnerClaim { root: owner_key(root), id: id.clone(), own, added })
+    o.claims.push(OwnerClaim { root: owner_key(root), id: id.clone(), own, added, enabled })
 }
+/// Whether this account is on.
+pub fn CostOwn.on(o: CostOwn, id: str) -> bool { for c in o.claims { if c.id == id && c.enabled { return true } }; false }
 /// The account that owns this folder key.
 pub fn CostOwn.claiming(o: CostOwn, key: str) -> str {
-    let at: Option<u64> = .None
+    // The main account's own folders belong to it while it is on.
     for i in 0..o.claims.len() {
         let c = o.claims[i]
         let inside = if c.root == "/" { key.starts_with("/") } else { key == c.root || (key.len() > c.root.len() && key.starts_with(c.root.clone()) && key.byte(c.root.len()) == '/') }
+        if inside && c.own && c.enabled { return c.id.clone() }
+    }
+    // Added accounts: enabled ones first, then the deepest folder, then the first in the list.
+    let at: Option<u64> = .None
+    for i in 0..o.claims.len() {
+        let c = o.claims[i]
+        if !c.added { continue }
+        let inside = if c.root == "/" { key.starts_with("/") } else { key == c.root || (key.len() > c.root.len() && key.starts_with(c.root.clone()) && key.byte(c.root.len()) == '/') }
         if !inside { continue }
-        if c.own { return c.id.clone() }
         if at is .None { at = .Some(i); continue }
         let b = o.claims[at ?? 0]
-        if c.root.len() > b.root.len() || (c.root.len() == b.root.len() && c.added && !b.added) { at = .Some(i) }
+        if c.enabled != b.enabled { if c.enabled { at = .Some(i) }; continue }
+        if c.root.len() > b.root.len() { at = .Some(i) }
     }
-    if at is .Some(i) { o.claims[i].id.clone() } else { o.main.clone() }
+    if at is .Some(i) { return o.claims[i].id.clone() }
+    o.main.clone()
 }
 pub fn CostOwn.owner(o: CostOwn, path: str) -> str needs { std.sys.Fs } { o.claiming(owner_key(path)) }
 /// Whether a path built below a resolved folder belongs to this account. Without claims, everything does.
@@ -65,17 +78,19 @@ priv fn owner_roots(provider: str, at: Place) -> Vec<str> needs { std.sys.Fs } {
 pub fn log_owners(provider: str, base: Place, s: Settings) -> CostOwn needs { std.sys.Fs } {
     let o = CostOwn { main: provider.clone() }
     let main_at = account_place(base.clone(), provider, s)
+    let main_on = s.providers.contains(provider)
     if provider == "claude" {
         let (own, extra) = claude_roots_split(main_at.home, place_headers(main_at))
-        for x in own { o.add(provider, x, true, false) }
-        for x in extra { o.add(provider, x, false, false) }
+        for x in own { o.add(provider, x, true, false, main_on) }
+        for x in extra { o.add(provider, x, false, false, main_on) }
     } else if provider == "codex" {
-        for x in codex_roots(main_at.home, place_headers(main_at)) { o.add(provider, x, true, false) }
+        for x in codex_roots(main_at.home, place_headers(main_at)) { o.add(provider, x, true, false, main_on) }
     } else { return o }
     for id in s.accounts {
         if kind_of(id) != provider { continue }
+        let on = s.providers.contains(id)
         let at = account_place(base, id, s)
-        for x in owner_roots(provider, at) { o.add(id, x, false, true) }
+        for x in owner_roots(provider, at) { o.add(id, x, false, true, on) }
     }
     o
 }
@@ -87,7 +102,7 @@ pub fn log_shared_note(provider: str, id: str, base: Place, s: Settings, owners:
     if roots.is_empty() { return "" }
     for x in roots { if owners.owner(x) == id { return "" } }
     let owner = owners.owner(roots[0])
-    if owner.is_empty() { return "" }
+    if owner.is_empty() || !owners.on(owner.clone()) { return "" }
     let who = if owner == provider { if wiring(owner.clone()) is .Some(w) { w.name.clone() } else { owner.clone() } } else { "another account" }
     "Shares its history with $who. Costs are counted there."
 }

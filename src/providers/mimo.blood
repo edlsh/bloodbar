@@ -1,0 +1,148 @@
+namespace bloodbar
+
+// Xiaomi MiMo without an API key: the signed-in console, and then a file with counted tokens. The key's plan is in quotas.blood.
+
+priv const MIMO_CONSOLE: str = "https://mimo.mi.com"
+/// Leads to Xiaomi's sign-in and back to the balance.
+pub const MIMO_LOGIN: str = "https://mimo.mi.com/api/v1/genLoginUrl?currentPath=%2Fplatform%2Fconsole%2Fbalance"
+priv const MIMO_ENDED: str = "Xiaomi MiMo browser session expired. Sign in at mimo.mi.com again."
+priv const MIMO_COUNTED: str = "Counted on this computer"
+priv const MIMO_COOKIES: [str; 4] = ["mimo-mi-st_ph", "mimo-mi-st_serviceToken", "mimo-mi-st_slh", "userId"]
+
+/// Only the console's own cookies, or "" when they are not one whole sign-in.
+pub fn mimo_cookies(header: str) -> str {
+    let out: Vec<str> = []
+    for name in MIMO_COOKIES {
+        let value = ""
+        for part in header.split(";") {
+            let p = trim(part)
+            if !p.starts_with("$name=") { continue }
+            let one = trim(p[name.len() + 1..p.len()])
+            // Two different ones would mix two accounts.
+            if !value.is_empty() && !one.is_empty() && one != value { return "" }
+            if !one.is_empty() { value = one }
+        }
+        if !value.is_empty() { out.push("$name=$value") } else if name == "userId" || name == "mimo-mi-st_serviceToken" { return "" }
+    }
+    std.text.join(out, "; ")
+}
+priv fn mimo_bad(message: str) -> Failure { garbled("Could not parse Xiaomi MiMo balance: $message") }
+priv fn mimo_body(r: Reply) -> str fails { Failure } {
+    // A session that has ended leads to the sign-in page, which can also come as an answer.
+    if (r.status >= 300 && r.status < 400) || r.status == 401 || r.status == 403 { fail expired(MIMO_ENDED) }
+    if usual(r, "Xiaomi MiMo returned HTTP ${r.status}.") is .Some(f) { fail f }
+    if (r.header("content-type") ?? "").lower().contains("text/html") || trim(r.body).starts_with("<") { fail expired(MIMO_ENDED) }
+    r.body.clone()
+}
+priv fn mimo_money(j: J) -> Option<f64> {
+    let s = j.text() ?? return .None
+    let x = to_number(s)
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+priv fn mimo_balance(body: str) -> str fails { Failure } {
+    let d = read(body, mimo_bad("invalid answer"))?
+    let j = J.of(d)
+    let code = j.get("code").whole() ?? fail mimo_bad("invalid answer")
+    if code == 401.0 || code == 403.0 { fail expired(MIMO_ENDED) }
+    if code != 0.0 { fail mimo_bad("code ${show_num(code)}") }
+    let data = j.get("data")
+    let total = mimo_money(data.get("balance")) ?? fail mimo_bad("invalid balance")
+    let unit = data.get("currency").text() ?? fail mimo_bad("no currency")
+    let out = currency(total, unit)
+    if mimo_money(data.get("cashBalance")) is .Some(paid) { if mimo_money(data.get("giftBalance")) is .Some(gift) { out.push(" (Paid: ${currency(paid, unit)} / Granted: ${currency(gift, unit)})") } }
+    out
+}
+// The plan is extra detail next to the balance, so whatever is wrong with it only leaves it out.
+priv fn mimo_plan(mut out: Snapshot, detail: str, usage: str) {
+    let end: Option<f64> = .None
+    let over = false
+    if (try std.json.Doc.parse(detail)) is .Ok(d) {
+        let p = J.of(d).get("data")
+        if J.of(d).get("code").num() == .Some(0.0) && p.get("expired").is_bool() {
+            over = p.get("expired").is_true()
+            if p.get("planCode").text() is .Some(name) { out.identity = login("${title_words(name)}${if over { " (expired)" } else { "" }}") }
+            end = mimo_date(p.get("currentPeriodEnd")) ?? .None
+        }
+    }
+    // What was left of a plan that has ended is no quota any more.
+    if over { return }
+    let .Ok(d) = try std.json.Doc.parse(usage) else { return }
+    let x = J.of(d).get("data").get("monthUsage").get("items").at(0)
+    if J.of(d).get("code").num() != .Some(0.0) { return }
+    let used = x.get("used").whole() ?? return
+    let cap = x.get("limit").whole() ?? return
+    let share = x.get("percent").num() ?? return
+    if cap <= 0.0 { return }
+    out.primary = .Some(Limit {
+        usedPercent: clamp(share * 100.0, 0.0, 100.0), resetsAt: end, windowMinutes: if end.is_some() { .Some(43200.0) } else { .None }
+        resetDescription: .Some("${number(used)} / ${number(cap)} Credits")
+    })
+}
+priv fn mimo_ask(path: str, cookies: str) -> Ask {
+    ask("$MIMO_CONSOLE/api/v1/$path").with("Cookie", cookies).with("Accept", "application/json, text/plain, */*").with("Accept-Language", "en-US,en;q=0.9")
+        .with("x-timeZone", "UTC+01:00").with("Origin", MIMO_CONSOLE).with("Referer", "$MIMO_CONSOLE/platform/console/balance").with("User-Agent", CHROME_AGENT)
+}
+priv fn mimo_console(ctx: Ctx, cookies: str) -> Snapshot needs { Net } fails { Failure } {
+    let all = ctx.send_all([mimo_ask("balance", cookies), mimo_ask("tokenPlan/detail", cookies), mimo_ask("tokenPlan/usage", cookies)])
+    let first = match all[0] { .Ok(r) => r.clone(), .Err(f) => fail offline("Xiaomi MiMo request failed: ${f.message}") }
+    let texts: Vec<str> = []
+    for i in 1..3 { texts.push(match all[i] { .Ok(r) => mimo_body(r) ?? "", .Err(_) => "" }) }
+    let out = Snapshot { details: [section("Credits", [row("Balance", mimo_balance(mimo_body(first)?)?)])] }
+    mimo_plan(mut out, texts[0], texts[1])
+    out
+}
+
+priv fn mimo_count(j: J) -> f64 {
+    let x = if j.is_str() && all_digits((j.str() ?? "").replace("-", "")) { j.loose() ?? 0.0 } else { j.num() ?? 0.0 }
+    // Anything beyond 64 bits is damaged.
+    if x >= 0.0 && x < 9223372036854775808.0 { std.f64.trunc(x) } else { 0.0 }
+}
+priv fn mimo_tokens(x: f64) -> str { "${if x >= 1000000.0 { "${printf(x / 1000000.0, 1)}M" } else if x >= 1000.0 { "${printf(x / 1000.0, 1)}k" } else { show_num(x) }} tokens" }
+/// What CodexBar's script mimo-usage.py counted in a wrapper's logs on this computer. These are tokens and no quota, so there is no bar.
+priv fn mimo_local(ctx: Ctx, why: Failure) -> Option<Snapshot> needs { Net } {
+    let path = ctx.setting("MIMO_LOCAL_USAGE_PATH")
+    if !path.starts_with("/") { return .None }
+    let .Ok(d) = try std.json.Doc.parse(Tool.read(path, 1048576)) else { return .None }
+    let j = J.of(d)
+    let rows: Vec<Row> = []
+    for (name, label) in [("today", "Today"), ("week", "This week"), ("all_time", "All time")] {
+        let w = j.get("windows").get(name)
+        if !w.is_obj() { return .None }
+        let sum = 0.0
+        for kind in ["input", "output", "cache_read", "cache_create"] { sum += mimo_count(w.get(kind)) }
+        rows.push(row(label, mimo_tokens(sum)))
+    }
+    rows.push(row("Sessions", number(mimo_count(j.get("sessions_scanned")))))
+    // The script runs only when the user made it so, and "today" can be long ago.
+    let since = ctx.now - (timestamp(j.get("updated_at").str() ?? "") ?? std.f64.NEG_INFINITY)
+    if since > 43200000.0 {
+        let days = std.f64.floor(since / DAY)
+        rows.push(Row { severity: .Some("warning"), ..row("Last counted", if !std.f64.is_finite(since) { "Unknown" } else if days >= 1.0 { "${show_num(days)}d ago" } else { "${show_num(std.f64.floor(since / 3600000.0))}h ago" }) })
+    }
+    // The count must not look as if the console had nothing to say.
+    if why.kind == "authentication-expired" { rows.push(Row { severity: .Some("warning"), ..row("Browser session", if why.message == MIMO_ENDED { "Ended. Sign in again." } else { "Pasted header incomplete" }) }) }
+    .Some(Snapshot { details: [section(MIMO_COUNTED, rows)], identity: login("Local") })
+}
+/// Whether these figures only stand in for the console's.
+pub fn mimo_stands_in(s: Snapshot) -> bool { s.details.any({ d => d.title == .Some(MIMO_COUNTED.clone()) }) }
+
+pub fn mimo_web(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let last = missing("No Xiaomi MiMo browser session was found. Sign in at mimo.mi.com first.")
+    for s in ctx.sessions {
+        let cookies = mimo_cookies(s.header)
+        if cookies.is_empty() {
+            if ctx.setting("COOKIE_MODE") == "manual" { last = expired("The pasted header needs the cookies mimo-mi-st_serviceToken and userId of one Xiaomi account.") }
+            continue
+        }
+        match try mimo_console(ctx, cookies) {
+            .Ok(x) => return x
+            .Err(f) => {
+                if f.kind != "authentication-expired" && f.kind != "parse-failure" { fail f }
+                last = f
+            }
+        }
+    }
+    // Only when no sign-in works. A console that is down or changed must not look like someone who never uses it.
+    if ctx.setting("SOURCE_MODE") != "web" && last.kind != "parse-failure" { if mimo_local(ctx, last) is .Some(x) { return x } }
+    fail last
+}

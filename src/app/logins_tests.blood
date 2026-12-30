@@ -171,7 +171,7 @@ test "a tool signs in with the account's folder and nothing of the main account"
         let folder = t.path().clone()
         for (id, name) in [("claude@Work", "CLAUDE_CONFIG_DIR"), ("codex@Work", "CODEX_HOME"), ("grok@Work", "HOME"), ("vertexai@Work", "CLOUDSDK_CONFIG")] {
             let place = own_place(folder, id)
-            let all = login_env(Place { home: "$folder/home", folder: folder.clone(), env: ["TERM=xterm", "PATH=/usr/bin"] }, place, ["/usr/bin"])
+            let all = login_env(Place { home: "$folder/home", folder: folder.clone(), env: ["TERM=xterm", "PATH=/usr/bin"] }, place, ["/usr/bin"], false)
             let term = false
             for (k, v) in all {
                 assert !v.contains("main") && k != "ANTHROPIC_API_KEY" && k != "XDG_DATA_HOME"
@@ -184,6 +184,71 @@ test "a tool signs in with the account's folder and nothing of the main account"
         let before = own_place(folder, "claude@Work").var("CLAUDE_CONFIG_DIR")
         jar_folder("$folder/accounts/claude@Work/.claude")
         assert before == own_place(folder, "claude@Work").var("CLAUDE_CONFIG_DIR") && before.ends_with("/.claude")
+    }
+}
+test "on Linux the tool of an added account can open a browser, but gets no way to the user's D-Bus session" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar screen")?
+        defer t.close_quiet()
+        let at = Place { home: "/home/ada", folder: t.path().clone(), env: ["PATH=/usr/bin", "HOME=/home/ada", "TERM=xterm", "DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0", "XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "ANTHROPIC_API_KEY=main-key"] }
+        let s = Settings { providers: ["claude", "claude@Work"], accounts: ["claude@Work"] }
+        let more = login_env(at, account_place(at, "claude@Work", s), ["/usr/bin"], true).map { e => "${e.0}=${e.1}" }
+        for x in ["DISPLAY=:0", "XAUTHORITY=/home/ada/.Xauthority", "WAYLAND_DISPLAY=/run/user/1000/wayland-0", "DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null", "TERM=xterm"] { assert more.contains(x) }
+        // Programs find the session's bus in this folder on their own.
+        assert !more.any({ x => x.starts_with("XDG_RUNTIME_DIR=") || x.contains("/bus") || x.contains("main-key") })
+        // The main account's tool has the user's own environment, and on a Mac nothing is added.
+        let main = login_env(at, account_place(at, "claude", s), ["/usr/bin"], true).map { e => "${e.0}=${e.1}" }
+        assert main.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus") && main.contains("WAYLAND_DISPLAY=wayland-0") && main.len() == at.env.len()
+        assert !login_env(at, account_place(at, "claude@Work", s), ["/usr/bin"], false).any({ e => e.0 == "DISPLAY" || e.0 == "DBUS_SESSION_BUS_ADDRESS" })
+        // A choice of the user's own stays, and without a screen there is none.
+        at.env = ["DISPLAY=:1", "XAUTHORITY=/run/key", "WAYLAND_DISPLAY=/other/socket"]
+        assert window_env(at) == ["DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null", "DISPLAY=:1", "XAUTHORITY=/run/key", "WAYLAND_DISPLAY=/other/socket"]
+        at.env = ["WAYLAND_DISPLAY=wayland-0"]
+        assert window_env(at).len() == 1
+    }
+}
+test "the Linux window knows the program that the user chose for a sign-in, and says why one cannot be used" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar chosen")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        std.sys.write_text("$f/my-grok", "#!/bin/sh\n")?
+        jar_run("/bin/chmod", ["755", "$f/my-grok"])
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["PATH=/nowhere"] }
+        let s = Settings { providers: ["grok"] }
+        s.values.insert(secret_name("grok", "GROK_CLI_PATH"), "$f/my-grok")
+        let (tools, none) = sign_in_tools(at, s)
+        assert tools.contains("grok") && !none.any({ x => x.0 == "grok" })
+        s.values.insert(secret_name("grok", "GROK_CLI_PATH"), "$f/gone")
+        let (others, lost) = sign_in_tools(at, s)
+        assert !others.contains("grok") && lost.any({ x => x.0 == "grok" && x.1.contains("can’t run") })
+        let setup = std.json.decode<DesktopSetup>(desktop_setup(s, others, false, lost))?
+        let sign = setup.providers[0].sign ?? return assert false
+        assert setup.providers[0].id == "grok" && !sign.ready && sign.note.contains("~/gone") && sign.note.contains("Change its path in Settings")
+    }
+}
+test "signing out an added account reaches only its own folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar sign out")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        jar_folder("$f/home/.codex")
+        jar_folder("$f/desk")
+        for tool in ["codex", "claude"] {
+            std.sys.write_text("$f/$tool", "#!/bin/sh\necho \"$tool $$* HOME=$$HOME CODEX_HOME=$$CODEX_HOME CLAUDE_CONFIG_DIR=$$CLAUDE_CONFIG_DIR KEY=$$OPENAI_API_KEY\" >> '$f/said'\n")?
+            jar_run("/bin/chmod", ["755", "$f/$tool"])
+        }
+        let at = Place { home: "$f/home", folder: "$f/desk", env: ["PATH=/usr/bin:/bin", "HOME=$f/home", "OPENAI_API_KEY=mine", "CODEX_HOME=$f/home/.codex"] }
+        let s = Settings { providers: ["codex", "codex@Work", "claude@Work"], accounts: ["codex@Work", "claude@Work"] }
+        for (id, tool) in [("codex", "codex"), ("codex@Work", "codex"), ("claude@Work", "claude")] {
+            assert run_sign_with(at, s, wiring(id) ?? return assert false, Program { path: "$f/$tool", folders: ["/usr/bin", "/bin"] }, tool, logout_words(tool) ?? "", true) == ""
+        }
+        let own = "$f/desk/accounts"
+        assert file_text("$f/said") == "codex logout HOME=$f/home CODEX_HOME=$f/home/.codex CLAUDE_CONFIG_DIR= KEY=mine\ncodex logout HOME=$own/codex@Work CODEX_HOME=$own/codex@Work/.codex CLAUDE_CONFIG_DIR= KEY=\nclaude auth logout HOME=$own/claude@Work CODEX_HOME= CLAUDE_CONFIG_DIR=$own/claude@Work/.claude KEY=\n"
+        // A folder that the user chose can be the main account's, so BloodBar does not sign out there.
+        s.values.insert(secret_name("codex@Work", FOLDER), "$f/home")
+        let before = file_text("$f/said")
+        assert !run_sign_with(at, s, wiring("codex@Work") ?? return assert false, Program { path: "$f/codex", folders: [] }, "codex", "logout", true).is_empty() && file_text("$f/said") == before
     }
 }
 test "signing in to Codex keeps its source" {

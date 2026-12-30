@@ -249,8 +249,18 @@ that token last, when no other browser sign-in works.
 For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
 the other region, so that your key isn't sent there.
 
-Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
-dashboard.
+Muse Code: when macOS does not let BloodBar read Muse's sign-in, **Automatic** asks the installed `muse` for its usage instead.
+**Command line tool** always does that, and **OAuth sign-in** never does. While your login Keychain is locked, BloodBar never starts `muse`.
+
+Gemini CLI: **Use another Google account** signs in in an empty folder first. The present account is replaced only when the new
+sign-in is complete, so cancelling changes nothing. Quit Gemini CLI first: one that is still open could save its old sign-in again.
+
+Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key, open its
+dashboard, or turn it on or off. For AWS Bedrock, where a check costs money, it opens the page with the costs instead.
+
+The button next to the search field sorts the sidebar by name, which leaves the menu as it is, or brings back the usual order for
+both. **⌘Z** takes back a new order, and **⌘[** and **⌘]** go back and forward through the pages you opened. A colored dot on an
+icon means that the service reports trouble.
 
 BloodBar keeps added accounts separate by default. Provider tools may still use a system-wide login or open a browser
 already signed in to another account. Verify the identity before granting access. If the service reports matching

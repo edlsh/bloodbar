@@ -73,7 +73,7 @@ bloodbar hooks disable
 | `refresh_failed` | A refresh fails. Only the category is sent. |
 | `provider_unavailable` / `provider_recovered` | A monitored status page confirms a change into or out of an outage. An unavailable page never counts as a recovery. |
 
-The first reading establishes the baseline for transitions. Updates, failures and outage alerts are limited to one attempt per rule and account in ten minutes. Failed attempts count. Omit `provider` to match every account. A bare provider ID includes its added accounts.
+The first reading establishes the baseline for transitions. For Codex and Claude, quota events need two readings of the same account: switching to another account, or to a source that names nobody, such as Claude's status line, sends none. What happened meanwhile is sent once the account is known again. Updates, failures and outage alerts are limited to one attempt per rule and account in ten minutes. Failed attempts count. Omit `provider` to match every account. A bare provider ID includes its added accounts.
 
 Programs receive JSON on stdin and `BLOODBAR_EVENT`, `BLOODBAR_PROVIDER`, `BLOODBAR_TIMESTAMP`, and when known, `WINDOW`, `STATUS`, `USAGE_PERCENT`, `WINDOW_MINUTES`, `RESET_AT` and secondary window equivalents under the same prefix. `CODEXBAR_` aliases are included. Dates are UTC, percentages are fractions from 0 to 1.
 

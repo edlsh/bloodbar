@@ -143,7 +143,7 @@ pub fn is_notice(args: Vec<str>) -> bool { args.get_cloned(0) == .Some("notify")
 // `name` stays the same when the title changes, as Grok's does towards the end of a month.
 priv struct Watched { name: str, title: str, lane: str, window: Limit }
 /// The windows that warnings are about. As in CodexBar, balances are none, and of the other extra windows only the limits of Claude's
-/// models and routines and of Antigravity's model families count.
+/// models and routines and of Antigravity's model families count. So does Kimi's month, because it blocks the other windows.
 priv fn warned_windows(r: Report, u: Snapshot) -> Vec<Watched> {
     let out: Vec<Watched> = []
     let kind = kind_of(r.provider)
@@ -154,10 +154,11 @@ priv fn warned_windows(r: Report, u: Snapshot) -> Vec<Watched> {
     if !families {
         let names = window_labels(w, u, r.at)
         let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
-        for i in 0..3 { if slots[i] is .Some(l) { if is_quota(kind, i, l) { out.push(Watched { name: "${i + 1}", title: window_title(l, names[i]), lane: lane_of(l, i == 0, r.at), window: l.clone() }) } } }
+        // While a longer window is used up, the menu shows nothing left of the ones that it blocks. The longer one says so.
+        for i in 0..3 { if slots[i] is .Some(l) { if is_quota(kind, i, l) && !blocked_slot(kind, u, i, r.at) { out.push(Watched { name: "${i + 1}", title: window_title(l, names[i]), lane: lane_of(l, i == 0, r.at), window: l.clone() }) } } }
     }
     for e in u.extraWindows {
-        let counts = if kind == "claude" { e.id.starts_with("claude-weekly-scoped-") || e.id == "claude-routines" } else { families && e.id.starts_with(FAMILY) && e.window.windowMinutes.is_some() }
+        let counts = if kind == "kimi" { e.id == MONTH_POOL } else if kind == "claude" { e.id.starts_with("claude-weekly-scoped-") || e.id == "claude-routines" } else { families && e.id.starts_with(FAMILY) && e.window.windowMinutes.is_some() }
         // Claude can say the same limit of a model twice.
         let again = false
         if u.tertiary is .Some(t) { if !families && same_quota(t, e.window) { again = true } }
@@ -181,7 +182,11 @@ priv fn ends_alike(a: f64, b: f64, span: f64) -> bool { a == 0.0 || b == 0.0 || 
 
 // The lowest percentage that was already told for a window, by its place and, if the service says it, its length.
 @derive(std.Json)
-pub struct Told { provider: str, account: str = "", window: str, length: str = "", level: u64, reset: f64 = 0.0 }
+pub struct Told {
+    provider: str, account: str = "", window: str, length: str = "", level: u64, reset: f64 = 0.0
+    // For one without an account: those that had much more left meanwhile, so it is not about them.
+    @std.Json(omit_empty) apart: Vec<str> = []
+}
 // What notices have already said, so that a restart does not say it again.
 @derive(std.Json)
 pub struct NoticeLog {
@@ -208,38 +213,48 @@ priv fn NoticeLog.fallen(mut log: NoticeLog, r: Report, x: Watched, account: str
     let left = clamp(100.0 - x.window.usedPercent, 0.0, 100.0)
     let end = if in_steps(kind_of(r.provider), x.window) { 0.0 } else { x.window.resetsAt ?? 0.0 }
     let span = window_span(x.window, x.lane)
-    // Claude's status line names nobody. Its figures are those of the last known account if they end alike. That is a guess, so they
-    // never make BloodBar forget what it told about that account.
+    // Claude's status line names nobody, and it can show another sign-in than the last known account. So each has an entry of its own.
+    // What was told about the one only keeps the other quiet, while both can be the same.
     let last = log.last.lookup(r.provider) ?? ""
-    let guess = account.is_empty() && !last.is_empty() && log.low.any({ t => t.about(r, x) && t.account == last && ends_alike(t.reset, end, span) })
-    let who = if guess { last } else { account.clone() }
     let was = 100u64
+    let quiet = 100u64
     let until = end
     let length = length_word(x.window)
+    let apart: Vec<str> = []
     let rest: Vec<Told> = []
     for t in log.low {
-        // What was told about nobody in particular goes on under the name that comes later.
-        let mine = t.about(r, x) && (t.account == who || (t.account.is_empty() && ends_alike(t.reset, end, span)))
-        if !mine { rest.push(t.clone()); continue }
+        if !t.about(r, x) { rest.push(t.clone()); continue }
+        let alike = ends_alike(t.reset, end, span)
+        if t.account != account {
+            let other = t.clone()
+            if alike && account.is_empty() && t.account == last { quiet = std.num.min(quiet, t.level) }
+            if alike && t.account.is_empty() && !t.apart.contains(account) {
+                if left < well_above(t.level) { quiet = std.num.min(quiet, t.level) } else { other.apart.push(account.clone()) }
+            }
+            rest.push(other)
+            continue
+        }
         // Much later: a new window has begun.
-        if end > t.reset && !ends_alike(t.reset, end, span) { continue }
+        if end > t.reset && !alike { continue }
         was = std.num.min(was, t.level)
+        apart = t.apart.clone()
         if until <= t.reset + 60000.0 { until = t.reset }
         if length.is_empty() { length = t.length.clone() }
     }
     log.low = rest
     if levels.is_empty() { return .None }
     // Such as after bought credits. The higher percentages may still be told ones.
-    if !guess && was < 100 && left >= well_above(was) {
+    if was < 100 && left >= well_above(was) {
         let higher = 100u64
         for n in levels { if n > was && left < well_above(n) { higher = n } }
         was = higher
     }
     let level: u64 = 0
     for n in levels { if left <= n.to_f64() { level = n } }
-    let news = level > 0 && level < was
-    if news { was = level }
-    if was < 100 { log.low.push(Told { provider: r.provider.clone(), account: who, window: x.name.clone(), length, level: was, reset: until }) }
+    let news = level > 0 && level < was && level < quiet
+    // What was told about nobody in particular goes on under the name that comes later, not the other way round.
+    if news { was = level } else if !account.is_empty() { was = std.num.min(was, quiet) }
+    if was < 100 { log.low.push(Told { provider: r.provider.clone(), account: account.clone(), window: x.name.clone(), length, level: was, reset: until, apart }) }
     if news { .Some(level) } else { .None }
 }
 /// What is low now and was not told yet. `log` then has it. `said` are the notices that this refresh already brings.

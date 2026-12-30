@@ -655,6 +655,8 @@ class Desktop(Gtk.Application):
             source.set_active_id(p["source"])
             source.connect("changed", lambda sel: save(["source", "--set", sel.get_active_id()]))
             detail.add(source)
+        if p.get("keyless"):
+            detail.add(label(p["keyless"]))
         for key in p["keys"]:
             detail.add(label(key))
             field = Gtk.Entry(visibility=False, placeholder_text="Save to Secret Service")

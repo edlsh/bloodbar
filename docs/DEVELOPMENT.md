@@ -69,6 +69,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
+| `tools/ci/musl.sh` | Packages the static program for Alpine and other musl systems. `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |

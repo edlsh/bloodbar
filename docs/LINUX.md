@@ -31,6 +31,12 @@ You can also use a supported environment variable. To save a key, the desktop se
 
 The list of providers is shared; sign-in support differs. Linux does not read Mac Keychain items or Chromium cookies. Providers that rely on a Mac-only app or a browser session may require an explicit API key, an exported session, or a provider CLI. No Mac updater, WidgetKit extension or macOS login controls run on Linux. Close the desktop and repeat the installer to update.
 
+## Alpine and other musl systems
+
+Choose the archive with `linux-musl` in its name. Its program is one static file that needs no C library of the system. Install it as above, after `apk add bash curl sqlite`, with Node 22 or newer for plugins.
+
+This build cannot save keys, because the desktop keyring's library cannot be part of a static program. Set a provider's environment variable or use the sign-in of its own tool. `bloodbar key set` names the variable and never writes the key to a file. Added accounts of providers that need a key do not work in this build.
+
 ## Start at login
 
 This is off until you turn on **Start at login** under Settings, General. BloodBar then writes `~/.config/autostart/sh.edl.bloodbar.desktop` and starts in the tray after each login, without opening its window. Turning it off removes the file. On a desktop without a tray, open BloodBar like any other app to see the window.
@@ -52,4 +58,4 @@ The first three end with an error when BloodBar does not run. They go through yo
 
 ## Build
 
-Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libglib2.0-bin libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`.
+Use Blood 0.0.26 for the host architecture, Clang, Node 22+ with npm, `libsecret-1-dev` and the runtime packages above. `blood build -o build/bloodbar` builds the CLI. To test the desktop, install `libglib2.0-bin libsecret-tools gnome-keyring xvfb xauth dbus-x11 jq` and run `tools/ci/linux.sh`. It runs in a private D-Bus session with a temporary home, a disposable keyring and a virtual display, then writes the tarball and its checksum in `build/`. `tools/ci/musl.sh` builds the static program for musl systems and needs `musl-tools`; `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine.

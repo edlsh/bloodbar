@@ -1,8 +1,19 @@
 // Secret Service adapter for BloodBar's single saved-keys book.
 // Don't use secret_password_lookup_sync: it may unlock the collection while polling.
-#include <libsecret/secret.h>
 #include <stdbool.h>
 #include <stdint.h>
+#ifndef __GLIBC__
+// The static build for Alpine and other musl systems. libsecret cannot be part of a static program.
+int64_t bb_keys_read(bool prompt, uint8_t *out, uint64_t capacity) {
+    (void)prompt; (void)out; (void)capacity;
+    return -4;
+}
+bool bb_keys_store(const uint8_t *bytes, uint64_t size, bool create) {
+    (void)bytes; (void)size; (void)create;
+    return false;
+}
+#else
+#include <libsecret/secret.h>
 #include <string.h>
 
 static const SecretSchema schema = {
@@ -19,7 +30,7 @@ static GList *find_book(SecretService *service, bool prompt, GError **error) {
     return matches;
 }
 
-// Returns a byte count, -1 if missing, -2 if locked, -3 on error or ambiguous data.
+// Returns a byte count, -1 if missing, -2 if locked, -3 on error or ambiguous data, -4 if this build has no keyring.
 int64_t bb_keys_read(bool prompt, uint8_t *out, uint64_t capacity) {
     if (!g_getenv("DBUS_SESSION_BUS_ADDRESS") && !g_getenv("XDG_RUNTIME_DIR")) return -3;
     g_autoptr(GError) error = NULL;
@@ -66,3 +77,4 @@ bool bb_keys_store(const uint8_t *bytes, uint64_t size, bool create) {
     g_list_free_full(matches, g_object_unref);
     return ok;
 }
+#endif

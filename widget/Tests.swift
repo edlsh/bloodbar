@@ -189,6 +189,12 @@ struct Tests {
             && Burn(window(80, gone: 0.4, "later word"), checked: checked)!.ahead == nil)
         check("draws no line ahead while it says that the window just started", Burn(window(20, gone: 0.046, "start"), checked: checked)!.ahead == nil && Burn(window(20, gone: 0.046, "start"), checked: checked)!.empty == nil
             && said(window(20, gone: 0.046, "start")).outlook(window(20, gone: 0.046, "start"), checked).0 == "Just started")
+        var worked = window(80, gone: 0.4, "short")
+        worked.emptyAt = (checked.timeIntervalSince1970 + 1800) * 1000
+        var calm5 = window(20, gone: 0.4, "lasts")
+        calm5.end = 35
+        check("follows BloodBar where the working days count", abs((Burn(worked, checked: checked)!.empty ?? checked).timeIntervalSince(checked) - 1800) < 1e-6 && abs(Burn(worked, checked: checked)!.ahead!.time - 0.7) < 1e-9
+            && Burn(calm5, checked: checked)!.ahead == .init(time: 1, used: 35))
         check("leads to the reset when it says that the quota lasts", said(window(41, gone: 0.4, "lasts")).outlook(window(41, gone: 0.4, "lasts"), checked).0 == "Lasts until reset" && Burn(window(41, gone: 0.4, "lasts"), checked: checked)!.ahead == .init(time: 1, used: 100))
         check("says that a quota is used up only when nothing is left", said(window(99, gone: 0.4)).outlook(window(99, gone: 0.4), checked).0.isEmpty && said(window(100, gone: 0.4)).outlook(window(100, gone: 0.4), checked).0 == "Used up")
         let held = window(100, gone: 0.4, by: "Weekly", own: 20)

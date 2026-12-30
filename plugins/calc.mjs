@@ -18,7 +18,7 @@ const clock = few(zone => new Intl.DateTimeFormat("en-US", {
   timeZone: zone, calendar: "gregory", hourCycle: "h23", era: "short",
   year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
 }));
-const money = few(code => new Intl.NumberFormat("en-US", {style: "currency", currency: code, roundingMode: "halfEven"}));
+const money = few(code => new Intl.NumberFormat("en-US", {style: "currency", currency: code}));
 function wallClock(zone) {
   if (typeof zone !== "string" || !zone) throw new RangeError("invalid time zone");
   return clock(zone);
@@ -66,7 +66,18 @@ export function addMonths(at, months, zone) {
   return checked(moment(checked(utc(year, month, Math.min(from.getUTCDate(), days), time)), zone, months < 0));
 }
 
+// Rounds the decimal number that JavaScript shows, half to even. Node.js can do this itself only from version 20 on.
+function rounded(value, digits) {
+  if (!Number.isFinite(value) || value === 0) return value;
+  const [, sign, whole, part = "", power = 0] = /^(-?)(\d+)(?:\.(\d+))?(?:e(.+))?$/.exec(String(value));
+  const extra = part.length - Number(power) - digits;
+  if (extra <= 0) return value;
+  const all = BigInt(whole + part), unit = 10n ** BigInt(extra), twice = all % unit * 2n;
+  const up = twice > unit || (twice === unit && all / unit % 2n === 1n);
+  return Number(`${sign}${all / unit + (up ? 1n : 0n)}e-${digits}`);
+}
 export function currency(value, code) {
   if (typeof code !== "string" || !/^[A-Za-z]{3}$/.test(code)) throw new RangeError("invalid currency code");
-  return money(code.toUpperCase()).format(value);
+  const format = money(code.toUpperCase());
+  return format.format(rounded(value, format.resolvedOptions().maximumFractionDigits));
 }

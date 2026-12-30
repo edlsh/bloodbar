@@ -304,22 +304,34 @@ priv fn cost_write(f: std.sys.AtomicFile, path: str, parts: [[u8]; 3], logs: Vec
     }
     f.write_all(out.view_of())?
 }
-// The first part, from behind its length on.
-priv fn cost_part(mut c: CostIn) -> Option<CostBook> {
+// The first part, from behind its length on: first everything but the rows, with their number.
+priv fn cost_head(mut c: CostIn) -> Option<(CostBook, u64)> {
     if c.s() != cost_limits() { return .None }
     let b = CostBook { source: c.s(), from: c.n(), partial: c.flag(), whole: c.flag(), lost: c.u(), before: c.h() }
     for _ in 0..c.size() { b.models.push(CostName { whose: c.s(), name: c.s(), by: c.s() }) }
-    for _ in 0..c.size() { b.sessions.push(CostSession { id: c.s(), folder: c.s(), repo: c.s(), log: c.s() }) }
+    let n = c.size()
+    b.sessions = Vec.with_capacity(n)
+    for _ in 0..n { b.sessions.push(CostSession { id: c.s(), folder: c.s(), repo: c.s(), log: c.s() }) }
+    let rows = c.size()
+    if c.bad { .None } else { .Some((b, rows)) }
+}
+priv fn cost_next(mut c: CostIn, b: CostBook, before: i64) -> Option<CostRow> {
+    let x = cost_got_row(mut c, before)
+    if c.bad || x.model.to_u64() >= b.models.len() || x.session.to_u64() >= b.sessions.len() { .None } else { .Some(x) }
+}
+// Behind the rows. The checksum of eight bytes comes after it.
+priv fn cost_seen(mut c: CostIn, mut b: CostBook) { if c.b.len() - c.at >= 16 { b.seen = c.h() } }
+priv fn cost_part(mut c: CostIn) -> Option<CostBook> {
+    let (b, n) = cost_head(mut c) ?? return .None
+    // Growing step by step would need up to three times the memory for a moment.
+    b.total = Vec.with_capacity(n)
     let before: i64 = 0
-    for _ in 0..c.size() {
-        let x = cost_got_row(mut c, before)
-        if c.bad || x.model.to_u64() >= b.models.len() || x.session.to_u64() >= b.sessions.len() { return .None }
+    for _ in 0..n {
+        let x = cost_next(mut c, b, before) ?? return .None
         before = x.slot
         b.total.push(x)
     }
-    if c.bad { return .None }
-    // The checksum of eight bytes comes after it.
-    if c.b.len() - c.at >= 16 { b.seen = c.h() }
+    cost_seen(mut c, mut b)
     .Some(b)
 }
 priv const COST_FRONT: u64 = 32
@@ -344,8 +356,8 @@ priv fn cost_piece(fd: std.os.Fd, at: u64, len: u64, seed: u64) -> Option<Vec<u8
     if b.len() != len + 8 || cost_number(b.view_of(), len) != std.hash.xxh64(b.view_of()[0..len], seed) { return .None }
     .Some(b.into_vec())
 }
-/// What views and commands need: all rows are in `total`, and there are no logs.
-priv fn cost_open(folder: str, source: CostSource) -> Option<CostBook> needs { std.sys.Fs } {
+// The first part of a source's file, if it is whole.
+priv fn cost_front_part(folder: str, source: CostSource) -> Option<CostIn> needs { std.sys.Fs } {
     let path = cost_path(folder, source)
     if cost_forgotten(path) { return .None }
     let .Ok(s) = try std.sys.Fs.lstat(path) else { return .None }
@@ -353,7 +365,11 @@ priv fn cost_open(folder: str, source: CostSource) -> Option<CostBook> needs { s
     let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
     let (n, _) = cost_front(fd) ?? return .None
-    let c = CostIn { b: cost_piece(fd, COST_FRONT, n, 2) ?? return .None }
+    .Some(CostIn { b: cost_piece(fd, COST_FRONT, n, 2) ?? return .None })
+}
+/// What views and commands need: all rows are in `total`, and there are no logs.
+priv fn cost_open(folder: str, source: CostSource) -> Option<CostBook> needs { std.sys.Fs } {
+    let c = cost_front_part(folder, source) ?? return .None
     cost_part(mut c)
 }
 /// Everything but the bytes of the logs, for the scan. Nothing when it is missing or damaged.
@@ -424,73 +440,77 @@ priv fn cost_day_number(day: str, other: i64) -> i64 {
     let t = parse_date("${day}T00:00:00Z", 0.0) ?? return other
     std.f64.floor(t / DAY).to_i64()
 }
-/// Adds up what is asked for, from one or more sources. Sorted by time, then the most expensive first.
-pub fn cost_table(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<CostLine> {
-    let zone = ask.zone.clone()
-    let from = cost_day_number(ask.from, -1000000000)
-    let to = cost_day_number(ask.to, 1000000000)
-    let by_hour = ask.by.contains(.Hour)
-    let by_day = ask.by.contains(.Day)
-    let by_model = ask.by.contains(.Model)
-    let by_speed = ask.by.contains(.Speed)
-    let by_project = ask.by.contains(.Project)
-    let by_session = ask.by.contains(.Session)
-    let names = CostWords {}
-    let projects = CostWords {}
-    let chats = CostWords {}
-    let at: Map<CostGroup, u64> = Map.new()
-    let out: Vec<CostLine> = []
-    for b in books {
-        let prices: Vec<CostModel> = []
-        let words: Vec<u32> = []
-        let shown: Vec<bool> = []
-        for m in b.models { prices.push(cost_model(m.whose, m.name, list)); words.push(names.put(m.name)); shown.push(ask.served.is_empty() || ask.served.contains(m.by)) }
-        let places: Vec<u32> = []
-        let talks: Vec<u32> = []
-        for s in b.sessions { places.push(projects.put(s.project())); talks.push(chats.put("${b.source}|${s.id}")) }
-        for x in b.total {
-            let m = x.model.to_u64()
-            if !shown[m] { continue }
-            let when = x.slot.to_f64() * COST_SLOT
-            let daily = (x.marks & COST_DAILY) != 0
-            if daily && by_hour { continue }
-            let day = if daily { x.slot / COST_SLOTS } else { zone.day(when) }
-            if day < from || day > to { continue }
-            let who = x.session.to_u64()
-            let key = CostGroup {}
-            if by_day { key.day = day }
-            if by_hour { let shift = zone.offset(when); key.hour = (std.f64.floor((when + shift) / 3600000.0) * 3600000.0 - shift).to_i64() }
-            if by_model { key.model = words[m] }
-            if by_speed { key.speed = x.speed }
-            if by_project { key.project = places[who] }
-            if by_session { key.session = talks[who] }
-            let i = at.lookup(key) ?? out.len()
-            if i == out.len() {
-                at.insert(key, i)
-                let l = CostLine {}
-                if by_day { l.day = iso_day(day.to_f64() * DAY) }
-                if by_hour { l.hour = key.hour.to_f64() }
-                if by_model { l.model = b.models[m].name.clone() }
-                if by_speed { l.speed = x.speed.to_i64() }
-                if by_project || by_session { l.project = b.sessions[who].project() }
-                if by_session { l.session = b.sessions[who].id.clone(); l.log = b.sessions[who].log.clone() }
-                out.push(l)
-            }
-            if !daily { out[i].last = most(out[i].last, when + COST_SLOT) }
-            if (x.marks & COST_UNFINISHED) != 0 { out[i].left_out += x.requests; continue }
-            out[i].input += x.input
-            out[i].cached += x.cached
-            out[i].written += x.written
-            out[i].output += x.output
-            out[i].reasoning += x.reasoning
-            out[i].requests += x.requests
-            let prompt = if x.band == 0 { 0.0 } else { COST_BANDS[x.band.to_u64() - 1] + 1.0 }
-            let cost: Option<f64> = if (x.marks & COST_STATED) != 0 { .Some(x.cost) } else if (x.marks & COST_UNPRICED) != 0 { .None } else {
-                prices[m].cost(when, x.speed, prompt, CostTokens { input: x.input, cached: x.cached, written: x.written, written_hour: x.hour, output: x.output })
-            }
-            if cost is .Some(c) { out[i].cost = .Some((out[i].cost ?? 0.0) + c) } else { out[i].unpriced += x.requests }
-        }
+/// What cost_table works on, one row after the other.
+priv struct CostTable {
+    ask: CostAsk, zone: CostZone, from: i64, to: i64
+    by_hour: bool, by_day: bool, by_model: bool, by_speed: bool, by_project: bool, by_session: bool
+    names: CostWords = CostWords {}, projects: CostWords = CostWords {}, chats: CostWords = CostWords {}
+    at: Map<CostGroup, u64> = Map.new(), out: Vec<CostLine> = []
+    // Of the book that is being read.
+    prices: Vec<CostModel> = [], words: Vec<u32> = [], shown: Vec<bool> = [], places: Vec<u32> = [], talks: Vec<u32> = []
+}
+priv fn cost_table_for(ask: CostAsk) -> CostTable {
+    CostTable {
+        ask: ask.clone(), zone: ask.zone.clone(), from: cost_day_number(ask.from, -1000000000), to: cost_day_number(ask.to, 1000000000)
+        by_hour: ask.by.contains(.Hour), by_day: ask.by.contains(.Day), by_model: ask.by.contains(.Model), by_speed: ask.by.contains(.Speed), by_project: ask.by.contains(.Project), by_session: ask.by.contains(.Session)
     }
+}
+// Its models and sessions have to be known.
+priv fn CostTable.begin(mut t: CostTable, b: CostBook, list: CostPrices) {
+    t.prices = []
+    t.words = []
+    t.shown = []
+    t.places = []
+    t.talks = []
+    for m in b.models { t.prices.push(cost_model(m.whose, m.name, list)); t.words.push(t.names.put(m.name)); t.shown.push(t.ask.served.is_empty() || t.ask.served.contains(m.by)) }
+    if t.by_project { for s in b.sessions { t.places.push(t.projects.put(s.project())) } }
+    if t.by_session { for s in b.sessions { t.talks.push(t.chats.put("${b.source}|${s.id}")) } }
+}
+priv fn CostTable.add(mut t: CostTable, b: CostBook, x: CostRow) {
+    let m = x.model.to_u64()
+    if !t.shown[m] { return }
+    let when = x.slot.to_f64() * COST_SLOT
+    let daily = (x.marks & COST_DAILY) != 0
+    if daily && t.by_hour { return }
+    let day = if daily { x.slot / COST_SLOTS } else { t.zone.day(when) }
+    if day < t.from || day > t.to { return }
+    let who = x.session.to_u64()
+    let key = CostGroup {}
+    if t.by_day { key.day = day }
+    if t.by_hour { let shift = t.zone.offset(when); key.hour = (std.f64.floor((when + shift) / 3600000.0) * 3600000.0 - shift).to_i64() }
+    if t.by_model { key.model = t.words[m] }
+    if t.by_speed { key.speed = x.speed }
+    if t.by_project { key.project = t.places[who] }
+    if t.by_session { key.session = t.talks[who] }
+    let i = t.at.lookup(key) ?? t.out.len()
+    if i == t.out.len() {
+        t.at.insert(key, i)
+        let l = CostLine {}
+        if t.by_day { l.day = iso_day(day.to_f64() * DAY) }
+        if t.by_hour { l.hour = key.hour.to_f64() }
+        if t.by_model { l.model = b.models[m].name.clone() }
+        if t.by_speed { l.speed = x.speed.to_i64() }
+        if t.by_project || t.by_session { l.project = b.sessions[who].project() }
+        if t.by_session { l.session = b.sessions[who].id.clone(); l.log = b.sessions[who].log.clone() }
+        t.out.push(l)
+    }
+    if !daily { t.out[i].last = most(t.out[i].last, when + COST_SLOT) }
+    if (x.marks & COST_UNFINISHED) != 0 { t.out[i].left_out += x.requests; return }
+    t.out[i].input += x.input
+    t.out[i].cached += x.cached
+    t.out[i].written += x.written
+    t.out[i].output += x.output
+    t.out[i].reasoning += x.reasoning
+    t.out[i].requests += x.requests
+    let prompt = if x.band == 0 { 0.0 } else { COST_BANDS[x.band.to_u64() - 1] + 1.0 }
+    let cost: Option<f64> = if (x.marks & COST_STATED) != 0 { .Some(x.cost) } else if (x.marks & COST_UNPRICED) != 0 { .None } else {
+        t.prices[m].cost(when, x.speed, prompt, CostTokens { input: x.input, cached: x.cached, written: x.written, written_hour: x.hour, output: x.output })
+    }
+    if cost is .Some(c) { t.out[i].cost = .Some((t.out[i].cost ?? 0.0) + c) } else { t.out[i].unpriced += x.requests }
+}
+// Sorted by time, then the most expensive first.
+priv fn CostTable.lines(mut t: CostTable) -> Vec<CostLine> {
+    let out = std.mem.take(mut t.out)
     out.sort_by { a, b =>
         let x = a.cost ?? -1.0
         let y = b.cost ?? -1.0
@@ -498,6 +518,30 @@ pub fn cost_table(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<C
         else if a.model != b.model { a.model.cmp(b.model) } else if a.project != b.project { a.project.cmp(b.project) } else { a.session.cmp(b.session) }
     }
     out
+}
+/// Adds up what is asked for, from one or more sources. Sorted by time, then the most expensive first.
+pub fn cost_table(books: Vec<CostBook>, list: CostPrices, ask: CostAsk) -> Vec<CostLine> {
+    let t = cost_table_for(ask)
+    for b in books {
+        t.begin(b, list)
+        for x in b.total { t.add(b, x) }
+    }
+    t.lines()
+}
+/// The same from the file of one source, without a list of its rows. The book has everything but these.
+priv fn cost_glance(folder: str, source: CostSource, list: CostPrices, ask: CostAsk) -> Option<(CostBook, Vec<CostLine>)> needs { std.sys.Fs } {
+    let c = cost_front_part(folder, source) ?? return .None
+    let (b, n) = cost_head(mut c) ?? return .None
+    let t = cost_table_for(ask)
+    t.begin(b, list)
+    let before: i64 = 0
+    for _ in 0..n {
+        let x = cost_next(mut c, b, before) ?? return .None
+        before = x.slot
+        t.add(b, x)
+    }
+    cost_seen(mut c, mut b)
+    .Some((b, t.lines()))
 }
 
 // ---- Clearing.

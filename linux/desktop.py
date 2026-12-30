@@ -1,5 +1,6 @@
 """GTK desktop for BloodBar. The Blood CLI owns refreshes, accounts and key storage."""
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -504,8 +505,9 @@ class Desktop(Gtk.Application):
     def do_shutdown(self):
         if self.feed:
             self.feed.stdin.close()
+        # Asked, not killed: a check then sees to the programs that it started.
         for child in self.processes:
-            child.force_exit()
+            child.send_signal(signal.SIGTERM)
         Gtk.Application.do_shutdown(self)
 
 

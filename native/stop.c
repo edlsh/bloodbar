@@ -1,13 +1,14 @@
-// Ends the programs that a copy of BloodBar had started, when the copy itself is stopped. They are in process groups of their own, so
-// a signal to the copy does not reach them. What counts is descent and start time, never a name: the user may run the same program.
+// Ends the programs that BloodBar or a copy of it had started, when it is stopped itself or they are late. They are in process groups of
+// their own, so a signal to BloodBar does not reach them. What counts is descent and start time, never a name: the user may run the same
+// program. One that made a session of its own is not found once the program that started it has ended.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,23 +24,30 @@
 enum { MOST_LISTED = 16384, MOST_MINE = 512, STEP_MS = 100, AFTER_TERM_MS = 2000 };
 struct member {
     pid_t pid, parent, group;
-    bool halted;
+    // `ended`: nobody has collected it yet, so its number and its group are still its own.
+    bool halted, ended;
+    // This process itself. Its group can have programs of the user, as in `bloodbar usage | less`.
+    bool shares_group;
     int64_t started;
 };
 // Too large for the stack of a thread, and made before the fork, because nothing may be allocated after it.
 struct family {
-    int n;
-    uint32_t patience_ms;
+    int n, others;
+    // Another thread can be in the signal handler while this changes.
+    _Atomic uint32_t patience_ms;
     long files;
-    struct member mine[MOST_MINE], all[MOST_LISTED];
+    // `theirs` are children that this process already had when it began, as after `server & exec bloodbar usage`.
+    struct member mine[MOST_MINE], theirs[MOST_MINE], all[MOST_LISTED];
     pid_t pids[MOST_LISTED];
 };
 
 #ifdef __APPLE__
 static bool look(pid_t pid, struct member *out) {
     struct proc_bsdinfo p;
-    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &p, sizeof p) != sizeof p || p.pbi_uid != geteuid() || p.pbi_status == SZOMB) return false;
-    *out = (struct member){pid, (pid_t)p.pbi_ppid, (pid_t)p.pbi_pgid, p.pbi_status == SSTOP, (int64_t)p.pbi_start_tvsec * 1000000 + (int64_t)p.pbi_start_tvusec};
+    // With 1, those that have ended count too.
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &p, sizeof p) != sizeof p || p.pbi_uid != geteuid()) return false;
+    *out = (struct member){.pid = pid, .parent = (pid_t)p.pbi_ppid, .group = (pid_t)p.pbi_pgid, .halted = p.pbi_status == SSTOP, .ended = p.pbi_status == SZOMB,
+                           .started = (int64_t)p.pbi_start_tvsec * 1000000 + (int64_t)p.pbi_start_tvusec};
     return true;
 }
 
@@ -50,22 +58,22 @@ static int everyone(struct family *f) {
     return n;
 }
 #else
+// The owner of the file says nothing: for a program that hides from debuggers, as Codex does, it is root.
 static bool look(pid_t pid, struct member *out) {
     char path[32] = "/proc/", digits[12], buf[2048];
-    struct stat st;
     int k = 0, at = 6;
     for (pid_t rest = pid; rest > 0; rest /= 10) digits[k++] = (char)('0' + rest % 10);
     while (k > 0) path[at++] = digits[--k];
     memcpy(path + at, "/stat", 6);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    ssize_t n = fstat(fd, &st) == 0 && st.st_uid == geteuid() ? read(fd, buf, sizeof buf - 1) : -1;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
     if (n <= 0) return false;
     buf[n] = 0;
     // The name before it can hold anything, also brackets.
     char *s = strrchr(buf, ')');
-    if (!s || s[1] != ' ' || !s[2] || s[2] == 'Z' || s[2] == 'X') return false;
+    if (!s || s[1] != ' ' || !s[2] || s[2] == 'X') return false;
     char state = s[2];
     int64_t field[20] = {0};
     s += 3;
@@ -76,7 +84,7 @@ static bool look(pid_t pid, struct member *out) {
         if (end == s) return false;
         s = end;
     }
-    *out = (struct member){pid, (pid_t)field[0], (pid_t)field[1], state == 'T', field[18]};
+    *out = (struct member){.pid = pid, .parent = (pid_t)field[0], .group = (pid_t)field[1], .halted = state == 'T', .ended = state == 'Z', .started = field[18]};
     return true;
 }
 
@@ -111,11 +119,11 @@ static bool among(const struct member *list, int n, const struct member *x) {
     return false;
 }
 
-// Whether one of mine leads this group, and one of mine that still runs is in it. Until then its number cannot belong to another group.
+// Whether one of mine leads this group, and one of mine is still in it. Until then its number cannot belong to another group.
 static bool my_group(const struct member *mine, int n, const struct member *all, int count, pid_t group) {
     bool led = false, kept = false;
     for (int i = 0; i < n; i++) {
-        led = led || mine[i].pid == group;
+        led = led || (mine[i].pid == group && !mine[i].shares_group);
         kept = kept || (mine[i].group == group && among(all, count, &mine[i]));
     }
     return led && kept;
@@ -134,7 +142,7 @@ static void grow(struct family *f) {
     for (bool more = true; more;) {
         more = false;
         for (int i = 0; i < count && f->n < MOST_MINE; i++) {
-            if (all[i].pid == getpid() || among(f->mine, f->n, &all[i])) continue;
+            if (all[i].pid == getpid() || among(f->mine, f->n, &all[i]) || among(f->theirs, f->others, &all[i])) continue;
             if (!my_child(f->mine, f->n, all, count, &all[i]) && !my_group(f->mine, f->n, all, count, all[i].group)) continue;
             f->mine[f->n++] = all[i];
             more = true;
@@ -147,7 +155,7 @@ static int tell(const struct member *mine, int n, int sig) {
     int left = 0;
     for (int i = 0; i < n; i++) {
         struct member now;
-        if (!look(mine[i].pid, &now) || !same(&now, &mine[i])) continue;
+        if (!look(mine[i].pid, &now) || now.ended || !same(&now, &mine[i])) continue;
         left++;
         if (sig) kill(now.pid, sig);
     }
@@ -190,6 +198,16 @@ static void see_off(struct family *f) {
     }
 }
 
+// On Linux, fork() can wait for ever in a signal handler, because it first takes locks that another thread or the interrupted code may
+// hold. This way takes none. Afterwards only simple system calls are allowed, on the Mac too.
+static pid_t split(void) {
+#ifdef __APPLE__
+    return fork();
+#else
+    return (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+#endif
+}
+
 static struct family *new_family(uint32_t patience_ms) {
     struct family *f = calloc(1, sizeof *f);
     if (!f) return NULL;
@@ -200,11 +218,12 @@ static struct family *new_family(uint32_t patience_ms) {
 }
 
 // Leaves the programs from this place in the list on to a process of its own, so that nobody waits for them. That process may only make
-// simple system calls, because it is a fork of a program with threads, or was started in the middle of anything by a signal.
-static void leave_behind(struct family *f, int from) {
-    pid_t first = fork();
+// simple system calls, because it is a fork of a program with threads, or was started in the middle of anything by a signal. False when
+// there was no process for it; they were only asked to end then.
+static bool leave_behind(struct family *f, int from) {
+    pid_t first = split();
     if (first == 0) {
-        pid_t second = fork();
+        pid_t second = split();
         if (second < 0) tell(f->mine + from, f->n - from, SIGTERM);
         if (second != 0) _exit(0);
         setsid();
@@ -224,6 +243,7 @@ static void leave_behind(struct family *f, int from) {
     }
     if (first < 0) tell(f->mine + from, f->n - from, SIGTERM);
     else while (waitpid(first, NULL, 0) < 0 && errno == EINTR) {}
+    return first > 0;
 }
 
 // Halts these copies, which must be children of this process, and sees to it that everything they started ends: by itself within the
@@ -241,32 +261,60 @@ int32_t bb_end_family(const uint32_t *copies, uint64_t count, uint32_t patience_
     for (int i = 0; i < halted; i++)
         for (int turn = 0; turn < 40; turn++) {
             struct member x;
-            if (!look(f->mine[i].pid, &x) || x.halted) break;
+            if (!look(f->mine[i].pid, &x) || x.halted || x.ended) break;
             nap(5);
         }
     grow(f);
-    int programs = f->n - halted;
+    int programs = tell(f->mine + halted, f->n - halted, 0);
     if (programs) leave_behind(f, halted);
     free(f);
     return programs;
 }
 
+// The same for one program that this process started itself, in a group of its own, and does not want to wait for any longer. It is not
+// halted. 0 when nothing runs any more, or when nobody could see to it later.
+int32_t bb_see_off(uint32_t program, uint32_t patience_ms) {
+    struct family *f = new_family(patience_ms);
+    if (!f) return 0;
+    if (program > 1 && look((pid_t)program, &f->mine[0]) && f->mine[0].parent == getpid()) f->n = 1;
+    grow(f);
+    int left = tell(f->mine, f->n, 0);
+    if (left && !leave_behind(f, 0)) left = 0;
+    free(f);
+    return left;
+}
+
 static struct family *own;
 static void ended(int sig) {
-    if (look(getpid(), &own->mine[0])) {
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    // A second signal in another thread. The first one ends this process.
+    while (atomic_flag_test_and_set(&busy)) pause();
+    if (own->patience_ms && look(getpid(), &own->mine[0])) {
+        own->mine[0].shares_group = true;
         own->n = 1;
         grow(own);
-        if (own->n > 1) leave_behind(own, 1);
+        if (tell(own->mine + 1, own->n - 1, 0)) leave_behind(own, 1);
     }
     // The caller still sees that the signal ended this program.
     signal(sig, SIG_DFL);
     raise(sig);
 }
 
-// Does the same for everything that this process itself started, when Ctrl-C or another signal ends it. Not for the menu: the updater
-// that ends it is among its children, and so is claude-swap, which nobody may stop.
+// Does the same for everything that this process starts from now on, when Ctrl-C or another signal ends it. With 0 it no longer does.
+// Not for the menu: the updater that ends it is among its children, and so is claude-swap, which nobody may stop.
 void bb_end_on_signal(uint32_t patience_ms) {
-    if (own || !(own = new_family(patience_ms))) return;
+    struct family *f = own ? own : new_family(0);
+    if (!f) return;
+    f->patience_ms = 0;
+    if (patience_ms) {
+        int count = everyone(f);
+        f->others = 0;
+        for (int i = 0; i < count && f->others < MOST_MINE; i++)
+            if (f->all[i].parent == getpid()) f->theirs[f->others++] = f->all[i];
+    }
+    f->patience_ms = patience_ms;
+    if (own) return;
+    own = f;
     struct sigaction act = {0}, old;
     act.sa_handler = ended;
     const int all[] = {SIGINT, SIGTERM, SIGHUP};

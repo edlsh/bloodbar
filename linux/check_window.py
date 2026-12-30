@@ -25,8 +25,16 @@ Gdk, GLib, Gtk = desktop.Gdk, desktop.GLib, desktop.Gtk
 
 asked = scratch / "asked"
 asked.write_text("")
+ending = scratch / "ending"
+ending.write_text("")
 standin = scratch / "bloodbar"
 standin.write_text(f"""#!/bin/bash
+if [[ $1 = still-asking ]]; then
+    trap "echo asked-to-end >>'{ending}'; exit" TERM
+    echo runs >>'{ending}'
+    for _ in {{1..100}}; do sleep .1; done
+    exit
+fi
 if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; fi
 exec '{root}/bloodbar' "$@"
 """)
@@ -179,6 +187,8 @@ def run():
         return True
     try:
         checks()
+        app.run_cli(["still-asking"], lambda _ok, _value: None)
+        until("the check runs", lambda: ending.read_text() == "runs\n")
     except BaseException as e:
         failure.append(e)
     app.quit()
@@ -190,4 +200,10 @@ GLib.timeout_add(50, run)
 app.run(["bloodbar"])
 if failure:
     raise failure[0]
+# A check that still runs when the window closes is asked to end, so that it can see to its programs. Killed, it could not.
+for _ in range(100):
+    if "asked-to-end" in ending.read_text():
+        break
+    time.sleep(.05)
+assert ending.read_text() == "runs\nasked-to-end\n", ending.read_text()
 print("Window checks passed")

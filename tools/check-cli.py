@@ -141,7 +141,10 @@ def check(cli, home):
         assert spent < 8, (args, spent)
         # The command has ended, so what sees to the programs now is the process that it left behind for this.
         assert all(map(alive, pids())), (args, "a program was cut off without time to finish")
-        assert helpers(0), (args, "nobody cleans up")
+        # tools/update.sh and tools/install.sh look for a running menu by its command line, which a fork would share.
+        shown = [subprocess.run(["/bin/ps", "-o", "command=", "-p", str(p)], capture_output=True, text=True).stdout for p in helpers(0)]
+        assert shown, (args, "nobody cleans up")
+        assert sys.platform != "darwin" or not any(cli in x or args[0] in x for x in shown), shown
         assert len(pids()) == 2 and not stay(15), (args, "programs stayed behind")
         assert not helpers(3), (args, "the clean-up itself stays")
 
@@ -190,6 +193,27 @@ def check(cli, home):
         assert code == -signal.SIGINT, (args, code)
         assert not helpers(3), (args, "the clean-up itself stays")
 
+    # In `bloodbar usage | less` both are in one process group, and the reader belongs to the user.
+    reader, heard = home / "reader", home / "reader-heard"
+    reader.write_text(f"#!/bin/bash\ntrap '' INT\ntrap 'echo told >> \"{heard}\"; exit' TERM\necho $$ > '{home}/reader-pid'\nfor i in {{1..200}}; do /bin/sleep .1; done\n")
+    reader.chmod(0o700)
+    for whole in (True, False):
+        stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
+        (home / "reader-pid").unlink(missing_ok=True)
+        line = " ".join(f"'{x}'" for x in [*box, "usage", *asking, "--no-cost"])
+        user_shell = subprocess.Popen(["/bin/bash", "-c", f"set -m\n{line} | '{reader}' &\nwait"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        until = time.monotonic() + 15
+        while (len(pids()) < 2 or not (home / "reader-pid").exists()) and time.monotonic() < until:
+            time.sleep(.02)
+        pid = int((home / "reader-pid").read_text())
+        group = os.getpgid(pid)
+        assert group != pid, "this shell gave the reader a group of its own"
+        os.killpg(group, signal.SIGINT) if whole else os.kill(group, signal.SIGTERM)
+        stayed, goes_on = stay(15), alive(pid)
+        os.kill(pid, 9)
+        user_shell.wait()
+        assert not stayed and goes_on and not heard.exists() and not helpers(3), ("the reader was stopped too", whole)
+
     # Without anything to clean up, nobody stays: after an answer in time, and when the program has ended before Ctrl-C.
     stand_in("echo 'Amp Free: $4/$10 remaining (replenishes +$0.42/hour)'")
     for more in ([], ["--timeout", "20"]):
@@ -199,6 +223,25 @@ def check(cli, home):
     stand_in(f"trap '' TERM\n[ $(/usr/bin/wc -l < '{started}') -gt 60 ] && exit\n/bin/sleep .3\n\"$0\" &\nwait")
     run("guard", *asking, "--timeout", "2", expected=69)
     assert not helpers(20) and not stay(1), "a program that starts itself again outlived the clean-up"
+
+    # So do the checks of `hooks watch` and of the Linux window, which run in copies.
+    run("disable", "--provider", "codex")
+    run("enable", "--provider", "amp")
+    for args, signals in ((["hooks", "watch", "--provider", "amp"], (signal.SIGINT, signal.SIGHUP)), (["desktop-data", "--set", "refresh"], (signal.SIGTERM,))):
+        if args[0] == "desktop-data" and sys.platform == "darwin":
+            continue
+        if args[0] == "hooks":
+            (folder / "hooks.json").write_text(json.dumps({"events": [{"id": "x", "enabled": True, "event": "usage_updated", "provider": "amp", "executable": "/usr/bin/true"}]}))
+            run("hooks", "enable")
+        for sig in signals:
+            stand_in(f"/bin/sleep {HANGS} &\necho $! >> '{started}'\nwait")
+            command = subprocess.Popen([*box, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            until = time.monotonic() + 15
+            while len(pids()) < 2 and time.monotonic() < until:
+                time.sleep(.02)
+            command.send_signal(sig)
+            assert command.wait(timeout=10) == -sig and len(pids()) == 2 and not stay(15) and not helpers(6), (args, sig, "programs stayed")
+    run("hooks", "disable")
 
     # A server answers late questions from what goes on in the background. When it ends, so do its programs.
     run("enable", "--provider", "amp")

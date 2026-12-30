@@ -120,18 +120,25 @@ echo "Installed programs, the home folder with its Keychain and other computers 
 cat > "$temp/watch" <<'END'
 import os, signal, subprocess, sys, time
 
+def reached(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
 def running():
     found = {}
     # pgrep leaves out itself and this program.
     listed = subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid()), "-fl", "."], capture_output=True)
     for line in listed.stdout.decode(errors="replace").splitlines():
         pid, _, name = line.partition(" ")
-        try:
-            os.kill(int(pid), 0)
+        if pid.isdigit() and reached(int(pid)):
             found[int(pid)] = name
-        except (ValueError, OSError):
-            pass
-    return found
+    # Any program takes a signal for a moment while it ends, also one of somebody else.
+    if found:
+        time.sleep(0.1)
+    return {pid: name for pid, name in found.items() if reached(pid)}
 
 def stop(how, seconds):
     until = time.monotonic() + seconds
@@ -143,6 +150,10 @@ def stop(how, seconds):
                 pass
         time.sleep(0.05)
     return left
+
+# Then the sandbox would not hold, and the clean-up would stop programs of others.
+if others := running():
+    sys.exit(f"Programs that these tests did not start could be stopped: {len(others)}. No test ran.")
 
 class Stopped(Exception):
     pass

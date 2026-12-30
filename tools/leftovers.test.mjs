@@ -31,6 +31,15 @@ test "leaves something behind" {
 }
 `;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** The number of the program with `mark` in its command, once it runs. */
+async function started(mark) {
+  for (let i = 0; i < 300; i++) {
+    const pid = Number(spawnSync("/usr/bin/pgrep", ["-f", mark], { encoding: "utf8" }).stdout.split("\n")[0]);
+    if (pid) return pid;
+    await new Promise((next) => setTimeout(next, 50));
+  }
+  return 0;
+}
 
 async function run(script, then, interrupt) {
   const folder = mkdtempSync(join(tmpdir(), "bloodbar-leftovers-"));
@@ -43,16 +52,12 @@ async function run(script, then, interrupt) {
     // In a group of its own, as a command in a terminal is, so that Ctrl-C reaches all of it and nothing else.
     const child = spawn(join(folder, "tools/test.sh"), ["--show-output"], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let said = "";
-    let pid = 0;
     const hear = (part) => { said += part; };
     child.stdout.on("data", hear);
     child.stderr.on("data", hear);
     const ended = new Promise((done) => child.on("close", done));
     // What a test prints comes only after its end, so the running program itself has to be found.
-    for (let i = 0; interrupt && !pid && i < 300; i++) {
-      pid = Number(spawnSync("/usr/bin/pgrep", ["-f", interrupt], { encoding: "utf8" }).stdout.split("\n")[0]);
-      if (!pid) await new Promise((next) => setTimeout(next, 50));
-    }
+    const pid = interrupt ? await started(interrupt) : 0;
     const since = Date.now();
     if (interrupt) process.kill(-child.pid, "SIGINT");
     const code = await ended;
@@ -84,6 +89,18 @@ test("after a failed test, and after Ctrl-C, nothing goes on either", mac, async
   assert.equal(stopped.code, 130, stopped.said);
   assert.ok(stopped.pid > 0 && !alive(stopped.pid) && stopped.took < 10000, `${stopped.took} ms\n${stopped.said}`);
   assert.ok(stopped.said.includes(STOPPED) && !stopped.said.includes("must end by itself"), stopped.said);
+});
+
+test("of two runs at once, each stops only its own programs", mac, async () => {
+  const mark = `bloodbar-first-${process.pid}`;
+  let over = false;
+  const first = run(`/bin/sleep 25; : ${mark}`, "while std.sys.Clock.now() < until + 13000000000 {}").finally(() => { over = true; });
+  const pid = await started(mark);
+  const second = await run("exec /bin/sleep 25", "assert true");
+  assert.ok(pid > 0 && alive(pid) && !over, "the first run did not last long enough");
+  assert.ok(second.code === 1 && second.said.includes(`  ${second.pid} `) && !alive(second.pid) && !second.said.includes(mark), second.said);
+  const r = await first;
+  assert.ok(r.code === 1 && r.said.includes(mark) && !r.said.includes(`  ${second.pid} `) && !alive(pid), r.said);
 });
 
 test("a program that ends by itself is no reason to fail, and another program is left alone", mac, async () => {

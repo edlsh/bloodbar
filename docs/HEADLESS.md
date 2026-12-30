@@ -31,7 +31,8 @@ Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
 
 ## `bloodbar cost`
 
-Adds up the session logs of Codex and Claude on this computer, at list prices. Without the flags below it shows the last 30 days, and its
+Adds up the session logs of Codex and Claude on this computer, at list prices, and those of Antigravity, the Grok CLI and Muse Code once
+you turn that on in their settings. Without the flags below it shows the last 30 days, and its
 JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
 
 | Flag | Meaning |
@@ -56,9 +57,10 @@ BloodBar counted without their folder. `projects[]` lacks CodexBar's `daily[]` a
   `incompleteRequestCount` has those that never finished; neither their tokens nor their costs count.
 - **When logs are missing,** the text says "incomplete" and why, and the JSON has `historyCoverageIsEstablished: false` with the reasons in
   `historyGaps`: `unfinished-scan` (run it again), `missing-logs` (a session continues one that is gone, or an account's folder is a link),
-  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many) and `deleted-logs`
-  (always with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log that BloodBar is not
-  allowed to read is left out without a word.
+  `compressed-logs` (Codex compressed them before BloodBar could read them to their end; `unreadLogCount` says how many),
+  `unreadable-logs` (a log of Antigravity, the Grok CLI or Muse Code, or a request in one, could not be read) and `deleted-logs` (always
+  with `--period all`, and for Claude in periods over 30 days, because Claude Code deletes old logs). A log of Codex or Claude that
+  BloodBar is not allowed to read is left out without a word.
 
 **Another computer.** `bloodbar cost --provider codex --remote mini` shows this computer and `mini`, each on its own. They are not added
 up, because the same session can be on both. BloodBar asks through your own SSH setup, so `HOST` is what you would type after `ssh`; ports
@@ -157,11 +159,14 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `staleAfterSeconds`: three times the refresh interval, at least 180.
 - `providers[]`: `id`, `name`, `enabled`, `source`, `status`, `identity` (`accountEmail`, `plan`), `windows`, `credits`, `cost`, `display` (`accentColor`, `sortKey`, `priority`), `error` (`code`, `message`, `kind`, and BloodBar's
   own `reason`), `updatedAt`, `pluginDetails`, and `accounts` with `--all-accounts`.
-- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. Two counts say that a cost is too low, and
+- `cost`: `todayUSD`, `last30DaysUSD`, and `daily[]` with the `date` and `costUSD` of 30 days. `todayUSD` is null when the logs were last
+  read before today. No day is later than today on this computer: what a service that counts in UTC dates one day ahead is in today's, and
+  later dates are left out. Two counts say that a cost is too low, and
   are absent when it is complete. `incompleteRequestCount`: requests of Claude that never finished, which no figure includes.
   `unpricedRequestCount`: requests without a known price; their tokens are counted elsewhere. For the sums they are called
   `todayIncompleteRequestCount`, `last30DaysIncompleteRequestCount`, `todayUnpricedRequestCount` and `last30DaysUnpricedRequestCount`. When
-  every request of a day is of these kinds, its cost is `null`, not 0.
+  every request of a day is of these kinds, its cost is `null`, not 0. `incomplete` is `true` when some logs could not be read, so that all
+  sums are too low. `note` says that in words, or that some requests may count twice.
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used. `blocked`
   says that a longer window is used up, so nothing is left of this one until `blockedUntil`, if that is known; `usedPercent` stays what the service said.

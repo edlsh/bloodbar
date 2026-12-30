@@ -76,6 +76,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 
@@ -105,6 +106,13 @@ The Codex and Claude cards add up the session logs that both tools keep on this 
 <https://models.dev/api.json>, fetched at most once a day; without it, built-in prices apply. After the first scan only new
 lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens. An added account's costs come
 from the logs in its own sign-in folder.
+
+The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user can read. A row adds up the requests of one
+quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
+and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
+loads these files; the short-lived copies do. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+`cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
+forgets everything; show `CLEAR_COSTS_NOTE` first.
 
 ## The quota feed
 

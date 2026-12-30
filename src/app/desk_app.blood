@@ -10,6 +10,7 @@ pub layer Hands.Mac(home: str): Hands needs { Cocoa, Canvas, Kit, Security, Loca
         cmd.timeout_ns = 5000000000
         match try std.sys.Process.run_status(cmd) { .Ok(out) => match out.status { .Code(c) => c == 0, _ => false }, .Err(_) => false }
     }
+    fn open_in(terminal: str, how: str, title: str, script: str) -> bool { run_steps(open_steps(terminal, how, title, script)) }
     fn launch(app: str, args: Vec<str>) -> bool {
         let cmd = std.sys.command("/usr/bin/open")
         cmd.args = ["-n", "-a", app.clone(), "--args"]
@@ -45,6 +46,7 @@ pub fn first_desk(at: Place, program: str, pane: str, now: f64) -> Desk needs { 
     if load_settings(at.folder) is .Some(s) { d.settings = s } else { d.note = UNREADABLE }
     d.pane = pane_for(pane, d.settings)
     know_update(mut d)
+    d.built = built_on(program)
     d.wall = wall_at(d.settings.resetStyle, now)
     d.adding = pane.starts_with("add/") && wiring(d.pane).is_some()
     d.reports = desk_reports(at.folder, now).filter { r => is_known(r.provider, d.settings) && in_space(r, d.settings) }
@@ -94,7 +96,7 @@ priv fn editing_text(w: Obj) -> bool needs { DeskKit } {
 }
 // Tells the menu that a recording started or ended, so it gives its shortcuts back or takes them again.
 priv fn tell_keys(folder: str) needs { DeskKit } { Kit.post(Kit.center_of(Kit.center_class()), ns(keys_note(folder)), ns(""), .None, true) }
-pub fn reset_alert() -> Obj needs { DeskKit } { question("Reset all settings?", "Only Codex stays on. Sources, options and display go back to the start. Added accounts, your choice for automatic updates and the keys in your Keychain stay.", "Reset") }
+pub fn reset_alert() -> Obj needs { DeskKit } { question("Reset all settings?", "Only Codex stays on. Sources, options and display go back to the start. Added accounts, your choice for automatic updates and the keys in your Keychain stay. The log is turned off, but its files stay until you delete them.", "Reset") }
 // Room for the list of programs, which is lower when they need less. However many there are, the question stays lower than any screen.
 priv const LIST_WIDE: f64 = 440.0
 priv const LIST_HIGH: f64 = 260.0
@@ -194,11 +196,16 @@ priv fn no_sign_in() -> bool needs { std.sys.Process } {
     cmd.timeout_ns = 5000000000
     match try std.sys.Process.run_status(cmd) { .Ok(out) => out.status is .Code(1), _ => false }
 }
+priv fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } { match move std.sys.IoChild.detach(move c) { .Ok(_) => (), .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child) } }
 /// Works until the window closes. Checks run it with `visible` off, and until a time in milliseconds.
 pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs { DeskKit, DeskWork, KeyEvents } {
     // At most one check runs at a time.
     let running = Vec.new_linear<std.sys.IoChild>()
     let updater = Vec.new_linear<std.sys.IoChild>()
+    let telling = Vec.new_linear<std.sys.IoChild>()
+    let book = LogBook {}
+    let told_since: f64 = 0.0
+    let notices = Vec.new_linear<std.sys.IoChild>()
     let sharing = Vec.new_linear<std.sys.IoChild>()
     // Held from just before the app is replaced until it is known, and written down, whether the new one started.
     let replacing = Vec.new_linear<std.sys.Fs.Lock>()
@@ -265,6 +272,11 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             match step {
                 .Done => ()
                 .NameAccount => { show_desk(mut v, d, now); focus_add(v, kind_of(d.pane)) }
+                // Never from a hidden window, whose checks must not reach macOS's notices.
+                .Notify(args) => {
+                    told_since = now
+                    if !visible { d.telling = false } else if start_copy(d.program, d.at, args) is .Some(c) { telling.push_linear(move c) } else { d.telling = false; d.told = notice_outcome(1) }
+                }
                 .UpdateNow => {
                     if !visible { continue }
                     if d.update.phase is .Checking || d.update.phase is .Downloading || d.update.phase is .Ready {
@@ -286,6 +298,8 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
                 .ConfirmHooks(digest) => { if Cocoa.run_modal(hooks_alert(d)) == 1000 { let _ = perform(mut d, .AllowHooks { digest }, "") } }
                 .Find => { let _ = Kit.focus(v.window, .Some(v.search)); Kit.select_text(v.search, .None) }
                 .Close => { leave(v, mut d); open = false }
+                .PickFolder { id, name, start } => { if visible { if pick_folder(start) is .Some(path) { let _ = perform(mut d, .Edit { change: .Value { id, name, text: path } }, "") } } }
+                .OfferFound(ids) => { if visible && Cocoa.run_modal(found_alert(ids)) == 1000 { for id in ids { let _ = perform(mut d, .Edit { change: .Enable { id: id.clone(), on: true } }, "") } } }
             }
         }
         if after_clicks(mut d, rekeyed) { redraw = 0.0 }
@@ -295,16 +309,21 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
             let heard = hear(mut c, mut text, since, now)
             if heard is .More { running.push_linear(move c) } else {
                 let whole = finish_copy(move c, heard)
-                let waiting = !d.waiting.is_empty()
+                let waited_for = d.waiting.clone()
+                let waiting = !waited_for.is_empty()
                 let approving = !d.approving.is_empty()
+                let done: Vec<Report> = if !whole && !d.asking.is_empty() { [unfinished(d.asking, since)] } else if d.asking.is_empty() { read_reports(text.view_of()) } else { take_reports(text.view_of(), d.asking, since) }
                 if whole {
                     let one = read_reports(text.view_of()).filter { r => r.provider == d.asking }
                     if one.len() == 1 { let _ = publish_reports(d.at.folder, one) }
                 }
                 answered(mut d, if whole { text.to_str() ?? "" } else { "" }, now)
+                if signed_in_notice(d, waited_for) is .Some(n) { if start_copy(d.program, d.at, n.args()) is .Some(c) { notices.push_linear(move c) } }
                 look_spaces(mut d)
                 if (waiting && d.waiting.is_empty()) || approving { look_up(mut d); touch(mut d, "") }
                 text = std.bytes.Bytes.new()
+                book.add(d.at.folder, d.settings, done)
+                d.logged = has_log(d.at.folder)
                 redraw = 0.0
             }
         }
@@ -316,6 +335,16 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
                 if start_refresh(d.program, d.at, "", names_accounts(id), [id]) is .Some(c) { running.push_linear(move c) } else { answered(mut d, "", now) }
             }
         }
+        if (try telling.pop_linear()) is .Ok(c) {
+            let status = try c.try_wait()
+            if status is .Ok(.None) && now - told_since < 130000.0 { telling.push_linear(move c) } else {
+                std.sys.IoChild.abort(move c)
+                d.telling = false
+                d.told = notice_outcome(match status { .Ok(.Some(.Code(n))) => n, _ => 1 })
+                redraw = 0.0
+            }
+        }
+        if (try notices.pop_linear()) is .Ok(c) { match try c.try_wait() { .Ok(.None) => notices.push_linear(move c), _ => std.sys.IoChild.abort(move c) } }
         if (try updater.pop_linear()) is .Ok(job) {
             d.update.measure()
             let status = try job.try_wait()
@@ -345,7 +374,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
         }
         if !open && d.update.swapped && d.update.phase is .Restarting { open = true }
         if open && d.update.busy() && updater.len() == 0 {
-            if d.update.start(d.program, d.at.home) is .Some(job) { updater.push_linear(move job) }
+            if d.update.start(d.program, d.at) is .Some(job) { updater.push_linear(move job) }
             else { d.update.give_up(d.program, d.at); redraw = 0.0 }
         }
         if !(d.update.phase is .Installing || d.update.phase is .Restarting) { if (try replacing.pop_linear()) is .Ok(lock) { std.sys.Fs.Lock.release(move lock) } }
@@ -363,7 +392,7 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
         last_frame = now
         if open {
             let watch = visible && wakes < WAKE_MOST && !Kit.is_active(v.app) && (in_front() || wall() - raised < WAKE_WATCH)
-            let pause = if rising && d.pane == "general" { 0.032 } else if running.len() > 0 || updater.len() > 0 || watch { 0.1 } else { 2.0 }
+            let pause = if rising && d.pane == "general" { 0.032 } else if running.len() > 0 || updater.len() > 0 || telling.len() > 0 || watch { 0.1 } else { 2.0 }
             let drowsy = visible && asleep(v)
             let began = std.sys.Clock.now()
             // Somebody in another app or another field does not mean that one's keys.
@@ -385,8 +414,10 @@ pub fn desk_loop(mut v: DeskView, mut d: Desk, visible: bool, until: f64) needs 
     }
     if !d.keys.listens.is_empty() { stop_listening(mut d); tell_keys(d.at.folder) }
     updater.drain_with { move job => std.sys.IoChild.abort(move job) }
-    // It finishes by itself when the window is closed right after the change.
-    sharing.drain_with { move c => match move std.sys.IoChild.detach(move c) { .Ok(_) => (), .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child) } }
+    // These finish by themselves when the window is closed right after the click, the change or the sign-in.
+    telling.drain_with { move c => let_go(move c) }
+    notices.drain_with { move c => sharing.push_linear(move c) }
+    sharing.drain_with { move c => let_go(move c) }
     replacing.drain_with { move lock => std.sys.Fs.Lock.release(move lock) }
     d.update.discard()
     running.drain_with { move c => std.sys.IoChild.abort(move c) }

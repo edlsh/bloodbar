@@ -154,6 +154,24 @@ priv struct State {
     turned: str = ""
     // The provider whose page the menu showed last, for the icon that shows the chosen one.
     chosen: str = ""
+    hosts: Vec<HostAgents> = []
+    // The accounts whose icon is red, each until when.
+    red: Map<str, f64> = Map.new()
+}
+/// Keeps what the copies found, for the menu and everyone else, and returns what the user should be told. The log comes last.
+pub fn take_in_reports(mut state: State, mut book: LogBook, fresh: Vec<Report>, now: f64) -> Vec<Notice> needs { std.sys.Fs, std.sys.Clock } {
+    let folder = state.at.folder.clone()
+    let before = state.reports.clone()
+    if publish_reports(folder, fresh) is .Some(latest) { state.reports = latest }
+    else { merge(mut state.reports, fresh, now) }
+    // An account may have been removed while it was being asked.
+    forget_strangers(mut state.reports, mut state.history, state.settings)
+    claim_charts(mut state.history, state.reports, state.settings)
+    note_reports(mut state.history, state.reports)
+    save_history(folder, state.history)
+    let out = tell_all(mut state, folder, before, now)
+    book.add(folder, state.settings, fresh)
+    out
 }
 
 // A click that started nothing. Whether Claude has to be asked again: whoever changed the list can have changed its sign-in, too.
@@ -230,6 +248,7 @@ priv fn draw_app(mut m: Menu, menu: Obj, state: State, now: f64) needs { Cocoa, 
         let list = m.sub(menu, "Agents")
         if all.is_empty() { m.text(list, "None running") }
         for i in 0..all.len() { Canvas.identify(m.item(list, first_chars(all[i].line(now), 100), "", false, .Agent { id: all[i].info.id.clone() }), ns(act_name(0, DO_AGENT + i + 1))) }
+        for h in veil_of(state.settings).hosts(state.hosts) { m.line(list); m.text(list, "On ${h.host}"); for x in h.lines(now) { m.text(list, x) } }
     }
     if state.busy { m.text(menu, "Refreshing…") } else { Canvas.identify(m.item(menu, "Refresh Now", "r", false, .Refresh), ns(act_name(0, DO_REFRESH))) }
     Canvas.identify(m.item(menu, "Settings…", ",", false, .Window { pane: "" }), ns(act_name(0, DO_SETTINGS)))
@@ -259,7 +278,7 @@ pub fn preview_menu(canvas: Obj, deck: Deck, page: u64, settings: Settings) -> O
     Cocoa.auto_enable(menu, false)
     let m = Menu { target: if target_class() is .Some(cls) { Cocoa.new_obj(cls) } else { menu }, canvas, pages: [] }
     m.pages = deck.pages.clone()
-    draw_pages(mut m, menu, deck, page, State { settings: settings.clone(), reports: deck.reports.clone(), wall: deck.wall.clone(), again: deck.again.clone(), update: deck.update.clone(), newer: deck.update.version.clone(), swap: deck.swap.clone(), agents: deck.agents.clone() }, View {})
+    draw_pages(mut m, menu, deck, page, State { settings: settings.clone(), reports: deck.reports.clone(), wall: deck.wall.clone(), again: deck.again.clone(), update: deck.update.clone(), newer: deck.update.version.clone(), swap: deck.swap.clone(), agents: deck.agents.clone(), hosts: deck.hosts.clone() }, View {})
     menu
 }
 // The status bar doesn't keep a strong reference on our behalf. Keep one retain
@@ -345,13 +364,13 @@ priv fn whole_menu(mut m: Menu, state: State, now: f64, view: View) -> Obj needs
     if !state.note.is_empty() { m.text(menu, veil_of(state.settings).words(state.note)); m.line(menu) }
     let page = view.page
     if m.pages.len() > 0 {
-        let deck = menu_deck(m.pages, state.reports, state.history, now, state.settings, state.busy)
+        let deck = menu_deck(m.pages, state.reports, state.history, now, state.settings, state.busy, state.wall)
         deck.asking = !state.asking.is_empty()
-        deck.wall = state.wall.clone()
         deck.again = state.again.clone()
         deck.update = state.update.clone()
         deck.swap = deck.veil.swap(state.swap)
         deck.agents = deck.veil.agents(state.agents)
+        deck.hosts = deck.veil.hosts(state.hosts)
         draw_pages(mut m, menu, deck, page, state, view)
     } else { draw_empty(mut m, menu, state, now) }
     menu
@@ -375,6 +394,7 @@ priv fn draw_button(button: Obj, state: State, pick: BarPick, group: str, now: f
     for x in state.reports { if x.provider == id { first = .Some(veil.report(x)) } }
     let several: Option<BarFace> = if group.is_empty() { provide { Ruler.System } { wall_face(chosen, state.reports, now) } } else { .None }
     let face = several.clone() ?? bar_face(first, chosen, group, now)
+    face.redden(red_ids(state.red, state.settings, now), icon_accounts(state.settings, id))
     let words = if group.is_empty() { "BloodBar" } else { short_name(group) }
     if first is .Some(x) {
         if veil.wiring(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
@@ -575,6 +595,8 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let front_kind = ""
     drop_old_keys(at)
     let state = State { settings: settings.clone(), at: at.clone(), reports: kept_reports(at.folder, settings, std.sys.Clock.wall().ns.to_f64() / 1000000.0), history: load_history(at.folder) }
+    let search = first_search(at.folder)
+    state.busy = search.open()
     let keys = start_keys(mut state, at.folder)
     turn_back(mut state, settings.clone(), at.folder)
     let _ = watch_keys(at.folder, keys)
@@ -602,11 +624,14 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     // The copy that may show a Keychain prompt. It does not wait for a refresh, and there is never a second one.
     let granting = Vec.new_linear<std.sys.IoChild>()
     let granted = std.bytes.Bytes.new()
+    let book = LogBook {}
     let grant_since: f64 = 0.0
     let grant_item = ""
     // claude-swap at work. It is never stopped, and there is never a second one.
     let swap = first_work(mut state, at.folder, now_ms())
     let agents = AgentWatch {}
+    let remote = first_remote()
+    let again = false
     // The copy that hands the figures to the desktop widget: never two, so an older one cannot win.
     let widget = has_widget(program, at)
     let widget_due = widget
@@ -634,7 +659,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             Cocoa.set_tag(m.target, 0)
             let act = m.acts.get_cloned(tag.to_u64() - 1) ?? .Refresh
             if act is .Quit { break }
-            if act is .Refresh { wished = true }
+            if act is .Refresh { wished = true; again = true }
             if act is .Allow { id, item } {
                 // Only an item that a silent read found locked, and only this one.
                 if granting.len() == 0 && valid_approval(id, item, state.settings) {
@@ -653,6 +678,8 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             redraw = 0.0
         }
         if door is .Some(d) { if !bars.is_empty() && was_reopened(d) && no_way_in(bars.map { b => item_seen(b.status, Cocoa.button(b.status)) }) { if start_copy(program, at, ["settings"]) is .Some(c) { copies.push_linear(move c) } } }
+        // Before the settings are read, so that what it saved counts for the first refresh.
+        if search.ended(now) { due = 0.0 }
         let written = settings_stamp(at.folder)
         if written != stamp {
             stamp = written
@@ -695,6 +722,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 let whole = finish_copy(move c, heard)
                 let one = if whole { read_reports(granted.view_of()).filter { r => r.provider == state.asking } } else { [] }
                 granted = std.bytes.Bytes.new()
+                let done = if one.len() == 1 { one.clone() } else { [unfinished(state.asking, grant_since)].to_vec() }
                 state.asking = ""
                 if one.len() == 1 {
                     if publish_reports(at.folder, one) is .Some(latest) { state.reports = latest } else { merge(mut state.reports, one, now) }
@@ -702,12 +730,16 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                     // Other accounts can use the same item, and a refresh that ran meanwhile still found it locked.
                     if !one[0].approvals.contains(grant_item) { due = 0.0 }
                 } else { state.note = "The Keychain request did not finish. Nothing else was requested." }
+                book.add(at.folder, state.settings, done)
                 redraw = 0.0
             }
         }
         if swap.step(mut state, at.folder, now) { redraw = 0.0 }
         let changed = agents.step(mut state, now) { s => running_agents(at, s, now) }
         if changed { redraw = 0.0 }
+        let far = remote.step(mut state, again, opened, now) { held => start_remote(program, at, held) }
+        again = false
+        if far { redraw = 0.0 }
         if swap.follow(mut queue, jobs.len()) { by_hand = false }
         let retry = next_retry(state.reports, state.settings.providers, now, due)
         let only = if retry is .Some(x) { if x.1 <= now && now < due { x.0.clone() } else { "" } } else { "" }
@@ -716,7 +748,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             by_hand = false
             for i in 0..state.reports.len() { if state.reports[i].provider == only { state.reports[i].retry = .None } }
         }
-        if jobs.len() == 0 && queue.is_empty() && now >= due && state.settings.providers.len() > 0 {
+        if !search.open() && jobs.len() == 0 && queue.is_empty() && now >= due && state.settings.providers.len() > 0 {
             queue = state.settings.providers.clone()
             by_hand = wished
             wished = false
@@ -730,20 +762,14 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         jobs = step_jobs(move jobs, mut queue, mut fresh, program, at, now, by_hand)
         if fresh.len() > 0 {
             state.note = ""
-            let before = state.reports.clone()
             let active = fresh.filter { r => state.settings.providers.contains(r.provider) && in_space(r, state.settings) }
-            run_menu_hooks(mut hooks, mut running, at, before, active)
-            if publish_reports(at.folder, fresh) is .Some(latest) { state.reports = latest }
-            else { merge(mut state.reports, fresh, now) }
-            // An account may have been removed while it was being asked.
-            forget_strangers(mut state.reports, mut state.history, state.settings)
-            claim_charts(mut state.history, state.reports, state.settings)
-            note_reports(mut state.history, state.reports)
-            save_history(at.folder, state.history)
-            for n in news(at.folder, before, state.reports, state.settings, now) { if start_copy(program, at, n.args()) is .Some(c) { copies.push_linear(move c) } }
+            run_menu_hooks(mut hooks, mut running, at, state.reports, active)
+            let told = take_in_reports(mut state, mut book, fresh, now)
+            for n in told { if start_copy(program, at, n.args()) is .Some(c) { copies.push_linear(move c) } }
+            if banner_args(told).len() > 0 { if start_copy(program, at, banner_args(told)) is .Some(c) { copies.push_linear(move c) } }
             redraw = 0.0
         }
-        if state.busy && jobs.len() == 0 { state.busy = false; redraw = 0.0 }
+        if !search.open() && state.busy && jobs.len() == 0 { state.busy = false; redraw = 0.0 }
         if (try syncing.pop_linear()) is .Ok(c) {
             let status = try c.try_wait()
             if status is .Ok(.Some(.Code(n))) { if n == WIDGET_REFUSED { widget = false; widget_due = false } }
@@ -760,7 +786,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             if front is .Some(who) { listen_front(who, listening) }
         }
         if listening { let kind = app_kind(front_app()); if kind != front_kind { front_kind = kind; redraw = 0.0 } }
-        if now >= redraw {
+        if draws_now(mut redraw, state.red, now) {
             windows = plain_colors(app, windows)
             state.wall = wall_at(state.settings.resetStyle, now)
             state.again = ways_back(state.reports, state.settings, at)
@@ -774,7 +800,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             // Only now, because an item that goes away writes its place back.
             forget_places(left)
             left = []
-            redraw = now + 30000.0
+            search.shown(program, at, now)
         }
         if (try copies.pop_linear()) is .Ok(c) { match try c.try_wait() { .Ok(.None) => { copies.push_linear(move c) }, _ => { std.sys.IoChild.abort(move c) } } }
         if (try auto.pop_linear()) is .Ok(c) {
@@ -813,7 +839,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         }
         if plan.broke { plan.broke = false; note_broken(at.folder) }
         if running.len() > 0 { running = check_hooks(move running) }
-        let used = pump(app, if jobs.len() > 0 || granting.len() > 0 || running.len() > 0 { 0.1 } else if redraw == 0.0 { 0.0 } else if swap.run.is_some() { 1.0 } else if plan.asked { if plan.blocked { 1.0 } else { 0.1 } } else { rest_for(least(least(redraw, due), if retry is .Some(x) { x.1 } else { due }) - now, copies) })
+        let used = pump(app, if jobs.len() > 0 || search.open() || granting.len() > 0 || running.len() > 0 { 0.1 } else if redraw == 0.0 { 0.0 } else if swap.run.is_some() || remote.busy() { 1.0 } else if plan.asked { if plan.blocked { 1.0 } else { 0.1 } } else { rest_for(least(least(redraw, due), if retry is .Some(x) { x.1 } else { due }) - now, copies) })
         let asked_for = follow_keys(keys, mut state, bars, at.folder) { status => click_status(status) }
         if asked_for == ICON_KEYS { redraw = 0.0 }
         if used || asked_for == OPEN_KEYS {
@@ -831,7 +857,9 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     auto.drain_with { move c => std.sys.IoChild.abort(move c) }
     granting.drain_with { move c => std.sys.IoChild.abort(move c) }
     copies.drain_with { move c => std.sys.IoChild.abort(move c) }
+    FirstSearch.leave(move search)
     SwapWork.leave(move swap)
+    RemoteWatch.leave(move remote)
     syncing.drain_with { move c => std.sys.IoChild.abort(move c) }
     stop_jobs(move jobs)
     sweep_requests(at.folder, std.sys.Clock.wall().ns)

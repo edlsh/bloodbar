@@ -3,11 +3,21 @@ namespace bloodbar
 // Writes down what a check does while it runs. The layers here stand between a provider and the network or its programs, so that no
 // provider has to say what it tries, and none can forget to.
 
-pub shareable service Notes { fn add(step: CheckStep) }
+pub shareable service Notes {
+    /// Before a server or a program is asked.
+    fn begin(name: ListedName)
+    fn add(step: CheckStep)
+}
+pub layer Notes.Quiet: Notes {
+    fn begin(name: ListedName) {}
+    fn add(step: CheckStep) {}
+}
 priv fn drop_notes(move book: std.sync.Shared<std.sync.Mutex<CheckRecord>>) { std.sync.Shared.release_mutex(move book) }
-pub layer Notes.Book(move book: std.sync.Shared<std.sync.Mutex<CheckRecord>>): Notes {
+/// Keeps the steps and passes them on.
+pub layer Notes.Book(move book: std.sync.Shared<std.sync.Mutex<CheckRecord>>): Notes needs { Notes } {
     defer drop_notes(move book)
-    fn add(step: CheckStep) { std.sync.Shared.with_mutex(book) { mut r => r.add(step) } }
+    fn begin(name: ListedName) { Notes.begin(name) }
+    fn add(step: CheckStep) { std.sync.Shared.with_mutex(book) { mut r => r.add(step) }; Notes.add(step) }
 }
 pub fn ms_since(started: u64) -> u32 needs { std.sys.Clock } {
     let ms = (std.sys.Clock.now() - started) / 1000000
@@ -29,12 +39,14 @@ priv fn note_reply(a: Ask, r: Result<Reply, Failure>, started: u64) needs { Note
 }
 pub layer Http.Seen: Http needs { Http, Notes, std.sys.Clock } {
     fn send(a: Ask) -> Reply fails { Failure } {
+        Notes.begin(listed_name(host_of(a.url)))
         let started = std.sys.Clock.now()
         let r = try Http.send(a)
         note_reply(a, r, started)
         r?
     }
     fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> {
+        for a in all { Notes.begin(listed_name(host_of(a.url))) }
         let started = std.sys.Clock.now()
         let out = Http.send_all(all)
         for i in 0..all.len() { note_reply(all[i], out[i], started) }
@@ -58,13 +70,15 @@ pub layer Tool.Seen: Tool needs { Tool, Notes, std.sys.Clock } {
     fn find(path: str, limit: u64) -> Option<str> fails { Failure } { Tool.find(path, limit)? }
     fn there(path: str) -> bool { Tool.there(path) }
     fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
+        let name = called_program(program, args)
+        if !name.is_empty() { Notes.begin(listed_name(name)) }
         let started = std.sys.Clock.now()
         let r = Tool.run(program, args, seconds, limit)
-        let name = called_program(program, args)
         if !name.is_empty() { Notes.add(.Program { name: listed_name(name), found: r.found, answered: r.found && r.code == 0 && !r.late, code: r.code, late: r.late, ms: ms_since(started) }) }
         r
     }
     fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
+        Notes.begin(listed_name(called_program(program, args)))
         let started = std.sys.Clock.now()
         let out = Tool.converse(program, args, lines, last, seconds)
         // Without an answer nobody can tell here whether the program is missing. `Uses` tells it.
@@ -94,7 +108,9 @@ pub fn note_source(id: str, r: Result<Snapshot, Failure>, started: u64) needs { 
     Notes.add(.Source { name: listed_name(id), end: match r { .Ok(_) => .Fine, .Err(f) => step_end(f.kind) }, ms: ms_since(started) })
 }
 /// Asks a provider and keeps what the check did next to its figures.
-pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt } {
+pub fn fetch_report(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt } { provide { Notes.Quiet } { fetch_aloud(id, s, at, approval, by_hand, mut keys) } }
+/// The same, and whoever listens to the notes hears each step at once.
+pub fn fetch_aloud(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt, Notes } {
     let book = std.sync.Shared.new_mutex(CheckRecord { at: 0.0 })
     let out = provide { Notes.Book(move std.sync.Shared.share(book)), Http.Seen, Tool.Seen } { report_with_notes(id, s, at, approval, by_hand, mut keys) }
     let record = std.sync.Shared.with_mutex(book) { mut r => std.mem.replace(mut r, CheckRecord { at: 0.0 }) }

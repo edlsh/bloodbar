@@ -13,6 +13,25 @@ pub layer HotKeys.Noted(folder: str): HotKeys needs { std.sys.Fs } {
     fn watch(to: u64) {}
 }
 priv fn hot_noted(folder: str) -> str needs { std.sys.Fs } { let out = std.sys.Fs.read_text("$folder/hot.txt") ?? ""; let _ = try std.sys.write_text("$folder/hot.txt", ""); out }
+/// Records every HotKeys.Mac call, with the number that macOS gets for each shortcut.
+layer KeySystem.Recorded(folder: str): KeySystem needs { std.sys.Fs } {
+    fn set(id: u32, on: bool, code: u32, mods: u32, _hit: std.ffi.CFn<fn(u64, u32) -> ()>, to: u64) -> i32 {
+        let _ = try std.sys.write_text("$folder/mac.txt", "${std.sys.Fs.read_text("$folder/mac.txt") ?? ""}$id $on $code $mods $to;")
+        0
+    }
+    fn used(_code: u32, _mods: u32, _apps: bool) -> i32 { 0 }
+    fn waits() -> bool { false }
+    fn count() -> u64 { 0 }
+    fn watch(_each: std.ffi.CFn<fn(u64) -> ()>, _to: u64) {}
+}
+/// The keys that wait for the menu, as a count and a list that the tests change.
+layer KeySystem.Scripted(folder: str): KeySystem needs { std.sys.Fs } {
+    fn set(_id: u32, _on: bool, _code: u32, _mods: u32, _hit: std.ffi.CFn<fn(u64, u32) -> ()>, _to: u64) -> i32 { 0 }
+    fn used(_code: u32, _mods: u32, _apps: bool) -> i32 { 0 }
+    fn waits() -> bool { std.sys.Fs.exists("$folder/count") ?? false }
+    fn count() -> u64 { std.num.parse_u64(std.sys.Fs.read_text("$folder/count") ?? "") ?? 0 }
+    fn watch(_each: std.ffi.CFn<fn(u64) -> ()>, _to: u64) {}
+}
 /// Keys that wait in a list instead of AppKit's queue.
 pub layer KeyQueue.Kept(at: u64): KeyQueue {
     fn first() -> Option<KeyPress> { let all = std.hot.box_take<Vec<KeyPress>>(at); let out = all.get_cloned(0); std.hot.box_put<Vec<KeyPress>>(at, move all); out }
@@ -69,6 +88,49 @@ test "macOS gets the chosen shortcuts, only while no menu is open, and each one 
             assert were_refused(folder, OPEN_KEYS, Chord { code: 17, mods: PAIR }) && !were_refused(folder, OPEN_KEYS, Chord { code: 17, mods: 9 }) && !were_refused(folder, ICON_KEYS, Chord { code: 17, mods: PAIR })
             renew_keys(at, [], Settings {}, folder)
             assert !were_refused(folder, OPEN_KEYS, Chord { code: 17, mods: PAIR })
+        }
+    }
+}
+test "the two shortcuts have their own numbers at macOS, and macOS gets their keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar mac keys")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        provide { KeySystemC, KeySystem.Recorded(folder), HotKeys.Mac } {
+            assert hot_number(OPEN_KEYS) == 0 && hot_number(ICON_KEYS) == 1
+            assert HotKeys.set(OPEN_KEYS, .Some(Chord { code: 11, mods: PAIR, key: "B" }), 7)
+            assert HotKeys.set(ICON_KEYS, .Some(Chord { code: 45, mods: PAIR, key: "N" }), 7)
+            assert HotKeys.set(OPEN_KEYS, .None, 7)
+            assert (std.sys.Fs.read_text("$folder/mac.txt") ?? "") == "0 true 11 3 7;1 true 45 3 7;0 false 0 0 7;"
+        }
+    }
+}
+test "while Settings records a shortcut, the menu gives both back and takes them again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar hold keys")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        provide { HotKeys.Noted(folder) } {
+            let s = keyed(keyed(Settings {}, OPEN_KEYS, 11, PAIR, "B"), ICON_KEYS, 45, PAIR, "N")
+            let w = KeyWatch { folder: folder.clone() }
+            w.settle(s, 1)
+            assert hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
+            mark_recording(folder)
+            w.settle(s, 1)
+            assert w.recording && w.set.is_empty() && hot_noted(folder) == "open -;icon -;"
+            w.settle(s, 1)
+            assert w.recording && hot_noted(folder) == ""
+            unmark_recording(folder)
+            w.settle(s, 1)
+            assert !w.recording && hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
+            // A file left behind by a process that is gone does not hold the keys.
+            std.sys.write_text("$folder/keys.recording", "999999999")?
+            mark_recording(folder)
+            w.settle(s, 1)
+            assert w.recording && hot_noted(folder) == "open -;icon -;"
+            unmark_recording(folder)
+            w.settle(s, 1)
+            assert !w.recording && hot_noted(folder) == "open ⌃⌥B;icon ⌃⌥N;"
         }
     }
 }
@@ -278,4 +340,72 @@ test "waiting keys are done in order, and the first unknown one stays with all b
         take_waiting(mut quiet, 1, false) { _k => assert false; true }
     }
     std.hot.box_drop<Vec<KeyPress>>(at)
+}
+
+test "a look at an open menu gives the shortcuts back once, and the menu keeps its keys for later looks" {
+    provide { std.sys.Host, Cocoa, Canvas, KeyEvents, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let t = std.r#test.TempDir.with_prefix("bloodbar look keys")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let cls = canvas_class() ?? return assert false
+        let s = keyed(keyed(Settings { providers: ["codex", "claude"] }, OPEN_KEYS, 11, PAIR, "B"), ICON_KEYS, 45, PAIR, "N")
+        let menu = preview_menu(cls, key_deck(s, ["codex", "claude"]), 1, s)
+        defer Cocoa.release(menu)
+        let card = menu_card(menu) ?? return assert false
+        let at = std.hot.box_new<Vec<KeyPress>>([])
+        defer std.hot.box_drop<Vec<KeyPress>>(at)
+        let box = std.hot.box_new<KeyWatch>(KeyWatch { folder: folder.clone() })
+        defer std.hot.box_drop<KeyWatch>(box)
+        provide { HotKeys.Noted(folder), KeySystem.Scripted(folder), KeyQueue.Kept(at) } {
+            let _ = with_watch(box) { mut w => w.settle(s, 1); w.cards = [("claude", card)] }
+            let _ = hot_noted(folder)
+            // The menu just opened: its shortcuts go back before any key is read.
+            look_for_seen(box, { _v => true })
+            assert hot_noted(folder) == "open -;icon -;" && shown_page(card) == 1
+            let last = with_watch(box) { mut w => (w.open, w.last.clone()) } ?? return assert false
+            assert last.0 && last.1 == "claude"
+            // A key is handled on the next look.
+            std.sys.write_text("$folder/count", "1")?
+            let _ = std.hot.box_take<Vec<KeyPress>>(at)
+            std.hot.box_put<Vec<KeyPress>>(at, [tapped(124, 0)])
+            look_for_seen(box, { _v => true })
+            assert shown_page(card) == 2
+            // And another key on a later look: the menu's keys did not go away.
+            std.sys.write_text("$folder/count", "2")?
+            let _ = std.hot.box_take<Vec<KeyPress>>(at)
+            std.hot.box_put<Vec<KeyPress>>(at, [tapped(124, 0)])
+            look_for_seen(box, { _v => true })
+            assert shown_page(card) == 3
+            // An entry with a submenu keeps the arrow keys for macOS.
+            assert !press_in_menu_with(card, shortcuts_of(s), tapped(124, 0), true) && shown_page(card) == 3
+            assert press_in_menu_with(card, shortcuts_of(s), tapped(124, 0), false) && shown_page(card) == 1
+        }
+    }
+}
+
+test "the menu with no provider on still has a card whose shortcuts go back and close it" {
+    provide { std.sys.Host, Cocoa, Canvas, KeyEvents, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let cls = canvas_class() ?? return assert false
+        let scene = keys_empty_scene()
+        let found = ""
+        for i in scene.items { if i.shape is .Words { text, .. } { if text == "Turn on a provider in Settings" { found = text.clone() } } }
+        assert found == "Turn on a provider in Settings"
+        let card = canvas_view(cls, scene)
+        let menu = Cocoa.new_obj(Cocoa.menu())
+        let item = Cocoa.new_obj(Cocoa.item())
+        Canvas.set_view(item, card)
+        Cocoa.add_item(menu, item)
+        let s = keyed(Settings { providers: [] }, OPEN_KEYS, 11, PAIR, "B")
+        assert press_in_menu_with(card, shortcuts_of(s), tapped(11, PAIR), false)
+        assert !press_in_menu_with(card, shortcuts_of(s), tapped(19, WITH_COMMAND), false)
+        Cocoa.release(item)
+        Cocoa.release(menu)
+        Cocoa.release(card)
+    }
 }

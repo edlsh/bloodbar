@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -902,8 +903,9 @@ class Desktop(Gtk.Application):
             shutil.rmtree(self.icons, ignore_errors=True)
         if self.feed:
             self.feed.stdin.close()
+        # Asked, not killed: a check then sees to the programs that it started.
         for child in self.processes:
-            child.force_exit()
+            child.send_signal(signal.SIGTERM)
         Gtk.Application.do_shutdown(self)
 
 

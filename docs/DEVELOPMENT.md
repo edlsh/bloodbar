@@ -124,6 +124,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/ci/musl.sh` | Packages the static program for Alpine and other musl systems. `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine. |
 | `tools/check-cli.py PATH_TO_BINARY` | Tests accounts, sources and time limits for one call, and that no program stays behind after a limit. The same sandbox. |
+| `cc -pthread native/stop_test.c -o build/stop_test && build/stop_test` | Tests which programs `native/stop.c` ends, and which it leaves alone. Only small programs of its own. |
 | `tools/check-agents.py PATH_TO_BINARY` | Exercises live process discovery and hook approval, delivery and timeouts. |
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
 | `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON, the file, `--verbose` or the log. It also starts many copies at once and looks for damaged lines in the log, and holds the log to see that no result waits for it. `--show` prints the output. |

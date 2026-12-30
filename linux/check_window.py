@@ -28,6 +28,8 @@ Gdk, GLib, Gtk = desktop.Gdk, desktop.GLib, desktop.Gtk
 
 asked = scratch / "asked"
 asked.write_text("")
+ending = scratch / "ending"
+ending.write_text("")
 standin = scratch / "bloodbar"
 signed = scratch / "signed"
 # While this file exists, every check fails, and with "all" in it also reading what is known.
@@ -37,6 +39,12 @@ slow = scratch / "slow"
 # While this one exists, this build cannot save keys.
 keyless = scratch / "keyless"
 standin.write_text(f"""#!/bin/bash
+if [[ $1 = still-asking ]]; then
+    trap "echo asked-to-end >>'{ending}'; exit" TERM
+    echo runs >>'{ending}'
+    for _ in {{1..100}}; do sleep .1; done
+    exit
+fi
 if [[ $1 = login || $1 = logout ]]; then printf '%s\\n' "$BLOODBAR_HOME" "$@" >'{signed}'; exit; fi
 if [[ $1 = desktop-setup && -e '{keyless}' ]]; then
     '{root}/bloodbar' desktop-setup | jq '.providers |= map(.keys = [] | .keyless = "No keys in this build.")'; exit
@@ -682,6 +690,8 @@ def run():
         return True
     try:
         checks()
+        app.run_cli(["still-asking"], lambda _ok, _value: None)
+        until("the check runs", lambda: ending.read_text() == "runs\n")
         # Without a tray BloodBar ends with its window. The small one does not keep it.
         app.open_small()
         app.window.close()
@@ -700,5 +710,11 @@ GLib.timeout_add(50, run)
 app.run(["bloodbar", "window", "background"])
 if failure:
     raise failure[0]
+# A check that still runs when the window closes is asked to end, so that it can see to its programs. Killed, it could not.
+for _ in range(100):
+    if "asked-to-end" in ending.read_text():
+        break
+    time.sleep(.05)
+assert ending.read_text() == "runs\nasked-to-end\n", ending.read_text()
 assert not app.tray or not left.exists(), "The pictures of the tray are still there"
 print("Window checks passed")

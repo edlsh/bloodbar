@@ -108,6 +108,14 @@ company set for you.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
+**Private when you share your screen.** **Settings → Menu Bar & Menu → Hide personal information** leaves out emails, names and
+organizations, in the menu, in the desktop widget and under Usage in Settings. Accounts get numbers, and errors are shortened.
+Not covered: notices, the command line, the web page (it has its own setting), the Linux window, the quota feed, and what
+you typed in Settings.
+It is off at first.
+
+**Resets your way.** The time left, the time on the clock, or both, under **Resets show** in the same place.
+
 **Made for scripts.** Everything as JSON, and `bloodbar guard` stops a job before a quota runs dry.
 
 <br clear="right">
@@ -117,6 +125,8 @@ company set for you.
 ## Desktop
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
+
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add your balance, or what you spent of a budget. Until you change something, the menu bar stays as it is.
 
 **Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
@@ -227,7 +237,14 @@ or stop the others from refreshing.
 
 The tile shows the account you chose last, and any other one that runs out early.
 
-For Droid, **Source → Browser session** uses only the web sign-in, **API** uses only the key, and **Automatic** tries the key first.
+For Droid, Command Code, Venice and Xiaomi MiMo, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
+**Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
+
+In Safari, BloodBar also reads the access token that Droid's site keeps there, but only if it may already read Safari's cookies. It uses
+that token last, when no other browser sign-in works.
+
+For z.ai, **Options → Server address** is the one server for the quota, the charts and the balance. BloodBar refuses an address of
+the other region, so that your key isn't sent there.
 
 Right-click a provider in the Settings sidebar to refresh the account that needs attention first, sign in, edit a key or open its
 dashboard.

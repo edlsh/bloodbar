@@ -34,6 +34,7 @@ const joined = new Set(["factory", "mistral", "notion"]);
 // What "when" and "then" of the routes in wiring.json mean.
 const routeRules = {
   sakana: { needs: "SAKANA_COOKIE" },
+  mimo: { needs: "MIMO_API_KEY" },
   "vercel-budget": { needs: "VERCEL_ACCESS_TOKEN" },
   "qwencloud-team": { next: true },
 };

@@ -16,6 +16,8 @@ python3 -I tools/check-agents.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-plugins.py build/BloodBar.app/Contents/MacOS/BloodBar
 tools/check-update.sh
 tools/package.sh build/intel/BloodBar.app x86_64
+# GitHub's Macs have Xcode and also build the releases. Without it, a widget cannot offer its choices.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then for app in build/BloodBar.app build/intel/BloodBar.app; do tools/widget.sh choices "$app"; done; fi
 build/intel/BloodBar.app/Contents/MacOS/BloodBar providers --json | jq -e 'any(.[]; .provider == "codex")'
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT

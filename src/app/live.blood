@@ -4,8 +4,8 @@ namespace bloodbar
 
 pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock }
 /// The home folder, BloodBar's own folder, and the environment as "NAME=value". For an added account, `home` is where that
-/// account is signed in and `user` the home folder with the browsers and programs.
-pub struct Place { home: str, folder: str, env: Vec<str> = [], user: str = "", account: str = "", managed: bool = false }
+/// account is signed in and `user` the home folder with the browsers and programs. `until` is when the call has to end, or 0.
+pub struct Place { home: str, folder: str, env: Vec<str> = [], user: str = "", account: str = "", managed: bool = false, until: u64 = 0 }
 /// Whether this is a folder that BloodBar made for an added account, not one of the user's.
 pub fn Place.own(p: Place) -> bool { p.managed && !p.account.is_empty() && p.home == own_folder(p.folder, p.account) }
 pub fn Place.person(p: Place) -> str { if p.user.is_empty() { p.home.clone() } else { p.user.clone() } }
@@ -344,15 +344,17 @@ priv fn ShellPath.old(kept: ShellPath, shell: str, ask: AskShell, now: f64) -> b
 priv fn login_folders(at: Place, ask: AskShell) -> Vec<str> needs { Machine } {
     let shell = if at.var("SHELL").starts_with("/") { at.var("SHELL") } else { "/bin/zsh" }
     let kept = kept_path(at)
-    if kept.old(shell, ask, now_ms()) {
+    if kept.old(shell, ask, now_ms()) && !time_over(at.until) {
         let _ = try std.sys.Fs.make_dir_all(at.folder)
         // Several copies of BloodBar look for their programs at once. One asks, and the others wait for its answer.
-        if (try std.sys.Fs.lock_path_within("${at.folder}/$SHELL_PATH", std.time.seconds(5))) is .Ok(lock) {
+        if (try std.sys.Fs.lock_path_within("${at.folder}/$SHELL_PATH", std.time.nanos(room(at.until, 5000000000)))) is .Ok(lock) {
             defer std.sys.Fs.Lock.release(move lock)
             kept = kept_path(at)
-            if kept.old(shell, ask, now_ms()) {
-                kept = ShellPath { at: now_ms(), shell: shell.clone(), path: shell_path(at, shell) }
-                provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+            if kept.old(shell, ask, now_ms()) && !time_over(at.until) {
+                if shell_path(at, shell) is .Some(path) {
+                    kept = ShellPath { at: now_ms(), shell: shell.clone(), path }
+                    provide { Memory.File(at.folder, "") } { Memory.keep(SHELL_PATH, std.json.encode(kept)) }
+                }
             }
         }
     }
@@ -378,20 +380,22 @@ priv fn marked_path(text: [u8]) -> str {
 }
 // Starts the shell as a new terminal window would, but in a session of its own, so that it cannot take over a terminal. What its
 // startup files print is before the marks, and may end without a line break. Whatever they started ends with it.
-priv fn shell_path(at: Place, shell: str) -> str needs { Machine } {
-    if !can_run(shell) { return "" }
+// Nothing when the call had to end before the shell answered: remembered, that would hide the programs for a day.
+priv fn shell_path(at: Place, shell: str) -> Option<str> needs { Machine } {
+    if !can_run(shell) { return .Some("") }
+    let limit = room(at.until, SHELL_LIMIT)
     let cmd = std.sys.command(shell)
     // csh and tcsh take "-l" only alone. Without it they skip ~/.login.
     let name = shell.split("/")[shell.split("/").len() - 1]
     cmd.args = if name == "csh" || name == "tcsh" { ["-i", "-c"] } else { ["-l", "-i", "-c"] }
     cmd.args.push("echo; echo $PATH_MARK; /usr/bin/printenv PATH; echo $PATH_MARK")
     cmd.cwd = at.person()
-    cmd.timeout_ns = SHELL_LIMIT
+    cmd.timeout_ns = limit
     let env: Vec<str> = ["HOME=${at.person()}", "SHELL=$shell", "TERM=dumb", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
     for name in ["USER", "LOGNAME", "TMPDIR", "LANG"] { let value = at.var(name); if !value.is_empty() { env.push("$name=$value") } }
     cmd.env = .Some(env)
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return "" }
-    let until = std.sys.Clock.now() + SHELL_LIMIT
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return .Some("") }
+    let until = std.sys.Clock.now() + limit
     let text = std.bytes.Bytes.new()
     let out = ""
     while out.is_empty() && std.sys.Clock.now() < until && text.len() < 262144 {
@@ -400,21 +404,22 @@ priv fn shell_path(at: Place, shell: str) -> str needs { Machine } {
         if n == 0 { break }
     }
     std.sys.IoChild.abort(move child)
-    out
+    if out.is_empty() && time_over(at.until) { .None } else { .Some(out) }
 }
 priv const SHELL_LIMIT: u64 = 3000000000
 // Agents need the user's environment, with a PATH that finds their own helpers. They run in BloodBar's folder,
 // away from any project's settings.
-priv fn tool_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> std.sys.Command {
+priv fn tool_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> std.sys.Command needs { std.sys.Clock } {
     let cmd = std.sys.command(program.path)
     cmd.args = args.clone()
     cmd.cwd = at.folder.clone()
-    cmd.timeout_ns = seconds * 1000000000
+    cmd.timeout_ns = room(at.until, seconds * 1000000000)
     let env: Vec<str> = ["PATH=${std.text.join(program.folders, ":")}", "NO_COLOR=1", "TERM=dumb"]
     for e in at.env { if !e.starts_with("PATH=") && !e.starts_with("NO_COLOR=") && !e.starts_with("TERM=") { env.push(e.clone()) } }
     cmd.env = .Some(env)
     cmd
 }
+priv const BROWSER_WAIT: u64 = 2000000000
 // What usually opens a browser does nothing.
 priv const BROWSER_NAMES: [str; 2] = ["open", "xdg-open"]
 priv fn browser_shut(folder: str, nothing: str) -> bool needs { std.sys.Fs } {
@@ -422,14 +427,14 @@ priv fn browser_shut(folder: str, nothing: str) -> bool needs { std.sys.Fs } {
     true
 }
 /// Puts the links in place that keep a check from opening a browser. Says which step failed and why, or nothing when they are there.
-pub fn browser_guard(data: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+pub fn browser_guard(data: str, wait: u64 = BROWSER_WAIT) -> str needs { std.sys.Fs, std.sys.Clock } {
     let folder = "$data/no-browser"
     // Some Linux systems have it only in /bin.
     let nothing = if std.sys.Fs.exists("/usr/bin/false") ?? false { "/usr/bin/false" } else { "/bin/false" }
     if browser_shut(folder, nothing) { return "" }
     if (try std.sys.Fs.make_dir_all(data)) is .Err(e) { return "data folder: $e" }
     // Several copies of BloodBar can be here at once. One makes the links, and the others wait for it.
-    let lock = match try std.sys.Fs.lock_path_within(folder, std.time.seconds(2)) { .Ok(x) => x, .Err(e) => return if browser_shut(folder, nothing) { "" } else { "lock: $e" } }
+    let lock = match try std.sys.Fs.lock_path_within(folder, std.time.nanos(wait)) { .Ok(x) => x, .Err(e) => return if browser_shut(folder, nothing) { "" } else { "lock: $e" } }
     defer std.sys.Fs.Lock.release(move lock)
     if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { return "folder: $e" }
     for name in BROWSER_NAMES {
@@ -445,7 +450,7 @@ pub fn browser_guard(data: str) -> str needs { std.sys.Fs, std.sys.Clock } {
 }
 // For a check, which must not open a sign-in page. Only a click on Sign In may do that.
 priv fn check_command(at: Place, program: Program, args: Vec<str>, seconds: u64) -> Option<std.sys.Command> needs { Machine } {
-    if !browser_guard(at.folder).is_empty() { return .None }
+    if !browser_guard(at.folder, room(at.until, BROWSER_WAIT)).is_empty() { return .None }
     let folder = "${at.folder}/no-browser"
     let folders: Vec<str> = [folder.clone()]
     for f in program.folders { folders.push(f.clone()) }
@@ -487,16 +492,20 @@ pub layer Tool.Mac(at: Place, ask: AskShell): Tool needs { Machine } {
     }
     fn there(path: str) -> bool { match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(_) => true, .Err(e) => !(e.kind is .NotFound) } }
     fn run(program: str, args: Vec<str>, seconds: u64, limit: u64) -> Ran {
+        if time_over(at.until) { return Ran { found: true, code: 255, late: true } }
         run_tool(at, program, program_folders(at.person(), at.var("PATH")), app_folders(at), ask, args, seconds, limit)
     }
-    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> { talk_with(at, find_tool(at, program, ask) ?? return [], args, lines, last, seconds) }
+    fn converse(program: str, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> {
+        if time_over(at.until) { return [] }
+        talk_with(at, find_tool(at, program, ask) ?? return [], args, lines, last, seconds)
+    }
 }
 /// Sends lines to a program for a check and collects its lines until the answer with the last ID arrives.
 pub fn talk_with(at: Place, found: Program, args: Vec<str>, lines: Vec<str>, last: str, seconds: u64) -> Vec<str> needs { Machine } {
     let out: Vec<str> = []
     let cmd = check_command(at, found, args, seconds) ?? return out
     let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return out }
-    let until = std.sys.Clock.now() + seconds * 1000000000
+    let until = std.sys.Clock.now() + room(at.until, seconds * 1000000000)
     let text = std.bytes.Bytes.new()
     let sent = (try child.write_all("${std.text.join(lines, "\n")}\n")).is_ok()
     let done = !sent

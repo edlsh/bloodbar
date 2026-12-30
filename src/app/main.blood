@@ -22,6 +22,8 @@ bloodbar serve [--port 8080] [--host 127.0.0.1] [--allow-plain-http] [--refresh-
                                                    from $$BLOODBAR_DASHBOARD_TOKEN
 bloodbar guard --provider ID [--min-remaining 10] [--window session|weekly] [--fail-open] [--json]
                [--account NAME|--account-index N] [--source auto|api|cli|...] [--timeout SECONDS]
+bloodbar diagnose [--provider ID|both|all] [--json] [--pretty] [--output FILE]     asks now and says what was tried, without
+                                                   keys, account names or answers, so you can send it to someone
 bloodbar providers [--json]                        every provider, and what it needs
 bloodbar enable|disable --provider ID
 bloodbar source --provider ID --set auto|api|cli|oauth|web|...
@@ -155,10 +157,12 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
     defer free_settings(move held)
     let .Some(s) = load_settings(folder) else { return refuse(o, UNREADABLE) }
     let news = ""
+    let before: Option<Settings> = .None
     match o.command {
         "account" => {
             if o.verb == "remove" {
                 if !s.accounts.contains(target) { return refuse(o, "This account no longer exists.") }
+                before = .Some(s.clone())
                 remove_account(mut s, target)
             } else if o.verb == "add" {
                 let problem = add_account(mut s, id, o.flag("name"))
@@ -204,6 +208,7 @@ priv fn change_settings(at: Place, o: Options) -> u8 needs { std.sys.Stdio, std.
     if !save_settings(folder, s) { return refuse(o, "Could not save the settings.") }
     // Not on standard output, which the Linux desktop reads as JSON.
     if !news.is_empty() { std.sys.Stdio.eprintln(news) }
+    if before is .Some(old) { drop_details(folder, old, target) }
     if removing && !drop_own_folder(folder, target) { return refuse(o, "The account was removed, but some of its private files could not be deleted.") }
     0
 }
@@ -284,6 +289,10 @@ priv fn call_flags(o: Options) -> CallFlags { CallFlags { provider: o.flag("prov
 priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, Crypt, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     let id = o.flag("provider")
     let guard_mode = o.command == "guard"
+    let diagnoses = o.command == "diagnose"
+    if diagnoses { let stray = stray_in_diagnose(o.flags.keys_view()); if !stray.is_empty() { return refuse(o, stray) } }
+    // Raw reports, which have the service's words and account names in them, so never for diagnose.
+    let lines = o.on("lines") && !diagnoses
     let call = match one_call(saved, call_flags(o)) { .Ok(x) => x, .Err(why) => return refuse(o, why) }
     let s = call.s.clone()
     let ids = call.ids.clone()
@@ -300,9 +309,9 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
     let limit = if o.command == "allow" { 0.0 } else { limit_of(o.flag("timeout")) ?? return refuse(o, LIMITS) }
     let until = end_after(limit)
     // Each provider then has a program of its own that can be stopped.
-    let apart = limit > 0.0 && !o.on("lines")
+    let apart = limit > 0.0 && !lines
     if apart {
-        let ask = CopyAsk { want: if o.on("no-cost") { .Quota } else { .All }, check: guard_mode, fresh: o.on("fresh"), source: o.flags.lookup("source") }
+        let ask = CopyAsk { want: if o.on("no-cost") || diagnoses { .Quota } else { .All }, check: guard_mode, fresh: o.on("fresh"), source: o.flags.lookup("source") }
         reports = collect_with(std.sys.Process.self_path() ?? "", at, ids, ask, limit) ?? return 130
     }
     for x in if apart { [] } else { ids.clone() } {
@@ -316,10 +325,12 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
             if x == "claude" && switcher_on(s, SWAP) { let _ = find_tool(place, switcher_program(s, place, SWAP), ask) }
         }
         let r = provide { Tool.Mac(place, ask), Memory.File(at.folder, account_of(x)) } { provide { Http.Until(until), Memory.Until(until) } { fetch_report(x, s, place, item, o.on("fresh"), mut keys) } }
-        if r.usage.is_none() && time_over(until) { r = timed_out(x, r.at) }
+        // What was tried until then says what took so long.
+        if r.usage.is_none() && time_over(until) { r = Report { details: r.details.clone(), ..timed_out(x, r.at) } }
+        if !guard_mode { add_programs(mut r, place) }
         // Whoever set the limit has at least the quota when the rest takes too long.
-        if until > 0 && !guard_mode { say(std.json.encode(r)) }
-        if !guard_mode && !time_over(until) {
+        if lines && until > 0 && !guard_mode { say(std.json.encode(r)) }
+        if !guard_mode && !diagnoses && !time_over(until) {
             if !o.on("no-cost") { provide { Http.Until(until) } { scan_costs(mut r, place) } }
             r.switchers = provide { Tool.Mac(place, ask) } { claude_switchers(r, s, place) }
             if s.incidents {
@@ -329,10 +340,16 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
             }
         }
         // For the menu: what is done is safe, whatever happens to the next provider.
-        if o.on("lines") { say(std.json.encode(r)) }
+        if lines { say(std.json.encode(r)) }
         reports.push(r)
     }
-    if o.on("lines") { return 0 }
+    if lines { return 0 }
+    if diagnoses {
+        let text = diagnose_text(reports, o.on("json"), o.on("pretty"))
+        if o.on("output") { if (try write_private(o.flag("output"), std.bytes.of_str(text).view_of())).is_err() { return refuse(o, "Could not write ${o.flag("output")}. Its folder must exist.") } }
+        else if (try std.sys.Stdio.write_out(text)).is_err() { return 1 }
+        return if reports.any({ r => r.usage.is_none() }) { 3 } else { 0 }
+    }
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
     if guard_mode {
         let least_left = if o.on("min-remaining") { to_number(o.flag("min-remaining")) } else { 10.0 }
@@ -342,7 +359,7 @@ priv fn query(saved: Settings, at: Place, o: Options) -> u8 needs { Keys, Http, 
         if o.on("json") { show_json(d, o) } else { say(guard_line(d, now)) }
         return d.exitCode
     }
-    if o.on("json") { show_json(reports, o) }
+    if o.on("json") { show_json(without_details(reports), o) }
     let code: u8 = 0
     for r in reports {
         if r.usage.is_none() { code = 3 }
@@ -530,7 +547,7 @@ pub fn main() -> u8 {
         }
         if is_headless(o.command) { return headless_command(o.command, program, at, s, headless_flags(o)) }
         match o.command {
-            "" | "usage" | "guard" | "allow" => {
+            "" | "usage" | "guard" | "allow" | "diagnose" => {
                 sweep_requests(at.folder, std.sys.Clock.wall().ns)
                 sweep_switches(at, std.sys.Clock.wall().ns)
                 let _ = try std.sys.Fs.make_dir_all(at.folder)

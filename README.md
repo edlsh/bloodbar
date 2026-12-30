@@ -95,7 +95,8 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 **Will it last?** A mark on each bar shows where even use would be. A line in red says when you will run out at this speed.
 The chart icon shows it over time.
 
-**What it costs.** Spend per day and model, from the Codex and Claude logs on your Mac, LiteLLM and Cloudflare AI Gateway.
+**What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
+Cloudflare AI Gateway.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
@@ -126,7 +127,7 @@ It is off at first.
 
 **One drop or one icon per provider.** On macOS, open **Settings → Menu Bar & Menu → One icon per provider**. The compact menu stays the default. In separate mode, each icon opens just that provider and its accounts. Switch back at any time without changing your provider order.
 
-**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add your balance, or what you spent of a budget. Until you change something, the menu bar stays as it is.
+**Your choice of figure.** Open a provider in Settings and choose **Quota in the menu bar**, such as the week instead of the session. The drop and its percentage both follow it. **Menu Bar & Menu** can also add a name, which quota it is, your pace, a small bar, the time until the reset or until it runs out, your balance, or what you spent of a budget. A provider can have a text of its own. Until you change something, the menu bar stays as it is.
 
 **Desktop widgets.** [Four widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, or one account at a time with arrows to the others. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
@@ -421,7 +422,8 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 ```sh
 bloodbar usage                                       # everything that is on; add --json for scripts
 bloodbar cost                                        # Codex and Claude, last 30 days
-bloodbar guard --provider claude --window session --min-remaining 20 && ./long-job.sh
+bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
+bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
 bloodbar login --provider factory@Work --with web    # or save the key in Settings
@@ -432,10 +434,11 @@ bloodbar dashboard --identity none --pretty          # JSON snapshot without ide
 bloodbar sessions                                    # running Codex, Claude, Pi and OMP agents, working or waiting
 bloodbar hooks list                                  # local event rules, disabled by default
 bloodbar plugins list                                # local JavaScript and TypeScript providers
-bloodbar help
+bloodbar help                                        # or bloodbar usage --help for one command
 ```
 
-`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up.
+`bloodbar guard` looks only at the window you name, so `--window session` can say ok while the week is used up. With `--timeout`, a slow service
+ends in exit code 69 after that many seconds; without it, a check can take minutes.
 
 **When a provider fails,** its page in Settings has **Details of this check**: the sources that BloodBar tried, the servers with their
 HTTP status, the browsers it searched, and which program it uses. You can copy them or save them as a file in the settings folder. They

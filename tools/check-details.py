@@ -83,6 +83,25 @@ def main():
         # `usage --json` is for programs, which should not have to know the details.
         if '"details":{' in run("usage", "--json", "--no-cost", "--provider", "codex").stdout:
             bad.append("usage --json has the record of the check")
+        # With a time limit each provider has a copy of its own. A program that hangs must not make its provider disappear.
+        usual = (tools / "codex").read_text()
+        (tools / "codex").write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+        late = run("diagnose", "--timeout", "3", "--provider", "codex,claude")
+        clean("the output with a time limit", late.stdout + late.stderr)
+        for words in ("Codex: ", "Claude: no connection"):
+            if words not in late.stdout:
+                bad.append(f"with --timeout the output lacks {words!r}: {late.stdout[:300]}")
+        if late.returncode != 3:
+            bad.append(f"exit code {late.returncode} instead of 3 with --timeout: {late.stderr[:300]}")
+        (tools / "codex").write_text(usual)
+        if '"details":{' in run("usage", "--json", "--no-cost", "--timeout", "20", "--provider", "codex").stdout:
+            bad.append("usage --json --timeout has the record of the check")
+        one = run("diagnose", "--provider", "claude", "--account", "Ada Private")
+        clean("the output for one account", one.stdout + one.stderr)
+        if "Claude, an added account" not in one.stdout or "Codex" in one.stdout:
+            bad.append(f"--account does not choose the account: {(one.stdout + one.stderr)[:300]}")
+        if "--output FILE" not in run("diagnose", "--help").stdout:
+            bad.append("diagnose --help does not explain its flags")
         if "--show" in sys.argv:
             print(said.stdout)
         if bad:

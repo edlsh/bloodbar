@@ -52,7 +52,7 @@ bloodbar hooks watch --interval 300 --provider claude@Work --json
 bloodbar hooks disable
 ```
 
-**Test runs the program** with sample data. The Mac menu runs approved rules during refresh. On a headless or Linux host run `watch` continuously instead. Don't run both for the same account: each keeps its own history. Watch asks enabled accounts every five minutes by default, minimum one minute. Repeat `--provider` to select accounts; `both` means Codex and Claude, `all` means all built-in providers.
+**Test runs the program** with sample data. The Mac menu runs approved rules during refresh. On a headless or Linux host run `watch` continuously instead. Don't run both for the same account: each keeps its own history. Watch asks enabled accounts every five minutes by default, minimum one minute. Repeat `--provider` to select accounts; `both` means Codex and Claude, `all` means all built-in providers. CodexBar's names work too, such as `z.ai`, and so does `droid`.
 
 | Event | When |
 | --- | --- |

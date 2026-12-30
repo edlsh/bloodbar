@@ -242,12 +242,14 @@ The tile shows the account you chose last, and any other one that runs out early
 
 For Droid, Command Code, Venice, Xiaomi MiMo and Groq, **Source → Browser session** uses only the web sign-in and **API** uses only the key.
 **Automatic** tries the key first. For Venice it never reads a browser, so choose **Browser session** to see a subscription's credits.
-For Groq, **Automatic** reads the browser when there is no key or the key gives no figures. Only Enterprise keys give live rates; the
-browser session shows spend, tokens and models of the last 30 days for every account.
+For Groq, **Automatic** uses the browser when there is no key or the key gives no figures, but only if another provider that is on
+already reads your browsers, or you turn on **Use browser sign-in** for Groq. Only Enterprise keys give live rates; the browser
+session shows spend, tokens and models of the last 30 days (UTC) for every account.
 
 Kilo's settings list your organizations after **Check Now**. Turn one on to see its credits next to your personal account.
 
-For Grok Build (Cursor), the list of browser profiles shows the account of each one after **Check Now**.
+For Grok Build (Cursor), the list of browser profiles shows the account of each one after **Check Now**, also while the figures come
+from the app.
 
 Augment: **Refresh Session** in the menu asks its site about your browser session at once. **Keep the browser session alive** does so
 during the usual checks, at most every 30 minutes. It is off by default.

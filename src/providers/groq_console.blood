@@ -38,28 +38,24 @@ priv fn groq_exchange(ctx: Ctx, session: str) -> (str, str) needs { Net } fails 
     if jwt.is_empty() { fail garbled("Groq's sign-in service gave no token.") }
     (jwt, data.get("member").get("email_address").text() ?? "")
 }
-/// The day of a row. Groq adds up whole days, and one that begins at midnight UTC would be the day before in America.
-priv fn groq_day(seconds: f64) -> str needs { std.sys.Clock } {
-    let t = seconds * 1000.0
-    if std.f64.floor(t / DAY) * DAY == t { iso_day(t) } else { local_day(t) }
-}
 priv fn groq_activity(ctx: Ctx, jwt: str, email: str) -> Snapshot needs { Net } fails { Failure } {
     let organization = groq_organization(jwt)
     if organization.is_empty() { fail expired("The Groq console session names no organization. Sign in at console.groq.com again.") }
-    let here = std.f64.floor((ctx.now + offset(ctx.now)) / DAY) * DAY
-    let today = here - offset(here - offset(ctx.now))
-    let from = show_num(std.f64.floor(local_days(today, 1.0 - GROQ_DAYS) / 1000.0))
-    let to = show_num(std.f64.floor(local_days(today, 1.0) / 1000.0))
+    // Groq adds up whole days in UTC. Days of this Mac would put a part of each one on the wrong day.
+    let today = std.f64.floor(ctx.now / DAY) * DAY
+    let from = show_num((today - (GROQ_DAYS - 1.0) * DAY) / 1000.0)
+    let to = show_num((today + DAY) / 1000.0)
     let r = ctx.reach(ask("$GROQ_PLATFORM/$organization/activity?start_date=$from&end_date=$to").within(20).with("Authorization", "Bearer $jwt").with("Accept", "application/json"), "Groq")?
     if refused(r, GROQ_ENDED, "Groq console API error: HTTP ${r.status}.") is .Some(f) { fail f }
     let bad = garbled("Groq's console gave an answer that cannot be read.")
     let d = r.json(bad)?
     if !J.of(d).get("data").is_list() { fail bad }
-    let h = History { historyDays: GROQ_DAYS, historyLabel: "Last 30 days", windowEnd: local_day(ctx.now) }
+    let h = History { historyDays: GROQ_DAYS, historyLabel: "Last 30 days", windowEnd: iso_day(today) }
     let name = ""
     let total = 0.0
     let requests = 0.0
     let cached = 0.0
+    let unpriced = 0.0
     for x in J.of(d).get("data").list() {
         let at = x.get("timestamp").num() ?? fail bad
         if !valid_date(at * 1000.0) { fail bad }
@@ -67,8 +63,15 @@ priv fn groq_activity(ctx: Ctx, jwt: str, email: str) -> Snapshot needs { Net } 
         let input = most(0.0, x.get("n_context_tokens_total").num() ?? 0.0)
         let fresh = most(0.0, x.get("n_non_cached_context_tokens_total").num() ?? input)
         let e = Entry {
-            date: groq_day(at), model: .Some(x.get("model").text() ?? "unknown"), inputTokens: input, outputTokens: most(0.0, x.get("n_generated_tokens_total").num() ?? 0.0)
-            requests: most(0.0, x.get("num_requests").num() ?? 0.0), cost: most(0.0, x.get("cost").num() ?? 0.0)
+            date: iso_day(at * 1000.0), model: .Some(x.get("model").text() ?? "unknown"), inputTokens: input, outputTokens: most(0.0, x.get("n_generated_tokens_total").num() ?? 0.0)
+            requests: most(0.0, x.get("num_requests").num() ?? 0.0), cost: x.get("cost").loose() ?? -1.0
+        }
+        if e.cost < 0.0 {
+            // Unknown is not free.
+            e.cost = 0.0
+            let n = if e.requests >= 1.0 { std.f64.floor(least(e.requests, 1000000000000.0)) } else if e.inputTokens + e.outputTokens > 0.0 { 1.0 } else { 0.0 }
+            e.unpricedRequestCount = some_count(n.to_u64())
+            unpriced += n
         }
         total += e.cost
         requests += e.requests
@@ -77,9 +80,10 @@ priv fn groq_activity(ctx: Ctx, jwt: str, email: str) -> Snapshot needs { Net } 
     }
     // Spend, tokens, models and days come from the history. These two are not in it.
     let rows: Vec<Row> = [Row { secondaryValue: .Some("Last 30 days"), ..row("Requests", number(requests)) }]
+    if unpriced > 0.0 { rows.push(row("Price not known", "${number(unpriced)} request${if unpriced == 1.0 { "" } else { "s" }}")) }
     if cached > 0.0 { rows.push(row("Cached input", "${number(cached)} tokens")) }
     Snapshot {
-        cost: .Some(Cost { used: total, period: .Some("Last 30 days") }), costUsage: .Some(h), details: [section("Usage summary", rows)]
+        cost: if total == 0.0 && unpriced > 0.0 { .None } else { .Some(Cost { used: total, period: .Some("Last 30 days (UTC)") }) }, costUsage: .Some(h), details: [section("Usage summary", rows)]
         identity: .Some(Identity { loginMethod: .Some("Console"), organization: some(name), email: some(email), accountID: .Some(organization) })
     }
 }

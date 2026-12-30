@@ -170,6 +170,8 @@ pub fn bar_to_open(groups: Vec<str>, last: str) -> Option<u64> {
 }
 /// Does what a shortcut asked for since the last call. `click` opens the menu of an icon and comes back when it is closed.
 pub fn follow_keys(to: u64, mut state: State, bars: Vec<Bar>, folder: str, click: |Obj| -> ()) -> str needs { Cocoa, Canvas, HotKeys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // Settings may have removed the shortcut or cleared the turned icon.
+    turn_back(mut state, state.settings.clone(), folder)
     let (asked, last) = with_watch(to) { mut w =>
         // Also after a notification that Settings started or stopped recording.
         if w.open { w.closed(state.settings, to) } else { w.settle(state.settings, to) }
@@ -179,7 +181,7 @@ pub fn follow_keys(to: u64, mut state: State, bars: Vec<Bar>, folder: str, click
         click(bars[i].status)
         let _ = with_watch(to) { mut w => w.closed(state.settings, to) }
     } }
-    if asked == ICON_KEYS && !state.settings.separateIcons && bars.len() > 0 { turn_icon(mut state, bars[0].card, folder) }
+    if asked == ICON_KEYS && turns_icon(state.settings) && bars.len() > 0 { turn_icon(mut state, bars[0].card, folder) }
     asked
 }
 /// Opens the menu as a click on the icon does.
@@ -187,8 +189,18 @@ pub fn click_status(status: Obj) needs { Cocoa, KeyEvents } { KeyEvents.click(Co
 
 /// The account in the icon: the one that the shortcut turned to, or the first.
 pub fn icon_account(s: Settings, turned: str) -> str { if s.providers.contains(turned) { turned.clone() } else { s.providers.get_cloned(0) ?? "" } }
-/// The account that an icon stands for. An icon of one provider shows the page of its menu.
-pub fn bar_account(state: State, group: str, pages: Vec<str>, page: u64) -> str { if group.is_empty() { icon_account(state.settings, state.turned) } else { pages[page - 1].clone() } }
+/// Whether the shortcut can turn the combined icon: one provider, and the icon shows the first provider in the list or the one chosen
+/// in the menu. With several providers in one icon, the app in front or the closest limit, it does nothing.
+pub fn turns_icon(s: Settings) -> bool { !s.separateIcons && s.providers.len() > 0 && bar_wall(s).is_empty() && (s.barSource == "first" || s.barSource == "chosen") }
+/// Whether the icon is on the provider that the shortcut turned to, and the shortcut is still there.
+pub fn icon_turned(s: Settings, turned: str) -> bool { !turned.is_empty() && s.providers.contains(turned) && turns_icon(s) && shortcuts_of(s).of(ICON_KEYS).is_some() }
+/// The provider that the shortcut turned the icon to, when Settings should show it, or "".
+pub fn turned_shown(folder: str, s: Settings) -> str needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("$folder/state.json", 262144) else { return "" }
+    let .Ok(m) = try std.json.decode_bytes<Map<str, str>>(b) else { return "" }
+    let id = m.lookup(ICON_SHOWS) ?? ""
+    if icon_turned(s, id) { id } else { "" }
+}
 /// The next provider in the order of the list, with the account that the user chose in the menu.
 pub fn next_in_icon(s: Settings, now: str, selected: Vec<str>) -> str {
     let kinds = provider_groups(s.providers)
@@ -203,16 +215,29 @@ pub fn next_in_icon(s: Settings, now: str, selected: Vec<str>) -> str {
     }
     first
 }
-/// Somebody who puts another provider first wants to see that one in the icon.
-pub fn turn_back(mut state: State, new: Settings, folder: str) needs { std.sys.Fs, std.sys.Clock } { if state.settings.providers.get_cloned(0) != new.providers.get_cloned(0) { keep_turned(mut state, "", folder) } }
+/// The icon turns back when the shortcut is removed, its way of choosing changes, or the provider is off. Another first provider or
+/// another first-provider choice keeps the provider that the shortcut turned to.
+pub fn turn_back(mut state: State, new: Settings, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    let kept = provide { Memory.File(folder, "") } { Memory.recall(ICON_SHOWS) }
+    let want = if icon_turned(new, kept) { kept.clone() } else { "" }
+    if state.turned != want || kept != want { keep_turned(mut state, want, folder) }
+}
 priv fn keep_turned(mut state: State, id: str, folder: str) needs { std.sys.Fs, std.sys.Clock } {
     if state.turned == id { return }
     state.turned = id.clone()
     provide { Memory.File(folder, "") } { Memory.keep(ICON_SHOWS, id) }
 }
+priv fn shown_account(v: Obj) -> str needs { Cocoa, Canvas } {
+    let .Some(d) = card_deck_of(v) else { return "" }
+    let page = shown_page(v)
+    if page >= 1 && page <= d.pages.len() { d.pages[page - 1].clone() } else { "" }
+}
 priv fn turn_icon(mut state: State, card: Option<Obj>, folder: str) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
     let selected = if card is .Some(v) { menu_state(v).selected } else { [] }
-    let next = next_in_icon(state.settings, icon_account(state.settings, state.turned), selected)
+    // With "the one chosen in the menu", the page that the menu shows is the one that the shortcut turns from.
+    let shown = if card is .Some(v) { shown_account(v) } else { "" }
+    let now = if state.settings.barSource == "chosen" && state.settings.providers.contains(shown) { shown } else { icon_account(state.settings, state.turned) }
+    let next = next_in_icon(state.settings, now, selected)
     keep_turned(mut state, if next == icon_account(state.settings, "") { "" } else { next.clone() }, folder)
     // The menu opens with the same provider.
     if card is .Some(v) { if card_deck_of(v) is .Some(d) { for i in 0..d.pages.len() { if d.pages[i] == next { open_page(v, d, i + 1) } } } }
@@ -342,5 +367,7 @@ pub fn watch_keys(folder: str) -> Option<Obj> needs { Cocoa, Canvas } {
     Cocoa.register(cls)
     let who = Cocoa.new_obj(cls)
     Canvas.note_observe(Canvas.note_center(Canvas.note_center_class()), who, Cocoa.selector(c"bloodbarKeyDoor:"), ns(keys_note(folder)), .None)
+    // Kept at the app for as long as it runs.
+    Canvas.attach(Cocoa.shared(Cocoa.application()), Cocoa.selector(c"bloodbarKeyWatcher"), .Some(who), 1)
     .Some(who)
 }

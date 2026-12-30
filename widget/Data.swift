@@ -14,7 +14,20 @@ struct WidgetItem: Codable, Equatable {
     var at: Double
     var resetsAt: Double?
 
+    /// The figure of an account that has none.
+    static let unknown = "–"
+
     var reset: Date? { resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+}
+
+extension WidgetData {
+    init(items: [WidgetItem]) { version = 1; showUsed = false; more = 0; self.items = items }
+
+    /// The kinds of widgets that can look different now. macOS redraws each only a few dozen times a day. Which account a widget is set to
+    /// does not count here, so a change of one account also redraws the widgets of the others.
+    static func redrawn(quotas: SharedCopy.Change, figures: SharedCopy.Change, large: Bool) -> [String] {
+        (quotas == .visible || (figures == .visible && large) ? ["BloodBarQuotas"] : []) + (figures == .visible ? ["BloodBarAccount", "BloodBarAccounts", "BloodBarSwitch"] : [])
+    }
 }
 
 struct WidgetData: Codable, Equatable {
@@ -82,19 +95,25 @@ struct SharedCopy {
         self.folder = folder
     }
 
-    func read() -> WidgetData? {
+    func read() -> WidgetData? { contents(of: file, most: WidgetData.mostBytes).flatMap(WidgetData.init(text:)) }
+
+    func contents(of file: URL, most: Int) -> Data? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        return (try? handle.read(upToCount: WidgetData.mostBytes + 1)).flatMap(WidgetData.init(text:))
+        return try? handle.read(upToCount: most + 1)
+    }
+
+    func replace(_ file: URL, with text: Data) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try text.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     func write(_ text: Data) throws -> Change {
         guard let new = WidgetData(text: text) else { throw CocoaError(.coderInvalidValue) }
         let old = read()
         if old == new { return .none }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try text.write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try replace(file, with: text)
         return old.map(new.looksLike) == true ? .unseen : .visible
     }
 }

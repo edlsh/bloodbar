@@ -482,6 +482,123 @@ test "the window reads the logs of the folder it was given, not those of another
     }
 }
 
+priv fn sheet_shared_log(dir: str, id: str, output: u64, at: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/-p")?
+    std.sys.write_text("$dir/-p/$id.jsonl", "{\"type\":\"assistant\",\"timestamp\":\"${iso(at)}\",\"sessionId\":\"$id\",\"requestId\":\"q$id\",\"message\":{\"id\":\"m$id\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10,\"output_tokens\":$output,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n")?
+}
+priv fn sheet_hanging_reader(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let program = "$folder/reader"
+    program_file(program, "#!/bin/bash\nset -m\n/bin/sh -c '/bin/sleep 60 & echo $$! >> \"$$0\"; echo $$$$ >> \"$$0\"; wait' '$folder/started' &\nwait\n")?
+    program
+}
+test "an account that shares another's log folder counts once in the window" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window shared")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let data = "$home/data"
+        let work = "$home/work"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        sheet_shared_log("$home/.claude/projects", "a", 1000, now - 1000.0)?
+        sheet_shared_log("$home/.claude/projects", "b", 20000, now - 1000.0)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.symlink("$home/.claude/projects", "$work/projects")?
+        let s = Settings { providers: ["claude", "claude@Work"].to_vec(), accounts: ["claude@Work"].to_vec() }
+        s.values.insert(secret_name("claude@Work", FOLDER), work.clone())
+        assert save_settings(data, s)
+        let base = Place { home: home.clone(), folder: data.clone(), env: ["HOME=$home"] }
+        let zone = zone_name()
+        let today = cost_day_name(now, zone)
+        let owners = log_owners("claude", base.clone(), s.clone())
+        let costs = cost_history(cost_scan("claude", "", home, data, logs_env(base.clone()), now, zone, ACTIVITY_DAYS, 60000.0, owners), today) ?? History { historyDays: 30.0, historyLabel: "", windowEnd: today.clone() }
+        let one = 0.0
+        for e in costs.entries { one += e.cost }
+        assert one > 0.0
+        // An old cost file and report of the added account have these same logs.
+        let _ = cost_scan("claude", "Work", work, data, [Header { name: "CLAUDE_CONFIG_DIR", value: work.clone() }], now, zone, ACTIVITY_DAYS, 60000.0)
+        let main_report = Report { provider: "claude", at: now, usage: .Some(Snapshot {}), costs: .Some(costs.clone()) }
+        let stale = Report { provider: "claude@Work", at: now, usage: .Some(Snapshot {}), costs: .Some(costs), activity: Vec.filled(ACTIVITY_DAYS, 1.0) }
+        std.sys.write_text("$data/reports.json", std.json.encode([main_report, stale].to_vec()))?
+        let x = SpendDesk { settings: s, at: base, today: today.clone(), began: 1.0 }
+        x.load(now)
+        assert x.steps.len() == 1 && x.steps[0].id == "claude" && x.files.len() == 1 && x.files[0].id == "claude"
+        for r in x.reports { if r.provider == "claude@Work" { assert r.costs.is_none() && r.activity.is_empty() && r.hint == "Shares its history with Claude. Costs are counted there." } }
+        let l = sheet_ledger(x)
+        assert l.sources.len() == 1 && l.sources[0].id == "claude" && std.f64.abs(l.sum(l.whole(), 0).cost - one) < 0.000001
+    }
+}
+test "the window's own log reading keeps each account's folders apart" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window owners")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let data = "$home/data"
+        let work = "$home/.claude-swap-backup/sessions/1-work"
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        sheet_shared_log("$home/.claude/projects", "main", 1000, now - 1000.0)?
+        sheet_shared_log("$work/projects", "work", 20000, now - 1000.0)?
+        let s = Settings { providers: ["claude", "claude@Work"].to_vec(), accounts: ["claude@Work"].to_vec() }
+        s.values.insert(secret_name("claude@Work", FOLDER), work.clone())
+        assert save_settings(data, s)
+        let base = Place { home: home.clone(), folder: data.clone(), env: ["HOME=$home"] }
+        let today = cost_day_name(now, zone_name())
+        assert read_logs("claude", s, base.clone(), 60000.0, { _ => () })
+        assert read_logs("claude@Work", s, base.clone(), 60000.0, { _ => () })
+        let x = SpendDesk { settings: s, at: base, today: today.clone(), began: 1.0 }
+        x.load(now)
+        assert x.files.len() == 2 && x.steps.len() == 2
+        let l = sheet_ledger(x)
+        assert l.sources.len() == 2 && std.f64.abs(l.sum(l.whole(), 0).cost - 0.10502) < 0.000001
+        for i in 0..l.sources.len() {
+            let want = if l.sources[i].id == "claude" { 0.00501 } else { 0.10001 }
+            assert std.f64.abs(l.sum(l.whole(), i + 1).cost - want) < 0.000001
+        }
+    }
+}
+test "more log providers keep over the sum and a shared folder counts once in the window" {
+    let today = "2026-12-30"
+    let grok = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: today.clone(), folders: [9], short: .Some(true), entries: [spent_use(today.clone(), "grok-4.5", 5.0, 100.0), Entry { date: today.clone(), model: .Some("grok-4.5"), incompleteRequestCount: .Some(1) }] }
+    let muse = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: today.clone(), folders: [9], entries: [spent_use(today.clone(), "muse-1", 100.0, 10.0)] }
+    // Antigravity's logs could not be read in full, which its history says without any count.
+    let anti = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: today.clone(), folders: [10], short: .Some(true), entries: [spent_use(today.clone(), "antigravity-1", 7.0, 10.0)] }
+    let daily = Vec.filled(ACTIVITY_DAYS, 5.0 / ACTIVITY_DAYS.to_f64())
+    let x = SpendDesk { settings: Settings { providers: ["grok", "muse", "antigravity"] }, at: Place { home: "", folder: "" }, today: today.clone(), began: 1.0, reports: [Report { provider: "grok", at: 5.0, costs: .Some(grok), activity: daily.clone() }, Report { provider: "muse", at: 5.0, costs: .Some(muse), activity: daily }, Report { provider: "antigravity", at: 5.0, costs: .Some(anti) }] }
+    let l = sheet_ledger(x)
+    let sum = l.sum(l.whole(), 0)
+    assert sum.cost == 12.0 && sum.money() == "over $$12.00" && l.sources.len() == 2 && l.sources[0].id == "antigravity" && l.sources[1].id == "grok"
+    let anti_source = 0
+    for i in 0..l.sources.len() { if l.sources[i].id == "antigravity" { anti_source = i + 1 } }
+    assert anti_source > 0 && l.sum(l.whole(), anti_source).money() == "over $$7.00"
+    assert l.parts.any({ p => p.spent.unfinished == 1.0 })
+    // The map counts the shared folder once as well.
+    let used = 0.0
+    for a in l.uses { used += a.cost }
+    assert std.f64.abs(used - 5.0) < 0.000001
+    assert sheet_row(x, today).contains("over $$12.00") && !spent_rest(sheet_scene(x)).contains("$$105.00")
+}
+test "stopping the window's reader ends the programs it started" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("window reader")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let program = sheet_hanging_reader(home)?
+        let x = sheet_desk(home)
+        x.program = program
+        let jobs = Vec.new_linear<std.sys.IoChild>()
+        let text = std.bytes.Bytes.new()
+        x.queue = ["claude"]
+        assert read_on(mut x, mut jobs, mut text, NOV10) && jobs.len() == 1
+        wait_for("$home/started", 2)
+        let pids = noted_pids("$home/started")
+        assert pids.len() == 2
+        // A click on Stop clears the queue; the next turn ends the reader and what it started.
+        x.queue = []
+        assert read_on(mut x, mut jobs, mut text, NOV10) && jobs.len() == 0
+        jobs.drain_with { move c => std.sys.IoChild.abort(move c) }
+        let stay = left_over(pids)
+        assert stay == 0
+    }
+}
 test "a report has more than its file on the day that was not saved" {
     let f = FileCosts { id: "claude", today: spent_day(SPENT_LAST), lines: [CostLine { day: SPENT_LAST.clone(), requests: 2.0, input: 100.0, cost: .Some(1.0) }] }
     let same = History { historyDays: 30.0, historyLabel: "", windowEnd: SPENT_LAST.clone(), entries: [Entry { date: SPENT_LAST.clone(), requests: 2.0, inputTokens: 100.0 }] }

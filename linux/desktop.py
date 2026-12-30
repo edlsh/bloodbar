@@ -1,10 +1,10 @@
 """GTK desktop for BloodBar. The Blood CLI owns refreshes, accounts and key storage."""
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -90,8 +90,16 @@ def scroll(child):
     return pane
 
 
-def spend(amount):
-    return f"Today  ${amount['today']:,.2f}     7 days  ${amount['week']:,.2f}     30 days  ${amount['month']:,.2f}"
+def clock():
+    """Seconds that also pass while the computer sleeps."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def taken(row):
+    """When the figures are from, in the time of this computer."""
+    seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
+    day = "" if seen.date() == datetime.now().date() else "%d %b "
+    return seen.strftime(("Figures from " if row["seen"] or row["old"] else "Checked ") + day + "%H:%M")
 
 
 def draw_tray(path, quotas, accent, old):
@@ -105,7 +113,12 @@ def draw_tray(path, quotas, accent, old):
             pen.set_source_rgba(*color)
             pen.rectangle(4, top, wide, 16)
             pen.fill()
-    surface.write_to_png(str(path))
+    picture = io.BytesIO()
+    surface.write_to_png(picture)
+    # A disk that is full must not leave half a picture under the right name.
+    new = path.with_suffix(".new")
+    new.write_bytes(picture.getvalue())
+    new.replace(path)
 
 
 def spot(points, kind, share):
@@ -198,13 +211,13 @@ class Desktop(Gtk.Application):
         super().__init__(application_id=APP, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window = self.small = self.tray = self.feed = self.timer = None
         # Drawn tray icons, in a folder that only this user can read, and the last ones. A panel may still be loading the one before.
-        self.icons = None
+        self.icons = Path(GLib.get_user_runtime_dir()) / "bloodbar-tray"
         self.drawn = []
         self.choices_revision = 0
         self.loading = False
         # What to do after the load that is running: None, "draw" or "ask".
         self.queued = None
-        self.asked = 0
+        self.asked = self.due = 0
         self.by_hand = False
         self.focus_id = ""
         self.problem = ""
@@ -242,7 +255,8 @@ class Desktop(Gtk.Application):
         """What scripts get. docs/LINUX.md describes it. Nothing here says who is signed in."""
         frame = self.frame or {"rows": [], "text": ""}
         return {"version": 1, "busy": self.loading, "failed": self.failed, "text": frame["text"], "spending": frame.get("spending"),
-                "providers": [{key: row[key] for key in ("id", "name", "icon", "summary", "note", "at", "seen", "quotas")} for row in frame["rows"]]}
+                "providers": [{key: row[key] for key in ("id", "name", "icon", "figure", "summary", "note", "at", "seen", "old", "quotas")}
+                              for row in frame["rows"]]}
 
     def build(self):
         self.window = Gtk.ApplicationWindow(application=self, title="BloodBar")
@@ -354,27 +368,30 @@ class Desktop(Gtk.Application):
             self.reload.set_sensitive(True)
             self.failed = not (ok and frame)
             if live:
-                self.asked = time.monotonic()
-            if ok and frame:
+                self.asked = clock()
+            if not self.failed:
                 self.frame = frame
-                self.draw_frame()
-                self.serve_feed(frame["feed"])
-                for title, body in frame["notices"]:
-                    notice = Gio.Notification.new(title)
-                    notice.set_body(body)
-                    self.send_notification(None, notice)
-            else:
-                self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
-                if self.tray and self.frame:
-                    self.draw_icon()
-            queued, self.queued = self.queued, None
-            if queued:
-                self.load(queued == "ask")
-            else:
-                # A redraw in between does not put off the next check.
-                pause = frame["seconds"] if ok and frame else 300
-                left = self.asked + pause - time.monotonic()
-                self.timer = GLib.timeout_add_seconds(max(1, int(left)), self.tick)
+            for row in self.frame["rows"] if self.failed and self.frame else []:
+                if row["oldAt"]:
+                    row.update(old=True, summary="–")
+            # Before anything is drawn, so that a mistake there cannot end the checks. A redraw in between does not put off the next one.
+            self.due = self.asked + (300 if self.failed else frame["seconds"])
+            self.plan()
+            for title, body in [] if self.failed else frame["notices"]:
+                notice = Gio.Notification.new(title)
+                notice.set_body(body)
+                self.send_notification(None, notice)
+            try:
+                if self.frame:
+                    self.draw_frame()
+                if self.failed:
+                    self.status.set_text("Refresh failed. Check the configuration with bloodbar providers.")
+                else:
+                    self.serve_feed(frame["feed"])
+            finally:
+                queued, self.queued = self.queued, None
+                if queued:
+                    self.load(queued == "ask")
 
         how = "fresh" if self.by_hand else "refresh"
         self.by_hand &= not live
@@ -384,9 +401,22 @@ class Desktop(Gtk.Application):
         if self.frame and self.frame["text"]:
             Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(self.frame["text"], -1)
 
+    def ages(self):
+        """In how many seconds each of the figures will be too old to look like new ones."""
+        return [row["oldAt"] / 1000 - time.time() for row in self.frame["rows"] if row["oldAt"] and not row["old"]] if self.frame else []
+
+    def plan(self):
+        # A timer stands still while the computer sleeps, so none is long.
+        self.timer = GLib.timeout_add_seconds(max(1, int(min(60, self.due - clock(), *self.ages())) + 1), self.tick)
+
     def tick(self):
         self.timer = None
-        self.refresh()
+        if clock() >= self.due:
+            self.refresh()
+        elif min(self.ages(), default=1) <= 0:
+            self.load(False)
+        else:
+            self.plan()
         return False
 
     def serve_feed(self, enabled):
@@ -400,8 +430,7 @@ class Desktop(Gtk.Application):
         clear(self.usage)
         rows = self.frame["rows"]
         self.copy.set_sensitive(bool(self.frame["text"]))
-        totals = self.frame.get("spending")
-        self.status.set_text(spend(totals) if totals else ("Usage" if rows else "Enable a provider in Settings."))
+        self.status.set_text(self.frame["spent"] or ("Usage" if rows else "Enable a provider in Settings."))
         if self.frame["charts"]:
             self.usage.add(self.fold("Spending charts", "charts", self.chart_page(self.frame["charts"])))
         for row in rows:
@@ -409,15 +438,13 @@ class Desktop(Gtk.Application):
             content.set_border_width(10)
             title = self.heading(row)
             if row["at"]:
-                seen = datetime.fromtimestamp((row["seen"] or row["at"]) / 1000)
-                day = "" if seen.date() == datetime.now().date() else "%d %b "
-                when = label(seen.strftime(("Figures from " if row["seen"] else "Checked ") + day + "%H:%M"))
+                when = label(taken(row))
                 when.get_style_context().add_class("bloodbar-secondary")
                 title.add(when)
             title.add(button("Configure", lambda ident=row["id"]: self.settings(ident)))
             content.add(title)
             if not row["quotas"]:
-                content.add(label(row["summary"]))
+                content.add(label(row["figure"]))
             for q in row["quotas"]:
                 content.add(self.quota_line(q, 110))
                 if q["forecast"]:
@@ -425,8 +452,8 @@ class Desktop(Gtk.Application):
                     early.set_margin_start(118)
                     early.get_style_context().add_class("bloodbar-early")
                     content.add(early)
-            if row.get("spending"):
-                costs = label(spend(row["spending"]))
+            if row["spent"]:
+                costs = label(row["spent"])
                 costs.get_style_context().add_class("bloodbar-secondary")
                 content.add(costs)
             for text in row.get("managed", []):
@@ -505,22 +532,37 @@ class Desktop(Gtk.Application):
         quotas = rows[0]["quotas"][:2] if rows and self.frame["tray"] and CAN_DRAW else []
         path, words = ROOT / "icon.png", "BloodBar"
         if quotas:
-            words = rows[0]["name"] + ": " + ", ".join(f"{q['label']} {q['figure']}" for q in quotas)
-            if not self.icons:
-                self.icons = tempfile.TemporaryDirectory(prefix="bloodbar-tray-")
-            # Panels remember an icon by its name, so another picture needs another name.
-            state = [f"{round(q['percent'])}{'w' if q['warn'] else ''}" for q in quotas] + (["old"] if self.failed else [])
-            path = Path(self.icons.name) / f"{'-'.join(state)}.png"
-            if not path.exists():
-                found, color = self.window.get_style_context().lookup_color("theme_selected_bg_color")
-                draw_tray(path, quotas, (color.red, color.green, color.blue, 1) if found else (.21, .52, .89, 1), self.failed)
-            if path not in self.drawn[-1:]:
-                self.drawn = [x for x in self.drawn if x != path] + [path]
-            for old in self.drawn[:-2]:
-                old.unlink(missing_ok=True)
-            self.drawn = self.drawn[-2:]
+            try:
+                path = self.quota_icon(quotas, rows[0]["old"])
+                words = rows[0]["name"] + ": " + ", ".join(f"{q['label']} {q['figure']}" for q in quotas)
+                if rows[0]["old"]:
+                    words += ". " + self.standing(rows[0])
+            except OSError:
+                pass  # No room or no folder for a picture. BloodBar's own icon is better than an old one.
         if self.tray.get_icon() != str(path) or self.tray.get_icon_desc() != words:
             self.tray.set_icon_full(str(path), words)
+
+    def quota_icon(self, quotas, old):
+        found, color = self.window.get_style_context().lookup_color("theme_selected_bg_color")
+        accent = (color.red, color.green, color.blue, 1) if found else (.21, .52, .89, 1)
+        # Panels remember an icon by its name, so another picture needs another name.
+        state = [f"{round(q['percent'])}{'w' if q['warn'] else ''}" for q in quotas]
+        path = self.icons / f"{'-'.join(state)}-{'old' if old else ''.join(f'{round(255 * x):02x}' for x in accent[:3])}.png"
+        if not self.drawn:
+            # What a run left that could not clean up, perhaps of another version.
+            shutil.rmtree(self.icons, ignore_errors=True)
+        self.icons.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            draw_tray(path, quotas, accent, old)
+        self.drawn = [x for x in self.drawn if x != path] + [path]
+        for before in self.drawn[:-2]:
+            before.unlink(missing_ok=True)
+        self.drawn = self.drawn[-2:]
+        return path
+
+    def standing(self, row):
+        """What is wrong with a provider or its figures, or nothing."""
+        return " · ".join(x for x in (row["note"], taken(row) if row["old"] else "") if x)
 
     def open_small(self):
         if not self.small:
@@ -551,12 +593,18 @@ class Desktop(Gtk.Application):
         rows = self.frame["rows"] if self.frame else []
         if not rows:
             self.glance.add(label("Enable a provider in Settings." if self.frame else "Loading…"))
+        elif self.failed:
+            self.glance.add(label("The last check failed. These figures are older."))
         for row in rows:
             self.glance.add(self.heading(row))
             for q in row["quotas"]:
                 self.glance.add(self.quota_line(q, 80))
-            if not row["quotas"]:
-                self.glance.add(label(row["note"] or row["summary"]))
+            if not row["quotas"] and not (row["figure"] == "!" and row["note"]):
+                self.glance.add(label(row["figure"]))
+            if self.standing(row):
+                note = label(self.standing(row))
+                note.get_style_context().add_class("bloodbar-secondary")
+                self.glance.add(note)
         self.glance.show_all()
 
     def fold(self, title, key, fill):
@@ -808,8 +856,8 @@ class Desktop(Gtk.Application):
         ask.show()
 
     def do_shutdown(self):
-        if self.icons:
-            self.icons.cleanup()
+        if self.drawn:
+            shutil.rmtree(self.icons, ignore_errors=True)
         if self.feed:
             self.feed.stdin.close()
         for child in self.processes:

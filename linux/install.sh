@@ -10,6 +10,12 @@ case "${1:-}" in
 esac
 if [[ -n $panel && ! -d $HOME/.config/omarchy ]]; then echo "Omarchy is not set up for this user." >&2; exit 1; fi
 if [[ -L $panel ]]; then echo "$panel is a link. Remove it first." >&2; exit 1; fi
+if ! command -v python3 >/dev/null; then echo "Install python3 first." >&2; exit 1; fi
+# The program for another C library, or one without its libraries, must not take the place of one that works.
+if ! ./bloodbar --version >/dev/null; then
+    echo "This bloodbar does not run here, so nothing was installed. Install the packages that the Linux guide names. On Alpine and other musl systems choose the archive with linux-musl in its name." >&2
+    exit 1
+fi
 data=${XDG_DATA_HOME:-}
 [[ $data = /* ]] || data=$HOME/.local/share
 dir=$data/bloodbar

@@ -4,9 +4,10 @@
 #include <stdint.h>
 #ifndef __GLIBC__
 // The static build for Alpine and other musl systems. libsecret cannot be part of a static program.
+bool bb_has_keyring(void) { return false; }
 int64_t bb_keys_read(bool prompt, uint8_t *out, uint64_t capacity) {
     (void)prompt; (void)out; (void)capacity;
-    return -4;
+    return -1;
 }
 bool bb_keys_store(const uint8_t *bytes, uint64_t size, bool create) {
     (void)bytes; (void)size; (void)create;
@@ -15,6 +16,8 @@ bool bb_keys_store(const uint8_t *bytes, uint64_t size, bool create) {
 #else
 #include <libsecret/secret.h>
 #include <string.h>
+
+bool bb_has_keyring(void) { return true; }
 
 static const SecretSchema schema = {
     "sh.edl.bloodbar.SavedKeys", SECRET_SCHEMA_NONE,
@@ -30,7 +33,7 @@ static GList *find_book(SecretService *service, bool prompt, GError **error) {
     return matches;
 }
 
-// Returns a byte count, -1 if missing, -2 if locked, -3 on error or ambiguous data, -4 if this build has no keyring.
+// Returns a byte count, -1 if missing, -2 if locked, -3 on error or ambiguous data.
 int64_t bb_keys_read(bool prompt, uint8_t *out, uint64_t capacity) {
     if (!g_getenv("DBUS_SESSION_BUS_ADDRESS") && !g_getenv("XDG_RUNTIME_DIR")) return -3;
     g_autoptr(GError) error = NULL;

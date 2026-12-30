@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -30,8 +31,13 @@ standin = scratch / "bloodbar"
 signed = scratch / "signed"
 # While this file exists, every check fails.
 broken = scratch / "broken"
+# While this one exists, this build cannot save keys.
+keyless = scratch / "keyless"
 standin.write_text(f"""#!/bin/bash
 if [[ $1 = login || $1 = logout ]]; then printf '%s\\n' "$BLOODBAR_HOME" "$@" >'{signed}'; exit; fi
+if [[ $1 = desktop-setup && -e '{keyless}' ]]; then
+    '{root}/bloodbar' desktop-setup | jq '.providers |= map(.keys = [] | .keyless = "No keys in this build.")'; exit
+fi
 if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then echo "$3" >>'{asked}'; set -- desktop-data; [[ ! -e '{broken}' ]] || exit 1; fi
 exec '{root}/bloodbar' "$@"
 """)
@@ -62,7 +68,9 @@ def window(used, minutes, rest):
         "identity": {"email": "someone@example.com", "loginMethod": "Max"},
         "details": [{"title": "Keys", "rows": [{"label": "ci", "value": "$4.00", "progress": 0.25}],
                      "chart": {"kind": "line", "title": "Requests", "points": [{"label": "Mon", "value": 3}, {"label": "Tue", "value": 9}]}}]}},
-    {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "limit": 10, "balance": 7, "period": "Spend"}}},
+    {"provider": "exa", "at": now, "usage": {"cost": {"used": 3, "limit": 10, "balance": 7, "period": "Spend"}, "costUsage": {
+        "currency": "USD", "historyDays": 30, "historyLabel": "Last 30 days", "windowEnd": time.strftime("%Y-%m-%d"),
+        "entries": [{"date": time.strftime("%Y-%m-%d"), "model": "invented", "cost": 2.5, "inputTokens": 10, "requests": 2, "unpricedRequestCount": 1}]}}},
 ]))
 
 
@@ -153,7 +161,8 @@ def checks():
     code, out, _ = script("window", "figures")
     figures = json.loads(out)
     assert code == 0 and figures["version"] == 1 and not figures["busy"] and not figures["failed"], out
-    assert [x["id"] for x in figures["providers"]] == ["claude", "exa"]
+    assert [(x["id"], x["icon"], x["old"]) for x in figures["providers"]] == [("claude", "claude", False), ("exa", "exa", False)]
+    assert (root / "icons" / "claude.svg").is_file()
     first = figures["providers"][0]["quotas"][0]
     assert (first["label"], first["used"], round(first["percent"])) == ("Session", 50, 50) and first["resetsAt"] > now
     assert "someone" not in out and "example.com" not in out
@@ -166,6 +175,9 @@ def checks():
     asked.write_text("refresh\n")
     assert script("menu")[0] == 0
     until("the window", app.window.get_visible)
+
+    # Costs in words: once for all providers, and once for the one that has some.
+    assert len([x for x in texts(app.window) if x == "Today  over $2.50     7 days  over $2.50     30 days  over $2.50"]) == 2, texts(app.window)
 
     # Forecast in words.
     assert re.search(r"Runs out in (59m|1h( 1m)?), (3h|2h 59m) early", " ".join(texts(app.usage))), texts(app.usage)
@@ -182,7 +194,7 @@ def checks():
     assert [x.get_expanded() for x in folds()] == [True, False]
 
     # Charts, drawn only when they are open.
-    [chart] = folds("Charts")
+    [chart, _] = folds("Charts")
     assert not [x for x in under(chart) if isinstance(x, desktop.Chart)]
     app.window.resize(620, 900)
     chart.set_expanded(True)
@@ -241,6 +253,15 @@ def checks():
     assert shown("Run this in one: bloodbar login --provider 'claude'")
     desktop.TERMINALS = known
     asked.write_text("refresh\nfresh\n")
+
+    # A build without a keyring has no field for a key and says why.
+    app.settings("exa")
+    until("the page of Exa", lambda: shown("EXA_SERVICE_KEY"))
+    keyless.touch()
+    app.settings("exa")
+    until("why no key can be saved", lambda: shown("No keys in this build."))
+    assert not shown("EXA_SERVICE_KEY") and not [x for x in under(app.prefs) if isinstance(x, Gtk.Button) and x.get_label() == "Save key"]
+    keyless.unlink()
 
     # General settings.
     app.settings()
@@ -319,10 +340,43 @@ def checks():
         until("a failed check", lambda: settled() and app.failed)
         grey = app.tray.get_icon()
         assert grey != second and not bar_at(grey, 10, 18) and not os.path.exists(first) and os.path.exists(second), grey
+        assert app.tray.get_label() == "–" and re.search(r"25% used. Figures from \d\d:\d\d$", app.tray.get_icon_desc()), app.tray.get_icon_desc()
         broken.unlink()
         app.refresh()
         until("a check that works again", lambda: settled() and not app.failed)
-        assert app.tray.get_icon() == second and bar_at(second, 10, 18)
+        assert app.tray.get_icon() == second and bar_at(second, 10, 18) and app.tray.get_label() == "50% used"
+        # The provider can't be reached, although BloodBar itself works.
+        good = (settings / "reports.json").read_text()
+        reports = json.loads(good)
+        reports[0].update(at=now - 5 * hour, tried=now, kind="network-failure", error="No answer.")
+        (settings / "reports.json").write_text(json.dumps(reports))
+        app.refresh()
+        until("old figures", lambda: settled() and app.frame["rows"][0]["old"])
+        assert not app.failed and app.tray.get_icon() == grey and app.tray.get_label() == "–"
+        assert "Not reachable · Figures from" in app.tray.get_icon_desc(), app.tray.get_icon_desc()
+        app.present_usage()
+        until("their age in the window", lambda: shown("Figures from") and shown("Not reachable"))
+        assert app.tray.get_menu().get_children()[2].get_label() == "Claude   –"
+        app.open_small()
+        assert any(re.fullmatch(r"Not reachable · Figures from (\d\d \w+ )?\d\d:\d\d", x) for x in texts(app.small)), texts(app.small)
+        app.small.close()
+        [claude, _] = json.loads(script("window", "figures")[1])["providers"]
+        assert (claude["old"], claude["summary"], claude["figure"]) == (True, "–", "50% used")
+        (settings / "reports.json").write_text(good)
+        # Without a folder for the pictures, or without room in it, BloodBar goes on and shows its own icon.
+        folder = os.path.dirname(first)
+        assert folder == os.environ["XDG_RUNTIME_DIR"] + "/bloodbar-tray"
+        shutil.rmtree(folder)
+        app.refresh()
+        until("a new folder", lambda: settled() and app.tray.get_icon() == second and os.path.exists(second))
+        shutil.rmtree(folder)
+        Path(folder).write_text("in the way")
+        app.refresh()
+        until("no picture", lambda: settled() and app.tray.get_icon() == own)
+        assert app.timer and app.tray.get_icon_desc() == "BloodBar"
+        os.unlink(folder)
+        app.refresh()
+        until("a picture again", lambda: settled() and app.tray.get_icon() == second)
         app.settings()
         until("the page again", lambda: shown("Percentages show"))
         press(app.prefs, "Show quotas in the tray icon", Gtk.CheckButton)
@@ -359,6 +413,36 @@ def checks():
     del claude["usage"]["primary"]["title"]
     (settings / "reports.json").write_text(json.dumps(reports))
 
+    # A mistake while drawing neither ends the checks nor loses a notice.
+    told, draw = [], app.draw_frame
+
+    def fail():
+        raise RuntimeError("drawing failed on purpose")
+    app.draw_frame, app.send_notification = fail, lambda _, notice: told.append(notice)
+    app.run_cli = lambda args, finish, data=None: finish(True, {**app.frame, "notices": [["Title", "Words"]]})
+    app.timer = None
+    try:
+        app.refresh()
+    except RuntimeError:
+        pass
+    del app.draw_frame, app.send_notification, app.run_cli
+    assert app.timer and len(told) == 1 and not app.loading
+    # The next check comes at its time, also when the computer slept meanwhile. Before that, only what became old is drawn again.
+    asked.write_text("")
+    GLib.source_remove(app.timer)
+    app.tick()
+    assert not app.loading and app.timer
+    GLib.source_remove(app.timer)
+    app.frame["rows"][0].update(old=False, oldAt=time.time() * 1000 - 1)
+    app.tick()
+    assert app.loading
+    until("another drawing", lambda: settled() and app.frame["rows"][0]["oldAt"] > time.time() * 1000)
+    assert not asked.read_text()
+    GLib.source_remove(app.timer)
+    app.due = desktop.clock()
+    app.tick()
+    until("the next check", lambda: settled() and asked.read_text().split() == ["refresh"])
+
     # The small window, from a script as from the tray. It follows a refresh, and closing it leaves BloodBar running.
     asked.write_text("")
     app.window.hide()
@@ -377,6 +461,28 @@ def checks():
     assert any("80% used" in x for x in texts(app.small)), texts(app.small)
     app.small.close()
     until("no small window", lambda: not app.small.get_visible())
+    # Without a figure it says why, and Escape closes it, but no other key does.
+    good = (settings / "reports.json").read_text()
+    reports = json.loads(good)
+    reports[1] = {"provider": "exa", "at": now, "kind": "authentication-expired", "error": "Refused."}
+    (settings / "reports.json").write_text(json.dumps(reports))
+    app.open_small()
+    app.refresh()
+    until("the reason", lambda: settled() and "Sign-in needed" in texts(app.small))
+    assert "!" not in texts(app.small)
+    (settings / "reports.json").write_text(good)
+    broken.touch()
+    app.refresh()
+    until("a failed check in the small window", lambda: settled() and any("The last check failed" in x for x in texts(app.small)))
+    broken.unlink()
+    app.refresh()
+    until("figures again", lambda: settled() and not any("The last check failed" in x for x in texts(app.small)))
+    for key, stays in ((Gdk.KEY_a, True), (Gdk.KEY_Escape, False)):
+        event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+        event.keyval = key
+        event.window = app.small.get_window()
+        app.small.emit("key-press-event", event)
+        assert app.small.get_visible() == stays
     app.open_small()
     press(app.small, "Open BloodBar")
     until("the large window", lambda: app.window.get_visible() and not app.small.get_visible())
@@ -408,9 +514,13 @@ def run():
         return True
     try:
         checks()
+        # Without a tray BloodBar ends with its window. The small one does not keep it.
+        app.open_small()
+        app.window.close()
+        GLib.timeout_add(3000, lambda: failure.append(AssertionError("still running")) or app.quit())
     except BaseException as e:
         failure.append(e)
-    app.quit()
+        app.quit()
     return False
 
 

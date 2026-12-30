@@ -17,6 +17,9 @@ cli="$HOME/.local/bin/bloodbar"
 # Fails when a desktop would refuse the launcher.
 python3 -I -c 'import sys; from gi.repository import Gio; Gio.DesktopAppInfo.new_from_filename(sys.argv[1])' \
     "$HOME/.local/share/applications/sh.edl.bloodbar.desktop"
+# Opening Settings must not start or wait for the keyring only to know whether there is one.
+"$cli" desktop-setup | jq -e 'any(.providers[]; .id == "openrouter" and .keys != [] and .keyless == null)'
+gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets | grep -qx '(false,)'
 "$cli" providers --json | jq -e 'any(.[]; .provider == "codex" and .enabled)'
 "$cli" disable --provider codex
 "$cli" desktop-data --set refresh | jq -e '.rows == []'

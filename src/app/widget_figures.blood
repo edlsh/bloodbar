@@ -14,10 +14,33 @@ pub struct FigureWindow {
     @std.Json(omit_empty) minutes: Option<u64> = .None
     // Milliseconds
     @std.Json(omit_empty) resetsAt: Option<u64> = .None
+    // Where its present speed leads. See outlook_of.
+    @std.Json(omit_empty) forecast: str = ""
+    // The longer window that blocks this one, which then counts as used up until that one ends, and what this one itself has used.
+    @std.Json(omit_empty) blockedBy: str = ""
+    @std.Json(omit_empty) own: Option<u64> = .None
     // How it was used so far. Each point has the thousandths of its time that had passed, and the percentage.
     @std.Json(omit_empty) points: Vec<Vec<u64>> = []
     // Those before it. Each has the minute since 1970 when it ended, and the highest percentage.
     @std.Json(omit_empty) past: Vec<Vec<u64>> = []
+}
+// Finished texts, such as "$$12.50". Only when the user turned on "Amounts in widgets". One that is missing is not reported at all.
+// One that is only not known now says so.
+@derive(std.Json)
+pub struct FigureMoney {
+    @std.Json(omit_empty) left: str = ""
+    // On `day`, by the clock here. A service's own day can end at another hour, so its costs have none.
+    @std.Json(omit_empty) today: str = ""
+    @std.Json(omit_empty) day: str = ""
+    // Over the last `days`.
+    @std.Json(omit_empty) sum: str = ""
+    @std.Json(omit_empty) days: Option<u64> = .None
+    // Added up from the session logs at list prices, so nobody was billed for it.
+    @std.Json(omit_empty) listed: Option<bool> = .None
+    // Not all logs were read yet.
+    @std.Json(omit_empty) partial: Option<bool> = .None
+    // When the logs were read, if that is not the time of the account's figures. One that is signed out may have none.
+    @std.Json(omit_empty) at: Option<u64> = .None
 }
 @derive(std.Json)
 pub struct FigureAccount {
@@ -34,9 +57,10 @@ pub struct FigureAccount {
     @std.Json(omit_empty) rank: Option<u64> = .None
     @std.Json(omit_empty) first: Option<u64> = .None
     windows: Vec<FigureWindow> = []
+    @std.Json(omit_empty) money: Option<FigureMoney> = .None
 }
 @derive(std.Json)
-pub struct Figures { version: u64 = 1, showUsed: bool, more: u64 = 0, accounts: Vec<FigureAccount> = [] }
+pub struct Figures { version: u64 = 1, showUsed: bool, more: u64 = 0, @std.Json(omit_empty) amounts: Option<bool> = .None, accounts: Vec<FigureAccount> = [] }
 
 /// A widget refuses a longer file. See `mostBytes` in widget/Figures.swift.
 pub const FIGURES_ROOM: u64 = 262144
@@ -62,16 +86,26 @@ priv fn full_title(kind: str, e: Extra) -> str {
     e.title.clone()
 }
 priv fn same_limit(a: Limit, b: Limit) -> bool { a.usedPercent == b.usedPercent && a.resetsAt == b.resetsAt && a.windowMinutes == b.windowMinutes }
-// Histories are filed by title and length, so two windows that share both are mixed up in one.
-priv fn shares_history(w: Wiring, u: Snapshot, now: f64, title: str, minutes: Option<f64>) -> bool {
+// What the service said about the windows with this title and length. Histories are filed by both, so two that share them are mixed up
+// in one.
+priv fn reported(w: Wiring, u: Snapshot, now: f64, title: str, minutes: Option<f64>) -> Vec<Limit> {
     let names = window_labels(w, u, now)
     let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
-    let n: u64 = 0
-    for i in 0..3 { if slots[i] is .Some(l) { if window_title(l, names[i]) == title && l.windowMinutes == minutes { n += 1 } } }
-    for e in u.extraWindows { if e.usageKnown && e.title == title && e.window.windowMinutes == minutes { n += 1 } }
-    n > 1
+    let out: Vec<Limit> = []
+    for i in 0..3 { if slots[i] is .Some(l) { if window_title(l, names[i]) == title && l.windowMinutes == minutes { out.push(l.clone()) } } }
+    for e in u.extraWindows { if e.usageKnown && e.title == title && e.window.windowMinutes == minutes { out.push(e.window.clone()) } }
+    out
 }
-priv fn percent_of(used: f64) -> u64 { round(clamp(used, 0.0, 100.0)).to_u64() }
+// The name of the longer window that blocks this one. Both end together, unless this one is used up as well and ends later.
+priv fn blocker(all: Vec<(Need, str)>, q: Need) -> str {
+    let name = ""
+    for (x, _) in all {
+        if x.blocked || x.limit.usedPercent < 100.0 || (x.limit.windowMinutes ?? 0.0) <= (q.limit.windowMinutes ?? 300.0) { continue }
+        if x.limit.resetsAt == q.limit.resetsAt { return x.label.clone() }
+        if name.is_empty() { name = x.label.clone() }
+    }
+    if name.is_empty() { "a longer limit" } else { name }
+}
 // Fewer points, with the first and the last.
 priv fn thinned(all: Vec<Sample>, most_points: u64) -> Vec<Sample> {
     let n = all.len()
@@ -96,24 +130,97 @@ priv fn add_history(mut x: FigureWindow, l: Limit, tracks: Vec<Track>, title: st
         return
     }
 }
+// A widget refuses a longer text, and with it the whole file.
+priv const MOST_TEXT: u64 = 40
+// Also in widget/Amount.swift, which prefers an account with a known amount.
+priv const NOT_KNOWN: str = "Not known"
+// In the words of the web page. When something is `missing` in it, the sum is too low, and a zero says nothing.
+priv fn cost_text(x: Option<f64>, missing: bool, code: str) -> str {
+    let cost = x ?? return NOT_KNOWN.clone()
+    if missing && cost == 0.0 { return NOT_KNOWN.clone() }
+    let text = if missing { "over ${money_in(cost, code)}" } else { money_in(cost, code) }
+    if std.f64.is_finite(cost) && text.len() <= MOST_TEXT { text } else { NOT_KNOWN.clone() }
+}
+// See aged_quota. A moment that has passed is no forecast, and neither is a window that had just started then.
+priv fn aged_outlook(id: str, l: Limit, seen: f64, now: f64) -> str {
+    if (l.resetsAt ?? 0.0) <= now { return "" }
+    let text = outlook_of(id, l, seen)
+    if text == "short" { if pace_of(id, l, seen) is .Some(p) { if p.empty_in <= now - seen { return "" } } }
+    if text == "start" && outlook_of(id, l, now) != "start" { "" } else { text }
+}
+// For an account without figures it has what the logs say, as the card does.
+priv fn figure_money(kind: str, r: Report) -> Option<FigureMoney> {
+    let out = FigureMoney {}
+    let own: Option<History> = .None
+    if r.usage is .Some(u) {
+        let (left, _) = balance_of(kind, u)
+        // Some say "Unavailable". An address is never an amount.
+        if !left.is_empty() { out.left = if left.len() <= MOST_TEXT && has("^[^@]*[0-9][^@]*$$", left) { left } else { NOT_KNOWN.clone() } }
+        own = u.costUsage.clone()
+    } else {
+        out.left = NOT_KNOWN.clone()
+        out.at = .Some(r.at.to_u64())
+    }
+    // As on the card, the service's own report goes before the logs.
+    let logs = own.is_none()
+    let history = if logs { r.costs.clone() } else { own }
+    // Without any log of the last days nobody knows whether there was nothing or whether it could not be read.
+    if history.is_some() || kind == "codex" || kind == "claude" { out.sum = NOT_KNOWN.clone(); out.today = NOT_KNOWN.clone() }
+    if history is .Some(h) {
+        if h.entries.len() > 0 && h.historyDays >= 1.0 && h.historyDays <= 366.0 {
+            let c = board_costs(h, logs)
+            let partial = logs && h.historyLabel == COSTS_SO_FAR
+            out.sum = cost_text(c.last30DaysUSD, partial || c.last30DaysIncompleteRequestCount.is_some() || c.last30DaysUnpricedRequestCount.is_some(), h.currency)
+            out.days = .Some(h.historyDays.to_u64())
+            if logs {
+                out.today = cost_text(c.todayUSD, partial || c.todayIncompleteRequestCount.is_some() || c.todayUnpricedRequestCount.is_some(), h.currency)
+                out.day = h.windowEnd.clone()
+                out.listed = .Some(true)
+                // Figures that are kept after a failed check are older than the logs. A copy that broke down read neither.
+                if r.usage.is_some() && r.kind != "transport" { if r.tried is .Some(t) { out.at = .Some(t.to_u64()) } }
+            }
+            if partial { out.partial = .Some(true) }
+        }
+    }
+    if out.left.is_empty() && out.sum.is_empty() { .None } else { .Some(out) }
+}
+/// What the widgets show: figures of the last week, and costs from the logs also without figures.
+pub fn widget_reports(folder: str, s: Settings, now: f64) -> Vec<Report> needs { std.sys.Fs } {
+    shown_reports(folder, s).filter { r => (r.usage.is_some() || r.costs.is_some()) && r.at <= now && now - r.at < 604800000.0 }
+}
 priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Vec<Track>, now: f64) -> FigureAccount {
     let out = FigureAccount { id: public_id(w.id, .Redacted), provider: w.kind(), name: short_name(w.kind()), account: veil_of(s).account(w.id) }
     for r in reports {
         if r.provider != w.id { continue }
+        if s.widgetAmounts { out.money = figure_money(w.kind(), r) }
         let u = r.usage ?? continue
         out.at = .Some(r.seen().to_u64())
-        let all = widget_quotas(w, u, now)
+        let seen = least(r.seen(), now)
+        let all = widget_quotas(w, u, seen, now)
         let best = first_quota(all.map { x => x.0.clone() }, now)
         let main = u.primary.is_some() || u.secondary.is_some() || u.tertiary.is_some()
-        let named = extra_windows(w.kind(), u, now).filter { e => e.usageKnown && own_title(e.title) }
+        let named: Vec<Extra> = []
+        let held: Vec<bool> = []
+        let extras = extra_windows(w.kind(), u, now)
+        for i in 0..extras.len() { if extras[i].usageKnown && own_title(extras[i].title) { named.push(extras[i].clone()); held.push(blocked_extra(w.kind(), u, i, now)) } }
         if main {
             // Antigravity's main windows are the fullest of its named ones. One whose name is not known stays, or nobody would see it.
             if w.kind() == "antigravity" { all.retain { x => !named.any({ e => same_limit(e.window, x.0.limit) }) } }
-            for e in named { all.push((quota_of(w.kind(), plain(e.window), full_title(w.kind(), e), now), e.title.clone())) }
+            for i in 0..named.len() {
+                let q = aged_quota(w.kind(), plain(named[i].window), full_title(w.kind(), named[i]), seen, now)
+                q.blocked = held[i]
+                all.push((q, named[i].title.clone()))
+            }
         } else {
             // Without main windows these are the further ones, in the same order.
-            let i: u64 = 0
-            for e in u.extraWindows { if e.usageKnown { if own_title(e.title) { all[i].0.label = full_title(w.kind(), e) }; i += 1 } }
+            let n: u64 = 0
+            for i in 0..u.extraWindows.len() {
+                let e = u.extraWindows[i].clone()
+                if !e.usageKnown { continue }
+                if own_title(e.title) { all[n].0.label = full_title(w.kind(), e) }
+                all[n].0.blocked = blocked_extra(w.kind(), u, i, now)
+                n += 1
+            }
         }
         // Those without their own title can look the same, such as three budgets for a month.
         let labels: Vec<str> = []
@@ -131,10 +238,16 @@ priv fn figure_account(s: Settings, w: Wiring, reports: Vec<Report>, history: Ve
             if leads { out.first = .Some(out.windows.len()) }
             let x = FigureWindow {
                 label: q.label.clone(), figure: percent_text(q.limit.usedPercent, s.showUsed), used: percent_of(q.limit.usedPercent), late: q.late
-                resetsAt: whole_minute(q.limit.resetsAt)
+                resetsAt: whole_minute(q.limit.resetsAt), forecast: aged_outlook(w.kind(), q.limit, seen, now)
             }
             if q.limit.windowMinutes is .Some(m) { if m > 0.0 { x.minutes = .Some(m.to_u64()) } }
-            if !shares_history(w, u, now, title, q.limit.windowMinutes) { add_history(mut x, q.limit, tracks, title, r.at) }
+            let said = reported(w, u, now, title, q.limit.windowMinutes)
+            if q.blocked {
+                x.blockedBy = blocker(all, q)
+                // Once its own reset has passed, nobody knows what the next one used.
+                if said.len() == 1 && (said[0].resetsAt ?? std.f64.INFINITY) > now { x.own = .Some(percent_of(said[0].usedPercent)) }
+            }
+            if said.len() < 2 { add_history(mut x, q.limit, tracks, title, r.at) }
             out.windows.push(x)
         }
         break
@@ -151,7 +264,7 @@ pub fn figures(s: Settings, reports: Vec<Report>, history: Vec<Track>, now: f64)
         for i in 0..order.len() { if order[i].1.provider == id { a.rank = .Some(i) } }
         whole.push(a)
     }
-    let out = Figures { showUsed: s.showUsed }
+    let out = Figures { showUsed: s.showUsed, amounts: if s.widgetAmounts { .Some(true) } else { .None } }
     // `more` can become longer by a few digits.
     let size = std.json.encode(out).len() + 8
     for a in whole {

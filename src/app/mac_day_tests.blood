@@ -110,3 +110,140 @@ test "what a provider dates with a month or a label is no cost of today" {
     let f = desktop_frame(dated_settings(all.to_vec()), all.to_vec(), [], YORK_NOW, YORK_ZONE)
     assert f.charts.len() == 1 && f.charts[0].last == "Dec 28"
 }
+
+// The tests above say what counts as today. These start where the program does, so that no place forgets to ask this Mac's clock.
+
+/// 21:00 in New York, whatever this computer's clock says.
+layer std.sys.Clock.YorkEvening: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: YORK_NOW.to_i64() * 1000000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { -18000 }
+    ..
+}
+// Codex by this Mac's clock, Cloudflare by UTC, with a date so far ahead that it counts only for whoever thinks it is the 29th.
+priv fn evening() -> Vec<Report> {
+    [dated_logs(YORK_NOW, "2026-12-28", [("2026-12-28", 100.0)]), dated_own("cloudflare", YORK_NOW, "2026-12-29", [("2026-12-28", 2.0), ("2026-12-29", 3.0), ("2026-12-30", 500.0)])]
+}
+priv fn quietly(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let .Ok(c) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return false }
+    (try std.sys.IoChild.close_exit(move c)) is .Ok(.Code(0))
+}
+// Stands in for BloodBar's copies, which ask one provider each.
+priv fn evening_copies(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for r in evening() { std.sys.write_text("$folder/${r.provider}.json", "${std.json.encode(r)}\n")? }
+    let program = "$folder/copy"
+    std.sys.write_text(program, "#!/bin/sh\nfor id; do :; done\nexec /bin/cat '$folder/'\"$$id\".json\n")?
+    let _ = quietly("/bin/chmod", ["700", program.clone()])
+    program
+}
+priv fn evening_board(text: str) -> bool {
+    let .Ok(b) = try std.json.decode<Board>(text) else { return false }
+    let own = b.providers[1].cost.clone() ?? BoardCost { todayUSD: .None, last30DaysUSD: .None }
+    let logs = b.providers[0].cost.clone() ?? BoardCost { todayUSD: .None, last30DaysUSD: .None }
+    logs.todayUSD == .Some(100.0) && own.last30DaysUSD == .Some(5.0) && own.daily[29].date == "2026-12-28" && own.daily[29].costUSD == .Some(5.0)
+}
+test "the menu counts by this Mac's clock" {
+    provide { std.sys.Host, Cocoa, Canvas, VeilLook } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let _ = Cocoa.shared(Cocoa.application())
+        let cls = canvas_class() ?? return assert false
+        let s = dated_settings(evening())
+        let pages = s.providers.clone()
+        pages.push(OVERVIEW.clone())
+        let wall = provide { std.sys.Clock.YorkEvening } { wall_at(s.resetStyle, YORK_NOW) }
+        let m = Menu { target: Cocoa.new_obj(Cocoa.item()), canvas: cls, pages: pages.clone() }
+        let menu = whole_menu(mut m, State { settings: s, reports: evening(), wall }, YORK_NOW, View { page: pages.len(), panel: true })
+        defer Cocoa.release(menu)
+        assert veil_drawn(menu).contains("Spending. Today $$105.00. Last 7 days $$105.00. Last 30 days $$105.00.")
+    }
+}
+test "bloodbar dashboard counts by this Mac's clock" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar day")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let program = evening_copies(folder)?
+        let at = Place { home: folder.clone(), folder: folder.clone() }
+        assert provide { std.sys.Clock.YorkEvening, std.sys.Signals.Test } { headless_command("dashboard", program, at, dated_settings(evening()), HeadlessFlags { output: "$folder/out.json" }) } == 0
+        assert evening_board(std.sys.Fs.read_text("$folder/out.json")?)
+    }
+}
+test "the Linux window counts by the clock of its computer" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar day")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        assert save_settings(folder, dated_settings(evening()))
+        std.sys.write_text("$folder/reports.json", std.json.encode(evening()))?
+        provide { std.sys.Clock.YorkEvening, std.sys.Stdio.Capture } {
+            assert desktop_data("", Place { home: folder.clone(), folder: folder.clone() }, dated_settings(evening()), false, false) == 0
+            let f = std.json.decode<DesktopFrame>(std.sys.Stdio.Capture.stdout_text()?)?
+            let sums = f.spending ?? Lately {}
+            assert sums.today == 105.0 && sums.month == 105.0 && f.charts[0].last == "Dec 28"
+        }
+    }
+}
+test "the web page counts by this Mac's clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar day")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let program = evening_copies(folder)?
+        assert save_settings(folder, dated_settings(evening()))
+        let spare = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        let o = guarded()
+        o.port = std.sys.Net.local_port(spare) ?? 0
+        std.sys.Net.close_quiet(move spare)
+        provide { std.sys.Signals.Test } {
+            scope {
+                let client = fork {
+                    let text = fetch_local(o.port, "/dashboard/v1/snapshot", TOKEN)
+                    std.sys.Signals.Test.inject(.Term)
+                    // The invented signal wakes nobody, so another request does.
+                    let _ = fetch_local(o.port, "/health", TOKEN)
+                    text
+                }
+                let code = provide { std.sys.Clock.YorkEvening } { serve_board(program, Place { home: folder.clone(), folder: folder.clone() }, o) }
+                let text = std.tasks.Task.join_ok(move client)
+                assert code == 0 && text.starts_with("HTTP/1.1 200")
+                assert evening_board(text[(text.find("\r\n\r\n") ?? 0) + 4..text.len()].clone())
+            }
+        }
+    }
+}
+// Stands in for the bundle that hands the figures to macOS. It leaves them next to its program.
+priv const NOTING: str = """
+#import <Foundation/Foundation.h>
+@interface BloodBarWidgetSync : NSObject
+@end
+@implementation BloodBarWidgetSync
++ (long)publish:(NSString *)text figures:(NSString *)figures {
+    return [figures writeToFile:[[NSBundle bundleForClass:self].bundlePath stringByAppendingString:@"/figures.json"] atomically:NO encoding:NSUTF8StringEncoding error:nil] ? 0 : 1;
+}
+@end
+"""
+test "the widgets count by this Mac's clock" {
+    provide { std.sys.Host, Cocoa, Notices, Widgets } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar day")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        let app = "$folder/BloodBar.app/Contents"
+        let bundle = "$app/PlugIns/BloodBarWidgetSync.bundle"
+        for x in ["$app/PlugIns/BloodBarWidget.appex", "$bundle/Contents/MacOS"] { std.sys.Fs.make_dir_all(x)? }
+        std.sys.write_text("$bundle/Contents/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Sync</string><key>CFBundleIdentifier</key><string>invented.sync</string><key>CFBundlePackageType</key><string>BNDL</string></dict></plist>")?
+        std.sys.write_text("$folder/sync.m", NOTING)?
+        assert quietly("/usr/bin/clang", ["-bundle", "-framework", "Foundation", "-o", "$bundle/Contents/MacOS/Sync", "$folder/sync.m"])
+        assert save_settings(folder, dated_settings(evening()))
+        std.sys.write_text("$folder/reports.json", std.json.encode(evening()))?
+        assert provide { std.sys.Clock.YorkEvening } { widget_sync("$app/MacOS/BloodBar", Place { home: folder.clone(), folder: folder.clone() }) } == 0
+        let f = std.json.decode<Figures>(std.sys.Fs.read_text("$bundle/figures.json")?)?
+        let logs = f.accounts[0].money.clone() ?? FigureMoney {}
+        let own = f.accounts[1].money.clone() ?? FigureMoney {}
+        let days = f.accounts[1].days.clone() ?? FigureDays { end: "", bars: [], unit: "", peak: "" }
+        assert logs.today == "$$100.00" && own.sum == "$$5.00"
+        // What Cloudflare dates tomorrow is in this evening's bar, which is the last one.
+        assert days.end == "2026-12-28" && days.bars.len() == 30 && days.bars[29] == 100 && days.peak == "$$5.00"
+    }
+}

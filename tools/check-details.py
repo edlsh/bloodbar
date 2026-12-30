@@ -126,6 +126,64 @@ def main():
             bad.append(f"the log has {checks} checks instead of 72")
         if stat.S_IMODE(log.stat().st_mode) != 0o600:
             bad.append("others may read the log")
+        # With a time limit each provider has a copy of its own. A program that hangs must not make its provider disappear.
+        usual = (tools / "codex").read_text()
+        (tools / "codex").write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+        late = run("diagnose", "--timeout", "3", "--verbose", "--provider", "codex,claude")
+        clean("the output with a time limit", late.stdout + late.stderr)
+        for words in ("codex: asking codex…", "claude: asking api.anthropic.com…"):
+            if words not in late.stderr:
+                bad.append(f"with --timeout, --verbose lacks {words!r}: {late.stderr[:300]}")
+        for words in ("Codex: ", "Claude: no connection"):
+            if words not in late.stdout:
+                bad.append(f"with --timeout the output lacks {words!r}: {late.stdout[:300]}")
+        if late.returncode != 3:
+            bad.append(f"exit code {late.returncode} instead of 3 with --timeout: {late.stderr[:300]}")
+        (tools / "codex").write_text(usual)
+        if '"details":{' in run("usage", "--json", "--no-cost", "--timeout", "20", "--provider", "codex").stdout:
+            bad.append("usage --json --timeout has the record of the check")
+        one = run("diagnose", "--provider", "claude", "--account", "Ada Private")
+        clean("the output for one account", one.stdout + one.stderr)
+        if "Claude, an added account" not in one.stdout or "Codex" in one.stdout:
+            bad.append(f"--account does not choose the account: {(one.stdout + one.stderr)[:300]}")
+        # Every option that the program knows, taken from its source, so a new one is tried too. diagnose refuses it or stays clean.
+        source = (pathlib.Path(__file__).resolve().parent.parent / "src" / "app" / "main.blood").read_text()
+        plain, valued = re.findall(r'^ +((?:"[a-z0-9-]+" \| )+"[a-z0-9-]+") => (?:o\.flags\.insert|\{)', source[source.index("priv fn options("):source.index("priv fn say(")], re.M)
+        named = {"provider", "account", "account-index", "all-accounts", "source", "timeout", "output", "json", "pretty", "fresh", "verbose"}
+        values = {"provider": "claude", "account": "Ada Private", "account-index": "1", "source": "auto", "timeout": "20", "output": str(temp / "every.txt")}
+        options = [(x, []) for x in re.findall(r'"([^"]+)"', plain)] + [(x, [values.get(x, "1")]) for x in re.findall(r'"([^"]+)"', valued)]
+        if len(options) < 25 or not named <= {x for x, _ in options}:
+            bad.append(f"the options in main.blood were not found: {options}")
+        # The raw reports of the same accounts have secrets, so a way to them would be noticed here.
+        raw = run("usage", "--lines", "--no-cost").stdout
+        if "Ada Private" not in raw:
+            bad.append("the raw reports have nothing to find, so this check proves nothing")
+        for name, value in options:
+            one = ["--provider", "claude"] if name in ("account", "account-index") else []
+            for more in ([], ["--output", str(temp / "both.txt")], ["--timeout", "20"], ["--json"]):
+                got = run("diagnose", *one, f"--{name}", *value, *more)
+                said = got.stdout + got.stderr
+                clean(f"diagnose --{name}", said)
+                if name in named and got.returncode != 3:
+                    bad.append(f"diagnose --{name} ends with {got.returncode}: {said[:200]!r}")
+                if name not in named and (got.returncode != 1 or f"does not take --{name}" not in said):
+                    bad.append(f"diagnose does not refuse --{name}, it ends with {got.returncode}: {said[:200]!r}")
+        for file in ("every.txt", "both.txt"):
+            clean(file, (temp / file).read_text())
+        # All of that is in the log with every step, also the added account, which has only a number there.
+        for file in (log, data / "bloodbar.old.log"):
+            if file.exists():
+                clean(file.name, file.read_text())
+        if "Z claude 2: " not in log.read_text():
+            bad.append("the log has no check of the added account")
+        # The number of an account that is gone must not lead to the details of another one.
+        for name in ("details-claude.txt", "details-claude-2.txt"):
+            (data / name).write_text(name)
+        gone = run("account", "remove", "--provider", "claude", "--name", "Ada Private")
+        if gone.returncode or (data / "details-claude-2.txt").exists() or not (data / "details-claude.txt").exists():
+            bad.append(f"the details of a removed account stay: {gone.stderr[:200]}")
+        if "--output FILE" not in run("diagnose", "--help").stdout:
+            bad.append("diagnose --help does not explain its flags")
         if "--show" in sys.argv:
             print(loud.stderr)
             print(said.stdout)

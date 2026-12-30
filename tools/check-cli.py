@@ -262,6 +262,8 @@ esac; done
     for file in (hidden / "codex", shell):
         file.chmod(0o700)
     env["SHELL"] = str(shell)
+    # The shell is asked only for providers that are on.
+    run("enable", "--provider", "codex")
     started.unlink(missing_ok=True)
     codex_call = ["usage", "--provider", "codex", "--source", "oauth", "--no-cost", "--json"]
     run(*codex_call, "--timeout", "0.6", expected=3)
@@ -273,6 +275,22 @@ esac; done
         assert "No answer in time." in run("usage", "--lines", "--provider", "codex", "--source", "oauth", "--no-cost", "--timeout", "0.6")
         assert time.monotonic() - since < 3 and not pids()
     assert json.loads(run(*codex_call))[0]["usage"]["primary"]["usedPercent"] == 12 and len(pids()) == 1
+
+    # A call with a limit asks the shell only for a program that it needs: the quota comes from a file here, and tcr is only where the
+    # shell knows. Without time to look for it, it is not called missing.
+    asked, tcr = home / "asked", home / "home" / ".config" / "tcr.json"
+    (hidden / "tcr").write_text("#!/bin/sh\n")
+    (hidden / "tcr").chmod(0o700)
+    shell.write_text(f"#!/bin/sh\necho x >> '{asked}'\n/bin/sleep 1.5\necho\necho bloodbar-path\necho '{hidden}:/usr/bin:/bin'\necho bloodbar-path\n")
+    run("enable", "--provider", "claude")
+    (folder / "state.json").unlink()
+    claude_call = ["usage", "--lines", "--provider", "claude", "--source", "statusline", "--no-cost", "--timeout", "1"]
+    assert json.loads(run(*claude_call).splitlines()[-1])["usage"]["primary"]["usedPercent"] == 20 and not asked.exists()
+    tcr.parent.mkdir()
+    tcr.write_text("{}")
+    run("set", "--provider", "claude", "--name", "CLAUDE_TCR", "--value", "on")
+    told = json.loads(run(*claude_call).splitlines()[-1])
+    assert told["usage"] and told["switchers"][0]["note"] == "tcr did not answer." and asked.exists(), told
 
     # Help needs no settings, so it also works when they are damaged.
     (folder / "config.json").write_text("{")

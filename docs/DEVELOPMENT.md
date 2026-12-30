@@ -154,7 +154,8 @@ combined spending leaves out what Pi used through it, up to the last day of that
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which
 BloodBar keeps only the SHA-256. Of an account it shows only the name you gave it, or its number while **Hide personal information**
-is on. The ID then has a part of a SHA-256 in place of the name.
+is on. The ID then has a part of a SHA-256 in place of the name. It is worked out from the name, so somebody who has the ID can find
+a simple name, such as "Work", by trying.
 
 ## Memory
 

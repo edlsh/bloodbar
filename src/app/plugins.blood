@@ -55,6 +55,9 @@ priv fn PluginStop.reading(w: PluginStop) -> str {
 // The host's exit code when the script used up its time.
 priv const PLUGIN_SLOW: u8 = 3
 priv const READ_WITHIN: u64 = 20000000000
+// For a list: all files together, and one that nobody approved. Approved ones come first.
+priv const LIST_WITHIN: u64 = 30000000000
+priv const NEW_WITHIN: u64 = 5000000000
 // The run itself has 20 seconds, and starting it can take as long as reading.
 priv const RUN_WITHIN: u64 = 45000000000
 priv fn plugin_run(node: str, script: str, path: str, digest: str, input: PluginInput, within: u64) -> Result<str, PluginStop> needs { std.sys.Process } {
@@ -108,7 +111,7 @@ priv fn plugin_values(path: str) -> Option<Map<str, str>> needs { LocalAgents, s
     if store.version != 1 { return .None }
     .Some(store.values)
 }
-priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin, str), PluginStop> needs { LocalAgents, std.sys.Process, std.sys.Fs } {
+priv fn plugin_at(node: str, script: str, base: str, id: str, within: u64 = READ_WITHIN) -> Result<(Plugin, str), PluginStop> needs { LocalAgents, std.sys.Process, std.sys.Fs } {
     if !plugin_id(id) { return .Err(.Failed) }
     let path = "$base/providers/$id.js"
     let ts = "$base/providers/$id.ts"
@@ -118,7 +121,7 @@ priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin,
     }
     if !owner_file(path) { return .Err(.Failed) }
     let settings = plugin_settings(base, id) ?? return .Err(.Failed)
-    let text = match plugin_run(node, script, path, "", PluginInput { settings }, READ_WITHIN) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let text = match plugin_run(node, script, path, "", PluginInput { settings }, within) { .Ok(x) => x, .Err(why) => return .Err(why) }
     let p = std.json.decode<Plugin>(text) ?? return .Err(.Failed)
     if p.id != id || !has("^[0-9a-f]{64}$", p.digest) { return .Err(.Failed) }
     let approval = "$base/plugin-$id.enabled"
@@ -126,6 +129,42 @@ priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin,
         if (try std.sys.Fs.read_regular_bounded_nofollow(approval, 64)) is .Ok(b) { p.approved = (b.to_str() ?? "") == p.digest }
     }
     .Ok((p, path))
+}
+// What each file is, or why nobody knows. A file that never ends must not take the time of the others.
+priv fn read_plugins(node: str, script: str, base: str, names: Vec<str>, all: u64, one: u64) -> Vec<(str, Result<(Plugin, str), PluginStop>)> needs { LocalAgents, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<(str, Result<(Plugin, str), PluginStop>)> = []
+    let start = std.sys.Clock.now()
+    for new in [false, true] { for name in names {
+        if (std.sys.Fs.exists("$base/plugin-$name.enabled") ?? false) == new { continue }
+        let spent = std.sys.Clock.now() - start
+        let left = if spent < all { all - spent } else { 0 }
+        let within = if new && one < left { one } else if left < READ_WITHIN { left } else { READ_WITHIN }
+        out.push((name.clone(), if left == 0 { .Err(.Slow) } else { plugin_at(node, script, base, name, within) }))
+    } }
+    out.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    out
+}
+test "a list ends in time, asks approved plugins first and names the others" {
+    provide { std.sys.Host, LocalAgents } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-list")?
+        defer t.close_quiet()
+        let base = t.path().clone()
+        std.sys.Fs.make_dir_all("$base/providers")?
+        for id in ["a", "b", "c", "good"] { std.sys.write_text("$base/providers/$id.js", "")? }
+        std.sys.write_text("$base/plugin-good.enabled", "")?
+        // Stands in for Node.js: only one plugin ends.
+        let node = "$base/node"
+        let digest = std.text.join(Vec.filled(64, "a"), "")
+        std.sys.write_text(node, "#!/bin/sh\ncase \"$$3\" in */good.js) echo '{\"id\":\"good\",\"name\":\"Good\",\"endpoints\":[],\"digest\":\"$digest\"}';; *) exec /bin/sleep 60;; esac\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", node.clone()]
+        let _ = std.sys.Process.run(allow)?
+        let begun = std.sys.Clock.now()
+        let all = read_plugins(node, "host", base, ["c", "good", "b", "a"], 3000000000, 1200000000)
+        let took = std.sys.Clock.now() - begun
+        assert all.map { x => x.0.clone() } == ["a", "b", "c", "good"] && all[3].1.is_ok() && took < 9000000000
+        for i in 0..3 { assert all[i].1 is .Err(.Slow) }
+    }
 }
 priv fn readable_plugin(base: str, id: str) -> Option<Plugin> needs { LocalAgents, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let .Ok((node, script)) = plugin_host() else { return .None }
@@ -142,15 +181,16 @@ priv fn plugin_keys(home: str, p: Plugin, args: Vec<str>) -> u8 needs { Security
     if value.is_empty() || value.len() > 4096 || has("[^ -~]", value) { return plugin_error("Expected a single header value.") }
     if save_secret(home, key, std.json.encode(BoundKey { digest: p.digest.clone(), value })) { 0 } else { plugin_error("Could not save the plugin key. Check your keyring.") }
 }
-// Forgetting a plugin leaves its keys, so it says how to remove them. `keys` is empty when nothing can read the plugin any more.
+// A Keychain that is locked keeps the keys, so forgetting says how to remove them later. `keys` is empty when nothing can read the plugin.
 priv fn keys_that_stay(id: str, keys: Vec<str>) -> Vec<str> {
-    if keys.is_empty() { return ["A key that you saved for it is still there. Remove it with: bloodbar plugin secret unset $id KEY", "KEY is the name under which you saved it."] }
-    let out = ["Keys that you saved for it are still there. Remove them with:"]
+    if keys.is_empty() { return ["The saved keys could not be reached, so a key of this plugin is still there. Run this again once the Keychain is unlocked, or remove it with: bloodbar plugin secret unset $id KEY", "KEY is the name under which you saved it."] }
+    let out = ["The saved keys could not be reached, so those of this plugin are still there. Run this again once the Keychain is unlocked, or remove them with:"]
     for key in keys { out.push("bloodbar plugin secret unset $id $key") }
     out
 }
 test "forgetting a plugin names the command for each key that stays" {
-    assert keys_that_stay("acme", ["ID", "SECRET"]) == ["Keys that you saved for it are still there. Remove them with:", "bloodbar plugin secret unset acme ID", "bloodbar plugin secret unset acme SECRET"]
+    let some = keys_that_stay("acme", ["ID", "SECRET"])
+    assert some.len() == 3 && some[0].contains("still there") && some[1] == "bloodbar plugin secret unset acme ID" && some[2] == "bloodbar plugin secret unset acme SECRET"
     assert keys_that_stay("acme", [])[0].ends_with("bloodbar plugin secret unset acme KEY")
 }
 priv fn plugin_variable(id: str, key: str) -> str { "BLOODBAR_PLUGIN_${id.len()}_${id.upper().replace("-", "_")}_$key" }
@@ -194,7 +234,7 @@ priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { Security
 priv fn no_answer(kind: str, text: str) -> PluginAnswer { PluginAnswer { kind: kind.clone(), error: text.clone() } }
 // `file` is where the plugin's stored values are, or empty when it may not store any.
 priv fn plugin_ask(node: str, script: str, path: str, p: Plugin, input: PluginInput, file: str) -> PluginAnswer needs { std.sys.Process, std.sys.Fs } {
-    let result = match plugin_run(node, script, path, p.digest, input, RUN_WITHIN) { .Ok(x) => x, .Err(why) => return no_answer("script", if why is .Slow { "The plugin took too long. No data was saved." } else { "Plugin refused or failed. No data was saved." }) }
+    let result = match plugin_run(node, script, path, p.digest, input, RUN_WITHIN) { .Ok(x) => x, .Err(why) => return no_answer(if why is .Slow { PLUGIN_LATE } else { "script" }, if why is .Slow { "The plugin took too long. No data was saved." } else { "Plugin refused or failed. No data was saved." }) }
     let answer = std.json.decode<PluginAnswer>(result) ?? return no_answer("script", "Invalid plugin response.")
     let raw = std.mem.take(mut answer.usage)
     if answer.values is .Some(values) {
@@ -247,12 +287,14 @@ pub fn plugin_report(id: str, s: Settings, folder: str) -> Report needs { LocalA
     let out = Report { provider: id.clone(), at: now_ms(), source: "plugin", kind: "permission-denied" }
     let on = plugin_of(id, s.plugins) ?? { out.error = "This plugin is off, or it changed since you approved it."; return out }
     let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => { out.kind = "script"; out.error = why; return out } }
-    let (p, path) = match plugin_at(node, script, folder, on.id) { .Ok(x) => x, .Err(why) => { out.kind = "script"; out.error = if why is .Slow { why.reading() } else { "BloodBar cannot read this plugin." }; return out } }
+    let (p, path) = match plugin_at(node, script, folder, on.id) { .Ok(x) => x, .Err(why) => { out.kind = if why is .Slow { PLUGIN_LATE.clone() } else { "script" }; out.error = if why is .Slow { why.reading() } else { "BloodBar cannot read this plugin." }; return out } }
     if !p.approved || p.digest != on.digest { out.error = "This plugin or its server address changed. Approve it again."; return out }
     let answer = plugin_fetch(folder, node, script, path, p)
     out.kind = answer.kind.clone()
     out.error = foreign(answer.error, 240)
-    if answer.usage is .Some(u) { out.usage = .Some(tame(u)) }
+    let u = answer.usage ?? return out
+    out.usage = fitting(tame(u, local_day(out.at)))
+    if out.usage.is_none() { out.kind = "script"; out.error = "The plugin's answer is too long for the menu." }
     out
 }
 // Turns an approved plugin on or off in the menu.
@@ -277,7 +319,7 @@ priv fn plugin_hide(base: str, id: str) -> u8 needs { std.sys.Stdio, std.sys.Fs,
     if left.len() == all.len() || save_shown(base, left) { 0 } else { plugin_error("Could not save plugins.json.") }
 }
 // Also for a plugin whose file is gone. Its keys have names that only the file knows.
-priv fn plugin_forget(base: str, id: str, approval: str, keys: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn plugin_forget(home: str, base: str, id: str, approval: str, keys: Vec<str>) -> u8 needs { Security, std.sys.Stdio, std.sys.Fs } {
     if (std.sys.Fs.exists(approval) ?? true) && (try std.sys.Fs.remove(approval)).is_err() { return plugin_error("Could not remove the approval.") }
     let file = "$base/plugin-storage/$id.json"
     if std.sys.Fs.exists(file) ?? true {
@@ -291,8 +333,12 @@ priv fn plugin_forget(base: str, id: str, approval: str, keys: Vec<str>) -> u8 n
             .Err(_) => return plugin_error("Could not remove $file.")
         }
     }
-    say("The approval and the stored values of $id are gone.")
-    for line in keys_that_stay(id, keys) { say(line) }
+    let .Some(n) = forget_plugin_keys(home, KEYCHAIN_SERVICE, id) else {
+        say("The approval and the stored values of $id are gone.")
+        for line in keys_that_stay(id, keys) { std.sys.Stdio.eprintln(line) }
+        return 1
+    }
+    say(if n == 0 { "The approval and the stored values of $id are gone. It had no saved keys. Its file stays." } else { "The approval, the stored values and ${if n == 1 { "1 saved key" } else { "$n saved keys" }} of $id are gone. Its file stays." })
     0
 }
 pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
@@ -308,7 +354,7 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents
         if verb == "hide" { return hidden }
         if verb == "forget" {
             if hidden != 0 { return hidden }
-            return plugin_forget(base, id, target, if readable_plugin(base, id) is .Some(p) { p.keys() } else { [] })
+            return plugin_forget(home, base, id, target, if readable_plugin(base, id) is .Some(p) { p.keys() } else { [] })
         }
         return if (try std.sys.Fs.remove(target)).is_ok() { hidden } else { 1 }
     }
@@ -323,12 +369,16 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents
         let list: Vec<Plugin> = []
         let folder = "$base/providers"
         if std.sys.Fs.exists(folder) ?? false {
+            let names: Vec<str> = []
             for f in std.sys.Fs.list(folder) ?? return 1 {
                 if !has("^[a-z][a-z0-9-]{0,63}\\.(js|ts)$", f.name) { continue }
                 let name = f.name[0..f.name.len() - 3].clone()
-                match plugin_at(node, script, base, name) {
-                    .Ok((p, _)) => list.push(p)
-                    .Err(why) => std.sys.Stdio.eprintln("Cannot inspect $name. ${if why is .Slow { why.reading() } else { "Check its manifest, name and permissions." }}")
+                if !names.contains(name) { names.push(name) }
+            }
+            for (name, found) in read_plugins(node, script, base, names, LIST_WITHIN, NEW_WITHIN) {
+                match found {
+                    .Ok((p, _)) => list.push(p.clone())
+                    .Err(why) => std.sys.Stdio.eprintln("Cannot inspect $name. ${if why is .Slow { "It took too long. Try it alone with: bloodbar plugins inspect $name" } else { "Check its manifest, name and permissions." }}")
                 }
             }
         }

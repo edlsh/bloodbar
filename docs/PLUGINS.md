@@ -32,7 +32,7 @@ bloodbar plugin secret unset acme-usage API_KEY
 bloodbar plugins disable acme-usage
 ```
 
-Approval pins the source, the declared permissions and the server addresses. Changing any of them invalidates the approval and access to the saved keys. Stored values stay after `disable`, and another plugin with the same ID can read them once you approve it. `bloodbar plugins forget ID` deletes them together with the approval, also when the plugin file is already gone. Saved keys stay, and so do the files in `providers`. The command ends by saying how to remove the keys: `bloodbar plugin secret unset ID KEY`, which also works when the plugin file is gone or damaged. For temporary use you can set `BLOODBAR_PLUGIN_10_ACME_USAGE_API_KEY`. The number is the ID length; the setting name keeps its original case. For declared plain settings, create a sibling `acme-usage.json` with string values; the plugin sees only those settings via `ctx.settings.get`.
+Approval pins the source, the declared permissions and the server addresses. Changing any of them invalidates the approval and access to the saved keys. Stored values stay after `disable`, and another plugin with the same ID can read them once you approve it. `bloodbar plugins forget ID` deletes them together with the approval and all saved keys of the plugin, also when the plugin file is already gone. The files in `providers` stay. If the Keychain is locked, the command says that the keys are still there and how to remove them later: `bloodbar plugin secret unset ID KEY`, which also works when the plugin file is gone or damaged. For temporary use you can set `BLOODBAR_PLUGIN_10_ACME_USAGE_API_KEY`. The number is the ID length; the setting name keeps its original case. For declared plain settings, create a sibling `acme-usage.json` with string values; the plugin sees only those settings via `ctx.settings.get`.
 
 If a plugin fails, `bloodbar plugins fetch acme-usage --log` also prints what it wrote with `ctx.log`, and its own error.
 
@@ -44,7 +44,11 @@ bloodbar plugins show acme-usage --background   # asked at every refresh, too
 bloodbar plugins hide acme-usage
 ```
 
-An approved plugin gets a tile and a page like a provider. Dollar costs in `costUsage` count in the spending overview. If a check fails, the last figures stay with the reason. The menu has room for 16 plugins. Two run at a time, apart from the providers, so a slow one delays nobody.
+An approved plugin gets a tile and a page like a provider. Its page says "Plugin" and its ID, because a plugin can call itself anything, and its own error messages begin with "The plugin says:". If a check fails, the last figures stay with the reason. The menu has room for 16 plugins. Two run at a time, apart from the providers, so a slow one delays nobody. One that takes too long is asked less often in the background, down to once an hour, until it answers again.
+
+Dollar costs in `costUsage` count in the spending overview. If BloodBar already reads the same service, its costs count twice there. A day after today counts as today when it is tomorrow, and not at all when it is later. An entry with `cost: null` has no known price. Very long answers keep the eight models that cost the most and add up the others as "Other".
+
+With "Hide personal information" on, the menu shows a plugin's figures without its own titles, details, models and messages, because only its author knows which of them name a person.
 
 A plugin can bring its own look: `icon: {monogram: "AC", tint: "#336699", svg: "<svg …>"}`. The SVG may have plain shapes only, as in [CodexBar's rules](https://github.com/steipete/CodexBar/blob/v0.88.3/docs/plugins.md#manifest-reference), and up to 8 KB. Otherwise its letters show.
 

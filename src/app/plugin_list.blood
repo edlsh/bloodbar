@@ -7,7 +7,7 @@ namespace bloodbar
 
 /// Starts the ID of a plugin in the menu, such as "plugin:acme-usage". No provider's ID can have a colon.
 pub const PLUGIN: str = "plugin:"
-/// Each can take 27 seconds. Six run at once, so this many are done before the next refresh.
+/// Two run at once. A plugin usually takes a second, and about a minute at most.
 pub const PLUGINS_MOST: u64 = 16
 @derive(std.Json, Eq)
 pub struct ShownPlugin {
@@ -57,9 +57,9 @@ pub fn plugins_due(s: Settings, by_hand: bool) -> Vec<str> {
 }
 priv const PLUGINS_AT_ONCE: u64 = 2
 /// Adds the plugins of a new refresh. One that still waits or runs is not asked twice.
-pub fn queue_plugins(mut waiting: Vec<str>, jobs: Vec<Job>, s: Settings, by_hand: bool) {
+pub fn queue_plugins(mut waiting: Vec<str>, jobs: Vec<Job>, s: Settings, by_hand: bool, slow: Vec<Slowness> = [], now: f64 = 0.0) {
     for id in plugins_due(s, by_hand) {
-        let there = waiting.contains(id)
+        let there = waiting.contains(id) || (!by_hand && slow.any({ x => x.id == id && now < x.until }))
         for i in 0..jobs.len() { if jobs[i].id == id { there = true } }
         if !there { waiting.push(id.clone()) }
     }
@@ -72,6 +72,47 @@ pub fn step_plugins(move jobs: Vec<Job>, mut waiting: Vec<str>, mut out: Vec<Rep
         waiting = waiting.slice(1, waiting.len())
     }
     step_jobs(move jobs, mut ready, mut out, program, at, now, false)
+}
+/// The kind of a report whose plugin used up its time.
+pub const PLUGIN_LATE: str = "plugin-slow"
+/// A plugin that took too long at its last checks. Each time doubles the pause, or one that is stuck would keep a processor busy all day.
+pub struct Slowness { id: str, times: u64, until: f64 }
+pub fn note_slow(mut all: Vec<Slowness>, r: Report, pause: f64, now: f64) {
+    if !is_plugin(r.provider) { return }
+    let times: u64 = 1
+    for x in all { if x.id == r.provider { times = x.times + 1 } }
+    all.retain { x => x.id != r.provider }
+    if r.kind != PLUGIN_LATE { return }
+    if times > 10 { times = 10 }
+    let wait = pause
+    for _ in 1..times { wait = least(wait * 2.0, 3600000.0) }
+    // Half a pause less, so that the refresh at that time counts.
+    all.push(Slowness { id: r.provider.clone(), times, until: now + wait - pause / 2.0 })
+}
+/// Stops the plugins for an update, which must not wait for them. They are asked again if BloodBar goes on after all.
+pub fn put_back(move jobs: Vec<Job>, mut waiting: Vec<str>) -> Vec<Job> needs { std.sys.Process } {
+    jobs.drain_with { move j =>
+        let Job { child, id, .. } = move j
+        std.sys.IoChild.abort(move child)
+        if !waiting.contains(id) { waiting.push(id.clone()) }
+    }
+    Vec.new_linear<Job>()
+}
+/// How long the menu may rest, so that the answer of a plugin shows soon.
+pub fn rest_beside(plugins: u64, rest: f64) -> f64 { if plugins > 0 { least(rest, 0.5) } else { rest } }
+priv const CHARTS_MOST: u64 = 12
+/// A plugin names its limits itself. Names that change at every check would fill the file that has everybody's charts.
+pub fn few_charts(mut all: Vec<Track>, id: str, now: f64) {
+    all.retain { t => t.provider != id || now - t.reset <= t.minutes * 60000.0 }
+    let mine: Vec<(f64, u64)> = []
+    for i in 0..all.len() { if all[i].provider == id { mine.push((if all[i].samples.len() > 0 { all[i].samples[all[i].samples.len() - 1].at } else { 0.0 }, i)) } }
+    if mine.len() <= CHARTS_MOST { return }
+    // The newest, and among those of one check the first ones, which also have the longest past.
+    mine.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let first = mine.slice(0, CHARTS_MOST)
+    let kept: Vec<Track> = []
+    for i in 0..all.len() { if all[i].provider != id || first.any({ x => x.1 == i }) { kept.push(all[i].clone()) } }
+    all = kept
 }
 /// The colour of a provider or plugin in the menu. One that is nearly black or white follows the text.
 pub fn Tone.shown(t: Tone, id: str, all: Vec<ShownPlugin>) -> Tone {
@@ -94,7 +135,8 @@ pub fn Scene.sign(mut s: Scene, at: Box, id: str, all: Vec<ShownPlugin>, ink: In
 pub fn foreign(text: str, most_chars: u64) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..text.len() { let b = text.byte(i); out.push_byte(if b < 32 || b == 127 { 32 } else { b }) }
-    first_chars(trim(out.to_str() ?? ""), most_chars)
+    // Two more characters that begin a new line.
+    first_chars(trim((out.to_str() ?? "").replace("\u{2028}", " ").replace("\u{2029}", " ")), most_chars)
 }
 
 /// A plugin's name for the menu. One that is called like a provider says what it is.
@@ -111,20 +153,92 @@ priv fn tame_limit(l: Limit) -> Limit {
     out.quotaUnit = line(l.quotaUnit, 20)
     out
 }
-/// An answer of a plugin with short texts on one line each. Every one of them can be on the screen.
-pub fn tame(u: Snapshot) -> Snapshot {
+// The menu shows no more days than this.
+priv const DAYS_MOST: u64 = 62
+// `today` is the day here. A service can already be in the next one, whose costs then count today. A later day would move the last 7
+// and 30 days of the overview, and with them everybody's sums.
+priv fn tame_costs(h: History, today: str) -> History {
+    let next = iso_day((parse_date("${today}T12:00:00Z", 0.0) ?? 0.0) + 86400000.0)
+    let out = History { historyLabel: foreign(h.historyLabel, 40), windowEnd: if h.windowEnd > today { today.clone() } else { h.windowEnd.clone() }, entries: [], ..h.clone() }
+    let first = day_run("2000-01-01", out.windowEnd, DAYS_MOST).get_cloned(0) ?? ""
+    for e in h.entries { if e.date >= first && e.date <= next { out.entries.push(Entry { date: if e.date > today { today.clone() } else { e.date.clone() }, model: line(e.model, 60), ..e.clone() }) } }
+    out
+}
+/// The room that the answers of 16 plugins leave for the providers in reports.json.
+pub const ANSWER_MOST: u64 = 163840
+priv const MODELS_MOST: u64 = 8
+/// An answer that fits. A long one keeps the models that cost the most and adds up the others. Nothing when it is still too long.
+pub fn fitting(u: Snapshot) -> Option<Snapshot> {
+    if std.json.encode(u).len() <= ANSWER_MOST { return .Some(u.clone()) }
+    let out = u.clone()
+    if u.costUsage is .Some(h) { out.costUsage = .Some(few_models(h)) }
+    if std.json.encode(out).len() <= ANSWER_MOST { .Some(out) } else { .None }
+}
+priv fn few_models(h: History) -> History {
+    let sums: Map<str, (f64, f64)> = Map.new()
+    for e in h.entries { let name = e.model.clone() ?? ""; let old = sums.lookup(name) ?? (0.0, 0.0); sums.insert(name, (old.0 + e.cost, old.1 + entry_tokens(e))) }
+    let names: Vec<(str, f64, f64)> = []
+    sums.for_each { k, v => names.push((k.clone(), v.0, v.1)) }
+    names.sort_by { a, b => if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } } else if a.2 != b.2 { if a.2 > b.2 { .Less } else { .Greater } } else if a.0 < b.0 { .Less } else { .Greater } }
+    let first = names.slice(0, if names.len() > MODELS_MOST { MODELS_MOST } else { names.len() })
+    let out = History { entries: [], ..h.clone() }
+    let rest: Map<str, u64> = Map.new()
+    for e in h.entries {
+        let name = e.model ?? ""
+        if first.any({ x => x.0 == name }) { out.entries.push(e.clone()); continue }
+        let .Some(i) = rest.lookup(e.date) else { rest.insert(e.date.clone(), out.entries.len()); out.entries.push(Entry { model: .Some("Other"), ..e.clone() }); continue }
+        let x = out.entries[i].clone()
+        x.inputTokens += e.inputTokens
+        x.outputTokens += e.outputTokens
+        x.requests += e.requests
+        x.cost += e.cost
+        if e.reasoningTokens is .Some(n) { x.reasoningTokens = .Some((x.reasoningTokens ?? 0.0) + n) }
+        if e.estimatedCost is .Some(n) { x.estimatedCost = .Some((x.estimatedCost ?? 0.0) + n) }
+        if e.unpricedRequestCount is .Some(n) { x.unpricedRequestCount = .Some((x.unpricedRequestCount ?? 0) + n) }
+        out.entries[i] = x
+    }
+    out
+}
+// With "Hide personal information" on, a plugin keeps its figures. Nobody but its author knows which of its texts name a person.
+priv fn hidden_title(l: Limit, n: u64) -> str {
+    let m = l.windowMinutes ?? 0.0
+    if m == 300.0 || m == 1440.0 || m == 10080.0 || m == 43200.0 { window_title(Limit { title: .None, ..l.clone() }, "") } else { "Limit $n" }
+}
+priv fn hidden_limit(l: Option<Limit>, n: u64) -> Option<Limit> { let x = l.clone() ?? return .None; .Some(Limit { title: .Some(hidden_title(x, n)), resetDescription: .None, quotaUnit: .None, ..x }) }
+pub fn hidden_answer(u: Snapshot, name: str) -> Snapshot {
+    let out = Snapshot { primary: hidden_limit(u.primary, 1), secondary: hidden_limit(u.secondary, 2), tertiary: hidden_limit(u.tertiary, 3), extraWindows: [], identity: .None, details: [], ..u.clone() }
+    for e in u.extraWindows { let n = out.extraWindows.len() + 4; out.extraWindows.push(Extra { id: "limit-$n", title: hidden_title(e.window, n), window: hidden_limit(.Some(e.window.clone()), n) ?? e.window.clone(), usageKnown: e.usageKnown }) }
+    if u.cost is .Some(c) { out.cost = .Some(Cost { period: .None, note: .None, ..c.clone() }) }
+    if u.costUsage is .Some(h) {
+        let seen: Vec<str> = []
+        let x = History { historyLabel: "Last ${h.historyDays.to_u64()} days", ..h.clone() }
+        for i in 0..x.entries.len() { if h.entries[i].model is .Some(m) {
+            if !seen.contains(m) { seen.push(m.clone()) }
+            let n: u64 = 0
+            while seen[n] != m { n += 1 }
+            x.entries[i].model = .Some("$name model ${n + 1}")
+        } }
+        out.costUsage = .Some(x)
+    }
+    out
+}
+/// The names of an answer's limits, as they are and as they show while names are hidden.
+pub fn hidden_labels(u: Snapshot) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let slots = [u.primary.clone(), u.secondary.clone(), u.tertiary.clone()]
+    for i in 0..3 { if slots[i] is .Some(l) { out.push((window_title(l, ""), hidden_title(l, i + 1))) } }
+    for i in 0..u.extraWindows.len() { out.push((u.extraWindows[i].title.clone(), hidden_title(u.extraWindows[i].window, i + 4))) }
+    out
+}
+/// An answer of a plugin with short texts on one line each. Every one of them can be on the screen. `today` is the day here.
+pub fn tame(u: Snapshot, today: str) -> Snapshot {
     let out = u.clone()
     if u.primary is .Some(l) { out.primary = .Some(tame_limit(l)) }
     if u.secondary is .Some(l) { out.secondary = .Some(tame_limit(l)) }
     if u.tertiary is .Some(l) { out.tertiary = .Some(tame_limit(l)) }
     out.extraWindows = u.extraWindows.map { e => Extra { id: foreign(e.id, 60), title: foreign(e.title, 60), window: tame_limit(e.window), usageKnown: e.usageKnown } }
     if out.cost is .Some(c) { let x = c.clone(); x.period = line(c.period, 40); out.cost = .Some(x) }
-    if out.costUsage is .Some(h) {
-        let x = h.clone()
-        x.historyLabel = foreign(h.historyLabel, 40)
-        for i in 0..x.entries.len() { x.entries[i].model = line(h.entries[i].model, 60) }
-        out.costUsage = .Some(x)
-    }
+    if u.costUsage is .Some(h) { out.costUsage = .Some(tame_costs(h, today)) }
     if u.identity is .Some(i) { out.identity = .Some(Identity { email: line(i.email, 80), organization: line(i.organization, 80), loginMethod: line(i.loginMethod, 80), accountID: line(i.accountID, 80) }) }
     out.details = u.details.map { d =>
         let x = d.clone()

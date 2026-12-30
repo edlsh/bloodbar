@@ -102,6 +102,17 @@ class Plugins:
                     "settings": [{"key": "TENANT", "type": "plain"}], **fields}
         self.source.write_text("defineProvider({..." + json.dumps(manifest) + ", async fetchUsage(ctx) { " + body + " }});")
 
+    def forget(self):
+        """Removes the plugin's keys too, so it must never reach a real Keychain. Without one it says that keys may be left."""
+        guard = []
+        if sys.platform == "darwin":
+            names = " ".join(f'(global-name "{x}")' for x in ["com.apple.SecurityServer", "com.apple.securityd", "com.apple.securityd.xpc", "com.apple.secd"])
+            guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny mach-lookup {names})"]
+        env = {k: v for k, v in self.env.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")}
+        done = subprocess.run([*guard, self.binary, "plugins", "forget", "unit"], text=True, capture_output=True, env=env, timeout=90, stdin=subprocess.DEVNULL)
+        assert done.returncode == 1 and "stored values of unit are gone" in done.stdout and "still there" in done.stderr, done
+        return done.stderr
+
     def usage(self):
         return json.loads(self.cli("fetch", "unit"))["usage"]
 
@@ -225,7 +236,7 @@ def verify_helpers(p):
     # A failure that the plugin names is shown. Any other error can contain an answer of the service.
     p.make('throw ctx.fail.rateLimited("Too many checks");')
     p.approve()
-    assert p.refused("fetch", "unit").strip() == "Too many checks"
+    assert p.refused("fetch", "unit").strip() == "The plugin says: Too many checks"
     p.make('throw new Error("private detail");')
     p.approve()
     assert "private detail" not in p.refused("fetch", "unit")
@@ -269,6 +280,11 @@ def verify_figures(p):
         ("2026-12-22", None, 1, 1, 0.25), ("2026-12-28", "a", 30, 3, 1.5)]
     assert spent["historyLabel"] == "Last 7 days"
     assert got["identity"]["email"] == "someone@example.com"
+    # Nobody knows this price, which is something else than free.
+    p.make('return {costUsage: {currency: "USD", historyDays: 1, windowEnd: "2026-12-28", entries: [{date: "2026-12-28", inputTokens: 5, outputTokens: 1, requests: 3, cost: null}]}};')
+    p.approve()
+    entry = p.usage()["costUsage"]["entries"][0]
+    assert (entry["cost"], entry["unpricedRequestCount"], entry["requests"]) == (0, 3, 3)
     assert got["subscriptionRenewsAt"] == 1799971200000
     assert got["dataConfidence"] == "estimated"
     row, chart = got["details"][0]["rows"][0], got["details"][0]["chart"]
@@ -407,7 +423,7 @@ def verify_storage(p):
     # Values also survive a run that fails later, and a damaged file is never replaced.
     p.make('ctx.storage.set("seen", "yes"); throw ctx.fail.apiFailure("Down");', settings=keyed, capabilities=["persistent-storage"])
     p.approve()
-    assert p.refused("fetch", "unit").strip() == "Down"
+    assert p.refused("fetch", "unit").strip() == "The plugin says: Down"
     assert json.loads(p.values.read_text())["values"] == {"runs": "3", "seen": "yes"}
     p.values.write_text("damaged")
     assert "stored values" in p.refused("fetch", "unit")
@@ -492,21 +508,20 @@ def verify_menu(p):
     p.cli("hide", "unit")
     assert p.values.exists()
     p.cli("show", "unit")
-    # The names of the keys come from the file. Without it, the command for them must still work. A name that
-    # no key can have shows that without a look into the Keychain.
+    # Without the Keychain the keys stay, and it says how to remove them. Their names come from the file. Without it,
+    # that command must still work. A name that no key can have shows it without a look into the Keychain.
     p.make("return {primary: {usedPercent: 1}};", settings=[{"key": "SERVICE_KEY", "type": "secure"}])
-    assert "unset unit SERVICE_KEY" in p.cli("forget", "unit")
+    assert "unset unit SERVICE_KEY" in p.forget()
     assert "did not declare" in p.refused("secret", "unset", "unit", "OTHER_KEY")
     for lose in [lambda: p.source.write_text("damaged("), p.source.unlink]:
         lose()
         p.values.parent.mkdir(exist_ok=True)
         p.values.write_text('{"version": 1, "values": {"a": "1"}}')
-        said = p.cli("forget", "unit")
-        assert "still there" in said and "unset unit KEY" in said, said
+        assert "unset unit KEY" in p.forget()
         assert "cannot be the name of a key" in p.refused("secret", "unset", "unit", "not-a-name")
         assert not p.values.exists()
     assert not p.values.exists() and not (home / "plugin-unit.enabled").exists() and json.loads(listed.read_text())["plugins"] == []
-    p.cli("forget", "unit")
+    p.forget()
 
 
 def verify_limits(p):
@@ -536,6 +551,11 @@ def verify_limits(p):
     p.make('const all = []; for (let i = 0; i < 40; i++) all.push("x".repeat(1 << 20) + i); return {primary: {usedPercent: all.length}};')
     p.approve()
     assert p.usage()["primary"]["usedPercent"] == 40
+    # One that never ends is told so, also when it catches errors.
+    for body in ["for (;;);", 'await ctx.http.get(ORIGIN + "/usage"); try { for (;;); } catch {} ' + done]:
+        p.make(body.replace("ORIGIN", json.dumps(p.origin)))
+        p.approve()
+        assert "calculated for more than 10 seconds" in p.refused("fetch", "unit")
     # A script can fill only its own small memory, also before anybody approved it.
     fill = "const a = []; try { for (;;) a.push(new Uint8Array(65536)); } catch {} a.length = 0;"
     p.make(f"{fill} {done}")

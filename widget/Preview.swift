@@ -63,7 +63,7 @@ struct Preview {
         let sheet = HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 16) {
-                    tile(.account("claude@Work", in: all, size: .small, date: now), .small)
+                    tile(.account(all.accounts[1].id, in: all, size: .small, date: now), .small)
                     tile(.page("codex", in: all, size: .small, date: now), .small)
                     tile(.account("gone", in: all, size: .small, date: now), .small)
                 }
@@ -72,8 +72,8 @@ struct Preview {
                     tile(.account("openrouter", in: all, size: .small, date: now), .small)
                 }
                 HStack(spacing: 16) {
-                    tile(.page("claude@Work", in: all, size: .medium, date: now), .medium)
-                    tile(.account("claude@Work", in: all, size: .small, date: now + 3 * 3600), .small)
+                    tile(.page(all.accounts[1].id, in: all, size: .medium, date: now), .medium)
+                    tile(.account(all.accounts[1].id, in: all, size: .small, date: now + 3 * 3600), .small)
                 }
             }
             tile(QuotaEntry(date: now, state: .figures(all.urgent(room: 12))), .large)

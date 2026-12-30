@@ -54,13 +54,13 @@ struct Tests {
         }
         let all = Figures(text: text)!
         let work = all.accounts[1]
-        check("reads every account that is on", all.accounts.map(\.id) == ["claude", "claude@Work", "codex", "openrouter", "factory", "kimi", "zai"] && work.title == "Claude · Work" && all.accounts[0].title == "Claude")
+        check("reads every account that is on", all.accounts.map(\.id) == ["claude", "claude@30d071d20d62", "codex", "openrouter", "factory", "kimi", "zai"] && work.title == "Claude · Work" && all.accounts[0].title == "Claude")
         check("reads all quotas of an account and their history", work.windows.map(\.label) == ["Session", "Weekly", "Daily Routines"] && work.windows[0].points?.last == [701, 94] && work.windows[0].past?.count == 2 && all.accounts[4].windows[0].points == nil)
         check("reads a newer file with more in it", Figures(text: changed("\"provider\":", "\"later\":{\"x\":1},\"provider\":"))?.accounts.count == 7)
         check("refuses figures of another version", Figures(text: changed("\"version\":1", "\"version\":2")) == nil)
         check("refuses a point outside its chart", Figures(text: changed("[701,94]", "[1001,94]")) == nil && Figures(text: changed("[701,94]", "[701,101]")) == nil && Figures(text: changed("[701,94]", "[701]")) == nil)
         check("refuses a first quota that is not there", Figures(text: changed("\"first\":0", "\"first\":3")) == nil)
-        check("refuses one account twice", Figures(text: changed("\"id\":\"claude@Work\"", "\"id\":\"claude\"")) == nil)
+        check("refuses one account twice", Figures(text: changed("\"id\":\"claude@30d071d20d62\"", "\"id\":\"claude\"")) == nil)
         check("refuses figures that are too long", Figures(text: text + Data(repeating: 32, count: Figures.mostBytes)) == nil)
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bloodbar-figures-\(UUID().uuidString)")
@@ -89,18 +89,18 @@ struct Tests {
         func isOff(_ e: QuotaEntry) -> Bool { if case .off = e.state { true } else { false } }
         let codex = QuotaEntry.account("codex", in: all, size: .medium, date: now)
         check("shows the chosen provider", codex.title == "Codex" && lines(codex) == ["Session 97%", "Weekly 69%"])
-        let pinned = QuotaEntry.account("claude@Work", in: all, size: .medium, date: now)
+        let pinned = QuotaEntry.account(work.id, in: all, size: .medium, date: now)
         check("shows the chosen account and not the main one", pinned.title == "Claude · Work" && lines(pinned) == ["Session 6%", "Weekly 53%", "Daily Routines 90%"])
-        let small = QuotaEntry.account("claude@Work", in: all, size: .small, date: now)
+        let small = QuotaEntry.account(work.id, in: all, size: .small, date: now)
         check("counts the quotas that have no room", lines(small) == ["Session 6%", "Weekly 53%"] && more(small) == 1)
         var last = all
         last.accounts[1].first = 2
-        check("keeps the most important quota when there is little room", lines(.account("claude@Work", in: last, size: .small, date: now)) == ["Daily Routines 90%", "Session 6%"])
+        check("keeps the most important quota when there is little room", lines(.account(work.id, in: last, size: .small, date: now)) == ["Daily Routines 90%", "Session 6%"])
         var model = all
         model.accounts[1].windows[1].late = false
         model.accounts[1].windows[2].label = "Fable only"
         model.accounts[1].windows[2].late = true
-        check("puts a model's limit that is nearly used up before a calm one", lines(.account("claude@Work", in: model, size: .small, date: now)) == ["Session 6%", "Fable only 90%"])
+        check("puts a model's limit that is nearly used up before a calm one", lines(.account(work.id, in: model, size: .small, date: now)) == ["Session 6%", "Fable only 90%"])
         check("says that a chosen account is off, and shows no other", isOff(.account("claude@Home", in: all, size: .small, date: now)) && isOff(.provider("gemini", in: all, size: .medium, date: now)))
         check("starts with the first account in the menu", QuotaEntry.account(nil, in: all, size: .small, date: now).title == "Claude")
 
@@ -124,11 +124,11 @@ struct Tests {
         check("starts to switch at the first account", copy.page() == nil && Pager(all, at: nil)?.shown.id == "claude")
         copy.turn(to: Pager(all, at: "claude")!.next)
         let page = QuotaEntry.page(copy.page(), in: all, size: .small, date: now)
-        check("switches to the next account and remembers it", copy.page() == "claude@Work" && page.title == "Claude · Work" && page.pager?.place == 2 && page.pager?.count == 7)
+        check("switches to the next account and remembers it", copy.page() == work.id && page.title == "Claude · Work" && page.pager?.place == 2 && page.pager?.count == 7)
         check("goes around at both ends", Pager(all, at: "claude")?.previous == "zai" && Pager(all, at: "zai")?.next == "claude")
         check("goes back to the first account when the shown one is off", Pager(all, at: "gone")?.shown.id == "claude")
         copy.turn(to: String(repeating: "x", count: 400))
-        check("does not remember what is no account", copy.page() == "claude@Work")
-        check("names a choice only while it is on", AccountChoice.name("claude@Work", in: all) == "Claude · Work" && AccountChoice.name("claude@Work", in: nil) == "Account that is off" && ProviderChoice.name("factory", in: all) == "Droid")
+        check("does not remember what is no account", copy.page() == work.id)
+        check("names a choice only while it is on", AccountChoice.name(work.id, in: all) == "Claude · Work" && AccountChoice.name(work.id, in: nil) == "Account that is off" && ProviderChoice.name("factory", in: all) == "Droid")
     }
 }

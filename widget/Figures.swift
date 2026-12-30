@@ -28,7 +28,7 @@ struct FigureWindow: Codable, Equatable {
 }
 
 struct FigureAccount: Codable, Equatable {
-    /// BloodBar's own, such as "claude@Work". A widget's settings remember it.
+    /// BloodBar's own, without the name of an added account. A widget's settings remember it.
     var id: String
     var provider: String
     var name: String

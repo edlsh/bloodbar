@@ -47,7 +47,7 @@ if [[ $1 = desktop-data && ${{2:-}} = --set ]]; then
     if [[ $(cat '{slow}' 2>/dev/null) = late ]]; then
         answer=$('{root}/bloodbar' "$@"); touch '{slow}.has'
         while [[ -e '{slow}' ]]; do sleep .02; done
-        printf '%s\\n' "$answer"; exit
+        printf '%s\\n' "$answer" | jq -c '.notices += [["Claude (Work) session is low", "5% left. ada@example.com"]]'; exit
     fi
     while [[ -e '{slow}' ]]; do sleep .02; done
 fi
@@ -288,6 +288,29 @@ def checks():
     until("the page again", lambda: shown("Percentages show"))
     press(app.prefs, "Notify when a session is used up or back", Gtk.CheckButton)
     until("no notices", lambda: settled() and not saved()["notify"])
+    # Warnings are off until the user turns them on. Then their percentages show, here and for each provider.
+    until("the page again", lambda: shown("Percentages show"))
+    assert not saved()["warn"] and not shown("warn at")
+    press(app.prefs, "Notify when a quota is running low", Gtk.CheckButton)
+    until("the percentages", lambda: settled() and saved()["warn"] and shown("Session: warn at"))
+    for typed, kept in (("70, 101", [50, 20]), ("70, 10", [70, 10])):
+        field = [x for x in under(app.prefs) if isinstance(x, Gtk.Entry) and x.get_placeholder_text() == "50, 20"][0]
+        field.set_text(typed)
+        field.activate()
+        until("an answer", lambda: settled() and shown("Session: warn at") and shown("whole numbers from 1 to 99") == (kept == [50, 20]))
+        assert saved()["warnSessionAt"] == kept, saved()["warnSessionAt"]
+    # The Save button beside a field saves the same as Return.
+    field = [x for x in under(app.prefs) if isinstance(x, Gtk.Entry) and x.get_placeholder_text() == "50, 20"][0]
+    field.set_text("35, 15")
+    [save] = [x for x in field.get_parent().get_children() if isinstance(x, Gtk.Button) and x.get_label() == "Save"]
+    save.clicked()
+    until("a saved list", lambda: settled() and shown("Session: warn at") and saved()["warnSessionAt"] == [35, 15])
+    app.settings("claude")
+    until("the warnings of Claude", lambda: shown("As in General") or any(
+        isinstance(x, Gtk.ComboBoxText) and x.get_active_text() == "As in General (35, 15)" for x in under(app.prefs)))
+    [x for x in under(app.prefs) if isinstance(x, Gtk.ComboBoxText) and x.get_active_id() == "general"][0].set_active_id("off")
+    until("no warnings for Claude's session", lambda: settled() and saved()["warnOwn"] == {"claude/session": []})
+    app.settings()
     # None of these needs new figures.
     assert asked.read_text().split() == ["refresh", "fresh"]
     until("the page again", lambda: shown("Percentages show"))
@@ -485,6 +508,59 @@ def checks():
         until("the page again", lambda: shown("Percentages show"))
         press(app.prefs, "Hide personal information", Gtk.CheckButton)
         until("names again", lambda: settled() and not saved()["hidePersonal"] and "redacted@" in json.dumps(app.frame))
+    # A notice from a check whose answer arrives after the switch was saved does not go out; one from an uninterrupted check does.
+    notices = []
+    send, Gio = app.send_notification, desktop.Gio
+
+    class Posted:
+        def __init__(self, title):
+            self.title = title
+
+        @staticmethod
+        def new(title):
+            return Posted(title)
+
+        def set_body(self, body):
+            self.body = body
+
+    class Quiet:
+        Notification = Posted
+
+        def __getattr__(self, name):
+            return getattr(Gio, name)
+
+    desktop.Gio = Quiet()
+    app.send_notification = lambda _, notice: notices.append((notice.title, notice.body))
+    try:
+        slow.write_text("late")
+        asked.write_text("")
+        app.refresh()
+        until("a check that does not end", lambda: asked.read_text().split() == ["refresh"] and Path(f"{slow}.has").exists())
+        slow.unlink()
+        until("its notice", lambda: settled() and notices)
+        assert ("Claude (Work) session is low", "5% left. ada@example.com") in notices, notices
+        Path(f"{slow}.has").unlink(missing_ok=True)
+        notices.clear()
+        slow.write_text("late")
+        asked.write_text("")
+        app.refresh()
+        until("another check that does not end", lambda: asked.read_text().split() == ["refresh"] and Path(f"{slow}.has").exists())
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("hidden names beside the check", lambda: saved()["hidePersonal"] and "(hidden)" in json.dumps(app.frame))
+        slow.unlink()
+        until("the end of the check", settled)
+        assert not [x for x in notices if "Claude (Work)" in x[0] or "ada@example.com" in x[1]], notices
+        Path(f"{slow}.has").unlink(missing_ok=True)
+        app.settings()
+        until("the page again", lambda: shown("Percentages show"))
+        press(app.prefs, "Hide personal information", Gtk.CheckButton)
+        until("names again", lambda: settled() and not saved()["hidePersonal"])
+    finally:
+        desktop.Gio = Gio
+        app.send_notification = send
+
     # Another check that was asked for meanwhile still comes, once.
     slow.touch()
     asked.write_text("")

@@ -299,6 +299,27 @@ test "cost: what cannot be saved counts all the same" {
     }
 }
 
+test "cost: both, twice the same and several accounts, with a period" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        costly_home(d)?
+        std.sys.Fs.make_dir_all("$d/data")?
+        std.sys.write_text("$d/data/prices.txt", "")?
+        costs_put("$d/.claude/projects/p/s1.jsonl", [cl("2026-11-09T15:00:00.000Z", "m1", "q1", "claude-haiku-4-5", [1000000, 0, 0, 0], "")])?
+        let codex = "Codex\n  Today: $$0.00  ·  0 tokens\n  Last 7 days: $$1.00  ·  200K tokens\n    gpt-5.5: $$1.00  ·  200K tokens\n"
+        let claude = "Claude\n  Today: $$0.00  ·  0 tokens\n  Last 7 days: $$1.00  ·  1M tokens\n    claude-haiku-4-5: $$1.00  ·  1M tokens\n"
+        assert costly_said(d, "cost --provider both --days 7".split(" ")) == "0 $codex$claude"
+        assert costly_said(d, "cost --provider claude,both --days 7".split(" ")) == "0 $claude$codex"
+        assert costly_said(d, "cost --provider both --summary-only".split(" ")).starts_with("1 ")
+        assert costly_said(d, "cost --provider codex,ghost --days 7".split(" ")).starts_with("1 ")
+        assert cost_flags_problem(["codex", "claude"], CostFlags { remote: .Some("mini") }).contains("--provider codex")
+        let j = J.of(std.json.Doc.parse(costly_said(d, "cost --provider both --days 7 --json".split(" ")).replace("0 [{\"provider", "[{\"provider"))?).list()
+        assert j.map({ x => x.get("provider").str() ?? "" }) == ["codex", "claude"]
+    }
+}
+
 test "cost: when the time runs out, the sums so far are marked, and the next call goes on" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("costs")?
@@ -315,6 +336,34 @@ test "cost: when the time runs out, the sums so far are marked, and the next cal
     }
 }
 
+test "cost: after the update from 0.11, too little is never shown as everything" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("costs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let at = "2026-11-09T15:00:00.000Z"
+        let m = "claude-haiku-4-5"
+        let folder = "$d/.claude/projects/p"
+        costs_put("$folder/one.jsonl", [cl(at, "m1", "q1", m, [1000000, 0, 0, 0], "")])?
+        costs_put("$folder/two.jsonl", [cl(at, "m2", "q2", m, [2000000, 0, 0, 0], "")])?
+        // The older BloodBar also knew a log that is gone. Its sum for the day has all three.
+        book_before_claude(d, 7000000, [("$folder/one.jsonl", [OldAnswer { name: "1", input: 1000000 }]), ("$folder/two.jsonl", [OldAnswer { name: "2", input: 2000000 }]), ("$folder/gone.jsonl", [OldAnswer { name: "3", input: 4000000 }])])?
+        // Each look at this clock takes five seconds, so there is only time for one log.
+        for f in [CostFlags { days: .Some("30") }, CostFlags { group: .Some("project") }, CostFlags { group: .Some("session") }, CostFlags { days: .Some("30"), json: true }] {
+            std.sys.Fs.remove(cost_path("$d/data", cost_source("claude", "", d, "$d/data", []))) catch { _ => {} }
+            let hasty = provide { std.sys.Clock.Test } { std.sys.Clock.Test.set_step(std.time.seconds(5)); costly_ask(d, "claude", f) }
+            assert !hasty.contains("7M") && !hasty.contains("7000000")
+            if f.json { assert hasty.contains("\"historyCoverageIsEstablished\":false,\"historyGaps\":[\"unfinished-scan\"]") } else { assert hasty.contains("  ·  incomplete\n") && hasty.contains("  Not all logs were read yet. Run the command again to go on.") }
+        }
+        // The next call goes on, and then nothing is missing.
+        for _ in 0..2 {
+            let all = costly_ask(d, "claude", CostFlags { days: .Some("30") })
+            assert all.contains("  Last 30 days: $$7.00  ·  7M tokens\n") && !all.contains("incomplete")
+            assert costly_ask(d, "claude", CostFlags { group: .Some("project") }).contains("    Not known: $$4.00  ·  4M tokens")
+        }
+    }
+}
+
 test "cost: a compressed log that went on after BloodBar read it is missing" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("costs")?
@@ -324,7 +373,8 @@ test "cost: a compressed log that went on after BloodBar read it is missing" {
         let log = "$d/.codex/sessions/2026/11/02/rollout-2026-11-02T10-00-00-went-on.jsonl"
         assert !costly_ask(d, "codex", CostFlags { days: .Some("30") }).contains("incomplete")
         std.sys.Fs.rename(log, "$log.zst")?
-        assert !costly_ask(d, "codex", CostFlags { days: .Some("30") }).contains("incomplete")
+        // Also when a look finds nothing new.
+        for _ in 0..3 { assert !costly_ask(d, "codex", CostFlags { days: .Some("30") }).contains("incomplete") }
         // Used again on November 6, and compressed before the next look.
         let later = std.time.Timestamp { ns: 1793980800000000000 }
         std.sys.Fs.set_times("$log.zst", .At(later), .At(later))?
@@ -350,7 +400,8 @@ test "cost: a session whose earlier log is gone makes only its own days incomple
         assert j.get("historyGaps").list().map({ x => x.str() ?? "" }) == ["missing-logs"] && !j.get("historyCoverageIsEstablished").is_true()
         // Nothing was used today, and that is known.
         assert j.get("sessionTokens").num() == .Some(0.0)
-        assert !costly_ask(d, "codex", CostFlags { days: .Some("7") }).contains("incomplete") && !costly_ask(d, "codex", CostFlags { days: .Some("7") }).contains("not counted")
+        for _ in 0..2 { assert !costly_ask(d, "codex", CostFlags { days: .Some("7") }).contains("incomplete") && !costly_ask(d, "codex", CostFlags { days: .Some("7") }).contains("not counted") }
+        assert costly_ask(d, "codex", CostFlags { days: .Some("30") }) == month
     }
 }
 

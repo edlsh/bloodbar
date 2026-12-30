@@ -9,6 +9,7 @@ priv const CLAUDE_SERVICE: [str; 10] = ["provider", "platform", "backend", "api_
 priv const CLAUDE_SKIPPED: [str; 5] = ["build", "DerivedData", "node_modules", "outputs", "target"]
 priv const CLAUDE_SIDE: u8 = 2
 priv const CLAUDE_LOOSE: u8 = 8     // the log does not say which answer it is
+priv const CLAUDE_DAILY: u8 = 16    // only the day is known, from the cache of BloodBar up to 0.11
 
 priv fn claude_roots(home: str, env: Vec<Header>) -> Vec<str> needs { std.sys.Fs } {
     let custom = ""
@@ -218,6 +219,7 @@ priv fn claude_read(mut f: CostLog, stat: CostStat, mut run: CostRun) needs { st
 priv fn claude_sum(r: ClaudeRow, places: Vec<u32>) -> CostRow {
     let x = if (r.marks & CLAUDE_BROKEN) == 0 { r.sum } else { CostRow { slot: r.sum.slot, model: r.sum.model, marks: COST_UNFINISHED, requests: 1.0 } }
     x.session = places[r.sum.session.to_u64()]
+    if (r.marks & CLAUDE_DAILY) != 0 { x.marks = x.marks | COST_DAILY }
     x
 }
 @derive(Copy)
@@ -274,7 +276,41 @@ priv fn claude_total(mut run: CostRun, mut store: CostBook) -> Vec<CostRow> need
     claude_total(mut run, mut store)
 }
 
-priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+// Takes over the answers of logs that an older BloodBar read and that are gone. An answer that is known already counts once. One without
+// a name is left out: nothing could tell later that it is in another log too.
+priv fn claude_bring(mut run: CostRun, mut store: CostBook, b: CostBook) -> bool {
+    let any = false
+    for f in b.logs {
+        let c = CostIn { b: f.fresh_bytes.clone() }
+        let rows: Vec<ClaudeRow> = []
+        while c.at < c.b.len() && !c.bad {
+            let r = ClaudeRow { key: c.h(), marks: c.byte(), sum: CostRow { requests: 1.0 } }
+            let day = c.i()
+            let model = c.u()
+            let band = ((c.byte() >> 3) & 7).to_u64()
+            r.sum.input = c.u().to_f64()
+            r.sum.cached = c.u().to_f64()
+            r.sum.written = c.u().to_f64()
+            r.sum.hour = c.u().to_f64()
+            r.sum.output = c.u().to_f64()
+            if c.bad || day < 0 || day > 10000000 || model >= b.models.len() || band > COST_OLD_BANDS.len() { rows = []; break }
+            if r.key == 0 { continue }
+            r.sum.slot = day * COST_SLOTS
+            r.sum.band = cost_band(if band == 0 { 0.0 } else { COST_OLD_BANDS[band - 1] + 1.0 })
+            r.sum.model = run.model(CostName { whose: "claude", name: b.models[model].name.clone(), by: if (r.marks & CLAUDE_VERTEX) != 0 { "vertex" } else { "claude" } })
+            r.marks = (r.marks & (CLAUDE_BROKEN | CLAUDE_SIDE | CLAUDE_VERTEX)) | CLAUDE_DAILY
+            rows.push(r)
+        }
+        if rows.is_empty() { continue }
+        let g = CostLog { name: f.name.clone(), size: f.size, time: f.time, inode: f.inode, done: true, kept: true, sessions: [CostSession { id: claude_session(f.name) }] }
+        g.put_bytes(claude_pack(rows))
+        store.logs.push(g)
+        any = true
+    }
+    any
+}
+priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>, before: Option<CostBook>) needs { std.sys.Fs, std.sys.Clock } {
+    let brought = if before is .Some(b) { claude_bring(mut run, mut store, b) } else { false }
     // For a longer period every log is read again, because earlier answers were left out. Its old sums count until then.
     if run.oldest < store.from { for i in 0..store.logs.len() { if !store.logs[i].kept { store.logs[i].at = 0; store.logs[i].done = false } } }
     let paths: Vec<str> = []
@@ -285,7 +321,7 @@ priv fn claude_scan(mut run: CostRun, mut store: CostBook, roots: Vec<str>) need
     for i in 0..store.logs.len() { if !store.logs[i].kept { known.insert(store.logs[i].name.clone(), i) } }
     let files: Vec<CostLog> = []
     let stats: Vec<CostStat> = []
-    let fresh = false
+    let fresh = brought
     for i in 0..paths.len() {
         if i > 0 && paths[i] == paths[i - 1] { continue }
         let stat = cost_stat(paths[i]) ?? continue

@@ -391,7 +391,7 @@ class Desktop(Gtk.Application):
             if not self.loading:
                 self.due = self.asked + (frame["seconds"] if works else 300)
                 self.plan()
-            for title, body in frame["notices"] if works else []:
+            for title, body in frame["notices"] if works and current else []:
                 notice = Gio.Notification.new(title)
                 notice.set_body(body)
                 self.send_notification(None, notice)

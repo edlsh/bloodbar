@@ -2,18 +2,62 @@ import SwiftUI
 import WidgetKit
 
 struct QuotaEntry: TimelineEntry {
-    enum State { case figures(WidgetData), waiting, unsupported }
+    enum State { case figures(WidgetData), off, waiting, unsupported }
     let date: Date
     let state: State
+    /// Whose quotas these are, when the widget shows only one account or provider.
+    var title: String?
+    var pager: Pager?
+}
+
+enum QuotaSize {
+    case small, medium, large
+    /// How many quotas have room, below a title or without one.
+    func room(titled: Bool) -> Int {
+        switch self {
+        case .small: titled ? 2 : 3
+        case .medium: 4
+        case .large: 12
+        }
+    }
 }
 
 struct QuotaView: View {
     let entry: QuotaEntry
-    let wide: Bool
+    let size: QuotaSize
+    private var wide: Bool { size != .small }
 
     var body: some View {
+        if let title = entry.title {
+            VStack(alignment: .leading, spacing: size == .small ? 7 : 10) {
+                HStack(spacing: 6) {
+                    Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    if let pager = entry.pager, pager.count > 1 { arrows(pager) }
+                }
+                content
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else { content }
+    }
+
+    private func arrows(_ p: Pager) -> some View {
+        HStack(spacing: size == .small ? 2 : 4) {
+            Button(intent: TurnPage(p.previous)) { arrow("chevron.left") }.accessibilityLabel("Previous account")
+            if wide { Text("\(p.place)/\(p.count)").font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary) }
+            Button(intent: TurnPage(p.next)) { arrow("chevron.right") }.accessibilityLabel("Next account")
+        }
+        .buttonStyle(.plain).fixedSize()
+    }
+    private func arrow(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary).frame(width: 18, height: 16).contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var content: some View {
         switch entry.state {
         case .figures(let data) where !data.items.isEmpty: figures(data)
+        case .figures where entry.title != nil: message("No quota", "There is nothing to show yet, or the provider has no quota.")
+        case .off: message("Turned off", "Turn it on in BloodBar, or edit this widget and choose another one.")
         case .figures: message("No quotas", "No provider that is on has a quota to show.")
         case .waiting: message("Waiting for BloodBar", "Open BloodBar to see your quotas here.")
         case .unsupported: message("Not in this build", "The widget needs a signed release of BloodBar.")
@@ -21,16 +65,18 @@ struct QuotaView: View {
     }
 
     private func figures(_ data: WidgetData) -> some View {
-        let shown = Array(data.items.prefix(wide ? 4 : 3))
+        let shown = Array(data.items.prefix(size.room(titled: entry.title != nil)))
+        // One column is easier to read, but has less room.
+        let across = size == .medium || shown.count > 6 ? 2 : 1
         let more = data.more + data.items.count - shown.count
         let stale = data.staleSince(entry.date)
         return VStack(alignment: .leading, spacing: 0) {
             if wide {
-                Grid(horizontalSpacing: 18, verticalSpacing: 16) {
-                    ForEach(Array(stride(from: 0, to: shown.count, by: 2)), id: \.self) { i in
+                Grid(horizontalSpacing: 18, verticalSpacing: entry.title == nil ? 16 : 12) {
+                    ForEach(Array(stride(from: 0, to: shown.count, by: across)), id: \.self) { i in
                         GridRow {
                             row(shown[i], data.showUsed)
-                            if i + 1 < shown.count { row(shown[i + 1], data.showUsed) } else if shown.count > 1 { Color.clear.frame(height: 1) }
+                            if across == 2 { if i + 1 < shown.count { row(shown[i + 1], data.showUsed) } else if shown.count > 1 { Color.clear.frame(height: 1) } }
                         }
                     }
                 }
@@ -53,20 +99,24 @@ struct QuotaView: View {
     private func row(_ item: WidgetItem, _ showUsed: Bool) -> some View {
         // After the reset the old figure is wrong, and the new one is not known yet.
         let over = item.reset.map { $0 <= entry.date } ?? false
+        let blank = over || item.figure == WidgetItem.unknown
         let late = item.late && !over
         let part = Double(showUsed ? item.used : 100 - item.used) / 100
-        let detail = over ? "\(item.label) · reset" : item.reset.map { "\(item.label) · \(moment($0))" } ?? item.label
+        // A widget for one account has its quota's name in the first line already.
+        let detail = item.label.isEmpty ? (over ? "Reset" : item.reset.map { "Resets \(moment($0))" } ?? " ")
+            : over ? "\(item.label) · reset" : item.reset.map { "\(item.label) · \(moment($0))" } ?? item.label
+        let spoken = item.label.isEmpty ? "" : "\(item.label), "
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 3) {
                 Text(item.name).font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 2)
                 // Also a sign, because tinted and clear widgets have no red.
                 if late { Image(systemName: "exclamationmark.circle.fill").font(.system(size: 8)).foregroundStyle(.red) }
-                Text(over ? "–" : item.figure).font(.system(size: 11, weight: .semibold)).monospacedDigit().fixedSize()
+                Text(over ? WidgetItem.unknown : item.figure).font(.system(size: 11, weight: .semibold)).monospacedDigit().fixedSize()
             }
             GeometryReader { g in
                 Capsule().fill(.primary.opacity(0.14))
-                if !over && part > 0 {
+                if !blank && part > 0 {
                     Capsule().fill(late ? AnyShapeStyle(.red) : AnyShapeStyle(.primary.opacity(0.75)))
                         .frame(width: max(g.size.height, g.size.width * part)).widgetAccentable()
                 }
@@ -75,14 +125,14 @@ struct QuotaView: View {
             HStack(spacing: 4) {
                 Text(detail)
                 Spacer(minLength: 0)
-                if wide && !over { Text(showUsed ? "used" : "left") }
+                if wide && !blank { Text(showUsed ? "used" : "left") }
             }
             .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.name)
-        .accessibilityValue(over ? "\(item.label), reset, new figure not known yet"
-            : "\(item.label), \(item.figure) \(showUsed ? "used" : "left")\(late ? ", needs attention" : "")\(item.reset.map { ", resets \(moment($0))" } ?? "")")
+        .accessibilityValue(over ? "\(spoken)reset, new figure not known yet" : blank ? item.label
+            : "\(spoken)\(item.figure) \(showUsed ? "used" : "left")\(late ? ", needs attention" : "")\(item.reset.map { ", resets \(moment($0))" } ?? "")")
     }
 
     /// "14:00" today, "Thu 14:00" this week, otherwise "17 Jan".
@@ -98,5 +148,27 @@ struct QuotaView: View {
             Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+// What each widget shows for a choice. Without one it is the first in menu order.
+extension QuotaEntry {
+    static func account(_ id: String?, in all: Figures, size: QuotaSize, date: Date) -> QuotaEntry {
+        guard let a = id.map(all.account) ?? all.accounts.first else {
+            return id == nil ? QuotaEntry(date: date, state: .figures(WidgetData(items: []))) : QuotaEntry(date: date, state: .off)
+        }
+        return QuotaEntry(date: date, state: .figures(all.quotas(of: a, room: size.room(titled: true))), title: a.title)
+    }
+    static func provider(_ id: String?, in all: Figures, size: QuotaSize, date: Date) -> QuotaEntry {
+        guard let p = id.map({ id in all.providers.first { $0.id == id } }) ?? all.providers.first else {
+            return id == nil ? QuotaEntry(date: date, state: .figures(WidgetData(items: []))) : QuotaEntry(date: date, state: .off)
+        }
+        return QuotaEntry(date: date, state: .figures(all.accounts(of: p.id, room: size.room(titled: true), now: date)), title: p.name)
+    }
+    static func page(_ id: String?, in all: Figures, size: QuotaSize, date: Date) -> QuotaEntry {
+        guard let pager = Pager(all, at: id) else { return QuotaEntry(date: date, state: .figures(WidgetData(items: []))) }
+        var out = account(pager.shown.id, in: all, size: size, date: date)
+        out.pager = pager
+        return out
     }
 }

@@ -24,18 +24,45 @@ pub struct FileCosts { id: str, today: u64, since: u64 = 0, partial: bool = fals
     // The day of the last scan, see last_read.
     read_to: u64 = 0
 }
+/// Tells the logs of this folder from those of the usual one, for which it is empty.
+pub fn logs_mark(id: str, own: Place) -> str needs { std.sys.Fs } {
+    let usual = cost_source(kind_of(id), account_of(id), own.home, own.folder, []).name
+    let name = cost_source(kind_of(id), account_of(id), own.home, own.folder, logs_env(own)).name
+    if name == usual { "" } else { name[usual.len() + 1..name.len()].clone() }
+}
+/// Whether these costs have more than the file. Then the scan that found them could not save it.
+pub fn FileCosts.lacks(f: FileCosts, h: History) -> bool {
+    let days = day_run("2000-01-01", h.windowEnd, h.historyDays.to_u64())
+    let requests: Map<str, f64> = Map.new()
+    let tokens: Map<str, f64> = Map.new()
+    for x in f.lines {
+        if !days.contains(x.day) { continue }
+        requests.insert(x.day.clone(), (requests.lookup(x.day) ?? 0.0) + x.requests + x.left_out)
+        tokens.insert(x.day.clone(), (tokens.lookup(x.day) ?? 0.0) + x.input + x.cached + x.written + x.output)
+    }
+    // A report with more on any day than the file has was not saved into it.
+    for e in h.entries {
+        if !days.contains(e.date) { continue }
+        if e.requests + (e.incompleteRequestCount ?? 0).to_f64() > (requests.lookup(e.date) ?? 0.0) + 0.000001 { return true }
+        if entry_tokens(e) > (tokens.lookup(e.date) ?? 0.0) + 0.000001 { return true }
+    }
+    false
+}
+/// When the file was last written, in milliseconds, or 0.
+pub fn file_written(id: str, s: Settings, at: Place) -> f64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(logs_file(id, s, at))) is .Ok(f) { f.modified.ns.to_f64() / 1000000.0 } else { 0.0 } }
 /// The day when an account's logs were last read, or 0. The report of the last check knows it. A scan of the window or of a command only
 /// leaves the file behind, and only when it found something new, so the true day can be later.
 pub fn last_read(id: str, s: Settings, at: Place, reports: Vec<Report>) -> u64 needs { std.sys.Fs } {
     let out: u64 = 0
     let zone = zone_name()
+    let mark = logs_mark(id, account_place(at, id, s))
     for r in reports {
-        if r.provider != id { continue }
+        if r.provider != id || r.logs != mark { continue }
         // Without use in 30 days a report has no costs, although the check read the logs. Only a copy that broke down did not.
-        if r.costs is .Some(h) { out = day_number(h.windowEnd) ?? out } else if r.kind != "transport" { out = day_number(cost_day_name(r.asked(), zone)) ?? out }
+        if r.costs is .Some(h) { if h.historyLabel != COSTS_SO_FAR { out = day_number(h.windowEnd) ?? out } } else if r.kind != "transport" { out = day_number(cost_day_name(r.asked(), zone)) ?? out }
     }
-    if (try std.sys.Fs.stat(logs_file(id, s, at))) is .Ok(f) { let day = day_number(cost_day_name(f.modified.ns.to_f64() / 1000000.0, zone)) ?? 0; if day > out { out = day } }
-    out
+    let day = day_number(cost_day_name(file_written(id, s, at), zone)) ?? 0
+    if day > out { day } else { out }
 }
 /// Nothing until every log was read once. Until then the menu's report knows more, because it still has the older file.
 pub fn file_costs(id: str, s: Settings, at: Place, prices: CostPrices, now: f64) -> Option<FileCosts> needs { std.sys.Fs } {
@@ -61,6 +88,8 @@ pub fn kept_prices(folder: str) -> CostPrices needs { std.sys.Fs } {
 /// completely; 0 when that can be any day.
 @derive(std.Json)
 pub struct ScanStep { id: str, read: f64 = 0.0, size: f64 = 0.0, logs: u64 = 0, left: u64 = 0, over: bool = false, stuck: bool = false, read_to: u64 = 0 }
+/// How many days up to today are not read completely, as days_behind has it for a report.
+pub fn ScanStep.behind(a: ScanStep, today: u64) -> u64 { if a.over { 0 } else if a.read_to > today { today + 1 } else { today - a.read_to + 1 } }
 pub fn scan_step(id: str, s: Settings, at: Place) -> ScanStep needs { std.sys.Fs } {
     let out = ScanStep { id: id.clone() }
     let book = cost_load(logs_file(id, s, at)) ?? return out
@@ -74,6 +103,10 @@ pub fn scan_step(id: str, s: Settings, at: Place) -> ScanStep needs { std.sys.Fs
     }
     out
 }
+priv fn file_has(id: str, s: Settings, at: Place, c: CostReport, now: f64) -> bool needs { std.sys.Fs } {
+    let f = file_costs(id, s, at, cost_prices(""), now) ?? return false
+    if cost_history(c, cost_day_name(now, zone_name())) is .Some(h) { !f.lacks(h) } else { true }
+}
 // Each round saves what it read, so that stopping loses at most this much.
 priv const SCAN_ROUND: f64 = 3000.0
 priv const SCAN_IDLE: u64 = 5
@@ -82,6 +115,8 @@ pub fn read_logs(id: str, s: Settings, at: Place, round: f64, tell: ScanStep -> 
     let own = account_place(at, id, s)
     if !logs_there(id, own) { return false }
     let before = scan_step(id, s, at)
+    // The file can be from an earlier day, so nothing is known to be complete before the first round.
+    before.over = false
     tell(before)
     let idle: u64 = 0
     loop {
@@ -89,6 +124,8 @@ pub fn read_logs(id: str, s: Settings, at: Place, round: f64, tell: ScanStep -> 
         let c = cost_scan(kind_of(id), account_of(id), own.home, own.folder, logs_env(own), now, zone_name(), ACTIVITY_DAYS, round)
         let step = scan_step(id, s, at)
         step.over = !c.partial
+        // Read, but the file could not be saved, so nobody can show it.
+        if step.over && !file_has(id, s, at, c, now) { step.over = false; step.stuck = true; tell(step); return false }
         // Another scan can hold the file, and a log can be unreadable. Neither may keep this going for ever.
         if step.read > before.read || step.left < before.left || step.logs != before.logs { idle = 0 } else { idle += 1 }
         step.stuck = !step.over && idle >= SCAN_IDLE

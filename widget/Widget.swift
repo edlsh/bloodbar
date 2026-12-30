@@ -5,7 +5,7 @@ import WidgetKit
 /// Reads the shared folder for one widget. `pick` makes its lines from the figures.
 private func entry(_ date: Date, _ pick: (SharedCopy, Figures) -> QuotaEntry) -> QuotaEntry {
     guard let copy = SharedCopy() else { return QuotaEntry(date: date, state: .unsupported) }
-    guard let all = copy.figures() else { return QuotaEntry(date: date, state: .waiting) }
+    guard let all = copy.figures() else { return QuotaEntry(date: date, state: copy.missing(copy.figuresFile, most: Figures.mostBytes)) }
     return pick(copy, all)
 }
 private func timeline(_ first: QuotaEntry) -> Timeline<QuotaEntry> {
@@ -41,7 +41,7 @@ struct Quotas: TimelineProvider {
         guard let copy = SharedCopy() else { return QuotaEntry(date: date, state: .unsupported) }
         // The smaller sizes need only the short file, and so does a folder that an older BloodBar wrote.
         if context.family == .systemLarge, let all = copy.figures() { return QuotaEntry(date: date, state: .figures(all.urgent(room: QuotaSize.large.room(titled: false)))) }
-        return QuotaEntry(date: date, state: copy.read().map { .figures($0) } ?? .waiting)
+        return QuotaEntry(date: date, state: copy.read().map { .figures($0) } ?? copy.missing(copy.file, most: WidgetData.mostBytes))
     }
 }
 
@@ -78,7 +78,7 @@ struct Switching: TimelineProvider {
 private func chart(_ kind: ChartEntry.Kind, _ pick: (Figures, Date) -> ChartEntry) -> ChartEntry {
     let date = Date()
     guard let copy = SharedCopy() else { return ChartEntry(date: date, kind: kind, state: .other(.unsupported)) }
-    guard let all = copy.figures() else { return ChartEntry(date: date, kind: kind, state: .other(.waiting)) }
+    guard let all = copy.figures() else { return ChartEntry(date: date, kind: kind, state: .other(copy.missing(copy.figuresFile, most: Figures.mostBytes))) }
     return pick(all, date)
 }
 private func timeline(_ first: ChartEntry) -> Timeline<ChartEntry> {
@@ -103,6 +103,12 @@ struct OneChart: AppIntentTimelineProvider {
     func timeline(for choice: ChooseQuota, in context: Context) async -> Timeline<ChartEntry> { BloodBarWidget.timeline(now(choice)) }
     private func now(_ choice: ChooseQuota) -> ChartEntry { chart(kind) { .quota(choice.quota?.id, kind, in: $0, date: $1) } }
 }
+struct PastUse: AppIntentTimelineProvider {
+    func placeholder(in context: Context) -> ChartEntry { Sample.chart(.past) }
+    func snapshot(for choice: ChooseHistory, in context: Context) async -> ChartEntry { context.isPreview && choice.history == nil ? Sample.chart(.past) : now(choice) }
+    func timeline(for choice: ChooseHistory, in context: Context) async -> Timeline<ChartEntry> { BloodBarWidget.timeline(now(choice)) }
+    private func now(_ choice: ChooseHistory) -> ChartEntry { chart(.past) { .past(choice.history?.id, in: $0, date: $1) } }
+}
 struct TwoCharts: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> ChartEntry { Sample.chart(.two) }
     func snapshot(for choice: ChooseAccount, in context: Context) async -> ChartEntry { context.isPreview && choice.account == nil ? Sample.chart(.two) : now(choice) }
@@ -125,7 +131,7 @@ struct OneAmount: AppIntentTimelineProvider {
     }
     private func now(_ choice: ChooseAmount, _ date: Date) -> (AmountEntry, Figures?) {
         guard let copy = SharedCopy() else { return (AmountEntry(date: date, state: .other(.unsupported)), nil) }
-        guard let all = copy.figures() else { return (AmountEntry(date: date, state: .other(.waiting)), nil) }
+        guard let all = copy.figures() else { return (AmountEntry(date: date, state: .other(copy.missing(copy.figuresFile, most: Figures.mostBytes))), nil) }
         return (.amount(choice.account?.id, choice.kind, in: all, date: date), all)
     }
 }
@@ -193,9 +199,9 @@ struct TwoBurnDownsWidget: Widget {
 }
 struct HistoryWidget: Widget {
     var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: "BloodBarHistory", intent: ChooseQuota.self, provider: OneChart(kind: .past)) { ChartWidgetView(entry: $0) }
+        AppIntentConfiguration(kind: "BloodBarHistory", intent: ChooseHistory.self, provider: PastUse()) { ChartWidgetView(entry: $0) }
             .configurationDisplayName("History")
-            .description("How much of a quota you used each time.")
+            .description("How much of a quota you used each time, or what each day used.")
             .supportedFamilies([.systemMedium, .systemLarge])
     }
 }

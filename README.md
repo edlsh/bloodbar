@@ -334,14 +334,22 @@ its BloodBar keys and private profile, not an existing profile or custom folder 
 <details>
 <summary><strong>Antigravity: agy and its status line</strong></summary>
 
-- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. **Command line tool** and
-  **Status line** use only the one.
+- **Automatic** asks `agy` for its quota. If that fails, BloodBar shows what `agy` last sent to the status line. If BloodBar already has
+  newer figures, those stay, with their age and the reason why `agy` failed. **Command line tool** and **Status line** use only the one.
 - When `agy` fails, BloodBar says whether time was up, the network failed, the account is not eligible, or `agy` is signed out. It never
   shows `agy`'s own words, because they can hold addresses of your account. For anything else, `agy usage` in a terminal tells more.
 - `agy` cannot use a check to update itself.
 - Figures from the status line are as old as `agy`'s last message with a quota, and BloodBar shows that age. A message without a quota
   changes nothing. `bloodbar guard` doesn't count on figures older than 15 minutes.
 - **Weekly limit reached** next to the five hours means that they can't be used before the week starts again.
+- With figures from the status line, the menu, its charts and the menu bar leave out a model family that you never used while another
+  one is in use. With figures from `agy` itself they show all of them. Settings always does.
+- **Options → Fullest quota in the menu bar** shows the five-hour or weekly quota with the least left, of all families. It is off by
+  default; then Gemini comes first. A quota that you chose under **Quota in the menu bar** counts more.
+- The chart of a quota that names no period shows what BloodBar saw, at most once an hour. It doesn't guess resets or fill gaps. It goes
+  when nothing new came for two weeks.
+- When there are no figures at all in **Automatic**, the error also says how many conversations with Antigravity are on your computer.
+  BloodBar counts the files by name and never opens them. A conversation in two folders counts once.
 
 </details>
 

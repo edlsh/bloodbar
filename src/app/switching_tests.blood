@@ -333,12 +333,61 @@ test "claude-swap's answer decides, and its reasons show no tokens" {
     let cases: Vec<(str, bool, bool, str)> = [
         (SWITCHED.clone(), true, true, "now uses ben"), ("{\"schemaVersion\":1,\"switched\":false,\"from\":$ben,\"to\":$ben,\"reason\":\"already-active\"}", true, false, "already uses ben")
         ("{\"schemaVersion\":1,\"switched\":false,\"from\":$ada,\"to\":$ben,\"reason\":\"held\",\"message\":\"Held back sk-ant-oat01-Xy_z-1 now\"}", false, false, "Not switched: Held back … now")
-        ("{\"schemaVersion\":1,\"switched\":true,\"to\":$ada,\"reason\":\"switched\"}", false, false, "did not say"), ("{\"schemaVersion\":2,\"switched\":true,\"to\":$ben}", false, false, "did not say"), ("", false, false, "did not say")
+        // The list changed after BloodBar had read it, so the answer names somebody else.
+        ("{\"schemaVersion\":1,\"switched\":true,\"to\":$ada,\"reason\":\"switched\"}", false, true, "claude-swap switched to account 1 (ada@example.com), not to account 2 (ben@example.com)."), ("{\"schemaVersion\":1,\"switched\":true,\"to\":{\"number\":5,\"email\":\"ben@example.com\"}}", false, true, "switched to account 5 (ben@example.com), not to account 2 (ben@example.com)."), ("{\"schemaVersion\":1,\"switched\":true,\"to\":{\"number\":2,\"email\":\"cleo@example.com\"}}", false, true, "switched to account 2 (cleo@example.com), not to account 2 (ben@example.com).")
+        ("{\"schemaVersion\":1,\"switched\":true}", false, false, "did not say"), ("{\"schemaVersion\":1,\"to\":$ben}", false, false, "did not say"), ("{\"schemaVersion\":1,\"switched\":false,\"from\":$ada,\"to\":$ada,\"reason\":\"already-active\",\"message\":\"Already on Account-1\"}", false, false, "Not switched: Already on Account-1")
+        ("{\"schemaVersion\":2,\"switched\":true,\"to\":$ben}", false, false, "did not say"), ("", false, false, "did not say")
         ("{\"schemaVersion\":1,\"error\":{\"type\":\"SwitchError\",\"message\":\"Refused sk-ant-ort01-Xy_z-1 here\"}}", false, false, "claude-swap: Refused … here")
     ]
     for (text, well, switched, words) in cases {
         let e = swap_outcome(to_ben(), text)
         assert e.well == well && e.switched == switched && e.words.contains(words)
+    }
+}
+
+test "claude-swap's warnings show, without tokens, and stay to be read" {
+    let aside = "The live login does not match a managed account. It was preserved and not written into Account-1. If you need that account, add it with: cswap login"
+    let ada = "{\"number\":1,\"email\":\"ada@example.com\"}"
+    let ben = "{\"number\":2,\"email\":\"ben@example.com\"}"
+    let cases: Vec<(str, bool, str)> = [("\"switched\":true,\"to\":$ben", true, "Claude Code now uses ben@example.com.\nclaude-swap: $aside"), ("\"switched\":false,\"to\":$ben,\"reason\":\"already-active\"", true, "Claude Code already uses ben@example.com.\nclaude-swap: $aside"), ("\"switched\":true,\"to\":$ada", false, "claude-swap switched to account 1 (ada@example.com), not to account 2 (ben@example.com).\nclaude-swap: $aside"), ("\"switched\":false,\"to\":$ada,\"message\":\"Held\"", false, "Not switched: Held\nclaude-swap: $aside")]
+    for (answer, well, words) in cases {
+        let e = swap_outcome(to_ben(), "{\"schemaVersion\":1,$answer,\"warnings\":[\"$aside\"]}")
+        assert e.well == well && e.words == words
+        // Good news goes when the menu closes. A warning does not.
+        assert !e.note().over(0.0, true) && e.note().over(3601000.0, false)
+    }
+    let odd = swap_outcome(to_ben(), "{\"schemaVersion\":1,\"switched\":true,\"to\":$ben,\"warnings\":[\"One sk-ant-oat01-Xy_z-1\\u001b[31m.\",5,\"\",\"Two\"]}")
+    assert odd.words == "Claude Code now uses ben@example.com.\nclaude-swap: One … [31m.\nclaude-swap: Two"
+    assert swap_outcome(to_ben(), "{\"schemaVersion\":1,\"switched\":true,\"to\":$ben,\"warnings\":[]}").note().over(0.0, true)
+    // The whole text shows, also after a start of BloodBar.
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        std.sys.write_text("${t.path()}/claude-swap-run.json", std.json.encode(SwapRun { pid: 999999999, at: SWITCH_NOW, wish: to_ben() }))?
+        std.sys.write_text("${t.path()}/claude-swap-answer.json", "{\"schemaVersion\":1,\"switched\":true,\"to\":$ben,\"warnings\":[\"$aside\"]}")?
+        let note = missed_swap(t.path(), SWITCH_NOW + 60000.0)
+        assert note.bad && note.words.ends_with("add it with: cswap login")
+        let scene = switch_scene(Switcher { source: SWAP, known: true, accounts: [Managed { number: 2, email: "ben@example.com", active: true }] }, note)
+        let seen = scene.items.filter { i => match i.shape { .Words { text, wrap, .. } => wrap && text.ends_with("cswap login"), _ => false } }
+        assert seen.len() == 1 && scene.spoken.contains(aside)
+    }
+}
+test "a program that cannot run does not hide a good one in a later folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar switch")?
+        defer t.close_quiet()
+        let name = "bloodbar-test-program"
+        for f in ["a", "b", "c"] { std.sys.Fs.make_dir_all("${t.path()}/$f")? }
+        std.sys.Fs.make_dir_all("${t.path()}/a/$name")?
+        std.sys.write_text("${t.path()}/b/$name", "not a program")?
+        let folders: Vec<str> = ["${t.path()}/a", "${t.path()}/b", "${t.path()}/c"]
+        assert first_program(folders, "$name-missing").is_none()
+        assert first_program(folders, name) == .Some("${t.path()}/a/$name")
+        std.sys.write_text("${t.path()}/c/$name", "#!/bin/sh\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["755", "${t.path()}/c/$name"]
+        let _ = std.sys.Process.run(allow)?
+        assert first_program(folders, name) == .Some("${t.path()}/c/$name")
     }
 }
 

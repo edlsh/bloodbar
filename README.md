@@ -283,6 +283,8 @@ figures. Both are off until you turn them on in **Settings → Claude → Option
   than the button said, nothing is switched, and the menu shows the new list at once. If the list cannot be read, the buttons go away and
   the menu says why.
 - Accounts that could be taken for each other, such as one email in two organizations, start with their number in the program's list.
+- When claude-swap warns about something after a switch, the menu shows it. For example, it puts a sign-in aside that it does not manage,
+  and says how to add it.
 - BloodBar never stops claude-swap halfway and never starts it twice. It goes on when you quit BloodBar.
 - After a switch, a running Claude Code can take a while to use the new account. By claude-swap's
   [documentation](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code), it can also
@@ -290,7 +292,7 @@ figures. Both are off until you turn them on in **Settings → Claude → Option
   sessions that you start later carry on; the new account then sees what was said in them. BloodBar never changes that setting.
 - An account counts as **in use** only when claude-swap and BloodBar's own check of Claude agree.
 - **tcr** has no switching, because it shares requests between its accounts itself. BloodBar runs `tcr list --json` at each check, if
-  `~/.config/tcr.json` exists. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
+  `~/.config/tcr.json` exists. It never opens that file, which holds sign-ins. There are figures only while tcr's proxy runs. BloodBar contains none of tcr's code; its licence allows
   noncommercial use only.
 - When a limit has started again since the last figures, it shows as not known.
 - These are not BloodBar accounts: they have no history, no notifications and no place in the menu bar.

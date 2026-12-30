@@ -101,6 +101,9 @@ The Codex and Claude cards add up the session logs that both tools keep on this 
 lines are read. Totals equalled CodexBar's to the token and cent on 15 billion real tokens. An added account's costs come
 from the logs in its own sign-in folder.
 
+Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. While
+another provider reports its own costs, such as LiteLLM, combined spending leaves out what Pi used through it.
+
 ## The quota feed
 
 `http://127.0.0.1:59744/limits` answers from the last refresh while the menu bar app runs. It needs a random token, of which

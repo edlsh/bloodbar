@@ -79,6 +79,78 @@ test "a folder that the user chose is left to the user" {
     // The web sign-in has a window of its own and does not use that folder.
     for x in sign_ins(w, ["claude"], [], "Helium", s) { assert x.ready == (x.way == "web") && x.note.contains("~/.claude-work") != x.ready }
 }
+test "when the sign-in of a chosen folder has ended, the advice is not one that BloodBar refuses" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let login = "{\"claudeAiOauth\":{\"accessToken\":\"invented\",\"refreshToken\":\"invented\",\"expiresAt\":WHEN,\"scopes\":[\"user:profile\"]}}"
+        for (folder, until, key, words) in [
+            ("$f/other", "9000000000000", "", "The sign-in of this account's folder has ended. Renew it in the program that uses that folder.")
+            ("$f/other", "1000", "", "The sign-in of this account's folder has ended. Renew it in the program that uses that folder.")
+            ("$f/other", "9000000000000", "invented-key", "The service refused the key or session saved for Claude (Work). Change it in BloodBar's Settings.")
+            // BloodBar's own folder: here it can sign in.
+            ("", "9000000000000", "", "The sign-in has ended. Open Claude (Work) in BloodBar's Settings and choose Sign In.")
+        ] {
+            let s = Settings { providers: ["claude@Work"], accounts: ["claude@Work"] }
+            if !folder.is_empty() { s.values.insert(secret_name("claude@Work", FOLDER), folder.clone()) }
+            let at = account_place(Place { home: "$f/home", folder: "$f/data" }, "claude@Work", s)
+            let file = CaseHeader { name: "${at.var("CLAUDE_CONFIG_DIR")}/.credentials.json", value: login.replace("WHEN", until) }
+            let keys: Map<str, Secret> = Map.new()
+            if !key.is_empty() { keys.insert(KEYCHAIN_SERVICE.clone(), .Found { value: key.clone() }) }
+            let r = provide { Http.Sourced(f, [src_answer("api.anthropic.com/api/oauth/usage", 401, "{}")]), Keys.Fixed(keys), Tool.Fixed([file], []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report("claude@Work", s, at, "", false, mut k) }
+            assert r.kind == "authentication-expired" && r.error == words
+            // A sign-in in the folder is renewed there, so no button offers one of BloodBar's ways.
+            assert r.remedy == (if folder.is_empty() { "" } else if key.is_empty() { "other" } else { "settings" })
+            if !folder.is_empty() && key.is_empty() && ways_back([r.clone()], s, at).len() > 0 { assert false }
+            // Two sign-ins, and the one that a tool renews has ended.
+            let w = wiring("claude@Work") ?? return assert false
+            if !folder.is_empty() { assert explain(idle("Run `x` once."), w, false, "", folder_advice(idle("Run `x` once."), w, s, true)).contains("folder has ended") }
+            // What the advice names is there: signing in with the tool is ready only without a chosen folder.
+            for x in sign_ins(w, ["claude"], [], "", s) { if x.way == "tool" { assert x.ready == words.contains("choose Sign In") } }
+        }
+        // A missing sign-in in a chosen folder is told the same way, for a provider that would otherwise ask for a sign-in.
+        for (kind, expected) in [("claude", "The sign-in of this account's folder is missing. Sign in with the program that uses that folder."), ("codex", "The sign-in of this account's folder is missing. Sign in with the program that uses that folder.")] {
+            let s = Settings { providers: ["$kind@Work"], accounts: ["$kind@Work"] }
+            s.values.insert(secret_name("$kind@Work", FOLDER), "$f/empty")
+            std.sys.Fs.make_dir_all("$f/empty")?
+            let at = account_place(Place { home: "$f/home", folder: "$f/data" }, "$kind@Work", s)
+            let gone = provide { Http.Sourced(f, []), Keys.Fixed(Map.new()), Tool.Fixed([], []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report("$kind@Work", s, at, "", false, mut k) }
+            assert gone.kind == "missing-credential" && gone.error == expected && gone.remedy == "other"
+            assert ways_back([gone], s, at).is_empty()
+        }
+    }
+}
+test "a chosen folder does not replace the advice of a chosen browser or API source" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        std.sys.Fs.make_dir_all("$f/empty")?
+        for (kind, mode) in [("claude", "web"), ("kimi", "web"), ("factory", "api")] {
+            let id = "$kind@Work"
+            let w = wiring(id) ?? return assert false
+            let with = Settings { providers: [id.clone()], accounts: [id.clone()] }
+            with.values.insert(secret_name(id, FOLDER), "$f/empty")
+            assert set_mode(mut with, w, mode)
+            // No folder advice for a source that does not use the folder, neither for a missing nor an ended sign-in.
+            assert folder_advice(missing("Not signed in. Run `$kind` again."), w, with, false).is_empty()
+            assert folder_advice(expired("The sign-in has ended. Run `$kind` again."), w, with, false).is_empty()
+            let without = with.clone()
+            let _ = without.values.remove(secret_name(id, FOLDER))
+            let at = account_place(Place { home: "$f/home", folder: "$f/data", env: [] }, id, with)
+            let got = provide { Http.Sourced(f, []), Keys.Fixed(Map.new()), Tool.Fixed([], []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, with, at, "", false, mut k) }
+            let plain = provide { Http.Sourced(f, []), Keys.Fixed(Map.new()), Tool.Fixed([], []), Memory.Fixed([]) } { let k = BrowserKeys {}; fetch_report(id, without, at, "", false, mut k) }
+            // The route's own message and remedy stay, and with them the way back to Settings.
+            assert got.kind == plain.kind && got.error == plain.error && got.remedy == plain.remedy && got.remedy != "other"
+            let back = ways_back([got.clone()], with.clone(), at.clone())
+            assert !got.error.contains("this account's folder") && back.len() == 1 && back[0].title == "Open its settings to sign in"
+            // With Automatic, the same missing sign-in is told about the folder.
+            assert set_mode(mut with, w, "auto")
+            assert folder_advice(missing("Not signed in. Run `$kind` again."), w, with, false).contains("this account's folder is missing")
+        }
+    }
+}
 test "a separate window opens in the account's own folder and becomes its browser" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
@@ -290,6 +362,24 @@ test "names cannot get out of the script that Terminal runs" {
     let text = terminal_script("/Applications/It's here/BloodBar", "factory@My Work", "tool", "/tmp/a'b; rm -rf x")
     assert text.contains("exec '/Applications/It'\\''s here/BloodBar' login --provider 'factory@My Work' --with 'tool'")
     assert text.contains("BLOODBAR_HOME='/tmp/a'\\''b; rm -rf x' ")
+}
+test "a sign-in script runs once, and not at all when it was opened again under another name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar logins")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        program_file("$f/It's BloodBar", "#!/bin/sh\necho \"$$*\" >> \"$f/runs\"\n")?
+        let path = "$f/s.command"
+        let text = terminal_script("$f/It's BloodBar", "factory@My Work", "tool", "")
+        let sh = std.sys.command("/bin/sh")
+        // A terminal began to read it, and then BloodBar gave the file another name.
+        sh.args = ["-c", text.clone(), path.clone()]
+        assert std.sys.Process.run_status(sh)?.status is .Code(1) && !std.sys.Fs.exists("$f/runs")?
+        program_file(path, text)?
+        sh.args = [path.clone()]
+        assert std.sys.Process.run_status(sh)?.status is .Code(0) && !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text("$f/runs")? == "login --provider factory@My Work --with tool\n"
+    }
 }
 test "a removed account takes only its own folder along" {
     provide { std.sys.Host } {

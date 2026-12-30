@@ -54,7 +54,7 @@ def check(cli, home):
 
     def save(**web):
         key = digest(web.pop("secret", KEY))
-        text = json.dumps(dict(providers=web.pop("providers", []), web=dict(on=True, key=key, port=port) | web))
+        text = json.dumps(dict(logLevel="checks", providers=web.pop("providers", []), accounts=web.pop("accounts", []), web=dict(on=True, key=key, port=port) | web))
         fresh = home / "fresh"
         fresh.write_text(text)
         fresh.rename(home / "config.json")
@@ -115,6 +115,18 @@ def check(cli, home):
         save()
         assert ask()[0] == 200
 
+        # An account gives way to another one, which gets its number. Only the time says so, and it stays until the next change.
+        seen = []
+        for name in ("Lovelace", "Lovelace", "Byron"):
+            save(providers=[f"litellm@{name}"], accounts=[f"litellm@{name}"], identity="none")
+            status, text = ask("/dashboard/v1/snapshot?detail=shell")
+            assert status == 200 and name not in text, (status, text[:300])
+            shell = json.loads(text)
+            seen.append((shell["settingsSince"], [row["id"] for row in shell["providers"]]))
+            time.sleep(.01)
+        assert seen[0] == seen[1] and seen[1][0] < seen[2][0] and seen[2][1] == ["litellm@2"] == seen[0][1], seen
+        save()
+
         # Whoever still waits for a provider with an old key gets nothing.
         with ThreadPoolExecutor() as pool:
             # In this order, because readings within five seconds are shared until the settings change.
@@ -130,6 +142,13 @@ def check(cli, home):
                     Slow.go.set()
                 status, text = waiting.result(timeout=20)
                 assert status == wanted and ("litellm" in text) == (wanted == 200), (later == KEY, status, text[:300])
+        # The server writes the log. It also has the check whose answer nobody got.
+        log, until = home / "bloodbar.log", time.monotonic() + 10
+        while not log.exists() or log.read_text().count("Z litellm: worked\n") < 2:
+            assert time.monotonic() < until, ("the server does not write the log", log.exists() and log.read_text())
+            time.sleep(.05)
+        # Every line, because a check that was under way when the settings changed is asked again.
+        assert all(x.endswith("Z litellm: worked") for x in log.read_text().splitlines()), log.read_text()
         save()
 
         # A second one for the same settings folder gives way and spoils nothing.

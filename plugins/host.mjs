@@ -200,11 +200,11 @@ function network({manifest, entered}, secrets, until) {
 
 /** The plugin's functions, called one at a time with a deadline each. */
 async function sandbox(js) {
-  // QuickJS does not count everything in its own limit, such as the contents of typed arrays. 512 pages are 32 MiB.
-  const wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 512});
+  // QuickJS does not count everything in its own limit, such as the contents of typed arrays. 1024 pages are 64 MiB, as in CodexBar.
+  const wasmMemory = new WebAssembly.Memory({initial: 256, maximum: 1024});
   const engine = await newQuickJSWASMModuleFromVariant(newVariant(variant, {wasmMemory}));
   const c = engine.newContext();
-  c.runtime.setMemoryLimit(16 * size);
+  c.runtime.setMemoryLimit(64 * size);
   c.runtime.setMaxStackSize(256 * 1024);
   let deadline;
   c.runtime.setInterruptHandler(() => Date.now() >= deadline);

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import stat
 import subprocess
 import sys
@@ -433,6 +434,10 @@ def verify_limits(p):
     sends('for (;;) await ctx.http.get(ORIGIN + "/limited", {retryPolicy: "transientIdempotent"}).catch(() => 0);', 64)
     sends('for (;;) await ctx.http.getWithOptional(ORIGIN + "/usage", ORIGIN + "/page", {optionalBudgetSeconds: 5});', 64)
     sends('await ctx.http.post(ORIGIN + "/limited", {body: {}});', 2)
+    # As much as in CodexBar is enough for 40 MiB of text.
+    p.make('const all = []; for (let i = 0; i < 40; i++) all.push("x".repeat(1 << 20) + i); return {primary: {usedPercent: all.length}};')
+    p.approve()
+    assert p.usage()["primary"]["usedPercent"] == 40
     # A script can fill only its own small memory, also before anybody approved it.
     fill = "const a = []; try { for (;;) a.push(new Uint8Array(65536)); } catch {} a.length = 0;"
     p.make(f"{fill} {done}")
@@ -451,6 +456,35 @@ def verify_limits(p):
     assert (got["primary"]["usedPercent"], got["details"][0]["rows"][0]["value"]) == (32, "936"), got
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
     assert peak < 400, f"{peak:.0f} MB"
+
+
+def verify_end(p):
+    """A script that is stuck in a built-in function must not outlive BloodBar."""
+    p.make(f'await ctx.http.get("{p.origin}/usage"); [].indexOf.call({{length: 2 ** 53 - 1}}, 1);')
+    p.approve()
+    # Ctrl-C reaches every program of the terminal's group. The app ends its helpers by group, too.
+    for how in [signal.SIGINT, signal.SIGKILL]:
+        del p.server.received[:]
+        run = subprocess.Popen([p.binary, "plugins", "fetch", "unit"], env=p.env, start_new_session=True,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        until = time.time() + 60
+        while not p.server.received and time.time() < until:
+            time.sleep(0.05)
+        every = subprocess.run(["ps", "-axo", "pid=,ppid="], text=True, capture_output=True, check=True).stdout
+        host = [int(pid) for pid, parent in map(str.split, every.splitlines()) if int(parent) == run.pid]
+        assert len(host) == 1, host
+        time.sleep(0.5)
+        os.killpg(run.pid, how)
+        run.wait(20)
+        until = time.time() + 10
+        try:
+            while time.time() < until:
+                os.kill(host[0], 0)
+                time.sleep(0.05)
+            os.kill(host[0], signal.SIGKILL)
+            raise AssertionError(f"The plugin went on after {how.name}")
+        except ProcessLookupError:
+            pass
 
 
 # Runs inside the host's process before it. Names get invented addresses, and a connection to another computer ends the process.
@@ -508,7 +542,7 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_names]:
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names]:
                 plugins.settings(TENANT="usage")
                 check(plugins)
         finally:

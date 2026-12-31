@@ -1,0 +1,292 @@
+namespace bloodbar
+
+// The spending window without AppKit: what it knows, what it shows and what a click changes. spending_app.blood runs it. It uses the
+// drawings of the page in the menu, so both always show the same figures.
+
+pub const SHEET: f64 = 760.0
+priv const SHEET_IN: f64 = 732.0
+/// What a click in the window can do besides picking something.
+pub const SHEET_READ: u64 = 1
+pub const SHEET_STOP: u64 = 2
+pub const CANT_READ: str = "BloodBar could not read all logs. It goes on at the next refresh."
+pub struct SpendDesk {
+    settings: Settings
+    at: Place
+    program: str = ""
+    reports: Vec<Report> = []
+    files: Vec<FileCosts> = []
+    steps: Vec<ScanStep> = []
+    // The accounts whose logs are to be read to the end. The first one is being read.
+    queue: Vec<str> = []
+    note: str = ""
+    // The day on this Mac's clock when it was loaded.
+    today: str = ""
+    began: f64 = 0.0
+    // The accounts whose logs this window read to the end, and on which day.
+    done: Vec<(str, u64)> = []
+    // Log accounts that own no costs here: they share another's folder or have no folder.
+    excluded: Vec<str> = []
+    picked: Picked = Picked { parts: [PART_ALL] }
+}
+/// Loads what the last refresh left behind. Nothing here asks a provider or reads a log.
+pub fn SpendDesk.load(mut x: SpendDesk, now: f64) needs { std.sys.Fs } {
+    if load_settings(x.at.folder) is .Some(s) { x.settings = s }
+    let zone = cost_zone(zone_name())
+    x.today = cost_day_name(now, zone_name())
+    x.began = zone.start(zone.day(now))
+    let today = day_number(x.today) ?? 0
+    x.reports = desk_reports(x.at.folder, now).filter { r => is_known(r.provider, x.settings) && in_space(r, x.settings) }
+    let prices = kept_prices(x.at.folder)
+    x.files = []
+    x.steps = []
+    x.excluded = []
+    for id in counted_ids(x.settings) {
+        let own = account_place(x.at, id, x.settings)
+        if !logs_there(id, own) {
+            if has_logs(id) { x.excluded.push(id.clone()) }
+            continue
+        }
+        // Another account counts these folders, so this one has no sums of its own.
+        let share = log_shared_note(kind_of(id), id, x.at, x.settings, log_owners(kind_of(id), x.at, x.settings))
+        if !share.is_empty() {
+            x.excluded.push(id.clone())
+            for i in 0..x.reports.len() { if x.reports[i].provider == id {
+                x.reports[i].costs = .None
+                x.reports[i].activity = []
+                x.reports[i].activityTokens = []
+                x.reports[i].activityUnpriced = []
+                x.reports[i].activityUnfinished = []
+                x.reports[i].logs = ""
+                if x.reports[i].hint.is_empty() { x.reports[i].hint = share.clone() } else if !x.reports[i].hint.contains(share) { x.reports[i].hint = "${x.reports[i].hint} $share" }
+            } }
+            continue
+        }
+        // What the menu counted in another folder says nothing about this one.
+        let mark = logs_mark(id, own)
+        for i in 0..x.reports.len() { if x.reports[i].provider == id && x.reports[i].logs != mark { x.reports[i].costs = .None; x.reports[i].activity = []; x.reports[i].kind = "transport" } }
+        let whole = false
+        let read = last_read(id, x.settings, x.at, x.reports)
+        for d in x.done { if d.0 == id && d.1 > read { read = d.1 } }
+        if file_costs(id, x.settings, x.at, prices, now) is .Some(f) {
+            // A check that could not save the file has the newer figures in its report.
+            let newer = x.reports.any { r => r.provider == id && r.asked() > file_written(id, x.settings, x.at) && (if r.costs is .Some(h) { h.historyLabel != COSTS_SO_FAR && f.lacks(h) } else { false }) }
+            whole = newer || !f.partial
+            // What the file has of a day was read on that day or later, whatever date the file itself has.
+            for c in f.lines { let day = day_number(c.day) ?? 0; if day > read { read = day } }
+            f.read_to = read
+            if !newer { x.files.push(f) }
+        }
+        // Looking at every log takes a moment with many of them, so only while something is left.
+        if whole && read >= today { x.steps.push(ScanStep { id: id.clone(), over: true }); continue }
+        let step = scan_step(id, x.settings, x.at)
+        // Logs that were last read on an earlier day can have grown, and others can be new.
+        step.over = false
+        step.read_to = if whole { read } else { 0 }
+        x.steps.push(step)
+    }
+}
+/// Changes when one of the files that show here was written, and at midnight.
+pub fn SpendDesk.stamp(x: SpendDesk, now: f64) -> str needs { std.sys.Fs } {
+    let out = "${cost_day_name(now, zone_name())} ${file_stamp("${x.at.folder}/config.json")} ${file_stamp("${x.at.folder}/reports.json")}"
+    for id in counted_ids(x.settings) { if has_logs(id) { out.push(" ${file_stamp(logs_file(id, x.settings, x.at))}") } }
+    out
+}
+pub fn SpendDesk.ledger(x: SpendDesk) -> Option<Ledger> { ledger_of(x.settings, x.reports, x.today, x.began, x.files, x.steps, x.excluded) }
+/// Takes in how far a reading copy is.
+pub fn SpendDesk.heard(mut x: SpendDesk, step: ScanStep) {
+    for i in 0..x.steps.len() { if x.steps[i].id == step.id { let was = x.steps[i].read_to; x.steps[i] = step.clone(); x.steps[i].read_to = was } }
+    if step.stuck { x.note = CANT_READ.clone() }
+}
+/// What a click on this place does. Returns what is left for the window, or 0.
+pub fn SpendDesk.click(mut x: SpendDesk, hit: Zone) -> u64 {
+    match hit.turn {
+        .Pick(what) => { if x.ledger() is .Some(l) { x.picked = x.picked.with(what, l.sources.map { a => a.id.clone() }) }; 0 }
+        .Do(act) => {
+            if act == SHEET_READ { x.note = ""; x.queue = []; for a in x.steps { if !a.over { x.queue.push(a.id.clone()) } } }
+            if act == SHEET_STOP { x.queue = [] }
+            act
+        }
+        _ => 0
+    }
+}
+
+priv fn Scene.wide_line(mut s: Scene, text: str, size: f64, weight: f64, ink: Ink) { s.words(Box { x: PAD, y: s.height, w: SHEET_IN, h: std.f64.ceil(size * 1.35) }, text, size, weight, ink, .Left); s.height += std.f64.ceil(size * 1.35) }
+/// How much of the logs is read, while not everything is, and the button that reads the rest now or stops.
+priv fn Scene.reading(mut s: Scene, x: SpendDesk) needs { Ruler } {
+    let open = x.steps.filter { a => !a.over }
+    if open.is_empty() { return }
+    let read = 0.0
+    let size = 0.0
+    let left: u64 = 0
+    for a in x.steps { read += a.read; size += a.size; left += a.left }
+    let busy = !x.queue.is_empty()
+    let y = s.height
+    s.fill(Box { x: PAD, y, w: SHEET_IN, h: 66.0 }, 8.0, .Track, 0.7)
+    s.words(Box { x: PAD + 12.0, y: y + 9.0, w: 400.0, h: 17.0 }, if busy { "Reading session logs…" } else { "Some session logs are not read yet" }, 13.0, MEDIUM, .Label, .Left)
+    let title = if busy { "Stop" } else { "Finish Now" }
+    let room = std.f64.ceil(Ruler.width(title, 11.0, MEDIUM)) + 22.0
+    let at = Box { x: PAD + SHEET_IN - 12.0 - room, y: y + 8.0, w: room, h: 20.0 }
+    let zone = s.zone(Zone { at, turn: .Do { act: if busy { SHEET_STOP } else { SHEET_READ } } })
+    s.fill(at, 6.0, .Track, 1.0)
+    s.items.push(Item { shape: .Fill { at, round: 6.0, ink: .Label, alpha: 0.16 }, zone })
+    s.words(Box { x: at.x, y: at.y + 3.0, w: room, h: 14.0 }, title, 11.0, MEDIUM, .Label, .Middle)
+    // Without a log that is known to be left, only another look can tell.
+    let known = size > 0.0 && read < size
+    let far = if known { "${size_text(read)} of ${size_text(size)}" } else { "" }
+    s.words(Box { x: at.x - 220.0, y: y + 10.0, w: 210.0, h: 15.0 }, far, 11.0, REGULAR, .Faint, .Right)
+    let bar = Box { x: PAD + 12.0, y: y + 34.0, w: SHEET_IN - 24.0, h: 5.0 }
+    s.fill(bar, 2.5, .Track, 1.0)
+    // Never full while something is left.
+    if known && read > 0.0 { s.fill(Box { x: bar.x, y: bar.y, w: clamp(bar.w * read / size, 5.0, bar.w - 2.0), h: 5.0 }, 2.5, .Label, BAR) }
+    let since = std.u64.MAX
+    for a in open { if a.read_to < since { since = a.read_to } }
+    let below = if !x.note.is_empty() { x.note.clone() } else if left > 0 { "$left ${if left == 1 { "log is" } else { "logs are" }} left. Until then the costs are too low." } else if since > 0 { "The logs were last read on ${day_label(day_text(since))}. Later costs are missing." } else { "Until then the costs are too low." }
+    s.words(Box { x: PAD + 12.0, y: y + 45.0, w: SHEET_IN - 24.0, h: 15.0 }, below, 11.0, REGULAR, if x.note.is_empty() { .Faint } else { .Orange }, .Left)
+    s.height += 80.0
+    s.spoken = "${s.spoken}${if busy { "Reading session logs" } else { "Some session logs are not read yet" }}${if far.is_empty() { "" } else { ", $far" }}. "
+}
+priv fn Scene.totals(mut s: Scene, l: Ledger) {
+    let peak = l.peak(stretches(l.first, l.last, BY_DAY), 0)
+    let all: Vec<(str, Spent, str)> = l.sums().map { x => (x.0.clone(), x.1, "") }
+    if peak > 0 { let at = Stretch { from: l.first + peak - 1 }; all.push(("Most expensive day${if still_open(l.behind, 30) { " so far" } else { "" }}", l.sum(at, 0), at.words())) }
+    let wide = SHEET_IN / 4.0
+    for i in 0..all.len() {
+        let x = PAD + wide * i.to_f64()
+        let sum = all[i].1
+        let figure = if sum.unknown() { "–" } else { spent_dollars(sum.cost, sum.short(), 1000.0) }
+        let title = all[i].0.clone()
+        s.words(Box { x, y: s.height, w: wide - 8.0, h: 15.0 }, title, 11.0, MEDIUM, .Faint, .Left)
+        s.words(Box { x, y: s.height + 15.0, w: wide - 8.0, h: 28.0 }, figure, 21.0, SEMIBOLD, .Label, .Left)
+        let below = if !all[i].2.is_empty() { all[i].2.clone() } else if sum.tokens() > 0.0 { "${tally_text(sum.tokens())} tokens" } else { "" }
+        s.words(Box { x, y: s.height + 43.0, w: wide - 8.0, h: 15.0 }, below, 11.0, REGULAR, .Faint, .Left)
+        s.spoken = "${s.spoken}$title: ${sum.money()}. "
+    }
+    s.height += 70.0
+}
+priv fn Scene.wide_chart(mut s: Scene, l: Ledger, p: Picked, f: Focus, group: u64) needs { Ruler } {
+    let y = s.height
+    s.choices(PAD + SHEET_IN - 180.0, 180.0, [("Day", .Unit(BY_DAY), f.unit == BY_DAY), ("Week", .Unit(BY_WEEK), f.unit == BY_WEEK), ("Month", .Unit(BY_MONTH), f.unit == BY_MONTH)])
+    let head = Box { x: PAD, y: y + 2.0, w: SHEET_IN - 220.0, h: 17.0 }
+    if p.days > 0 {
+        s.items.push(Item { shape: .Words { at: head, text: "${l.words_of(f.shown, f.only)}  ·  ${l.known(f.shown, f.only).words()}", size: 12.0, weight: MEDIUM, ink: .Label, side: .Left, wrap: false }, unless: group })
+        s.cross(PAD + SHEET_IN - 190.0, y + 2.0, .Days { from: p.from, days: p.days })
+    }
+    s.height += 26.0
+    s.plot(Plot { title: if p.days > 0 { "" } else { f.title(l) }, columns: l.columns(f, p.days > 0), height: 130.0, first: day_label(day_text(l.first)), last: day_label(day_text(l.last)), head: .Some(head) }, PAD, SHEET_IN, group)
+    s.height += 4.0
+    // The sources, four beside each other.
+    let wide = SHEET_IN / 4.0
+    let n: u64 = 0
+    let top = s.height
+    for k in 0..l.sources.len() {
+        let sum = l.sum(f.shown, k + 1)
+        if sum.cost <= 0.0 && !sum.unknown() && f.only != k + 1 && !(p.days > 0 && sum.any()) { continue }
+        let quiet = f.only > 0 && f.only != k + 1
+        let at = Box { x: PAD + wide * (n % 4).to_f64(), y: top + 19.0 * (n / 4).to_f64(), w: wide - 16.0, h: 18.0 }
+        let zone = s.zone(Zone { at, turn: .Pick(.Source(k + 1)) })
+        s.items.push(Item { shape: .Fill { at: Box { x: at.x - 4.0, y: at.y, w: at.w + 8.0, h: 18.0 }, round: 4.0, ink: .Track, alpha: 0.8 }, zone })
+        s.fill(Box { x: at.x, y: at.y + 6.0, w: 7.0, h: 7.0 }, 3.5, f.paint[k].0, if quiet { f.paint[k].1 * 0.4 } else { f.paint[k].1 })
+        let text = price_text(l.known(f.shown, k + 1))
+        let room = std.f64.ceil(Ruler.width(text, 12.0, MEDIUM)) + 2.0
+        s.words(Box { x: at.x + at.w - room, y: at.y + 1.0, w: room, h: 16.0 }, text, 12.0, MEDIUM, if quiet { .Fainter } else { .Label }, .Right)
+        s.words(Box { x: at.x + 13.0, y: at.y + 1.0, w: at.w - 17.0 - room, h: 16.0 }, l.sources[k].name, 12.0, REGULAR, if quiet { .Fainter } else { .Label }, .Left)
+        n += 1
+        s.height = at.y + 19.0
+    }
+}
+/// `open`: "read" while logs of that day are not read yet, "reported" while a service has not reported all of it.
+pub struct DayRow { day: u64, names: Vec<str>, spent: Spent, open: str = "" }
+/// The table of days, the newest first. The most expensive source of a day is named first.
+pub fn day_rows(l: Ledger, only: u64) -> Vec<DayRow> {
+    let out: Vec<DayRow> = []
+    let day = l.last + 1
+    while day > l.first {
+        day -= 1
+        let mine: Vec<(str, Spent)> = []
+        for k in 0..l.sources.len() {
+            if only > 0 && k + 1 != only { continue }
+            let sum = l.sum(Stretch { from: day }, k + 1)
+            if sum.any() || sum.requests > 0.0 { mine.push((l.sources[k].name.clone(), sum)) }
+        }
+        mine.sort_by { a, b => if a.1.cost > b.1.cost { .Less } else if a.1.cost < b.1.cost { .Greater } else { .Equal } }
+        let at = Stretch { from: day }
+        let logs = if only > 0 { has_logs(l.sources[only - 1].id) } else { l.unread > 0 && day + l.unread > l.last }
+        out.push(DayRow { day, names: mine.map { m => m.0.clone() }, spent: l.known(at, only), open: if !l.waits(at, only) { "" } else if logs { "read" } else { "reported" } })
+    }
+    out
+}
+/// A day without use has no cost.
+pub fn DayRow.cost(r: DayRow) -> str { if r.names.is_empty() { "–" } else { r.spent.money() } }
+// Where the columns of the table are.
+priv fn table_cells(y: f64) -> Vec<Box> {
+    let right = PAD + SHEET_IN
+    [Box { x: PAD, y, w: 80.0, h: 16.0 }, Box { x: PAD + 90.0, y, w: 330.0, h: 16.0 }, Box { x: right - 300.0, y, w: 90.0, h: 16.0 }, Box { x: right - 200.0, y, w: 80.0, h: 16.0 }, Box { x: right - 110.0, y, w: 110.0, h: 16.0 }]
+}
+priv fn DayRow.providers(r: DayRow) -> str {
+    if r.names.is_empty() { return if r.open.is_empty() { "No use" } else { "Not ${r.open} yet" } }
+    "${std.text.join(r.names, ", ")}${if r.open.is_empty() { "" } else { "  ·  not all ${r.open} yet" }}"
+}
+priv fn Scene.day_table(mut s: Scene, l: Ledger, p: Picked, f: Focus) {
+    let titles = ["Day", "Providers", "Tokens", "Requests", "Cost"]
+    let head = table_cells(s.height)
+    for i in 0..5 { s.words(head[i], titles[i], 11.0, REGULAR, .Faint, if i < 2 { .Left } else { .Right }) }
+    s.height += 19.0
+    for r in day_rows(l, f.only) {
+        s.fill(Box { x: PAD, y: s.height, w: SHEET_IN, h: 1.0 }, 0.0, .Line, 1.0)
+        let used = !r.names.is_empty()
+        let whole = Box { x: PAD - 6.0, y: s.height + 1.0, w: SHEET_IN + 12.0, h: 21.0 }
+        if p.days > 0 && f.shown.has(r.day) { s.fill(whole, 4.0, .Label, 0.1) }
+        if used {
+            let zone = s.zone(Zone { at: whole, turn: .Pick(.Days { from: r.day, days: 1 }) })
+            s.items.push(Item { shape: .Fill { at: whole, round: 4.0, ink: .Track, alpha: 0.7 }, zone })
+        }
+        let at = table_cells(s.height + 3.0)
+        let ink: Ink = if used { .Label } else { .Fainter }
+        let texts = [day_label(day_text(r.day)), r.providers(), if r.spent.tokens() > 0.0 { tally_text(r.spent.tokens()) } else { "–" }, if r.spent.requests > 0.0 { number_in(r.spent.requests, 0, 0) } else { "–" }, r.cost()]
+        for i in 0..5 { s.words(at[i], texts[i], 12.0, if i == 4 && used { MEDIUM } else { REGULAR }, ink, if i < 2 { .Left } else { .Right }) }
+        s.height += 23.0
+    }
+}
+/// Whose map does not begin with complete days, as after a first start with fewer logs, or "".
+pub fn SpendDesk.gaps(x: SpendDesk, l: Ledger) -> str {
+    let out: Vec<str> = []
+    for f in x.files { if f.since > l.use_first && f.since <= l.last { if veil_of(x.settings).wiring(f.id) is .Some(w) { out.push("${w.name} is complete since ${day_label(day_text(f.since))}") } } }
+    if out.is_empty() { "" } else { "${std.text.join(out, ". ")}." }
+}
+/// The whole window.
+pub fn SpendDesk.scene(x: SpendDesk) -> Scene needs { Ruler } {
+    let s = Scene { width: SHEET, height: 16.0, tone: tone(x.settings), begun: true, spoken: "Spending. " }
+    s.reading(x)
+    let left_out = left_out_note(x.settings, x.reports)
+    let .Some(l) = x.ledger() else {
+        s.wide_line(if left_out.is_empty() { "No provider reports costs yet." } else { left_out }, 13.0, REGULAR, .Faint)
+        s.height += 16.0
+        return s
+    }
+    let p = x.picked.clone()
+    let f = focus_of(x.settings, l, p)
+    s.totals(l)
+    s.wide_chart(l, p, f, 1)
+    let missing = l.sum(f.shown, f.only).missing()
+    if !missing.is_empty() { s.height += 4.0; s.wide_line(missing, 11.0, REGULAR, .Faint) }
+    s.section()
+    // The models and the map beside each other, as wide as they are in the menu.
+    let models = Scene { width: CARD, tone: s.tone }
+    models.ranking(l, p, f.only, f.shown, 120)
+    let map = Scene { width: CARD, tone: s.tone }
+    map.map(l, p, 2)
+    let gaps = x.gaps(l)
+    if !gaps.is_empty() { map.height += 4.0; map.note(gaps, .Faint) }
+    let y = s.height
+    s.place(models, 0.0, y, 1000)
+    s.place(map, SHEET - CARD, y, 2000)
+    s.height = y + most(models.height, map.height)
+    s.section()
+    s.day_table(l, p, f)
+    s.height += 8.0
+    s.wide_line("Codex and Claude: this Mac's logs at list prices.${if left_out.is_empty() { "" } else { " $left_out" }}", 11.0, REGULAR, .Fainter)
+    s.height += 14.0
+    if p.days > 0 { s.spoken.push("${l.words_of(f.shown, f.only)}: ${l.known(f.shown, f.only).words()}. ") }
+    if !x.settings.hoverLight { s.unlit() }
+    s
+}

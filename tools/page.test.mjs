@@ -93,6 +93,12 @@ test("the chart has every day, and says which costs leave requests out and why",
   assert.ok(asked.every((p) => new URLSearchParams(p.split("?")[1]).get("page") === "1"), "the server must know that the page asks, because it hides names while the menu does");
 });
 
+test("a day whose cost is not known is not shown as zero in the chart", async () => {
+  const { cards } = await open([row("codex", { cost: { todayUSD: null, last30DaysUSD: 2, daily: [{ date: "2026-12-28", costUSD: 2 }, { date: "2026-12-29", costUSD: null }] } })]);
+  const said = cards()[0].querySelectorAll("g").map((g) => g.querySelectorAll("title")[0].textContent);
+  assert.match(said[1], /: cost not known$/);
+  assert.ok(!said[1].includes("$0.00"));
+});
 test("a cost with requests missing in it is rounded down", async () => {
   const cost = (n) => ({ todayUSD: 4.999, last30DaysUSD: 0.06 - 0.05, todayUnpricedRequestCount: n, last30DaysUnpricedRequestCount: n, daily: [{ date: "2026-12-29", costUSD: 4.999, unpricedRequestCount: n }] });
   const { cards } = await open([row("codex", { cost: cost(3) }), row("claude", { cost: cost(0) })]);

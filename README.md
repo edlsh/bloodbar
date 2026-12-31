@@ -105,7 +105,7 @@ Many programs write $0 both for free use and for a model that they know no price
 local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
-activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+activity map that counts costs or tokens. Click the sums at the top for a window with all of it and a table of days. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
 There you can also choose the days that costs show, from today to a year, this month so far or everything the logs still say, and the
 time zone in which these days begin.
 A sum says **so far** while a provider's figures for some of its days are missing.

@@ -10,6 +10,20 @@ answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new o
 paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer. While AWS
 answers none of them, calls with a limit show no spending and ask again after six hours.
 
+## `bloodbar usage`
+
+`bloodbar usage` prints one block per provider. The lines from before stay in the same order; under each quota it adds a line with a
+12-cell bar, the pace and when it runs out. Trouble that a service reports adds a `Status:` line.
+
+| Flag | Meaning |
+| --- | --- |
+| `--format text\|json\|toon` | Pick the output. `toon` has the same fields in the same order as `--json`, for `usage` only; `--format text` is the default. |
+| `--json-only` | Same as `--json` in commands that take `--json`. |
+| `--status` | Ask the services' status pages even when Settings has outages off, and say when all is well. |
+| `--no-credits` | Leave Codex's credits out of the text of `usage`, and also of `cards`. |
+
+Text from a service is cleaned so that it cannot send control codes to the terminal. With `--json`, the fields and exit codes do not change.
+
 ## `bloodbar cards`
 
 Prints one card per provider, in as many columns as fit. `--brief` prints one table with the quota that needs attention first.
@@ -24,6 +38,8 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 | `--timeout SECONDS` | Limit for all providers together. None by default. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
+| `--no-credits` | Leave Codex's credits out, including its limit-reset credits. |
+| `--status` | Ask the services' status pages even when Settings has outages off. Non-brief cards say `Status: Operational`, `Status: unknown` or the service's trouble. |
 
 `COLUMNS` sets the width; otherwise the terminal does, or 80 when the output is piped. The table needs 34 columns.
 `BLOODBAR_CARDS_ENHANCED=1` or `0` turns 24-bit colours on or off. Emails are shown in full.
@@ -215,7 +231,7 @@ Each provider is asked by a new process of `program`, so the entry point must al
 and never prompt (`copy_args` in `src/app/collect.blood`):
 
 ```
-usage --lines [--no-cost] [--source SOURCE] [--timeout SECONDS] --provider ID
+usage --lines [--no-cost] [--status] [--source SOURCE] [--timeout SECONDS] --provider ID
 guard --lines [--source SOURCE] [--timeout SECONDS] --provider ID
 cost --lines --provider ID
 ```

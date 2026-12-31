@@ -47,6 +47,7 @@ JSON stays as it was. There a request without a known price has the cost 0, and 
 | `--json`, `--pretty` | JSON, and with line breaks. |
 | `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
 | `--remote HOST` | Also the Codex costs of another computer. Needs `--provider codex` and at most 365 days. |
+| `--identified-only` | Codex requests that name themselves, added up over this and other computers. Needs `--provider codex`; `--remote` can be repeated. |
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
@@ -70,6 +71,20 @@ has changed. A program that keeps your SSH keys may still ask you to allow their
 version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
 names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
 SSH gets only the environment variables that it needs, so no keys that are in others.
+
+**Added up over several computers.** `bloodbar cost --provider codex --identified-only --remote mini --remote box` counts each request once,
+also when its session was copied to another computer. That works only for requests whose log has an ID, as newer versions of Codex write it.
+The period is in UTC: from midnight on the first of the `--days` (30 unless you say otherwise) until now.
+
+- **What is left out:** records without an ID, and requests about which two logs contradict each other. The text says how many;
+  `partial: true` in the JSON means that something can be missing. Deleted and compressed logs are not in it, so the usual costs can be higher.
+- **Prices** are worked out on this computer. A request whose log does not say its speed or model has none. Then `costUSD` is `null`,
+  `knownCostUSD` is the cost of the others, and the text shows that amount with the number of requests without a price.
+- **What the computers tell each other:** for each request a hash in place of its ID, the time, tokens, model and speed. No name of a
+  folder or session. It is CodexBar's format, version 2, so either app can be on the other computer.
+- With `--json` and without `--remote`, it prints just that list of this computer. `--identified-end MS` sets the end of the period, which is
+  how one computer asks another for the same one.
+- At most 16 other computers, all at once, and each of them once. When one fails, the others still count.
 
 Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
 another computer.

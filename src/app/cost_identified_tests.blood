@@ -1,0 +1,313 @@
+namespace bloodbar
+
+// `bloodbar cost --identified-only` with invented logs, and an invented stand-in for ssh. The cases and the amounts in dollars follow
+// CodexBar's own tests of its list, so that both apps count alike. The usual request has 100 tokens of input, 20 of them cached, and 10 of
+// output.
+
+priv const OWN_AT: str = "2026-11-10T12:00:00Z"
+priv const OWN_END: u64 = 1794326400000
+priv fn own_meta(id: str) -> str { "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$id\"}}" }
+priv fn own_line(at: str, thread: str, reply: str, turn: str, model: str, n: [i64; 4]) -> str {
+    let more = ""
+    if !reply.is_empty() { more.push(",\"response_id\":\"$reply\"") }
+    if !turn.is_empty() { more.push(",\"turn_id\":\"$turn\"") }
+    if !model.is_empty() { more.push(",\"model\":\"$model\"") }
+    cx(at, "token_usage_record", "{\"thread_id\":\"$thread\",\"usage\":${cx_use(n)},\"thread_token_usage\":${cx_use(n)}$more}")
+}
+priv fn own_ask(reply: str, turn: str, model: str) -> str { own_line(OWN_AT, "chat", reply, turn, model, [100, 20, 10, 3]) }
+priv fn own_put(d: str, name: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } { costs_put(cx_file(d, name), lines)? }
+priv fn own_none() -> CostLedger { CostLedger { schemaVersion: 0, provider: "", startUnixMs: 0, endUnixMs: 0, records: [], conflictingIDs: [], excludedCount: 0, partial: true } }
+priv fn own_list(d: str) -> CostLedger needs { std.sys.Fs, std.sys.Clock } {
+    match ledger_here(costly_place(d), ledger_span(1, OWN_END)) { .Ok(l) => l, .Err(_) => own_none() }
+}
+/// The list of one log with these lines.
+priv fn own_of(lines: Vec<str>) -> CostLedger needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("own")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    own_put(t.path(), "one", lines)?
+    own_list(t.path())
+}
+priv fn own_sum(all: Vec<CostLedger>) -> CostSubtotal { ledgers_together(all, NONE) }
+priv fn own_row(letter: str) -> CostRequest { CostRequest { id: letter.repeat(64), timestampUnixMs: OWN_END, inputTokens: 100, cacheReadTokens: 20, outputTokens: 10, reasoningTokens: .Some(3), model: .Some("gpt-5"), pricingMode: .Some("standard"), includedInPlan: false } }
+priv fn own_ledger(rows: Vec<CostRequest>) -> CostLedger { let s = ledger_span(1, OWN_END); CostLedger { schemaVersion: 2, provider: "codex", startUnixMs: s.start, endUnixMs: s.end, records: rows.clone(), conflictingIDs: [], excludedCount: 0, partial: false } }
+priv fn own_modes(l: CostLedger) -> Vec<str> { l.records.map { x => "${x.model ?? "?"} ${x.pricingMode ?? "?"}" } }
+
+test "cost --identified-only: the days in UTC, and the name that both apps give a request" {
+    let s = ledger_span(1, OWN_END)
+    assert s.start == 1794268800000 && s.end == OWN_END && ledger_span(30, OWN_END).start == 1794268800000 - 29 * 86400000 && ledger_span(365, 5).start == 0
+    // Worked out with another program, over "5:codex15:fixture-session7:request". The lengths are in bytes.
+    assert ledger_id("fixture-session", "request") == "8638cbc50bea718b850fe237dae5558550f14ba0e71c63f2e426ca6487549764"
+    assert ledger_id("s\u{e9}", "r") == "7dfdd497749e099465356abebadbebc23c7ef1c56cfd27654828f328b5c84d62"
+}
+
+test "cost --identified-only: copies and resumed sessions count once, and nothing in the list says where it comes from" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("own")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        let speed = cx_tier(OWN_AT, "default")
+        let first: Vec<str> = [own_meta("chat"), speed.clone(), own_ask("copied", "", "gpt-5")]
+        own_put(d, "original", first)?
+        let again = first.clone()
+        again.push(own_ask("copied", "", "gpt-5"))
+        // Midnight and the last millisecond belong to the period, the ones beside them don't.
+        for (at, reply) in [("2026-11-10T00:00:00Z", "new"), ("2026-11-10T16:00:00.000Z", "end"), ("2026-11-10T16:00:00.001Z", "after"), ("2026-11-09T23:59:59.999Z", "before")] { again.push(own_line(at, "chat", reply, "", "gpt-5", [100, 20, 10, 3])) }
+        own_put(d, "resumed", again)?
+        // A fork names the session that it continues in what it copied from there. Its own requests are its own.
+        own_put(d, "fork", ["{\"type\":\"session_meta\",\"payload\":{\"id\":\"child\",\"forked_from_id\":\"chat\",\"timestamp\":\"$OWN_AT\"}}", speed, own_line(OWN_AT, "chat", "copied", "", "gpt-5", [103, 20, 10, 3]), own_line(OWN_AT, "child", "own", "", "gpt-5", [100, 20, 10, 3])])?
+        let l = own_list(d)
+        let ids: Vec<str> = [ledger_id("chat", "copied"), ledger_id("chat", "new"), ledger_id("chat", "end"), ledger_id("child", "own")]
+        ids.sort()
+        assert l.records.map({ x => x.id.clone() }) == ids && l.conflictingIDs.is_empty() && l.excludedCount == 0 && !l.partial
+        let sum = own_sum([l.clone(), l.clone()])
+        assert sum.requestCount == 4 && sum.totalTokens == 440 && near(sum.costUSD, 4.0 * 0.0002025) && !sum.partial
+        let text = cost_json(l, false)
+        assert !text.contains("chat") && !text.contains("copied") && !text.contains(d) && !text.contains("child")
+    }
+}
+
+test "cost --identified-only: a request that is told in two ways is left out for good, and one that cannot be told from a copy too" {
+    provide { std.sys.Host } {
+        for (changed, bad) in [([101i64, 20, 10, 3], true), ([100, 20, 10, 4], true), ([100, 21, 10, 3], true), ([19, 20, 10, 3], true), ([100, 20, 10, 3], false)] {
+            let l = own_of([own_meta("chat"), own_ask("a", "", "gpt-5"), own_line(OWN_AT, "chat", "a", "", "gpt-5", changed), own_ask("a", "", "gpt-5"), own_ask("b", "", "gpt-5")])?
+            assert l.records.len() == (if bad { 1 } else { 2 }) && l.conflictingIDs == (if bad { [ledger_id("chat", "a")] } else { [] }) && l.partial == bad
+        }
+        // The same tokens at another time.
+        let late = own_of([own_meta("chat"), own_ask("a", "", "gpt-5"), own_line("2026-11-10T12:00:01Z", "chat", "a", "", "gpt-5", [100, 20, 10, 3])])?
+        assert late.records.is_empty() && late.conflictingIDs.len() == 1
+        // The older form of a log has no names.
+        let old = own_of([own_meta("chat"), cx_turn(OWN_AT, "t1", "gpt-5"), cx_count(OWN_AT, [100, 0, 10, 0], [100, 0, 10, 0]), own_ask("b", "", "gpt-5")])?
+        assert old.records.len() == 1 && old.excludedCount == 1 && old.partial
+        let nameless = own_of([own_meta("chat"), own_ask("", "", "gpt-5"), own_ask("b", "", "gpt-5")])?
+        assert nameless.records.len() == 1 && nameless.excludedCount == 1 && nameless.partial
+        // What others served is no gap.
+        let others = own_of([own_meta("chat"), cx_turn(OWN_AT, "t1", "kimi-coding/k2p5"), cx_count(OWN_AT, [100, 0, 10, 0], [100, 0, 10, 0]), own_ask("c", "", "deepseek/x"), own_ask("b", "", "gpt-5")])?
+        assert others.records.len() == 1 && others.excludedCount == 0 && !others.partial
+    }
+}
+
+test "cost --identified-only: damaged logs make the list incomplete, and without any folder there is none" {
+    provide { std.sys.Host } {
+        for (text, whole) in [("{broken}\n", false), ("{\"type\":\"token_usage_record\"", false), ("${"x".repeat(262145)}\n", false), ("not json\n", false), ("", true), ("\n\n", true)] {
+            let t = std.r#test.TempDir.with_prefix("own")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            own_put(t.path(), "good", [own_meta("chat"), own_ask("a", "", "gpt-5")])?
+            std.sys.write_text(cx_file(t.path(), "odd"), text)?
+            let l = own_list(t.path())
+            assert l.records.len() == 1 && l.partial != whole
+        }
+        let t = std.r#test.TempDir.with_prefix("own")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        assert ledger_here(costly_place(d), ledger_span(1, OWN_END)).is_err()
+        std.sys.Fs.make_dir_all("$d/.codex/sessions")?
+        let empty = own_list(d)
+        assert empty.records.is_empty() && !empty.partial && empty.schemaVersion == 2
+        // A compressed log of these days is not read.
+        costs_put("${cx_file(d, "packed")}.zst", ["packed"])?
+        assert own_list(d).partial
+        let long = std.time.Timestamp { ns: 1790000000000000000 }
+        std.sys.Fs.set_times("${cx_file(d, "packed")}.zst", .At(long), .At(long))?
+        assert !own_list(d).partial
+    }
+}
+
+test "cost --identified-only: the speed comes from the settings that held when the turn began" {
+    provide { std.sys.Host } {
+        let start = cx_start("2026-11-10T11:00:00Z", "turn")
+        let set = "2026-11-10T10:00:00Z"
+        let ask = own_ask("a", "turn", "gpt-5.4")
+        for (tier, mode) in [("default", "standard"), ("priority", "priority"), ("ultrafast", "?"), ("later", "?"), ("null", "?")] {
+            assert own_modes(own_of([own_meta("chat"), cx_tier(set, tier), start.clone(), ask.clone()])?) == ["gpt-5.4 $mode"]
+        }
+        let plain = cx_tier(set, "default")
+        assert own_modes(own_of([own_meta("chat"), plain.replace("\"service_tier\":\"default\"", "\"model\":\"gpt-5\""), start.clone(), ask.clone()])?) == ["gpt-5.4 standard"]
+        assert own_modes(own_of([own_meta("chat"), plain.replace("\"thread_settings\":", "\"other\":"), start.clone(), ask.clone()])?) == ["gpt-5.4 ?"]
+        assert own_modes(own_of([own_meta("chat"), start.clone(), ask.clone()])?) == ["gpt-5.4 ?"]
+        // Settings right after the start still belong to the turn, unless they contradict those before.
+        assert own_modes(own_of([own_meta("chat"), start.clone(), cx_tier(set, "priority"), ask.clone()])?) == ["gpt-5.4 priority"]
+        assert own_modes(own_of([own_meta("chat"), plain.clone(), start.clone(), cx_tier(set, "default"), ask.clone()])?) == ["gpt-5.4 standard"]
+        for tier in ["priority", "ultrafast"] { assert own_modes(own_of([own_meta("chat"), plain.clone(), start.clone(), cx_tier(set, tier), ask.clone()])?) == ["gpt-5.4 ?"] }
+        // A late answer of an earlier turn keeps that turn's model and speed.
+        let l = own_of([
+            own_meta("chat"), cx_tier(set, "priority"), cx_start(set, "old"), cx_turn(set, "old", "gpt-5.4"), own_ask("first", "old", "")
+            plain.clone(), cx_start(set, "new"), cx_turn(set, "new", "gpt-5"), own_ask("late", "old", ""), own_ask("new", "new", "")
+        ])?
+        let modes = own_modes(l)
+        modes.sort()
+        assert modes == ["gpt-5 standard", "gpt-5.4 priority", "gpt-5.4 priority"]
+        // The same request at two speeds counts, without a price.
+        let two = own_sum([own_of([own_meta("chat"), plain, start.clone(), ask.clone(), cx_tier(set, "priority"), start, ask, own_ask("b", "turn", "gpt-5.4")])?])
+        assert two.requestCount == 2 && two.totalTokens == 220 && two.unpricedRequestCount == 1 && two.costUSD.is_none() && near(two.knownCostUSD, 0.00071) && !two.partial && CostSubtotal { knownCostUSD: .Some(4.0), ..two.clone() }.text().starts_with("over $$4.00  ·  220 tokens  ·  2 requests with an ID  ·  1 request without a price")
+    }
+}
+
+test "cost --identified-only: the prices are those of the request's own time, length and speed" {
+    let big = CostRequest { model: .Some("gpt-5.4"), inputTokens: 200000, cacheReadTokens: 100000, outputTokens: 20, reasoningTokens: .Some(10), ..own_row("a") }
+    // Each of them is below the limit for long prompts, together they are not.
+    assert near(own_sum([own_ledger([big.clone()]), own_ledger([CostRequest { id: "b".repeat(64), ..big.clone() }]), own_ledger([big])]).costUSD, 0.5506)
+    let terra = CostRequest { model: .Some("gpt-5.6-terra"), timestampUnixMs: 1785369599999, inputTokens: 1000000, cacheReadTokens: 0, outputTokens: 0, reasoningTokens: .None, ..own_row("a") }
+    assert near(ledger_price(terra, NONE), 5.0)
+    let quick = CostRequest { model: .Some("gpt-5.4"), pricingMode: .Some("priority"), ..own_row("a") }
+    assert near(ledger_price(quick, NONE), 0.00071) && near(ledger_price(CostRequest { pricingMode: .Some("standard"), ..quick.clone() }, NONE), 0.000355)
+    // GPT-5 has no published price for Fast. The usual costs take the standard one, this list doesn't.
+    for x in [CostRequest { pricingMode: .Some("priority"), ..own_row("a") }, CostRequest { model: .None, ..own_row("a") }, CostRequest { pricingMode: .None, ..own_row("a") }, CostRequest { model: .Some("invented"), ..own_row("a") }] {
+        let s = own_sum([own_ledger([x.clone()]), own_ledger([x.clone()])])
+        assert s.requestCount == 1 && s.totalTokens == 110 && s.unpricedRequestCount == 1 && s.costUSD.is_none() && s.knownCostUSD.is_none() && !s.partial
+        assert cost_json(s, false).contains("\"costUSD\":null,") && !cost_json(s, false).contains("knownCostUSD")
+    }
+    assert ledger_price(CostRequest { includedInPlan: true, model: .None, ..own_row("a") }, NONE) == .Some(0.0)
+}
+
+test "cost --identified-only: reviews that the plan includes cost nothing, but only with an account and from that day on" {
+    provide { std.sys.Host } {
+        let who = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"chat\",\"creator_account_id\":\"somebody\"}}"
+        for (meta, model, free) in [(who.clone(), "codex-auto-review", true), (own_meta("chat"), "codex-auto-review", false), (who, "gpt-5", false)] {
+            let l = own_of([meta.clone(), own_ask("a", "", model)])?
+            assert l.records.len() == 1 && l.records[0].includedInPlan == free && !cost_json(l, false).contains("somebody")
+        }
+    }
+    let early = CostRequest { includedInPlan: true, timestampUnixMs: 1791269999999, ..own_row("a") }
+    assert !early.sound(LedgerSpan { days: 1, start: 0, end: OWN_END }) && CostRequest { timestampUnixMs: 1791270000000, ..early }.sound(LedgerSpan { days: 1, start: 0, end: OWN_END })
+}
+
+test "cost --identified-only: several lists together, in any order" {
+    let clean = own_row("a")
+    let other = own_row("b")
+    for changed in [CostRequest { timestampUnixMs: OWN_END - 1, ..clean.clone() }, CostRequest { inputTokens: 101, ..clean.clone() }, CostRequest { reasoningTokens: .None, ..clean.clone() }] {
+        let a = own_ledger([clean.clone(), other.clone()])
+        let b = own_ledger([changed.clone(), other.clone()])
+        for all in [[a.clone(), b.clone(), a.clone()], [b.clone(), a.clone(), a.clone()], [a.clone(), a.clone(), b.clone()]] {
+            let s = own_sum([all[0].clone(), all[1].clone(), all[2].clone()])
+            assert s.requestCount == 1 && s.totalTokens == 110 && s.conflictCount == 1 && s.partial && s.unpricedRequestCount == 0
+        }
+    }
+    // What one computer already left out stays out, also when another one has it.
+    let told = own_ledger([])
+    told.conflictingIDs = [clean.id.clone()]
+    for all in [[told.clone(), own_ledger([clean.clone()])], [own_ledger([clean.clone()]), told.clone()]] { assert own_sum([all[0].clone(), all[1].clone()]).requestCount == 0 }
+    // When only the price is in doubt, the tokens count.
+    for changed in [CostRequest { model: .Some("gpt-5.4"), ..clean.clone() }, CostRequest { model: .None, ..clean.clone() }, CostRequest { pricingMode: .Some("priority"), ..clean.clone() }, CostRequest { pricingMode: .None, ..clean.clone() }, CostRequest { includedInPlan: true, ..clean.clone() }] {
+        for rows in [[clean.clone(), changed.clone(), clean.clone()], [changed.clone(), clean.clone(), clean.clone()], [clean.clone(), clean.clone(), changed.clone()]] {
+            let s = own_sum([own_ledger([rows[0].clone()]), own_ledger([rows[1].clone()]), own_ledger([rows[2].clone()])])
+            assert s.requestCount == 1 && s.totalTokens == 110 && s.conflictCount == 0 && !s.partial && s.costUSD.is_none() && s.unpricedRequestCount == 1
+        }
+    }
+}
+
+test "cost --identified-only: a list from CodexBar is read, and anything that is not exactly one is refused" {
+    let span = ledger_span(1, OWN_END)
+    let good = "{\"schemaVersion\":2,\"provider\":\"codex\",\"startUnixMs\":${span.start},\"endUnixMs\":${span.end},\"records\":[{\"id\":\"${"a".repeat(64)}\",\"timestampUnixMs\":${span.end},\"inputTokens\":100,\"cacheReadTokens\":20,\"outputTokens\":10,\"reasoningTokens\":3,\"model\":\"gpt-5\",\"pricingMode\":\"standard\",\"includedInPlan\":false}],\"conflictingIDs\":[],\"excludedCount\":0,\"partial\":false}"
+    let l = ledger_from("Welcome\n$good\n{logout}\n", span) ?? own_none()
+    assert near(own_sum([l.clone(), l.clone()]).costUSD, 0.0002025) && cost_json(l, false) == good
+    // CodexBar sorts the names, and leaves out what is null.
+    assert (ledger_from(good.replace("\"reasoningTokens\":3,\"model\":\"gpt-5\",\"pricingMode\":\"standard\",", ""), span) ?? own_none()).records.len() == 1
+    for (old, new) in [
+        ("\"schemaVersion\":2", "\"schemaVersion\":3"), ("\"schemaVersion\":2,", ""), ("\"codex\"", "\"claude\""), ("\"endUnixMs\":${span.end}", "\"endUnixMs\":${span.end + 1}"), ("\"startUnixMs\":${span.start}", "\"startUnixMs\":0")
+        ("aaaa\"", "aaaA\""), ("aaaa\"", "aaa\""), ("\"timestampUnixMs\":${span.end}", "\"timestampUnixMs\":${span.end + 1}"), ("\"timestampUnixMs\":${span.end}", "\"timestampUnixMs\":${span.start - 1}")
+        ("\"inputTokens\":100", "\"inputTokens\":19"), ("\"inputTokens\":100", "\"inputTokens\":-1"), ("\"inputTokens\":100", "\"inputTokens\":9007199254740993"), ("\"inputTokens\":100", "\"inputTokens\":9007199254740990"), ("\"reasoningTokens\":3", "\"reasoningTokens\":11")
+        ("\"standard\"", "\"flex\""), ("\"conflictingIDs\":[]", "\"conflictingIDs\":[\"raw-session\"]"), ("\"excludedCount\":0", "\"excludedCount\":-1"), ("\"excludedCount\":0", "\"excludedCount\":9007199254740993"), (",\"partial\":false", ""), ("}],", "},")
+    ] { assert good.contains(old) && ledger_from(good.replace(old, new), span).is_none() }
+    for bad in ["", "{}", "[]", "[$good]", good[0..good.len() - 1].clone(), "bloodbar: Unknown argument."] { assert ledger_from(bad, span).is_none() }
+    // The name of a model that could steer the terminal is not passed on.
+    for name in ["\\u001b[31mred", "a\\u202eb", "\\u009b", " x", "", "y".repeat(300)] { let odd = ledger_from(good.replace("gpt-5\"", "$name\""), span) ?? own_none(); assert odd.records.len() == 1 && odd.records[0].model.is_none() }
+}
+
+priv fn own_call(h: str, hosts: str, json: bool, seconds: u64) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let f = CostFlags { identified: true, json, days: .Some("1"), until: .Some("$OWN_END"), remote: if hosts.is_empty() { .None } else { .Some(hosts.clone()) } }
+    cost_identified("$h/ssh", costly_place(h), f, NOV10, seconds * 1000000000)
+}
+test "cost --identified-only: several computers, each asked once, and one that fails leaves the others" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar own")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = t.path().clone()
+        // A million tokens of input at $1.25 and 75000 of output at $10 a million are $2.
+        let two: [i64; 4] = [1000000, 0, 75000, 0]
+        own_put(h, "one", [own_meta("chat"), cx_tier(OWN_AT, "default"), cx_start(OWN_AT, "t"), own_line(OWN_AT, "chat", "a", "t", "gpt-5", two), own_line(OWN_AT, "chat", "b", "t", "gpt-5", two)])?
+        // Alone, it prints what another computer asks for.
+        let (bare, fine) = own_call(h, "", true, 5)
+        assert fine == 0 && bare.starts_with("{\"schemaVersion\":2,\"provider\":\"codex\",\"startUnixMs\":1794268800000,\"endUnixMs\":$OWN_END,\"records\":[") && ledger_from(bare, ledger_span(1, OWN_END)).is_some()
+        std.sys.write_text("$h/same", bare)?
+        std.sys.write_text("$h/more", cost_json(own_ledger([CostRequest { inputTokens: 1000000, cacheReadTokens: 0, outputTokens: 75000, ..own_row("c") }]), false))?
+        far_program("$h/ssh", "for x; do case $$x in\nmini) echo mini >> '$h/asked'; echo Welcome; cat '$h/same'; exit 0;;\nbox) cat '$h/more'; exit 0;;\nold) echo 'HIDDEN \\033[31m'; exit 64;;\nodd) echo '{\"schemaVersion\":2,\"HIDDEN\":1}'; exit 0;;\nendless) exec /usr/bin/yes HIDDEN;;\nkey) echo 'Permission denied HIDDEN' >&2; exit 255;;\nslow) exec /bin/sleep 30;;\nesac; done")?
+        let (text, code) = own_call(h, "mini,mini,box", false, 20)
+        assert code == 0 && text.split("\n") == [
+            "Codex requests that name themselves, 2026-11-10 to 2026-11-10 UTC", "  This computer: $$4.00  ·  2.2M tokens  ·  2 requests with an ID", "  mini: $$4.00  ·  2.2M tokens  ·  2 requests with an ID", "  box: $$2.00  ·  1.1M tokens  ·  1 request with an ID"
+            "  Together, copies counted once: $$6.00  ·  3.2M tokens  ·  3 requests with an ID", "  Deleted and compressed logs are not in here. For the usual costs, leave out --identified-only."
+        ]
+        assert std.sys.Fs.read_text("$h/asked")? == "mini\n"
+        let (json, ok) = own_call(h, "mini,box", true, 20)
+        let all = J.of(std.json.Doc.parse(json)?)
+        assert ok == 0 && all.get("allSourcesAvailable").is_true() && !all.get("partial").is_true() && all.get("subtotal").get("requestCount").num() == .Some(3.0) && near(all.get("subtotal").get("costUSD").num(), 6.0)
+        assert all.get("reports").list().map({ x => "${x.get("host").str() ?? ""} ${x.get("source").str() ?? ""}" }) == ["local local", "mini ssh", "box ssh"]
+        for (host, why) in [("old", OLD_THERE), ("odd", OLD_THERE), ("key", "It did not accept your SSH key."), ("slow", "No answer in time."), ("endless", "")] {
+            let (said, failed) = own_call(h, "$host,box", false, 2)
+            assert failed == 1 && !said.contains("HIDDEN") && !said.contains("\x1b") && said.contains("\n  $host: ${if why.is_empty() { "" } else { "$why\n" }}")
+            assert said.contains("  Together, copies counted once: $$6.00  ·  3.2M tokens  ·  3 requests with an ID  ·  incomplete\n")
+        }
+        let (part, _) = own_call(h, "key,box", true, 20)
+        let some = J.of(std.json.Doc.parse(part)?)
+        assert !some.get("allSourcesAvailable").is_true() && some.get("partial").is_true() && some.get("reports").list()[1].get("ledger").absent() && some.get("reports").list()[1].get("collectedAt").absent() && some.get("reports").list()[2].get("error").absent()
+        // Each of these two answers only once the other one was asked as well, which works only when they are asked at the same time.
+        far_program("$h/meet", "touch '$h/'\"$$1\"\nwhile [ ! -f '$h/'\"$$2\" ]; do /bin/sleep .02; done\ncat '$h/more'")?
+        far_program("$h/ssh2", "for x; do case $$x in\nleft) exec '$h/meet' left right;;\nright) exec '$h/meet' right left;;\nesac; done")?
+        std.sys.Fs.make_dir_all("$h/second")?
+        std.sys.Fs.rename("$h/ssh2", "$h/second/ssh")?
+        let f = CostFlags { identified: true, days: .Some("1"), until: .Some("$OWN_END"), remote: .Some("left,right") }
+        let (met, both) = cost_identified("$h/second/ssh", costly_place(h), f, NOV10, 20000000000)
+        assert both == 0 && met.contains("\n  left: $$2.00") && met.contains("\n  right: $$2.00")
+        // Somebody with much use has a list that is longer than other answers may be.
+        let many: Vec<CostRequest> = []
+        for i in 0..4500 { many.push(CostRequest { id: ledger_id("many", "$i"), ..own_row("c") }) }
+        let list = cost_json(own_ledger(many), false)
+        assert list.len() > SSH_ROOM
+        let few = std.sys.Fs.read_text("$h/more")?
+        std.sys.write_text("$h/more", list)?
+        let (full, whole) = own_call(h, "box", false, 60)
+        std.sys.write_text("$h/more", few)?
+        assert whole == 0 && full.contains("  ·  4,500 requests with an ID")
+        // Without logs here, the other computer still shows. Without either, there is no sum.
+        std.sys.Fs.remove_tree("$h/.codex")?
+        let (there, one) = own_call(h, "box", false, 20)
+        assert one == 1 && there.contains("  This computer: There are no Codex logs here.\n") && there.contains("  Together, copies counted once: $$2.00")
+        let (none, two) = own_call(h, "key", true, 20)
+        assert two == 1 && J.of(std.json.Doc.parse(none)?).get("subtotal").absent()
+        let (alone, three) = own_call(h, "", true, 20)
+        assert three == 1 && alone == "{\"error\":\"There are no Codex logs here.\"}"
+    }
+}
+
+test "cost --identified-only: which flags go with it, and the question that another computer gets" {
+    let f = CostFlags { identified: true }
+    assert cost_flags_problem(["codex"], f).is_empty() && cost_flags_problem(["codex"], CostFlags { days: .Some("365"), until: .Some("$OWN_END"), remote: .Some("mini,me@box"), json: true, pretty: true, ..f.clone() }).is_empty()
+    for ids in [["claude"], ["codex@Work"]] { assert cost_flags_problem([ids[0].clone()], f).contains("--provider codex") }
+    assert cost_flags_problem(["codex", "claude"], f).contains("--provider codex") && cost_flags_problem([], CostFlags { json: true, ..f.clone() }).contains("--provider codex")
+    for bad in [CostFlags { summary: true, ..f.clone() }, CostFlags { breakdown: true, ..f.clone() }, CostFlags { group: .Some("project"), ..f.clone() }, CostFlags { period: .Some("all"), ..f.clone() }] { assert cost_flags_problem(["codex"], bad).starts_with("--identified-only goes together with") }
+    for bad in ["", "-1", "1.5", "soon", "253402300800000", "9999999999999999"] { assert cost_flags_problem(["codex"], CostFlags { until: .Some(bad.clone()), ..f.clone() }).starts_with("--identified-end takes") }
+    assert cost_flags_problem(["codex"], CostFlags { until: .Some("5") }).starts_with("--identified-end needs")
+    for bad in ["mini,-oProxyCommand=x", "mini,", "a b,mini"] { assert cost_flags_problem(["codex"], CostFlags { remote: .Some(bad.clone()), ..f.clone() }).starts_with("--remote takes") }
+    let many: Vec<str> = []
+    for i in 0..17 { many.push("h$i") }
+    assert cost_flags_problem(["codex"], CostFlags { remote: .Some(std.text.join(many, ",")), ..f.clone() }).starts_with("There is room") && cost_flags_problem(["codex"], CostFlags { remote: .Some(std.text.join(many.slice(1, 17), ",")), ..f }).is_empty()
+    // The same name again needs no room.
+    assert cost_flags_problem(["codex"], CostFlags { identified: true, remote: .Some("mini${",mini".repeat(20)}") }).is_empty()
+    let typed = options("cost --provider codex --identified-only --remote first --remote second".split(" ")) ?? Options {}
+    assert typed.flags.contains("identified-only") && typed.flags.lookup("remote") == .Some("first,second")
+    let words = ledger_question(ledger_span(7, OWN_END))
+    assert words.contains(" cost --provider codex --identified-only --json --days 7 --identified-end $OWN_END; done") && words.contains(" cost --provider codex --format json --identified-only --days 7 --identified-end $OWN_END; done") && !words.contains("OURS") && !words.contains("THEIRS")
+}
+
+test "cost --identified-only: the usual costs of the same logs stay as they were" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("own")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        for (name, start) in [("x", "synthetic"), ("y", "default")] {
+            own_put(d, name, [own_meta(name), cx_tier(OWN_AT, start), cx_start(OWN_AT, "t"), own_line(OWN_AT, name, "a", "t", "gpt-5.4", [100, 20, 10, 3]), own_line(OWN_AT, name, "bad", "t", "gpt-5.4", [19, 20, 10, 3])])?
+        }
+        let before = costs_text(costs_ask("codex", d))
+        assert before == "2026-11-10 gpt-5.4 160 40 0 20 2 0.000710"
+        assert own_list(d).records.len() == 2 && costs_text(costs_ask("codex", d)) == before
+    }
+}

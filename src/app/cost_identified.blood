@@ -1,0 +1,321 @@
+namespace bloodbar
+
+// `bloodbar cost --identified-only`: Codex requests that name themselves, added up over several computers. A session that was copied to
+// another computer has the same requests there, and each counts once. The list of requests has CodexBar's format, version 2, so BloodBar
+// and CodexBar can read each other's. It has hashes, times, tokens and models, but no text, folder or ID from a log.
+
+priv const LEDGER_MOST: u64 = 50000
+priv const LEDGER_BYTES: u64 = 33554432
+priv const LAST_MOMENT: u64 = 253402300799999
+
+/// One request. The input includes cached tokens, and the output includes reasoning. `pricingMode` is "standard", "priority" or nothing
+/// when the log doesn't tell.
+@derive(std.Json)
+pub struct CostRequest {
+    id: str, timestampUnixMs: u64, inputTokens: u64, cacheReadTokens: u64, outputTokens: u64, reasoningTokens: Option<u64>
+    model: Option<str>, pricingMode: Option<str>, includedInPlan: bool
+}
+/// The requests of one computer from `startUnixMs` to `endUnixMs`, both included. `conflictingIDs`: requests about which two records
+/// contradict each other. `excludedCount`: records without an ID, or with impossible numbers. `partial`: something can be missing.
+@derive(std.Json)
+pub struct CostLedger {
+    schemaVersion: u64, provider: str, startUnixMs: u64, endUnixMs: u64
+    records: Vec<CostRequest>, conflictingIDs: Vec<str>, excludedCount: u64, partial: bool
+}
+/// `costUSD` is null as soon as one request has no known price. `knownCostUSD`, BloodBar's own, is then the cost of the others.
+@derive(std.Json)
+pub struct CostSubtotal {
+    kind: str = "identified-request-subtotal", totalTokens: u64 = 0, requestCount: u64 = 0, conflictCount: u64 = 0, excludedCount: u64 = 0, partial: bool = false
+    costUSD: Option<f64> = .None, unpricedRequestCount: u64 = 0
+    @std.Json(omit_empty) knownCostUSD: Option<f64> = .None
+}
+@derive(std.Json)
+pub struct CostLedgerHost {
+    host: str, source: str
+    @std.Json(omit_empty) collectedAt: Option<str> = .None
+    @std.Json(omit_empty) ledger: Option<CostLedger> = .None
+    @std.Json(omit_empty) error: Option<str> = .None
+}
+@derive(std.Json)
+pub struct CostIdentified { reports: Vec<CostLedgerHost>, @std.Json(omit_empty) subtotal: Option<CostSubtotal> = .None, allSourcesAvailable: bool, partial: bool }
+
+/// From midnight UTC on the first of these days to `end`.
+@derive(Copy)
+pub struct LedgerSpan { days: u64, start: u64, end: u64 }
+priv fn ledger_span(days: u64, end: u64) -> LedgerSpan { let day = end / 86400000; LedgerSpan { days, end, start: (if day + 1 > days { day + 1 - days } else { 0 }) * 86400000 } }
+priv fn LedgerSpan.has(s: LedgerSpan, at: f64) -> bool { at >= s.start.to_f64() && at <= s.end.to_f64() }
+
+// Both apps have to name a request alike.
+priv fn ledger_id(thread: str, reply: str) -> str {
+    let text = ""
+    for x in ["codex", thread.clone(), reply.clone()] { text.push("${x.len()}:$x") }
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+priv fn is_ledger_id(id: str) -> bool { id.len() == 64 && has("^[0-9a-f]{64}$", id) }
+// A name that could not be a model's is not passed on. Its request then has no price, but its tokens count.
+priv fn ledger_model(name: str) -> Option<str> { if has("^[!-~]([ -~]{0,198}[!-~])?$", name) { .Some(name.clone()) } else { .None } }
+
+/// Requests that are being put together. The order in which they come makes no difference.
+priv struct LedgerSum { at: Map<str, CostRequest> = Map.new(), bad: Set<str> = Set.new(), excluded: u64 = 0, partial: bool = false }
+priv fn LedgerSum.refuse(mut s: LedgerSum, id: str) { let _ = s.bad.insert(id.clone()); let _ = s.at.remove(id) }
+// Two records that disagree about time or tokens leave out the request for good. When they disagree only about the price, there is none.
+priv fn LedgerSum.add(mut s: LedgerSum, x: CostRequest) {
+    if s.bad.contains(x.id) { return }
+    let .Some(old) = s.at.lookup(x.id) else { s.at.insert(x.id.clone(), x.clone()); return }
+    if old.timestampUnixMs != x.timestampUnixMs || old.inputTokens != x.inputTokens || old.cacheReadTokens != x.cacheReadTokens || old.outputTokens != x.outputTokens || old.reasoningTokens != x.reasoningTokens { s.refuse(x.id); return }
+    if old.model != x.model || old.pricingMode != x.pricingMode || old.includedInPlan != x.includedInPlan { s.at.insert(x.id.clone(), CostRequest { model: .None, pricingMode: .None, includedInPlan: false, ..x.clone() }) }
+}
+priv fn LedgerSum.records(s: LedgerSum) -> Vec<CostRequest> {
+    let out: Vec<CostRequest> = []
+    s.at.for_each { _, x => out.push(x.clone()) }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+// ---- The logs of this computer.
+
+// A record of a request that codex_event refused: its numbers are impossible, or it does not say which session it belongs to.
+priv fn ledger_refused(b: [u8], line: u64) -> Option<(CodexEvent, str)> {
+    let root = cost_whole(b)
+    let p = root.get(b, "payload")
+    let thread = codex_word(b, p, ["thread_id"])
+    let group = codex_word(b, p, ["session_id"])
+    if thread.is_empty() || (p.get(b, "session_id").to > 0 && group.is_empty()) { return .None }
+    let e = CodexEvent { kind: CODEX_REFUSED, line, at: cost_time(b, root.get(b, "timestamp")) ?? -1.0, thread, group }
+    if root.get(b, "ordinal").num(b) is .Some(x) { e.ordinal = x.to_i64() }
+    .Some((e, codex_word(b, p, ["response_id"])))
+}
+priv fn is_json(b: [u8]) -> bool { (try std.json.Doc.parse(std.text.from_utf8_slice(b) ?? "")).is_ok() }
+priv fn ledger_read(path: str, stat: CostStat, span: LedgerSpan, mut run: CostRun, mut kin: CodexKin, mut out: LedgerSum) needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { out.partial = true; return }
+    let head = codex_head(fd, stat.size, mut run)
+    let p = CodexLog {}
+    p.watch.on = true
+    p.opened(mut run, mut kin, head)
+    if head.session.is_empty() { p.leaf = false }
+    let gather = p.sub
+    // The reader keeps only hashes of the IDs.
+    let replies: Map<u64, str> = Map.new()
+    let l = cost_lines(COST_STRICT, 0, stat.size)
+    while l.next(fd, mut run, false) {
+        if l.kind == CODEX_BARE || l.kind == CODEX_UNSURE {
+            if !l.cut { if p.bare(mut run, l.view()) { if gather { p.events.push(CodexEvent { kind: CODEX_BREAK, line: l.line }) }; continue } }
+            if l.kind == CODEX_BARE { continue }
+        }
+        let e = codex_event(l.view(), l.line, l.cut)
+        if e is .Some(x) { if x.kind == CODEX_RECORD {
+            let b = l.view()
+            replies.insert(l.line, codex_word(b, cost_whole(b).get(b, "payload"), ["response_id"]))
+        } } else {
+            // Whatever cannot be told from a damaged record.
+            if cost_whole(l.view()).to == 0 || (l.kind == CODEX_UNSURE && !is_json(l.view())) { out.partial = true; continue }
+            if l.kind != CODEX_RECORD { continue }
+            let .Some((x, reply)) = ledger_refused(l.view(), l.line) else { out.partial = true; continue }
+            replies.insert(l.line, reply)
+            e = .Some(x)
+        }
+        let one = e ?? continue
+        if gather { p.events.push(one) } else { p.take(mut run, mut kin, one) }
+    }
+    if gather { p.settle(mut run, mut kin) }
+    std.sys.Fs.close_quiet(move fd)
+    // Somebody is still writing, or a session that this one continues is gone.
+    let after = cost_stat(path)
+    let same = if after is .Some(s) { s.size == stat.size && s.time == stat.time } else { false }
+    if l.at != stat.size || !same || p.lost || !p.wait.is_empty() { out.partial = true }
+    for r in p.rows { if !r.gone && r.reply == 0 && span.has(r.at) && run.models[r.sum.model.to_u64()].by == "codex" { out.excluded += 1 } }
+    for x in p.watch.list {
+        let reply = replies.lookup(x.line) ?? ""
+        if x.refused {
+            if x.at >= 0.0 && !span.has(x.at) { continue }
+            if x.at >= 0.0 && !reply.is_empty() { out.refuse(ledger_id(p.session, reply)) }
+            out.excluded += 1
+            continue
+        }
+        if !span.has(x.at) || codex_model(x.model).by != "codex" { continue }
+        let known = x.model != "unknown"
+        out.add(CostRequest {
+            id: ledger_id(p.session, reply), timestampUnixMs: x.at.to_u64(), inputTokens: x.used.input.to_u64(), cacheReadTokens: x.used.cached.to_u64(), outputTokens: x.used.output.to_u64()
+            reasoningTokens: .Some(most(x.used.reasoning, 0.0).to_u64()), model: if known { ledger_model(x.model) } else { .None }
+            pricingMode: if x.tier == 1 { .Some("standard") } else if x.tier == 2 { .Some("priority") } else { .None }
+            includedInPlan: x.account && x.at >= COST_REVIEW_CUT && cost_codex_name(x.model) == "codex-auto-review"
+        })
+    }
+}
+/// Reads the logs that were used in these days. The stored sums don't have single requests.
+priv fn ledger_here(at: Place, span: LedgerSpan) -> Result<CostLedger, str> needs { std.sys.Fs, std.sys.Clock } {
+    let env: Vec<Header> = []
+    let home = at.var("CODEX_HOME")
+    if !home.is_empty() { env.push(header("CODEX_HOME", home)) }
+    let roots = codex_roots(at.home, env)
+    if roots.is_empty() { return .Err("There are no Codex logs here.") }
+    let out = LedgerSum {}
+    let run = CostRun { home: at.home.clone(), until: std.u64.MAX }
+    let kin = CodexKin {}
+    let packed: Vec<f64> = []
+    let known: Map<str, i64> = Map.new()
+    for r in roots {
+        if (try std.sys.Fs.list(r)).is_err() { out.partial = true }
+        cost_walk(r, 8, mut kin.paths)
+        packed_logs(r, 8, known, mut packed)
+    }
+    // Codex compressed these, and nobody unpacks them here.
+    for t in packed { if t >= span.start.to_f64() { out.partial = true } }
+    let paths: Vec<str> = []
+    let stats: Vec<CostStat> = []
+    let all = kin.paths.clone()
+    all.sort()
+    for path in all {
+        let .Some(stat) = cost_stat(path) else { out.partial = true; continue }
+        // A log that was last written to before the period has nothing from it. One day is for a clock that was wrong.
+        if stat.time.to_f64() / 1000000.0 < span.start.to_f64() - DAY { continue }
+        // Sessions first: another one can continue them, and a file that was copied by hand can have any name.
+        let head = codex_look(path, stat.size, mut run)
+        if !head.session.is_empty() && !kin.sessions.contains(head.session) { kin.sessions.insert(head.session.clone(), path.clone()) }
+        if !head.parent.is_empty() { let mine = kin.children.lookup(head.parent) ?? []; mine.push(head.at.clone()); kin.children.insert(head.parent.clone(), mine) }
+        paths.push(path.clone())
+        stats.push(stat)
+    }
+    for i in 0..paths.len() {
+        ledger_read(paths[i], stats[i], span, mut run, mut kin, mut out)
+        if out.at.len() > LEDGER_MOST || out.bad.len() > LEDGER_MOST { return .Err("There are more than ${number_in(LEDGER_MOST.to_f64(), 0, 0)} requests. Choose fewer --days.") }
+    }
+    let bad = out.bad.items_view().to_vec()
+    bad.sort()
+    let partial = out.partial || out.excluded > 0 || !bad.is_empty()
+    .Ok(CostLedger { schemaVersion: 2, provider: "codex", startUnixMs: span.start, endUnixMs: span.end, records: out.records(), conflictingIDs: bad, excludedCount: out.excluded, partial })
+}
+
+// ---- Another computer.
+
+pub fn CostRequest.sound(x: CostRequest, span: LedgerSpan) -> bool {
+    let highest = MAX_SAFE.to_u64()
+    if !is_ledger_id(x.id) || x.timestampUnixMs < span.start || x.timestampUnixMs > span.end || x.inputTokens > highest || x.outputTokens > highest { return false }
+    if x.cacheReadTokens > x.inputTokens || (x.reasoningTokens ?? 0) > x.outputTokens || (x.includedInPlan && x.timestampUnixMs.to_f64() < COST_REVIEW_CUT) { return false }
+    if x.pricingMode is .Some(m) { m == "standard" || m == "priority" } else { true }
+}
+/// The list in the answer of another computer, or nothing when it is not exactly what was asked for.
+priv fn ledger_from(text: str, span: LedgerSpan) -> Option<CostLedger> {
+    // The files that the shell there reads at its start and end may print something, too.
+    let found: Option<CostLedger> = .None
+    for x in text.split("\n") { if x.starts_with("{") { if ledger_in(x, span) is .Some(l) { found = .Some(l.clone()) } } }
+    found
+}
+priv fn ledger_in(line: str, span: LedgerSpan) -> Option<CostLedger> {
+    let l = std.json.decode<CostLedger>(line) ?? return .None
+    if l.schemaVersion != 2 || l.provider != "codex" || l.startUnixMs != span.start || l.endUnixMs != span.end { return .None }
+    if l.records.len() > LEDGER_MOST || l.conflictingIDs.len() > LEDGER_MOST || l.excludedCount > MAX_SAFE.to_u64() { return .None }
+    let sum: u64 = 0
+    for i in 0..l.records.len() {
+        let x = l.records[i].clone()
+        if !x.sound(span) { return .None }
+        sum += x.inputTokens + x.outputTokens
+        if sum > MAX_SAFE.to_u64() { return .None }
+        if x.model is .Some(m) { l.records[i].model = ledger_model(m) }
+    }
+    for id in l.conflictingIDs { if !is_ledger_id(id) { return .None } }
+    .Some(l)
+}
+priv fn ledger_question(span: LedgerSpan) -> str {
+    either_there("cost --provider codex --identified-only --json --days ${span.days} --identified-end ${span.end}", "cost --provider codex --format json --identified-only --days ${span.days} --identified-end ${span.end}")
+}
+
+// ---- Together.
+
+priv fn ledger_price(x: CostRequest, list: CostPrices) -> Option<f64> {
+    if x.includedInPlan { return .Some(0.0) }
+    let m = cost_model("codex", x.model ?? return .None, list)
+    let fast = (x.pricingMode ?? return .None) == "priority"
+    let input = x.inputTokens.to_f64()
+    // The other costs take the standard price when none is published for Fast. Here nothing is estimated that way, as in CodexBar.
+    if fast && (m.fast <= 0.0 || (!m.fast_long && input > COST_LONG)) { return .None }
+    let cached = x.cacheReadTokens.to_f64()
+    m.cost(x.timestampUnixMs.to_f64(), if fast { 1 } else { 0 }, input, CostTokens { input: input - cached, cached, output: x.outputTokens.to_f64() })
+}
+/// Every request once, with the prices that this computer knows.
+priv fn ledgers_together(all: Vec<CostLedger>, list: CostPrices) -> CostSubtotal {
+    let s = LedgerSum {}
+    for l in all {
+        s.excluded += l.excludedCount
+        s.partial = s.partial || l.partial
+        for id in l.conflictingIDs { s.refuse(id) }
+        for x in l.records { s.add(x) }
+    }
+    let out = CostSubtotal { conflictCount: s.bad.len(), excludedCount: s.excluded, partial: s.partial || s.excluded > 0 || s.bad.len() > 0 }
+    let cost = 0.0
+    for x in s.records() {
+        out.requestCount += 1
+        out.totalTokens += x.inputTokens + x.outputTokens
+        if ledger_price(x, list) is .Some(c) { cost += c } else { out.unpricedRequestCount += 1 }
+    }
+    if out.unpricedRequestCount == 0 { out.costUSD = .Some(cost) } else if out.unpricedRequestCount < out.requestCount { out.knownCostUSD = .Some(cost) }
+    out
+}
+pub fn CostSubtotal.text(s: CostSubtotal) -> str {
+    let out: Vec<str> = [cost_words(if s.costUSD.is_some() { s.costUSD } else { s.knownCostUSD }, s.unpricedRequestCount > 0, "USD"), "${compact(s.totalTokens.to_f64())} tokens", requests_text(s.requestCount.to_f64(), "with an ID")]
+    if s.unpricedRequestCount > 0 { out.push(requests_text(s.unpricedRequestCount.to_f64(), "without a price")) }
+    std.text.join(out, "  ·  ")
+}
+priv fn identified_text(all: CostIdentified, span: LedgerSpan, list: CostPrices) -> str {
+    let out: Vec<str> = ["Codex requests that name themselves, ${iso_day(span.start.to_f64())} to ${iso_day(span.end.to_f64())} UTC"]
+    for h in all.reports {
+        let name = if h.source == "local" { "This computer" } else { h.host.clone() }
+        if h.ledger is .Some(l) { out.push("  $name: ${ledgers_together([l.clone()], list).text()}${if l.partial { "  ·  incomplete" } else { "" }}") } else { out.push("  $name: ${h.error ?? ""}") }
+    }
+    let .Some(s) = all.subtotal else { return std.text.join(out, "\n") }
+    if all.reports.len() > 1 { out.push("  Together, copies counted once: ${s.text()}${if all.partial { "  ·  incomplete" } else { "" }}") }
+    if s.unpricedRequestCount > 0 { out.push("  Requests without a price count with their tokens, but are missing in the costs.") }
+    if s.conflictCount > 0 { out.push("  ${requests_text(s.conflictCount.to_f64(), "left out")}, because two records contradict each other.") }
+    if s.excludedCount > 0 { out.push("  ${number_in(s.excludedCount.to_f64(), 0, 0)} ${if s.excludedCount == 1 { "record" } else { "records" }} left out that cannot be told from a copy.") }
+    out.push("  Deleted and compressed logs are not in here. For the usual costs, leave out --identified-only.")
+    std.text.join(out, "\n")
+}
+
+/// Up to this many other computers, all at once.
+priv const LEDGER_HOSTS: u64 = 16
+/// Why these flags don't go together with --identified-only, or "".
+priv fn identified_problem(ids: Vec<str>, f: CostFlags) -> str {
+    if !f.identified { return if f.until.is_some() { "--identified-end needs --identified-only." } else { "" } }
+    if ids != ["codex"] { return "--identified-only is for Codex. Add --provider codex." }
+    if f.summary || f.breakdown || f.group.is_some() || f.period.is_some() { return "--identified-only goes together with --days, --remote and --json only." }
+    if f.until is .Some(x) { if !has("^[0-9]{1,15}$", x) || to_number(x) > LAST_MOMENT.to_f64() { return "--identified-end takes milliseconds since 1970." } }
+    let hosts = identified_hosts(f)
+    for h in hosts { if !is_host(h) { return ONE_HOST } }
+    if hosts.len() > LEDGER_HOSTS { "There is room for $LEDGER_HOSTS other computers." } else { "" }
+}
+priv fn identified_hosts(f: CostFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.remote is .Some(x) { for h in x.split(",") { if !out.contains(h) { out.push(h.clone()) } } }
+    out
+}
+/// What to print and the exit code. Without a text the user stopped it. Alone, `--json` prints the list of this computer, which is what another one asks for.
+priv fn cost_identified(ssh: str, at: Place, f: CostFlags, now: f64, limit: u64) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let days = if f.days is .Some(x) { to_number(x).to_u64() } else { 30 }
+    let span = ledger_span(days, if f.until is .Some(x) { to_number(x).to_u64() } else { now.to_u64() })
+    let hosts = identified_hosts(f)
+    let list = cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("${at.folder}/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
+    let reports: Vec<CostLedgerHost> = []
+    let mine = CostLedgerHost { host: "local", source: "local" }
+    match ledger_here(at, span) { .Ok(l) => { mine.ledger = .Some(l) }, .Err(why) => { mine.error = .Some(why) } }
+    if hosts.is_empty() && f.json {
+        let .Some(l) = mine.ledger else { return ("{\"error\":${std.json.encode(mine.error ?? "")}}", 1) }
+        let text = cost_json(l, f.pretty)
+        return if text.len() < LEDGER_BYTES { (text, 0) } else { ("{\"error\":\"There are too many requests. Choose fewer --days.\"}", 1) }
+    }
+    mine.collectedAt = if mine.ledger.is_some() { .Some(whole_second(now_ms())) } else { .None }
+    reports.push(mine)
+    let answers: Vec<SshAnswer> = if hosts.is_empty() { [] } else { far_answers(ssh, at, hosts, ledger_question(span), LEDGER_BYTES, limit) ?? return ("", 130) }
+    for x in answers {
+        let h = CostLedgerHost { host: x.host.clone(), source: "ssh" }
+        let why = far_trouble(x)
+        if why.is_empty() { h.ledger = ledger_from(x.out, span) } else { h.error = .Some(why.clone()) }
+        if h.ledger.is_some() { h.collectedAt = .Some(whole_second(now_ms())) } else if why.is_empty() { h.error = .Some(OLD_THERE) }
+        reports.push(h)
+    }
+    let ledgers: Vec<CostLedger> = []
+    for h in reports { if h.ledger is .Some(l) { ledgers.push(l.clone()) } }
+    let every = ledgers.len() == reports.len()
+    let all = CostIdentified { reports, allSourcesAvailable: every, partial: !every }
+    if !ledgers.is_empty() { let s = ledgers_together(ledgers, list); all.partial = !every || s.partial; all.subtotal = .Some(s) }
+    (if f.json { cost_json(all, f.pretty) } else { identified_text(all, span, list) }, if every { 0 } else { 1 })
+}

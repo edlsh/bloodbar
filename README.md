@@ -544,6 +544,7 @@ bloodbar usage                                       # everything that is on; ad
 bloodbar cost                                        # from the logs on this Mac, last 30 days
 bloodbar cost --period month-to-date --group-by project    # or --days 7, --group-by session, --breakdown
 bloodbar cost --provider codex --remote mini         # this computer and another one, through your SSH
+bloodbar cost --provider codex --identified-only --remote mini    # both added up, copied sessions counted once
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone

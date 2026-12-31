@@ -1,0 +1,89 @@
+namespace bloodbar
+
+// The token report has no prices. The Granular Usage Data export records currency against a user, a project or a resource.
+// Only the signed-in user's token attribution belongs on this card. Never estimate it from an enrollment's token totals.
+@derive(std.Json)
+priv struct FoundryCharge { day: f64, dollars: f64 }
+@derive(std.Json)
+priv struct FoundryBillCache { owner: str, checked: f64, charge: Option<FoundryCharge> = .None }
+priv const FOUNDRY_BILL: str = "foundry.spend"
+
+// A fixed SELECT returns one date and four numbers. Check currency and completeness before trusting the sum.
+priv fn foundry_charge(csv: str, start: f64, end: f64) -> Option<FoundryCharge> {
+    let lines = trim(csv).lines()
+    if lines.len() != 2 || trim(lines[0]) != "through_day,entries,priced,usd_entries,usd" { return .None }
+    let cells = trim(lines[1]).split(",")
+    if cells.len() != 5 || cells[1] != cells[2] || cells[1] != cells[3] || (std.num.parse_u64(cells[1]) ?? 0) == 0 { return .None }
+    let date = cells[0].clone()
+    if date.len() == 12 && date.starts_with("\"") && date.ends_with("\"") { date = date[1..11].clone() }
+    let day = timestamp("${date}T00:00:00Z") ?? return .None
+    if day < start || day >= end || iso_day(day) != date { return .None }
+    let amount = to_number(cells[4])
+    if !has(r"^[0-9]+([.][0-9]+)?([Ee][+-]?[0-9]+)?$", cells[4]) || !std.f64.is_finite(amount) || amount > MAX_SAFE { return .None }
+    .Some(FoundryCharge { day, dollars: amount })
+}
+
+// A query handle can change on each status read. It stays in memory for this request only.
+priv fn foundry_query(ctx: Ctx, base: str, dataset: str, user: str, start: f64, end: f64) -> Option<FoundryCharge> needs { Net } {
+    let statement = "SELECT CAST(MAX(date) AS STRING) AS through_day, COUNT(*) AS entries, COUNT(currency_usage) AS priced, "
+    statement.push("COUNT(CASE WHEN currency_usage_unit = 'USD' THEN 1 END) AS usd_entries, SUM(currency_usage) AS usd FROM `$dataset` ")
+    statement.push("WHERE date >= DATE '${iso_day(start)}' AND date < DATE '${iso_day(end)}' AND ARRAY_CONTAINS(grouped_sources, 'ALL_LLMS') ")
+    statement.push("AND granular_resource_rid = 'ri.usage-aggregator.main.user-token-attribution.$user'")
+    let path = "$base/api/v2/sqlQueries"
+    let body = "{\"query\":${std.json.encode(statement)},\"serializationFormat\":\"CSV\"}"
+    let next = post_json("$path/execute", body)
+    for attempt in 0..7 {
+        next.limit = 32768
+        let r = ctx.extra(next.within(4).if_time()) ?? return .None
+        let d = r.doc() ?? return .None
+        let j = J.of(d)
+        let id = j.get("queryId").text() ?? return .None
+        if id.len() > 16384 || !has(r"^[A-Za-z0-9_~-][A-Za-z0-9_.~-]*$", id) { return .None }
+        let state = j.get("type").text() ?? return .None
+        if state == "succeeded" {
+            let get = ask("$path/$id/getResults").with("Accept", "text/csv, application/octet-stream").within(4).if_time()
+            get.limit = 4096
+            let result = ctx.extra(get) ?? return .None
+            return foundry_charge(result.body, start, end)
+        }
+        if state != "running" || attempt == 6 { return .None }
+        std.sys.Clock.sleep(std.time.millis(if attempt == 0 { 350 } else { 800 }))
+        next = ask("$path/$id/getStatus")
+    }
+    .None
+}
+
+// This daily export runs behind live tokens. Reuse a successful read for six hours and back off after a failed one.
+// Switching the platform, sign-in, export or UTC month invalidates the saved amount. Check Now always asks again.
+priv fn foundry_posted(ctx: Ctx, base: str, dataset: str, user: str, start: f64, end: f64) -> Option<FoundryCharge> needs { Net } {
+    let scope: Vec<str> = [base.clone(), user.clone(), dataset.clone(), iso_day(start), ctx.setting("FOUNDRY_TOKEN")]
+    let owner = key_mark(std.json.encode(scope))
+    let cached = (try std.json.decode<FoundryBillCache>(Memory.recall(FOUNDRY_BILL))).ok()
+    if ctx.setting("BY_HAND").is_empty() && cached is .Some(last) && last.owner == owner {
+        let age = ctx.now - last.checked
+        if age >= 0.0 && age < (if last.charge.is_some() { 21600000.0 } else { 900000.0 }) {
+            if last.charge is .Some(c) {
+                if c.day >= start && c.day < end && c.dollars >= 0.0 && c.dollars <= MAX_SAFE { return .Some(c) }
+            } else { return .None }
+        }
+    }
+    let bill = FoundryBillCache { owner, checked: ctx.now }
+    Memory.keep(FOUNDRY_BILL, std.json.encode(bill))
+    bill.charge = foundry_query(ctx, base, dataset, user, start, end)
+    if bill.charge.is_some() { Memory.keep(FOUNDRY_BILL, std.json.encode(bill)) }
+    bill.charge
+}
+
+pub fn foundry_spend(ctx: Ctx, base: str, user: str, start: f64, end: f64, mut out: Snapshot) needs { Net } {
+    let dataset = ctx.setting("FOUNDRY_USAGE_DATASET_RID")
+    if dataset.is_empty() || !ctx.wants_extra() { return }
+    let valid = dataset.len() <= 200 && has(r"^ri[.]foundry[.][A-Za-z0-9_-]+[.]dataset[.][A-Za-z0-9-]+$", dataset) &&
+        user.len() <= 128 && has(r"^[A-Za-z0-9-]+$", user)
+    if valid {
+        if foundry_posted(ctx, base, dataset, user, start, end) is .Some(c) {
+            out.cost = .Some(Cost { used: c.dollars, period: .Some("AIP spend through ${month_day(c.day)}") })
+            return
+        }
+    }
+    out.details[0].rows.push(Row { label: "AIP spend", value: if valid { "Unavailable" } else { "Check dataset RID" } })
+}

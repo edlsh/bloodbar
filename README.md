@@ -297,6 +297,16 @@ The card shows this month's input and output tokens, requests and rate limit hit
 request counts under **Usage → Limits**. Set a monthly token budget if you want a progress bar. The budget is local to
 BloodBar and leaves [Foundry's rate limits](https://www.palantir.com/docs/foundry/aip/llm-capacity-management) alone.
 
+For dollar amounts, enter the resource ID (RID) of your [Granular Usage Data export](https://www.palantir.com/docs/foundry/administration/internal-dataset-export)
+in Settings or set `FOUNDRY_USAGE_DATASET_RID`. With **Show extra usage** on, BloodBar runs a
+[read-only SQL query](https://www.palantir.com/docs/foundry/api/sql-queries-v2-resources/sql-queries/execute-sql-query)
+against that dataset. Your token needs permission to query it. Both apps show this month's USD charges attributed
+to your user ID, with the latest charge date. Foundry bills some [AIP usage](https://www.palantir.com/docs/foundry/aip/aip-compute-usage)
+to projects or resources. Those charges stay out of your total.
+
+The export can lag behind live usage. BloodBar reuses a bill for six hours. Choose **Check Now** for a fresh read.
+If the export is missing or has incomplete prices, you can still see your token counts.
+
 Your account needs permission to read its enrollment and AIP usage. The enrollment API is in preview and the internal
 usage endpoint can change. Follow [Palantir's authentication guidance](https://www.palantir.com/docs/foundry/platform-security-third-party/user-generated-tokens)
 when choosing an access token.

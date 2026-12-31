@@ -60,3 +60,86 @@ test "Foundry distinguishes a quiet month from a refused, incomplete or misattri
         assert f.kind == "permission-denied" && !f.message.contains("private")
     }
 }
+
+const DEMO_METRICS: str = "ri.foundry.main.dataset.example"
+const DEMO_DOLLARS: str = "through_day,entries,priced,usd_entries,usd\n\"2026-12-27\",3,3,3,123.456\n"
+
+// The statement returns one aggregate for this user. The handle can change between the submission and the answer.
+layer Http.FoundryBill(csv: str): Http {
+    fn send(a: Ask) -> Reply fails { Failure } { foundry_bill_reply(a, csv) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { a => .Ok(foundry_bill_reply(a, csv)) } }
+}
+priv fn foundry_bill_reply(a: Ask, csv: str) -> Reply {
+    if !a.url.contains("/sqlQueries/") {
+        return foundry_test_reply(a, Reply { status: 200, body: r#"{"aggregatedUsage":{"sum":{"requests":3,"inputTokens":20,"outputTokens":30}},"usage":[{"attributionRid":"person"}]}"# })
+    }
+    assert csv != "no billing request"
+    let no = Reply { status: 403, body: "private billing error" }
+    let root = "https://platform.example.test/api/v2/sqlQueries"
+    if !a.headers.any({ h => h.name == "Authorization" && h.value == "Bearer sample" }) || csv.is_empty() { return no }
+    if a.method == "POST" && a.url == "$root/execute" {
+        let .Ok(doc) = try std.json.Doc.parse(a.body) else { return no }
+        let query = J.of(doc).get("query").text() ?? return no
+        if J.of(doc).get("serializationFormat").text() != .Some("CSV") || !query.starts_with("SELECT ") ||
+            !query.contains("FROM `$DEMO_METRICS`") || !query.contains("granular_resource_rid = 'ri.usage-aggregator.main.user-token-attribution.person'") ||
+            !query.contains("ARRAY_CONTAINS(grouped_sources, 'ALL_LLMS')") || !query.contains("SUM(currency_usage)") ||
+            !query.contains("date >= DATE '2026-12-01'") || !query.contains("date < DATE '2026-12-29'") { return no }
+        return Reply { status: 200, body: r#"{"type":"running","queryId":"private-first"}"# }
+    }
+    if a.method == "GET" && a.url == "$root/private-first/getStatus" { return Reply { status: 200, body: r#"{"type":"succeeded","queryId":"private-second"}"# } }
+    if a.method == "GET" && a.url == "$root/private-second/getResults" { return Reply { status: 200, body: csv.clone() } }
+    no
+}
+priv fn foundry_billed(csv: str, dataset: str = DEMO_METRICS, budget: str = "", extra: str = "true", hand: str = "") -> Snapshot needs { Memory, std.sys.Clock } fails { Failure } {
+    provide { Http.FoundryBill(csv.clone()), Tool.Fixed([], []), std.sys.Clock.Eager } {
+        run_provider("foundry", ACC_NOW, "UTC", set_of([("FOUNDRY_BASE_URL", "https://platform.example.test"), ("FOUNDRY_TOKEN", "sample"),
+            ("FOUNDRY_USAGE_DATASET_RID", dataset.clone()), ("FOUNDRY_MONTHLY_TOKEN_BUDGET", budget.clone()), ("OPTIONAL_USAGE", extra.clone()), ("BY_HAND", hand.clone())]), [])?
+    }
+}
+test "Foundry adds the user's posted USD spend to both forms of the T3 feed without losing tokens or requests" {
+    provide { std.sys.Host, Memory.Fixed([]) } {
+        for budget in ["", "100"] {
+            let u = foundry_billed(DEMO_DOLLARS, DEMO_METRICS, budget)?
+            let .Some(c) = u.cost else { assert false; return }
+            assert c.used == 123.456 && c.currency == "USD" && c.period == .Some("AIP spend through Dec 27")
+            let feed = feed_accounts(Settings { providers: ["foundry"] }, [Report { provider: "foundry", at: ACC_NOW, usage: .Some(u.clone()) }], ACC_NOW)
+            let entry = feed.accounts[0].clone()
+            assert entry.windows.is_empty() == budget.is_empty()
+            let line = if budget.is_empty() { entry.label } else { entry.windows[0].label }
+            assert line.contains("$$123.46") && line.contains("Dec 27") && line.contains("50 tokens") && line.contains("3 requests")
+            assert !line.contains("private") && !line.contains("person") && !line.contains("example")
+        }
+    }
+}
+test "Foundry keeps token usage on refused, incomplete, outdated or non-USD bills" {
+    provide { std.sys.Host, Memory.Fixed([]) } {
+        for csv in ["", DEMO_DOLLARS.replace("3,3,3", "3,2,3"), DEMO_DOLLARS.replace("3,3,3", "3,3,2"), DEMO_DOLLARS.replace("12-27", "11-30"),
+            DEMO_DOLLARS.replace("12-27", "12-29"), DEMO_DOLLARS.replace("123.456", "NaN"), "$DEMO_DOLLARS$DEMO_DOLLARS", "through_day,entries,priced,usd_entries,usd\n,0,0,0,\n"] {
+            let u = foundry_billed(csv)?
+            assert u.cost.is_none() && row_of(u, "Total") == "50 tokens"
+        }
+        let free = foundry_billed(DEMO_DOLLARS.replace("123.456", "0.0"))?
+        assert (free.cost ?? Cost { used: -1.0 }).used == 0.0
+        assert (foundry_billed("no billing request", DEMO_METRICS, "", "false")?).cost.is_none()
+        for id in ["", "ri.foundry.main.dataset.sample/data", "ri.foundry.main.dataset.sample` other"] {
+            assert (foundry_billed("no billing request", id)?).cost.is_none()
+        }
+    }
+}
+test "Foundry reuses posted spend only for the same export and never caches a query handle" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bloodbar foundry")?
+        defer folder.close_quiet()
+        provide { Memory.File(folder.path(), "foundry") } {
+            let live = foundry_billed(DEMO_DOLLARS)?
+            assert live.cost.is_some()
+            let state = std.sys.Fs.read_text("${folder.path()}/state.json")?
+            assert !state.contains("private") && !state.contains("person") && !state.contains("sample") && !state.contains(DEMO_METRICS)
+            let cached = foundry_billed("no billing request")?
+            assert (cached.cost ?? Cost { used: -1.0 }).used == 123.456
+            let manual = foundry_billed(DEMO_DOLLARS.replace("123.456", "150"), DEMO_METRICS, "", "true", "1")?
+            assert (manual.cost ?? Cost { used: -1.0 }).used == 150.0
+            assert (foundry_billed("", "ri.foundry.main.dataset.another")?).cost.is_none()
+        }
+    }
+}

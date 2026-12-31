@@ -1,5 +1,6 @@
 // What a plugin declares, checked, with the addresses that the user entered filled in.
 import net from "node:net";
+import {safeSvg} from "./svg.mjs";
 
 /** A reason in our own words, which is safe to show. Any other error stays generic. */
 export class Refusal extends Error {}
@@ -118,5 +119,13 @@ export function validate(p, given = {}) {
   };
   const overage = p.snapshotPolicy?.percent ?? "clamp";
   requireThat(["clamp", "preserve-overage"].includes(overage));
-  return {manifest, entered, overage: overage === "preserve-overage"};
+  return {manifest, entered, overage: overage === "preserve-overage", look: lookOf(p.icon, name)};
+}
+
+/** Letters, a colour and a shape for the menu. What does not fit is replaced, as it is only decoration. */
+function lookOf(icon, name) {
+  const given = typeof icon?.monogram === "string" ? icon.monogram.trim() : "";
+  const fits = given && [...given].length <= 3 && !/[\p{Cc}\p{Cf}]/u.test(given);
+  const color = /^#[0-9a-f]{6}$/i.test(icon?.tint ?? "") ? parseInt(icon.tint.slice(1), 16) : 0x6b7280;
+  return {letters: fits ? given : [...name.trim()][0].toUpperCase(), color, svg: safeSvg(icon?.svg)};
 }

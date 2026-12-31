@@ -19,6 +19,8 @@ pub struct Report {
     @std.Json(omit_empty) activityTokens: Vec<f64> = []
     @std.Json(omit_empty) activityUnpriced: Vec<f64> = []
     @std.Json(omit_empty) activityUnfinished: Vec<f64> = []
+    // The same logs in the period that the user chose, when that is not the last 30 days.
+    @std.Json(omit_empty) period: Option<PeriodCosts> = .None
     // What the service's status page says.
     trouble: Option<Trouble> = .None
     // Missing or malformed status responses must not announce a recovery.
@@ -39,6 +41,8 @@ pub struct Report {
     @std.Json(omit_empty) session: Option<LastSession> = .None
     // The other app whose sign-in brought these figures.
     @std.Json(omit_empty) lender: str = ""
+    // Tells the folder of the logs behind `costs` from the usual one, see logs_mark.
+    @std.Json(omit_empty) logs: str = ""
     // What is missing next to these figures, see hints.blood.
     @std.Json(omit_empty) hint: str = ""
     // Claude accounts that claude-swap or tcr manages, see switchers.blood.
@@ -70,6 +74,8 @@ pub fn lapsed(r: Report) -> bool {
     if r.usage.is_some() && !r.kind.is_empty() && !brief_trouble(r.kind) { return true }
     r.kind == "authentication-expired" && (kind_of(r.provider) == "claude" || kind_of(r.provider) == "claudeapi")
 }
+/// Whether kept figures wait for something that only the user can change, so that they show with the reason.
+pub fn on_hold(r: Report) -> bool { lapsed(r) || r.kind == KEYCHAIN_OFF }
 /// A check whose figures only stand in for those of a source that failed, and are older than what BloodBar has already, says no more
 /// than that failure.
 pub fn Report.next_to(r: Report, old: Report, now: f64) -> Report {
@@ -153,12 +159,12 @@ priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str, folder: str = ""
 }
 pub const ACTIVITY_DAYS: u64 = 91
 /// The cost of each day up to today, oldest first. Empty when nothing was spent.
-pub fn cost_activity(c: CostReport, today: str) -> Vec<f64> { each_day(c, today) { d => d.cost ?? 0.0 } }
+pub fn cost_activity(c: CostReport, today: str, days: u64 = ACTIVITY_DAYS) -> Vec<f64> { each_day(c, today, days) { d => d.cost ?? 0.0 } }
 /// One figure of each day up to today, oldest first. Empty when all are 0.
-pub fn each_day(c: CostReport, today: str, figure: CostDay -> f64) -> Vec<f64> {
+pub fn each_day(c: CostReport, today: str, days: u64, figure: CostDay -> f64) -> Vec<f64> {
     let out: Vec<f64> = []
     let any = false
-    for day in day_run("2000-01-01", today, ACTIVITY_DAYS) {
+    for day in day_run("2000-01-01", today, days) {
         let sum = 0.0
         for d in c.days { if d.day == day { sum += figure(d) } }
         if sum > 0.0 { any = true }
@@ -213,12 +219,14 @@ pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Ht
     if !counts_logs(r.provider, s) || at.folder.is_empty() { return }
     // The logs of an added account are in its own sign-in folder.
     let mark = account_of(r.provider)
+    if has_logs(r.provider) && !logs_there(r.provider, at) { return }
     if !mark.is_empty() && (!direct_home(at.folder, r.provider) || !(std.sys.Fs.exists(at.home) ?? false)) { return }
     let owners = log_owners(id.clone(), base.clone(), s.clone())
     let share = log_shared_note(id.clone(), r.provider.clone(), base.clone(), s.clone(), owners.clone())
     if !share.is_empty() {
         // Another account owns every folder of this one, so its costs cannot be told apart.
         r.costs = .None
+        r.period = .None
         r.activity = []
         r.activityTokens = []
         r.activityUnpriced = []
@@ -227,28 +235,35 @@ pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Ht
         return
     }
     refresh_prices(at.folder)
-    let zone = zone_name()
+    r.logs = logs_mark(r.provider, at)
+    let zone = cost_zone_name(s)
     let env = cost_env(id, s, at)
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
     let budget = room(at.until, (COST_BUDGET * 1000000.0).to_u64()).to_f64() / 1000000.0
     let own = id == "codex" || id == "claude" || more_costs(id)
-    let c = if own { cost_scan(id, mark, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, budget, owners) } else { CostReport {} }
     let proxied = ocx_counts(r.provider, s)
+    let today = cost_day_name(now, zone)
+    // Never fewer days than usual, or sums of an older BloodBar for the days between would be lost.
+    let days = period_of(s.costPeriod, day_number(today) ?? 0).days()
+    let span = if days > ACTIVITY_DAYS { days } else { ACTIVITY_DAYS }
+    let c = if own { cost_scan(id, mark, at.home, at.folder, env, now, zone, span, budget, owners) } else { CostReport {} }
     if proxied {
-        let through = cost_scan(OCX, "", at.home, at.folder, cost_env(OCX, s, at), now, zone, ACTIVITY_DAYS, budget, CostOwn {}, id)
+        let through = cost_scan(OCX, "", at.home, at.folder, cost_env(OCX, s, at), now, zone, span, budget, CostOwn {}, id)
         c = ocx_beside(c, through, ocx_alone(s) && id == "codex")
     }
-    let today = cost_day_name(now, zone)
-    r.take_costs(c, today)
+    r.take_costs(c, today, s.costPeriod)
     if r.costs is .Some(h) { if proxied { let marked = h.clone(); marked.proxied = .Some(true); r.costs = .Some(marked) } }
 }
-/// Keeps what a scan found.
-pub fn Report.take_costs(mut r: Report, c: CostReport, today: str) {
+/// Keeps what a scan found. `chosen` is the name of a period.
+pub fn Report.take_costs(mut r: Report, c: CostReport, today: str, chosen: str = "") {
+    let p = period_of(chosen, day_number(today) ?? 0)
+    let days = map_days(p)
+    r.period = if p.name == period_of("", p.last).name { .None } else { period_costs(c, p) }
     r.costs = cost_history(c, today)
-    r.activityTokens = each_day(c, today) { d => d.tokens() }
-    r.activityUnpriced = each_day(c, today) { d => d.unpriced }
-    r.activityUnfinished = each_day(c, today) { d => d.left_out }
-    r.activity = cost_activity(c, today)
+    r.activityTokens = each_day(c, today, days) { d => d.tokens() }
+    r.activityUnpriced = each_day(c, today, days) { d => d.unpriced }
+    r.activityUnfinished = each_day(c, today, days) { d => d.left_out }
+    r.activity = cost_activity(c, today, days)
     // Use without any price still has its place on the activity map. Requests that never finished are no use.
     if r.activity.is_empty() && !r.activityTokens.is_empty() { r.activity = r.activityTokens.map { _ => 0.0 } }
 }
@@ -278,7 +293,7 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
     out.approvals = r.items.clone()
     for item in r.older { out.approvals.push(item.clone()) }
     // A value that must not be used stops everything: no key or cookie leaves this Mac.
-    if r.refused is .Some(f) { out.kind = f.kind.clone(); out.error = f.message.clone(); out.remedy = "settings"; return out }
+    if r.refused is .Some(f) { out.kind = f.kind.clone(); out.error = f.message.clone(); out.remedy = if f.kind == KEYCHAIN_OFF { "keychain" } else { "settings" }; return out }
     let single = if w.site is .Some(site) { site.single } else { false }
     let worst: Option<Failure> = .None
     let routes = chosen_routes(w, s.modes.lookup(id) ?? "auto", r)
@@ -312,6 +327,8 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
     }
     let f = worst ?? missing("")
     f.way = own_remedy(f, at)
+    // Nobody looked there, so nobody knows whether there is a sign-in.
+    if r.shut && (f.kind == "missing-credential" || f.kind == KEYCHAIN_OFF) { out.kind = KEYCHAIN_OFF.clone(); out.error = KEYCHAIN_OFF_WORDS.clone(); out.remedy = "keychain"; return out }
     out.kind = f.kind.clone()
     out.owner = f.owner.clone()
     let advice = folder_advice(f, w, s, r.typed)

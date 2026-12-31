@@ -10,6 +10,20 @@ answer, also a failure, for six hours; `bloodbar usage --fresh` pays for a new o
 paid too, so later calls with a limit don't repeat it. The app and calls without a limit do, and wait for the answer. While AWS
 answers none of them, calls with a limit show no spending and ask again after six hours.
 
+## `bloodbar usage`
+
+`bloodbar usage` prints one block per provider. The lines from before stay in the same order; under each quota it adds a line with a
+12-cell bar, the pace and when it runs out. Trouble that a service reports adds a `Status:` line.
+
+| Flag | Meaning |
+| --- | --- |
+| `--format text\|json\|toon` | Pick the output. `toon` has the same fields in the same order as `--json`, for `usage` only; `--format text` is the default. |
+| `--json-only` | Same as `--json` in commands that take `--json`. |
+| `--status` | Ask the services' status pages even when Settings has outages off, and say when all is well. |
+| `--no-credits` | Leave Codex's credits out of the text of `usage`, and also of `cards`. |
+
+Text from a service is cleaned so that it cannot send control codes to the terminal. With `--json`, the fields and exit codes do not change.
+
 ## `bloodbar cards`
 
 Prints one card per provider, in as many columns as fit. `--brief` prints one table with the quota that needs attention first.
@@ -24,6 +38,8 @@ Accounts of claude-swap and tcr get cards of their own when they are on, but no 
 | `--timeout SECONDS` | Limit for all providers together. None by default. |
 | `--no-cost` | Don't scan local session logs for costs. |
 | `--no-color` | Plain text. Also the default when the output is not a terminal, with `NO_COLOR`, or with `TERM=dumb`. |
+| `--no-credits` | Leave Codex's credits out, including its limit-reset credits. |
+| `--status` | Ask the services' status pages even when Settings has outages off. Non-brief cards say `Status: Operational`, `Status: unknown` or the service's trouble. |
 
 `COLUMNS` sets the width; otherwise the terminal does, or 80 when the output is piped. The table needs 34 columns.
 `BLOODBAR_CARDS_ENHANCED=1` or `0` turns 24-bit colours on or off. Emails are shown in full.
@@ -47,6 +63,7 @@ JSON stays as it was. There a request without a known price has the cost 0, and 
 | `--json`, `--pretty` | JSON, and with line breaks. |
 | `--summary-only` | Only totals, always as JSON, for other programs. Needs `--provider codex` and at most 365 days. |
 | `--remote HOST` | Also the Codex costs of another computer. Needs `--provider codex` and at most 365 days. |
+| `--identified-only` | Codex requests that name themselves, added up over this and other computers. Needs `--provider codex`; `--remote` can be repeated. |
 
 With any of them, `--json` prints one object per account with CodexBar's field names: `totals`, `daily[]` with `modelBreakdowns`, and
 `projects[]` or `sessions[]` when grouped. `inputTokens` includes cached tokens for Codex, but not for Claude, as in CodexBar;
@@ -70,6 +87,20 @@ has changed. A program that keeps your SSH keys may still ask you to allow their
 version that knows `--summary-only`; it reads its own logs and saves its own sums there, as always. Its answer has totals only, without
 names of folders, models or sessions. With `--json` there is one object per computer, with `summary` or `error`.
 SSH gets only the environment variables that it needs, so no keys that are in others.
+
+**Added up over several computers.** `bloodbar cost --provider codex --identified-only --remote mini --remote box` counts each request once,
+also when its session was copied to another computer. That works only for requests whose log has an ID, as newer versions of Codex write it.
+The period is in UTC: from midnight on the first of the `--days` (30 unless you say otherwise) until now.
+
+- **What is left out:** records without an ID, and requests about which two logs contradict each other. The text says how many;
+  `partial: true` in the JSON means that something can be missing. Deleted and compressed logs are not in it, so the usual costs can be higher.
+- **Prices** are worked out on this computer. A request whose log does not say its speed or model has none. Then `costUSD` is `null`,
+  `knownCostUSD` is the cost of the others, and the text shows that amount with the number of requests without a price.
+- **What the computers tell each other:** for each request a hash in place of its ID, the time, tokens, model and speed. No name of a
+  folder or session. It is CodexBar's format, version 2, so either app can be on the other computer.
+- With `--json` and without `--remote`, it prints just that list of this computer. `--identified-end MS` sets the end of the period, which is
+  how one computer asks another for the same one.
+- At most 16 other computers, all at once, and each of them once. When one fails, the others still count.
 
 Exit code: 0, 1 for a wrong value or when one of the computers gave no costs, 64 for an unknown flag, 130 when you stop it while it waits for
 another computer.
@@ -200,7 +231,7 @@ Each provider is asked by a new process of `program`, so the entry point must al
 and never prompt (`copy_args` in `src/app/collect.blood`):
 
 ```
-usage --lines [--no-cost] [--source SOURCE] [--timeout SECONDS] --provider ID
+usage --lines [--no-cost] [--status] [--source SOURCE] [--timeout SECONDS] --provider ID
 guard --lines [--source SOURCE] [--timeout SECONDS] --provider ID
 cost --lines --provider ID
 ```

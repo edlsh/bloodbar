@@ -1,6 +1,7 @@
 namespace bloodbar
 
-// Local providers run only on explicit CLI requests. Inspection has no credentials or networking.
+// Local providers run on explicit CLI requests, and those that show in the menu also when it refreshes, see plugin_list.blood.
+// Inspection has no credentials or networking.
 // Pin the source AND the evaluated authority so an edited or non-deterministic file fails closed.
 @derive(std.Json)
 priv struct PluginAuth { header: str, prefix: str, secret: str }
@@ -13,6 +14,7 @@ priv struct Plugin {
     // Addresses from a setting that lead into the user's own network, and settings without a permitted address.
     localEndpoints: Vec<str> = [], missingSettings: Vec<str> = []
     digest: str, approved: bool = false
+    letters: str = "", color: u32 = 0x6B7280, svg: str = ""
 }
 @derive(std.Json)
 priv struct BoundKey { digest: str, value: str }
@@ -57,6 +59,9 @@ priv fn PluginStop.reading(w: PluginStop) -> str {
 // The host's exit code when the script used up its time.
 priv const PLUGIN_SLOW: u8 = 3
 priv const READ_WITHIN: u64 = 20000000000
+// For a list: all files together, and one that nobody approved. Approved ones come first.
+priv const LIST_WITHIN: u64 = 30000000000
+priv const NEW_WITHIN: u64 = 5000000000
 // The run itself has 20 seconds, and starting it can take as long as reading.
 priv const RUN_WITHIN: u64 = 45000000000
 priv fn plugin_run(node: str, script: str, path: str, digest: str, input: PluginInput, within: u64) -> Result<str, PluginStop> needs { std.sys.Process } {
@@ -71,12 +76,18 @@ priv fn plugin_run(node: str, script: str, path: str, digest: str, input: Plugin
     let payload = std.json.encode(input)
     if payload.len() > 1048576 || (try c.write_all(std.bytes.of_str(payload).view_of())).is_err() { std.sys.IoChild.abort(move c); return .Err(.Failed) }
     c.close_stdin()
+    // A script that hangs is stopped together with anything it started. The budget on the command alone could leave it running.
+    match try c.wait_within(within) {
+        .Ok(.None) => { std.sys.IoChild.abort(move c); return .Err(.Slow) }
+        .Err(e) => { std.sys.IoChild.abort(move c); return .Err(if e.kind is .TimedOut { .Slow } else { .Failed }) }
+        .Ok(.Some(_)) => ()
+    }
     let result = match try std.sys.IoChild.close(move c) { .Ok(x) => x, .Err(e) => return .Err(if e.kind is .TimedOut { .Slow } else { .Failed }) }
     if result.status is .Code(n) { if n == PLUGIN_SLOW { return .Err(.Slow) } }
     if !(result.status is .Code(0)) || result.stdout.len() > 2097152 { return .Err(.Failed) }
     .Ok(result.stdout.clone())
 }
-test "a plugin that is read too slowly is not called invalid" {
+test "a plugin that is read too slowly is not called invalid, and it leaves no process behind" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodbar-slow")?
         defer t.close_quiet()
@@ -90,6 +101,13 @@ test "a plugin that is read too slowly is not called invalid" {
             let _ = std.sys.Process.run(allow)?
             assert plugin_run(node, "", "", "", PluginInput {}, within) == expected
         }
+        // The script writes its own number, and is gone when the time is up.
+        let pid = "${t.path()}/pid"
+        std.sys.write_text(node, "#!/bin/sh\n/bin/cat > /dev/null\necho $$$$ > '$pid'\nexec /bin/sleep 30\n")?
+        assert plugin_run(node, "", "", "", PluginInput {}, 200000000) == .Err(.Slow)
+        let number = std.num.parse_u64(trim(std.sys.Fs.read_text(pid) ?? "")) ?? 0
+        assert number > 1
+        assert (try std.sys.Process.kill(number, 0)).is_err()
     }
 }
 priv fn plugin_error(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); 1 }
@@ -110,7 +128,7 @@ priv fn plugin_values(path: str) -> Option<Map<str, str>> needs { LocalAgents, s
     if store.version != 1 { return .None }
     .Some(store.values)
 }
-priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin, str), PluginStop> needs { LocalAgents, std.sys.Process, std.sys.Fs } {
+priv fn plugin_at(node: str, script: str, base: str, id: str, within: u64 = READ_WITHIN) -> Result<(Plugin, str), PluginStop> needs { LocalAgents, std.sys.Process, std.sys.Fs } {
     if !plugin_id(id) { return .Err(.Failed) }
     let path = "$base/providers/$id.js"
     let ts = "$base/providers/$id.ts"
@@ -120,7 +138,7 @@ priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin,
     }
     if !owner_file(path) { return .Err(.Failed) }
     let settings = plugin_settings(base, id) ?? return .Err(.Failed)
-    let text = match plugin_run(node, script, path, "", PluginInput { settings }, READ_WITHIN) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let text = match plugin_run(node, script, path, "", PluginInput { settings }, within) { .Ok(x) => x, .Err(why) => return .Err(why) }
     let p = std.json.decode<Plugin>(text) ?? return .Err(.Failed)
     if p.id != id || !has("^[0-9a-f]{64}$", p.digest) { return .Err(.Failed) }
     let approval = "$base/plugin-$id.enabled"
@@ -129,16 +147,71 @@ priv fn plugin_at(node: str, script: str, base: str, id: str) -> Result<(Plugin,
     }
     .Ok((p, path))
 }
-priv fn plugin_keys(home: str, p: Plugin, args: Vec<str>) -> u8 needs { Security, std.sys.Stdio, std.sys.Fs } {
+// What each file is, or why nobody knows. A file that never ends must not take the time of the others.
+priv fn read_plugins(node: str, script: str, base: str, names: Vec<str>, all: u64, one: u64) -> Vec<(str, Result<(Plugin, str), PluginStop>)> needs { LocalAgents, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<(str, Result<(Plugin, str), PluginStop>)> = []
+    let start = std.sys.Clock.now()
+    for new in [false, true] { for name in names {
+        if (std.sys.Fs.exists("$base/plugin-$name.enabled") ?? false) == new { continue }
+        let spent = std.sys.Clock.now() - start
+        let left = if spent < all { all - spent } else { 0 }
+        let within = if new && one < left { one } else if left < READ_WITHIN { left } else { READ_WITHIN }
+        out.push((name.clone(), if left == 0 { .Err(.Slow) } else { plugin_at(node, script, base, name, within) }))
+    } }
+    out.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    out
+}
+test "a list ends in time, asks approved plugins first and names the others" {
+    provide { std.sys.Host, LocalAgents } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-list")?
+        defer t.close_quiet()
+        let base = t.path().clone()
+        std.sys.Fs.make_dir_all("$base/providers")?
+        for id in ["a", "b", "c", "good"] { std.sys.write_text("$base/providers/$id.js", "")? }
+        std.sys.write_text("$base/plugin-good.enabled", "")?
+        // Stands in for Node.js: only one plugin ends.
+        let node = "$base/node"
+        let digest = std.text.join(Vec.filled(64, "a"), "")
+        std.sys.write_text(node, "#!/bin/sh\ncase \"$$3\" in */good.js) echo '{\"id\":\"good\",\"name\":\"Good\",\"endpoints\":[],\"digest\":\"$digest\"}';; *) exec /bin/sleep 60;; esac\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", node.clone()]
+        let _ = std.sys.Process.run(allow)?
+        let begun = std.sys.Clock.now()
+        let all = read_plugins(node, "host", base, ["c", "good", "b", "a"], 3000000000, 1200000000)
+        let took = std.sys.Clock.now() - begun
+        assert all.map { x => x.0.clone() } == ["a", "b", "c", "good"] && all[3].1.is_ok() && took < 9000000000
+        for i in 0..3 { assert all[i].1 is .Err(.Slow) }
+    }
+}
+priv fn readable_plugin(base: str, id: str) -> Option<Plugin> needs { LocalAgents, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let .Ok((node, script)) = plugin_host() else { return .None }
+    match plugin_at(node, script, base, id) { .Ok((p, _)) => .Some(p), .Err(_) => .None }
+}
+priv fn plugin_keys(folder: str, home: str, p: Plugin, args: Vec<str>) -> u8 needs { KeychainItems, KeychainGate, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if args.len() != 5 { return 64 }
     if p.keys().is_empty() { return plugin_error("This plugin did not declare a key.") }
     if !p.keys().contains(args[4]) { return plugin_error("This plugin did not declare that key. It has: ${std.text.join(p.keys(), ", ")}") }
     let key = "plugin/${p.id}/${args[4]}"
+    if !KeychainGate.open() { return plugin_error(KEYCHAIN_OFF_WORDS) }
     if args[2] == "unset" { return if forget_secret(home, key) { 0 } else { 1 } }
     if args[2] != "set" || std.sys.Stdio.is_tty(0) { return plugin_error("Use plugin secret set ID KEY with the value piped to stdin.") }
     let value = trim((std.sys.Stdio.read_all_bytes(4097) ?? return 1).to_str() ?? return 1)
     if value.is_empty() || value.len() > 4096 || has("[^ -~]", value) { return plugin_error("Expected a single header value.") }
-    if save_secret(home, key, std.json.encode(BoundKey { digest: p.digest.clone(), value })) { 0 } else { plugin_error("Could not save the plugin key. Check your keyring.") }
+    if !save_secret(home, key, std.json.encode(BoundKey { digest: p.digest.clone(), value })) { return plugin_error("Could not save the plugin key. Check your keyring.") }
+    if !clear_pending_key(folder, key) { return plugin_error("The plugin key was saved, but BloodBar could not update its settings.") }
+    0
+}
+// A Keychain that is locked keeps the keys, so forgetting says how to remove them later. `keys` is empty when nothing can read the plugin.
+priv fn keys_that_stay(id: str, keys: Vec<str>) -> Vec<str> {
+    if keys.is_empty() { return ["The saved keys could not be reached, so a key of this plugin is still there. Run this again once the Keychain is unlocked, or remove it with: bloodbar plugin secret unset $id KEY", "KEY is the name under which you saved it."] }
+    let out = ["The saved keys could not be reached, so those of this plugin are still there. Run this again once the Keychain is unlocked, or remove them with:"]
+    for key in keys { out.push("bloodbar plugin secret unset $id $key") }
+    out
+}
+test "forgetting a plugin names the command for each key that stays" {
+    let some = keys_that_stay("acme", ["ID", "SECRET"])
+    assert some.len() == 3 && some[0].contains("still there") && some[1] == "bloodbar plugin secret unset acme ID" && some[2] == "bloodbar plugin secret unset acme SECRET"
+    assert keys_that_stay("acme", [])[0].ends_with("bloodbar plugin secret unset acme KEY")
 }
 priv fn plugin_variable(id: str, key: str) -> str { "BLOODBAR_PLUGIN_${id.len()}_${id.upper().replace("-", "_")}_$key" }
 test "plugin credential names separate IDs and setting names without case collisions" {
@@ -161,12 +234,14 @@ test "each of a plugin's keys is bound to the approved source and address" {
         assert p.unlock(key, "invented").is_err()
     }
 }
-priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { Security, std.sys.Env } {
+priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { KeychainItems, KeychainGate, std.sys.Env } {
     let out: Map<str, str> = Map.new()
     for key in p.keys() {
         let needed = p.auth is .Some(a) && a.secret == key
         if std.sys.Env.var(plugin_variable(p.id, key)) is .Some(value) {
             if !value.is_empty() { out.insert(key.clone(), value.clone()); continue }
+        } else if !KeychainGate.open() {
+            if needed { return .Err(KEYCHAIN_OFF_WORDS.clone()) }
         } else if plugin_credential("plugin/${p.id}/$key") is .Some(stored) {
             match p.unlock(key, stored) {
                 .Ok(value) => { out.insert(key.clone(), value) }
@@ -178,6 +253,7 @@ priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { Security
     }
     .Ok(out)
 }
+priv fn no_answer(kind: str, text: str) -> PluginAnswer { PluginAnswer { kind: kind.clone(), error: text.clone() } }
 // Which of the plugin's addresses are behind a proxy, by the same rules as BloodBar's own requests.
 priv fn plugin_proxies(base: str, p: Plugin) -> Result<Map<str, Proxy>, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let own = load_settings(base) ?? return .Err("Could not read $base/config.json.")
@@ -195,81 +271,160 @@ priv fn plugin_proxies(base: str, p: Plugin) -> Result<Map<str, Proxy>, str> nee
     .Ok(out)
 }
 // `file` is where the plugin's stored values are, or empty when it may not store any.
-priv fn plugin_ask(node: str, script: str, path: str, p: Plugin, input: PluginInput, file: str, given: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    let result = match plugin_run(node, script, path, p.digest, input, RUN_WITHIN) { .Ok(x) => x, .Err(why) => return plugin_error(if why is .Slow { "The plugin took too long. No data was saved." } else { "Plugin refused or failed. No data was saved." }) }
-    let answer = std.json.decode<PluginAnswer>(result) ?? return plugin_error("Invalid plugin response.")
-    if given.contains("--log") { for line in answer.log { std.sys.Stdio.eprintln("${p.id}: $line") } }
+priv fn plugin_ask(node: str, script: str, path: str, p: Plugin, input: PluginInput, file: str) -> PluginAnswer needs { std.sys.Process, std.sys.Fs } {
+    let result = match plugin_run(node, script, path, p.digest, input, RUN_WITHIN) { .Ok(x) => x, .Err(why) => return no_answer(if why is .Slow { PLUGIN_LATE } else { "script" }, if why is .Slow { "The plugin took too long. No data was saved." } else { "Plugin refused or failed. No data was saved." }) }
+    let answer = std.json.decode<PluginAnswer>(result) ?? return no_answer("script", "Invalid plugin response.")
+    let raw = std.mem.take(mut answer.usage)
     if answer.values is .Some(values) {
         // A plugin can remember something also when the rest of its run failed.
-        if file.is_empty() || (try write_private(file, std.json.encode(PluginStore { version: 1, values }))).is_err() { return plugin_error("Could not save the plugin's values.") }
+        if file.is_empty() || (try write_private(file, std.json.encode(PluginStore { version: 1, values: values.clone() }))).is_err() { answer.kind = "script"; answer.error = "Could not save the plugin's values."; return answer }
     }
-    let raw = answer.usage.clone() ?? return plugin_error(if answer.error.is_empty() { "Invalid plugin response." } else { answer.error })
-    let usage = match try finish(raw, answer.overage) {
-        .Ok(u) => u
-        .Err(e) => return plugin_error("Invalid plugin response: ${e.message}.")
+    let .Some(found) = raw else {
+        if answer.error.is_empty() { answer.kind = "script"; answer.error = "Invalid plugin response." }
+        return answer
     }
-    let r = Report { provider: p.id.clone(), at: now_ms(), source: "plugin", usage: .Some(usage) }
-    say(if given.contains("--pretty") { std.json.encode_pretty(r) } else { std.json.encode(r) })
-    0
+    match try finish(found, answer.overage) {
+        .Ok(u) => { answer.usage = .Some(u) }
+        .Err(e) => { answer.kind = e.kind.clone(); answer.error = "Invalid plugin response: ${e.message}." }
+    }
+    answer
 }
-priv fn plugin_fetch(base: str, node: str, script: str, path: str, p: Plugin, given: Vec<str>) -> u8 needs { LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    let input = PluginInput { settings: plugin_settings(base, p.id) ?? return plugin_error("Cannot read ${p.id}.json.") }
+priv fn plugin_fetch(base: str, node: str, script: str, path: str, p: Plugin) -> PluginAnswer needs { LocalAgents, Security, KeychainItems, KeychainGate, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let input = PluginInput { settings: plugin_settings(base, p.id) ?? return no_answer("script", "Cannot read ${p.id}.json.") }
     match plugin_secrets(p) {
         .Ok(all) => { input.secrets = all }
-        .Err(reason) => return plugin_error(reason)
+        .Err(reason) => return no_answer("missing-credential", reason)
     }
     match plugin_proxies(base, p) {
         .Ok(all) => { input.proxies = all }
-        .Err(reason) => return plugin_error(reason)
+        .Err(reason) => return no_answer("script", reason)
     }
-    if !p.capabilities.contains("persistent-storage") { return plugin_ask(node, script, path, p, input, "", given) }
+    if !p.capabilities.contains("persistent-storage") { return plugin_ask(node, script, path, p, input, "") }
     let folder = "$base/plugin-storage"
     let file = "$folder/${p.id}.json"
-    if !private_directory(folder) { return plugin_error("$folder must be a folder that only you can open.") }
+    if !private_directory(folder) { return no_answer("script", "$folder must be a folder that only you can open.") }
     // The lock's own file would be readable for others.
     if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/.${p.id}.json.lock"), .CreateNew, 384)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
     // Two runs at once would lose what one of them stored.
     match try std.sys.Fs.try_lock_path(file) {
         .Ok(.Some(lock)) => {
             defer std.sys.Fs.Lock.release(move lock)
-            input.values = plugin_values(file) ?? return plugin_error("Cannot read the stored values in $file. Nothing was changed.")
-            plugin_ask(node, script, path, p, input, file, given)
+            input.values = plugin_values(file) ?? return no_answer("script", "Cannot read the stored values in $file. Nothing was changed.")
+            plugin_ask(node, script, path, p, input, file)
         }
-        .Ok(.None) => plugin_error("This plugin is already running. Try again in a moment.")
-        .Err(_) => plugin_error("Cannot write in $folder.")
+        .Ok(.None) => no_answer("rate-limited", "This plugin is already running. Try again in a moment.")
+        .Err(_) => no_answer("script", "Cannot write in $folder.")
     }
 }
-pub fn plugins_command(given: Vec<str>) -> u8 needs { LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+/// Node.js and the script that runs plugins in it, or why there is none.
+priv fn plugin_host() -> Result<(str, str), str> needs { std.sys.Process, std.sys.Fs } {
+    let dir = std.path.parent(std.sys.Process.self_path() ?? return .Err("The plugin host was not found.")) ?? return .Err("The plugin host was not found.")
+    let script = if std.os.target_os() == 1u8 { "$dir/../Resources/plugins/host.mjs" } else { "$dir/plugins/host.mjs" }
+    if !(std.sys.Fs.exists(script) ?? false) { return .Err("The plugin host was not packaged beside this binary.") }
+    for path in ["/usr/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"] { if std.sys.Fs.exists(path) ?? false { return .Ok((path.clone(), script)) } }
+    .Err("Plugins require Node.js in /usr/bin, /opt/homebrew/bin or /usr/local/bin.")
+}
+/// Asks a plugin for the menu. It must be on and still be exactly what was approved.
+pub fn plugin_report(id: str, s: Settings, folder: str) -> Report needs { LocalAgents, Security, KeychainItems, KeychainGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let out = Report { provider: id.clone(), at: now_ms(), source: "plugin", kind: "permission-denied" }
+    let on = plugin_of(id, s.plugins) ?? { out.error = "This plugin is off, or it changed since you approved it."; return out }
+    let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => { out.kind = "script"; out.error = why; return out } }
+    let (p, path) = match plugin_at(node, script, folder, on.id) { .Ok(x) => x, .Err(why) => { out.kind = if why is .Slow { PLUGIN_LATE.clone() } else { "script" }; out.error = if why is .Slow { why.reading() } else { "BloodBar cannot read this plugin." }; return out } }
+    if !p.approved || p.digest != on.digest { out.error = "This plugin or its server address changed. Approve it again."; return out }
+    let answer = plugin_fetch(folder, node, script, path, p)
+    out.kind = answer.kind.clone()
+    out.error = foreign(answer.error, 240)
+    let u = answer.usage ?? return out
+    out.usage = fitting(tame(u, local_day(out.at)))
+    if out.usage.is_none() { out.kind = "script"; out.error = "The plugin's answer is too long for the menu." }
+    out
+}
+// Turns an approved plugin on or off in the menu.
+priv fn plugin_show(base: str, p: Plugin, background: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Cocoa, Canvas } {
+    let mask = if p.svg.is_empty() || std.os.target_os() != 1u8 { "" } else { svg_mask(p.svg) }
+    let held = hold_settings(base)
+    defer free_settings(move held)
+    let source = plugin_source(base, p.id)
+    let all = load_shown(base)
+    let x = ShownPlugin { id: p.id.clone(), name: menu_name(p.name), digest: p.digest.clone(), source, letters: foreign(p.letters, 3), color: p.color, mask, background }
+    let at = all.len()
+    for i in 0..all.len() { if all[i].id == p.id { at = i } }
+    if at == all.len() { if all.len() >= PLUGINS_MOST { return plugin_error("The menu has room for $PLUGINS_MOST plugins.") }; all.push(x) } else { all[at] = x }
+    if save_shown(base, all) { 0 } else { plugin_error("Could not save plugins.json.") }
+}
+priv fn plugin_hide(base: str, id: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let held = hold_settings(base)
+    defer free_settings(move held)
+    // Also one that no longer counts, because its file changed or is gone.
+    let all = read_shown(base)
+    let left = all.filter { p => p.id != id }
+    if left.len() == all.len() || save_shown(base, left) { 0 } else { plugin_error("Could not save plugins.json.") }
+}
+// Also for a plugin whose file is gone. Its keys have names that only the file knows.
+priv fn plugin_forget(home: str, base: str, id: str, approval: str, keys: Vec<str>) -> u8 needs { KeychainItems, std.sys.Stdio, std.sys.Fs } {
+    if (std.sys.Fs.exists(approval) ?? true) && (try std.sys.Fs.remove(approval)).is_err() { return plugin_error("Could not remove the approval.") }
+    let file = "$base/plugin-storage/$id.json"
+    if std.sys.Fs.exists(file) ?? true {
+        // A run that is still going would write the values again.
+        match try std.sys.Fs.try_lock_path(file) {
+            .Ok(.Some(lock)) => {
+                defer std.sys.Fs.Lock.release(move lock)
+                if (try std.sys.Fs.remove(file)).is_err() { return plugin_error("Could not remove $file.") }
+            }
+            .Ok(.None) => return plugin_error("This plugin is running. Try again in a moment.")
+            .Err(_) => return plugin_error("Could not remove $file.")
+        }
+    }
+    let .Some(n) = forget_plugin_keys(home, KEYCHAIN_SERVICE, id) else {
+        say("The approval and the stored values of $id are gone.")
+        for line in keys_that_stay(id, keys) { std.sys.Stdio.eprintln(line) }
+        return 1
+    }
+    say(if n == 0 { "The approval and the stored values of $id are gone. It had no saved keys. Its file stays." } else { "The approval, the stored values and ${if n == 1 { "1 saved key" } else { "$n saved keys" }} of $id are gone. Its file stays." })
+    0
+}
+pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents, Security, KeychainItems, KeychainGate, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let home = std.sys.Env.var("HOME") ?? ""
     let base = settings_folder(home, std.sys.Env.var("BLOODBAR_HOME") ?? "")
-    let args = given.filter { arg => arg != "--json" && arg != "--pretty" && arg != "--log" }
+    let args = given.filter { arg => arg != "--json" && arg != "--json-only" && arg != "--pretty" && arg != "--log" && arg != "--background" }
     let verb = args.get_cloned(1) ?? "list"
     let id = args.get_cloned(if verb == "secret" { 3 } else { 2 }) ?? ""
     if !base.starts_with("/") || (verb != "list" && !plugin_id(id)) { return 64 }
     let target = "$base/plugin-$id.enabled"
-    if verb == "disable" && args.len() == 3 { return if (try std.sys.Fs.remove(target)).is_ok() { 0 } else { 1 } }
-    let dir = std.path.parent(std.sys.Process.self_path() ?? return 1) ?? return 1
-    let script = if std.os.target_os() == 1u8 { "$dir/../Resources/plugins/host.mjs" } else { "$dir/plugins/host.mjs" }
-    if !(std.sys.Fs.exists(script) ?? false) { return plugin_error("The plugin host was not packaged beside this binary.") }
-    let node = ""
-    for path in ["/usr/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"] {
-        if std.sys.Fs.exists(path) ?? false { node = path.clone(); break }
+    if (verb == "disable" || verb == "hide" || verb == "forget") && args.len() == 3 {
+        let hidden = plugin_hide(base, id)
+        if verb == "hide" { return hidden }
+        if verb == "forget" {
+            if hidden != 0 { return hidden }
+            return plugin_forget(home, base, id, target, if readable_plugin(base, id) is .Some(p) { p.keys() } else { [] })
+        }
+        return if (try std.sys.Fs.remove(target)).is_ok() { hidden } else { 1 }
     }
-    if node.is_empty() { return plugin_error("Plugins require Node.js in /usr/bin, /opt/homebrew/bin or /usr/local/bin.") }
+    // A saved key must be removable when nothing can read the plugin: its file is gone or damaged, or Node.js is missing.
+    if verb == "secret" && args.len() == 5 && args[2] == "unset" {
+        if !has("^[a-zA-Z][a-zA-Z0-9_]{0,63}$", args[4]) { return plugin_error("${args[4]} cannot be the name of a key.") }
+        if readable_plugin(base, id) is .Some(p) { return plugin_keys(base.clone(), home, p, args) }
+        return if forget_secret(home, "plugin/$id/${args[4]}") { 0 } else { 1 }
+    }
+    let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => return plugin_error(why) }
     if verb == "list" && args.len() <= 2 {
         let list: Vec<Plugin> = []
         let folder = "$base/providers"
         if std.sys.Fs.exists(folder) ?? false {
+            let names: Vec<str> = []
             for f in std.sys.Fs.list(folder) ?? return 1 {
                 if !has("^[a-z][a-z0-9-]{0,63}\\.(js|ts)$", f.name) { continue }
                 let name = f.name[0..f.name.len() - 3].clone()
-                match plugin_at(node, script, base, name) {
-                    .Ok((p, _)) => list.push(p)
-                    .Err(why) => std.sys.Stdio.eprintln("Cannot inspect $name. ${if why is .Slow { why.reading() } else { "Check its manifest, name and permissions." }}")
+                if !names.contains(name) { names.push(name) }
+            }
+            for (name, found) in read_plugins(node, script, base, names, LIST_WITHIN, NEW_WITHIN) {
+                match found {
+                    .Ok((p, _)) => list.push(p.clone())
+                    .Err(why) => std.sys.Stdio.eprintln("Cannot inspect $name. ${if why is .Slow { "It took too long. Try it alone with: bloodbar plugins inspect $name" } else { "Check its manifest, name and permissions." }}")
                 }
             }
         }
-        if given.contains("--json") || given.contains("--pretty") { say(if given.contains("--pretty") { std.json.encode_pretty(list) } else { std.json.encode(list) }) }
+        if given.contains("--json") || given.contains("--json-only") || given.contains("--pretty") { say(if given.contains("--pretty") { std.json.encode_pretty(list) } else { std.json.encode(list) }) }
         else { for p in list { say("${p.id}   ${p.name}   ${if p.approved { "approved" } else { "not approved" }}${if p.missingSettings.is_empty() { "" } else { "   needs an address in ${std.text.join(p.missingSettings, ", ")}" }}") } }
         return 0
     }
@@ -285,9 +440,14 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { LocalAgents, Security, std
         for line in p.key_notes() { say(line) }
         return 0
     }
-    if verb == "secret" && args.get_cloned(2) == .Some("unset") { return plugin_keys(home, p, args) }
+    if verb == "secret" && args.get_cloned(2) == .Some("unset") { return plugin_keys(base.clone(), home, p, args) }
     if !p.approved { return plugin_error("Inspect this plugin, then approve its exact digest first.") }
-    if verb == "secret" { return plugin_keys(home, p, args) }
+    if verb == "secret" { return plugin_keys(base.clone(), home, p, args) }
+    if verb == "show" && args.len() == 3 { return plugin_show(base, p, given.contains("--background")) }
     if verb != "fetch" || args.len() != 3 { return 64 }
-    plugin_fetch(base, node, script, path, p, given)
+    let answer = plugin_fetch(base, node, script, path, p)
+    if given.contains("--log") { for line in answer.log { std.sys.Stdio.eprintln("${p.id}: $line") } }
+    let r = Report { provider: p.id.clone(), at: now_ms(), source: "plugin", usage: .Some(answer.usage ?? return plugin_error(answer.error)) }
+    say(if given.contains("--pretty") { std.json.encode_pretty(r) } else { std.json.encode(r) })
+    0
 }

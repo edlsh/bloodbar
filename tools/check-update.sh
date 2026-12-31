@@ -16,6 +16,15 @@ for name in "$app/Contents/MacOS/BloodBar login codex" 'bloodbar allow'; do
     kill "$busy"; wait "$busy" 2>/dev/null || true
     [[ $code == 23 ]] || { echo "Would interrupt: $name" >&2; exit 1; }
 done
+# The spending window holds an update back while open, and no longer after it closes.
+(exec -a "$app/Contents/MacOS/BloodBar spending" sleep 20) & busy=$!
+sleep 0.3
+code=0; /bin/bash "$worker" idle || code=$?
+[[ $code == 23 ]] || { echo "Would interrupt: spending" >&2; exit 1; }
+kill "$busy"; wait "$busy" 2>/dev/null || true
+sleep 0.3
+code=0; /bin/bash "$worker" idle || code=$?
+[[ $code == 0 ]] || { echo "Still held after the spending window closed: $code" >&2; exit 1; }
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 # A build outside Applications never looks for updates by itself, also with the settings of a new install.

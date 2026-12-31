@@ -105,7 +105,9 @@ Many programs write $0 both for free use and for a model that they know no price
 local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
 On the page with all spending, click a day, a provider or a title to see more: one day's models, shares, weeks and months, and an
-activity map that counts costs or tokens. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+activity map that counts costs or tokens. Click the sums at the top for a window with all of it and a table of days. **Settings → Menu Bar & Menu → Combined spending** leaves a provider out of the sums.
+There you can also choose the days that costs show, from today to a year, this month so far or everything the logs still say, and the
+time zone in which these days begin.
 A sum says **so far** while a provider's figures for some of its days are missing.
 A sum such as "over $5.00" leaves out requests without a known price or that never finished, and the page says how many.
 
@@ -157,6 +159,8 @@ It is off at first.
 **No icon to click?** If you hid BloodBar's icon, open BloodBar again from Applications, and Settings opens. If BloodBar was not running, the first time only starts it, and the second time opens Settings.
 
 **Your keyboard.** While the menu is open, the left and right arrow keys go from provider to provider, and ⌘1 to ⌘9 open the tile at that place. **Settings → Keyboard** changes these keys. There you can also choose keys that work in any app: one shortcut opens and closes the menu, the other shows the next provider in the icon. Both have no keys until you choose some, and macOS asks for no permission. The icon shortcut works while the icon shows the first provider in the list or the one chosen in the menu; with several providers in one icon, or when the icon follows the closest limit or the app in front, it does nothing. While you record a shortcut, both pause, and recording stops when you click elsewhere, press Tab, or leave the window.
+
+**VoiceOver and contrast.** On macOS, VoiceOver goes through the menu part by part: each provider, quota, sum and button, with the bars of a chart in a group of their own. It never says a name that **Hide personal information** hides. With **Increase contrast** in macOS's accessibility settings, the bars, charts and provider colors in the menu and its icon get stronger, too.
 
 **Desktop widgets.** [Eight widgets](docs/WIDGET.md) show the quotas that need attention first, one account that you choose, all accounts of one provider, one account at a time with arrows to the others, charts of how a quota was used and when it runs out, or a balance or cost if you allow that. A widget reads a local snapshot and never asks a provider for credentials. It needs a signed build with widget support.
 
@@ -507,6 +511,13 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 - Background reads are noninteractive. **Allow Keychain Access…** in the menu has macOS ask at once, for that one item. Only the named
   **Allow…** or **Import…** action can request an interactive read. For the CLI, use
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
+- **Settings → Advanced → Keychain access** can be turned off. BloodBar then reads, saves and deletes nothing in the login Keychain, also
+  not in its helpers, plugins, the command line, the web server or notices. Saved keys stay where they are and work again when it is
+  turned back on. Stops: saved keys, Claude Code's sign-in from the Keychain, browser sign-ins that need the Keychain, and app or editor
+  sign-ins kept in the Keychain (Cursor and Devin Safe Storage, Zed, Muse, and providers whose local files are decrypted with a Keychain
+  password). Providers that read a file or an environment variable go on. A provider that needed the Keychain says **Keychain access is
+  off** until you turn it back on. Keys of accounts removed meanwhile are deleted once access is back on. Linux has no such switch: its desktop keyring is
+  handled there. Turning the switch off in this version is not understood by 0.11.1, which would use the Keychain again if you went back.
 - BloodBar reads a browser's sign-in anew for each check and stores no copy of it. After you sign in again in the browser, the next
   check uses the new one, and there is nothing to clear. `bloodbar allow` is needed only while macOS keeps the browser's key locked.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide
@@ -544,8 +555,11 @@ bloodbar usage                                       # everything that is on; ad
 bloodbar cost                                        # from the logs on this Mac, last 30 days
 bloodbar cost --period month-to-date --group-by project    # or --days 7, --group-by session, --breakdown
 bloodbar cost --provider codex --remote mini         # this computer and another one, through your SSH
+bloodbar cost --provider codex --identified-only --remote mini    # both added up, copied sessions counted once
 bloodbar guard --provider claude --window session --min-remaining 20 --timeout 20 && ./long-job.sh
 bloodbar usage --provider claude --account Work --source oauth      # one account and source, only this time
+bloodbar usage --status --no-credits                  # ask the status pages; leave out Codex credits
+bloodbar usage --format toon                          # JSON fields as TOON for agents
 bloodbar diagnose --provider claude                  # what was tried and why it failed, safe to send to someone
 bloodbar account add --provider factory --name Work
 bloodbar account rename --provider factory@Work --name Office   # changes only the name that is shown
@@ -559,6 +573,12 @@ bloodbar hooks list                                  # local event rules, disabl
 bloodbar plugins list                                # local JavaScript and TypeScript providers
 bloodbar help                                        # or bloodbar usage --help for one command
 ```
+
+`bloodbar usage` keeps its lines as before and adds a line under each quota with a bar, the pace and when it runs out. Trouble that a service
+reports shows as `Status:`. `--status` also asks the status pages when Settings has outages off, and says when all is well. `--no-credits`
+leaves Codex's credits out of `usage` and `cards` (including its limit-reset credits). `--format text|json|toon` picks the output and is
+for `usage` only: TOON has the same fields in the same order as `--json`. `--json-only` is the same as `--json` in commands that take
+`--json`. Text from a service is cleaned so that it cannot send control codes to the terminal. With `--json`, the output does not change.
 
 `bloodbar guard` also says blocked while a used-up longer window stops the one you name, such as the week for a session, or the month for a week.
 A blocked window counts as 0% left. `--json` then names the longer window in `blockedBy`, with `blockedUntil` if that is known, and
@@ -593,7 +613,7 @@ while the check runs.
 | Desktop access | Mac menu and widgets, GTK window and tray on Linux | More widget layouts and Mac versions before 14.4 |
 | Terminal and browser | `cards`, `dashboard`, token-protected `serve` | More server settings and history views |
 | Session monitoring | `sessions` and, if you turn it on, the menu list local agents, working or waiting, and can activate their Mac app or window. Session names, keeping the Mac awake and agents on other computers over SSH are optional | Opening an agent on another computer |
-| Automation | `hooks` for quota and service changes, `plugins` for explicitly requested reads | In-app plugin management and additional plugin APIs |
+| Automation | `hooks` for quota and service changes, `plugins` in the Mac menu and the terminal | In-app plugin management and browser sign-ins for plugins |
 | Installation | Signed Mac app, private Homebrew cask and automatic updates | Public Homebrew distribution |
 
 ## Good to know

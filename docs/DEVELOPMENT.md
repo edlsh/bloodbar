@@ -69,10 +69,17 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `kind_of(id)` gives the provider.
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
+  - `plugins`: runs a plugin. `plugin_list`: those that show in the menu. `wiring(id)` never answers for a plugin, so nothing that
+    handles keys or sign-ins takes one for a provider; only what draws asks `shown(id, plugins)`.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
     `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
+    `periods` has the days that the user chose for costs, `period_view` how a provider's page shows them and their lines in Settings.
     `quota` decides which one needs attention first and has the forecast (always give `quota_of` the time of the figure, `r.seen()`, and the time now), `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
+  - `voice` turns a drawing into the stops of VoiceOver, without macOS, and `voice_view` hands them over as elements when somebody asks.
+    A new part of the menu needs nothing if it has words. An icon or a color that says something alone needs `means` on its item.
+    `contrast` makes the same drawing stronger while macOS's "Increase contrast" is on; `ContrastAsk` is the setting the painter
+    asks, so tests paint with `ContrastAsk.Fixed` and never touch a live preference.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
     `bar_view` puts the result on the button, as a plain title unless a look was chosen.
@@ -81,6 +88,9 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     name the source puts together from parts shows as "another".
   - `desk`, `desk_act`: decisions and actions of the settings window, without AppKit; `hooks_desk` has its Hooks pane, `keys_desk` its Keyboard pane and `web_desk` the web dashboard's part of Advanced. `desk_view` and `desk_app` are the
     window, which runs in its own process.
+  - `spending_window` is the spending window without AppKit, and `spending_app` its process, `BloodBar spending`. It draws with the same
+    functions as the page in the menu. `ledger_files` reads the cost files for it, and reads session logs to the end in another copy,
+    `BloodBar spending read`, that says after each round how far it is.
   - `warnings` and `more_notices` decide what is worth a notice and remember what was told in `notices.json`. `notify` and `banner`
     show it, each in a short-lived copy of the app.
   - `update` has the steps of one update, `auto_update` when they run by themselves and what the menu says about them.
@@ -92,8 +102,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     records one (`keys.recording`, refreshed with a timestamp each loop; a dead or recycled PID no longer holds them). `turns_icon` says
     when the icon shortcut works with the icon choices in `bar_icon.blood`; `turn_back` clears a turned icon when the shortcut, the
     provider or the icon choice goes. In "the one chosen in the menu", `icon.chosen` remembers the page opened last.
-- `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
-  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
+- `src/preview`, `src/settings_preview`: save any card, any settings pane or the spending window as a picture without opening a window. `UPDATE` and
+  `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, `RESETS` is `clock` or `both`, `PERIOD` such as `rolling:90` is the chosen period of costs, and `CONTRAST=1` draws the pages, but not the icons, as with more contrast.
   `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas. `PACE`, `WORK_DAYS` and `DAY_MARKS`
   have the values from `habits.blood`.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
@@ -122,6 +132,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/abi.mjs` | Fails when a C struct would reach macOS by address, which once crashed every dialog. `package.sh` runs it. |
 | `tools/memory.sh` | Fails when an open menu piles up memory, also while a download fills the drop. `package.sh` runs it. |
 | `python3 -I tools/check-install.py` | Installs, refuses and rolls back an update in a copy of the source whose app is in a temporary folder. `check-update.sh` runs it. |
+| `node tools/session_logs.mjs FOLDER [MB]` | Writes invented logs of Codex and Claude Code into a home folder, for the hidden spending window. With MB each log is that much longer. |
 | `tools/widget.sh test` | Checks the shared WidgetKit data and display policy. |
 | `tools/ci/linux.sh` | Packages and exercises the Linux CLI, GTK desktop and Secret Service in an isolated session. |
 | `tools/ci/musl.sh` | Packages the static program for Alpine and other musl systems. `tools/ci/alpine.sh ARCHIVE` tries it inside Alpine. |
@@ -131,7 +142,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
 | `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON, the file, `--verbose` or the log. It also starts many copies at once and looks for damaged lines in the log, and holds the log to see that no result waits for it. `--show` prints the output. |
 | `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
-| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter, and checks which icons it refuses. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 
@@ -169,7 +180,8 @@ The sums are in `costs2-<source>.bin` in BloodBar's folder, which only the user 
 quarter hour, session, model and speed. It never holds a text from a session, but the names of folders and sessions. Days, projects
 and prices are worked out by `cost_table` when somebody looks, so a new price list or time zone needs no new scan. The menu never
 loads these files; the short-lived copies do. `cost_details.blood` has the other periods, groups and totals of `bloodbar cost`, and
-decides when a period is incomplete. `cost_remote.blood` asks another computer for its summary, through `ssh.blood`. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
+decides when a period is incomplete. `cost_remote.blood` asks another computer for its summary, through `ssh.blood`. `cost_identified.blood` reads the logs again for single requests, which the
+sums don't have, and adds them up over several computers. `cost_book.blood` has the format, `cost_folder.blood` finds a folder's project, and
 `cost_old.blood` reads the file of BloodBar up to 0.11, which stays as it is so that such a version still works. `clear_costs`
 forgets everything; show `CLEAR_COSTS_NOTE` first.
 

@@ -135,9 +135,11 @@ function history(value) {
     const n = {
       inputTokens: neededCount(e.inputTokens, `${path}.inputTokens`), outputTokens: neededCount(e.outputTokens, `${path}.outputTokens`),
       reasoningTokens: count(e.reasoningTokens, `${path}.reasoningTokens`), requests: neededCount(e.requests, `${path}.requests`),
-      cost: neededNumber(e.cost, `${path}.cost`), estimatedCost: number(e.estimatedCost, `${path}.estimatedCost`),
+      // null says that nobody knows the price. A cost of 0 would look free.
+      cost: e.cost === null ? 0 : neededNumber(e.cost, `${path}.cost`), estimatedCost: number(e.estimatedCost, `${path}.estimatedCost`),
     };
     const cached = (count(e.cacheReadTokens, `${path}.cacheReadTokens`) ?? 0) + (count(e.cacheWriteTokens, `${path}.cacheWriteTokens`) ?? 0);
+    if (e.cost === null) n.unpricedRequestCount = Math.max(1, n.requests);
     if (cached > n.inputTokens) throw wrong(path, "has more cached tokens than inputTokens");
     if (n.cost < 0) throw wrong(`${path}.cost`, "must not be negative");
     if ((n.estimatedCost ?? 0) < 0 || (n.estimatedCost ?? 0) > n.cost) throw wrong(`${path}.estimatedCost`, "must be from 0 through cost");

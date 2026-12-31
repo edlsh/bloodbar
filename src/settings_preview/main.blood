@@ -12,9 +12,15 @@ namespace settings_preview
 //   preview FOLDER banner OUT.png light|dark TITLE TEXT …  the large message of a warning
 //   preview FOLDER hooks OUT.png light|dark  the question before hooks may run, for the hooks of that folder
 //   preview FOLDER drive                 uses the real controls of the hidden window and says what came of it
+//   preview FOLDER spending OUT.png light|dark [PICKED] [whole]   the spending window; PICKED is what was clicked, such as {"days":1,"from":20800},
+//                                          and "whole" makes it as high as its content
+//   preview FOLDER spending-drive PROGRAM  clicks in the hidden spending window and lets PROGRAM read the logs
 //   preview FOLDER act KEY [on] [text]     one control's action, and what the settings are then
 
 pub extern service Shot {
+    // A clipboard of its own, so that checks leave the user's alone.
+    @objc("pasteboardWithUniqueName") fn own_board(cls: bloodbar.Obj) -> bloodbar.Obj
+    @objc("releaseGlobally") fn drop_board(board: bloodbar.Obj)
     @objc("performActionForItemAtIndex:") fn select_action(menu: bloodbar.Obj, i: i64)
     @objc_class("NSAppearance") fn appearance_class() -> bloodbar.Obj
     @objc("appearanceNamed:") fn appearance(cls: bloodbar.Obj, name: bloodbar.Obj) -> bloodbar.Obj
@@ -52,8 +58,6 @@ pub extern service Shot {
     @objc("isVisible") fn seen(w: bloodbar.Obj) -> bool
     @objc("ignoresMouseEvents") fn passes_clicks(w: bloodbar.Obj) -> bool
     @objc("canBecomeKeyWindow") fn can_be_key(w: bloodbar.Obj) -> bool
-    @objc("pasteboardWithUniqueName") fn own_board(cls: bloodbar.Obj) -> bloodbar.Obj
-    @objc("releaseGlobally") fn drop_board(board: bloodbar.Obj)
     @c_symbol("bloodbar_preview_ready") fn ready_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>
     @c_symbol("bloodbar_preview_front") fn front_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj) -> bool>
     @c_symbol("bloodbar_preview_asks") fn asks_fn() -> std.ffi.CFn<fn(bloodbar.Obj, bloodbar.Obj, bool) -> ()>
@@ -544,6 +548,17 @@ priv fn drive(mut v: bloodbar.DeskView, at: bloodbar.Place, now: f64) needs { bl
     Shot.click(plain, .None)
     let _ = work(mut v, mut d, now)
     say("that switch lets other devices in", bloodbar.web_options(saved(at).web).is_some())
+    // Keychain access: on at first, and its switch turns it off and back on.
+    let first_chain = bloodbar.keychain_is_off(saved(at))
+    let chain = v.control("keychain") ?? return say("the switch for Keychain access is there", false)
+    say("Keychain access is on at first", !first_chain)
+    Shot.click(chain, .None)
+    let _ = work(mut v, mut d, now)
+    let off_chain = bloodbar.keychain_is_off(saved(at))
+    let chain_again = v.control("keychain") ?? return say("the switch for Keychain access is still there", false)
+    Shot.click(chain_again, .None)
+    let _ = work(mut v, mut d, now)
+    say("its switch turns Keychain access off, and on again", off_chain && !bloodbar.keychain_is_off(saved(at)))
     let port = v.control("web-port") ?? return say("the port has a field", false)
     bloodbar.Cocoa.set_value(port, bloodbar.ns("80"))
     let _ = Shot.send(port, Shot.action_of(port), Shot.target_of(port))
@@ -702,6 +717,64 @@ priv fn wakes(mut v: bloodbar.DeskView, at: bloodbar.Place, now: f64) needs { bl
     say("still never on the screen", !Shot.seen(v.window))
 }
 
+// Clicks on the first place that `pick` wants, as macOS does.
+priv fn tap(v: bloodbar.SpendView, mut x: bloodbar.SpendDesk, pick: |bloodbar.Zone| -> bool) -> bool needs { bloodbar.DeskKit, Shot } {
+    let board = Shot.own_board(bloodbar.Canvas.board_class())
+    defer Shot.drop_board(board)
+    for z in (provide { bloodbar.Ruler.System } { x.scene() }).zones {
+        if !pick(z) { continue }
+        bloodbar.click_with(v.canvas, z.at.x + z.at.w / 2.0, z.at.y + z.at.h / 2.0, .Some(board))
+        return true
+    }
+    false
+}
+priv fn drive_spending(at: bloodbar.Place, program: str, app: bloodbar.Obj, now: f64) needs { bloodbar.DeskKit, bloodbar.Family, Shot, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let v = bloodbar.build_spending(app) ?? return say("the window is built", false)
+    let x = bloodbar.SpendDesk { settings: bloodbar.Settings {}, at: at.clone(), program: program.clone() }
+    x.at.env.push("BLOODBAR_HOME=${at.folder}")
+    x.load(now)
+    v.show(x)
+    say("some logs are not read yet", x.steps.any({ s => !s.over }))
+    say("a click on Finish Now waits for the loop", tap(v, mut x, { z => if z.turn is .Do(act) { act == bloodbar.SHEET_READ } else { false } }) && x.queue.is_empty())
+    let jobs = Vec.new_linear<std.sys.IoChild>()
+    let text = std.bytes.Bytes.new()
+    let _ = v.clicks(mut x)
+    say("then a copy reads", bloodbar.read_on(mut x, mut jobs, mut text, now) && jobs.len() == 1 && x.queue.len() > 0)
+    say("a click on Stop ends it", tap(v, mut x, { z => if z.turn is .Do(act) { act == bloodbar.SHEET_STOP } else { false } }) && v.clicks(mut x) == bloodbar.SHEET_STOP && bloodbar.read_on(mut x, mut jobs, mut text, now) && jobs.len() == 0 && x.note.is_empty())
+    let _ = tap(v, mut x, { z => if z.turn is .Do(act) { act == bloodbar.SHEET_READ } else { false } })
+    let _ = v.clicks(mut x)
+    let began = std.sys.Clock.now()
+    while (!x.queue.is_empty() || jobs.len() > 0) && std.sys.Clock.now() - began < 60000000000 {
+        let _ = bloodbar.read_on(mut x, mut jobs, mut text, std.sys.Clock.wall().ns.to_f64() / 1000000.0)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    jobs.drain_with { move c => bloodbar.stop_copy(move c) }
+    say("all logs are read", x.steps.len() > 0 && x.steps.all({ s => s.over }) && x.note.is_empty() && x.files.len() == x.steps.len())
+    v.show(x)
+    // The loop itself, with a click that waits for it.
+    let _ = tap(v, mut x, { z => if z.turn is .Pick(what) { what is .Unit(n) && n == bloodbar.BY_WEEK } else { false } })
+    bloodbar.spending_loop(v, mut x, false, std.sys.Clock.wall().ns.to_f64() / 1000000.0 + 100.0)
+    say("the loop takes a click", x.picked.unit == bloodbar.BY_WEEK)
+    let tapped = tap(v, mut x, { z => if z.turn is .Pick(what) { what is .Days { days, .. } && days == 1 } else { false } }) && v.clicks(mut x) == 0
+    say("a click on a day (${x.picked.days} picked)", tapped && x.picked.days == 1)
+    say("a click on a source", tap(v, mut x, { z => if z.turn is .Pick(what) { what is .Source(_) } else { false } }) && v.clicks(mut x) == 0 && !x.picked.source.is_empty())
+    say("nothing is clicked twice", v.clicks(mut x) == 0 && !x.picked.source.is_empty())
+    // BloodBar quits: its message ends the loop long before the time is over.
+    v.listen(at.folder)
+    bloodbar.close_spending(at.folder)
+    let quit = std.sys.Clock.now()
+    bloodbar.spending_loop(v, mut x, false, std.sys.Clock.wall().ns.to_f64() / 1000000.0 + 20000.0)
+    say("closes with BloodBar", std.sys.Clock.now() - quit < 15000000000)
+    say("never on the screen", !Shot.seen(v.frame.window))
+    let start = std.sys.Clock.now()
+    for _ in 0..20 { let pool = bloodbar.Cocoa.pool(); defer bloodbar.Cocoa.drain(pool); v.show(x) }
+    let laid = std.sys.Clock.now()
+    // What macOS asks for whenever the pointer reaches another part.
+    let drawing = provide { bloodbar.Ruler.System } { x.scene() }
+    for _ in 0..20 { let pool = bloodbar.Cocoa.pool(); defer bloodbar.Cocoa.drain(pool); if (provide { bloodbar.ContrastAsk.Fixed(.None) } { bloodbar.scene_picture(drawing, 0) }) is .Some(rep) { bloodbar.Cocoa.release(rep) } }
+    std.sys.Stdio.eprintln("a new drawing takes ${(laid - start) / 20000} µs, painting it ${(std.sys.Clock.now() - laid) / 20000} µs")
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     let args = std.os.args()
     // Started by `serves`, which gives it an invented home folder.
@@ -725,6 +798,26 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll
         let app = bloodbar.Cocoa.shared(bloodbar.Cocoa.application())
         // Never in front, whatever happens.
         let _ = bloodbar.Cocoa.policy(app, 2)
+        if args[1] == "spending-drive" { drive_spending(at, args[2], app, now); return 0 }
+        if args[1] == "spending" {
+            let v = bloodbar.build_spending(app) ?? return 1
+            let x = bloodbar.SpendDesk { settings: bloodbar.Settings {}, at: at.clone() }
+            x.load(now)
+            if args.get_cloned(4) is .Some(text) { x.picked = std.json.decode<bloodbar.Picked>(text) ?? return 2; x.picked.parts = [bloodbar.PART_ALL] }
+            // READING: so many rounds of the shortest kind, as in the middle of a long scan.
+            let n = std.num.parse_u64(std.sys.Env.var("READING") ?? "") ?? 0
+            if n > 0 {
+                for id in ["codex", "claude"] { for _ in 0..n { let _ = bloodbar.cost_scan(id, "", at.home, at.folder, [], now, "UTC", bloodbar.ACTIVITY_DAYS, 0.001) } }
+                x.load(now)
+                for s in x.steps { if !s.over { x.queue.push(s.id.clone()) } }
+            }
+            v.show(x)
+            let high = if args.get_cloned(5) is .Some(_) { bloodbar.Canvas.frame_of(v.canvas).height } else { 720.0 }
+            bloodbar.Kit.content_size(v.frame.window, bloodbar.Spot { x: bloodbar.SHEET, y: high })
+            if !picture(v.frame.window, args[2], args.get_cloned(3) == .Some("dark")) { return 5 }
+            std.sys.Stdio.eprintln("${args[2]}, on screen: ${Shot.seen(v.frame.window)}")
+            return 0
+        }
         if args[1] == "banner" {
             let texts: Vec<str> = ["banner"]
             for i in 4..args.len() { texts.push(args[i].clone()) }

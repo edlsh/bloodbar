@@ -165,6 +165,37 @@ def check(cli, home):
         assert [r["id"] for r in json.loads(run("hooks", "test", "usage_updated", "--provider", typed, "--json"))] == [known]
     run("hooks", "disable")
 
+    # The formats, and what the text shows. No service is asked: the sandbox has no network.
+    shown = ["usage", "--provider", "claude", "--source", "statusline", "--no-cost"]
+    text = run(*shown)
+    assert "80% left" in text and "[=========---]" in text and "Status" not in text, text
+    assert run(*shown, "--json", "--format", "text") == text
+    rows = json.loads(run(*shown, "--format", "json"))
+    toon = run(*shown, "--format", "toon")
+    assert toon.startswith("[1]:\n  - provider: claude\n") and "usedPercent: 20\n" in toon, toon
+    assert all(f"{name}:" in toon for name in rows[0])
+    assert json.loads(run(*shown, "--json-only"))[0]["usage"] == rows[0]["usage"]
+    assert run("usage", "--provider", "nothing", "--format", "toon", expected=1).startswith("error: ")
+    for bad in (["guard", "--provider", "claude", "--format", "toon"], ["guard", "--provider", "claude", "--format", "json"],
+                ["cards", "--format", "json"], ["cards", "--format", "text"], ["cards", "--json-only"],
+                ["guard", "--provider", "claude", "--status"], ["guard", "--provider", "claude", "--no-credits"],
+                ["cost", "--provider", "codex", "--status"], ["cost", "--provider", "codex", "--no-credits"],
+                ["cost", "--provider", "codex", "--format", "json"], ["dashboard", "--format", "json"]):
+        assert "is only for" in run(*bad, expected=64), bad
+    # --status asks even when incidents are off, in usage and in non-brief cards.
+    kept = (folder / "config.json").read_text()
+    settings = json.loads(kept)
+    settings["incidents"] = False
+    (folder / "config.json").write_text(json.dumps(settings))
+    try:
+        assert "Status" not in run(*shown)
+        assert "Status: " in run(*shown, "--status")
+        cards = run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--no-credits")
+        assert "80% left" in cards and "Status" not in cards, cards
+        assert "Status: " in run("cards", "--provider", "claude", "--source", "statusline", "--no-cost", "--status")
+    finally:
+        (folder / "config.json").write_text(kept)
+
     # A provider's program that hangs costs the time limit and does not stay behind, also what it started itself.
     asking = ["--provider", "amp", "--source", "cli"]
     run("source", "--provider", "amp", "--set", "cli")

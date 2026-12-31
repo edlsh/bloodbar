@@ -1,0 +1,524 @@
+namespace bloodbar
+
+priv const PLUG_NOW: f64 = 1798600000000.0
+priv fn acme() -> ShownPlugin {
+    ShownPlugin { id: "acme-usage", name: "Acme Usage", digest: std.text.join(Vec.filled(64, "a"), ""), source: std.text.join(Vec.filled(64, "b"), ""), letters: "AC", color: 0x336699 }
+}
+priv fn with_acme() -> Settings { Settings { providers: ["codex", "claude"], plugins: [acme()] } }
+
+test "a plugin is never a provider for what handles keys, sign-ins and settings" {
+    let id = acme().key()
+    let s = with_acme()
+    assert id == "plugin:acme-usage" && is_plugin(id) && !is_plugin("codex")
+    assert wiring(id).is_none() && !is_known(id, s) && !takes_accounts(id) && add_account(mut s, id, "Work") != ""
+    assert !valid_settings(Settings { providers: ["codex", id.clone()] })
+    assert shown(id, []).is_none() && shown("plugin:other", s.plugins).is_none()
+    let w = shown(id, s.plugins) ?? Wiring { id: "", name: "", labels: [] }
+    assert w.name == "Acme Usage" && w.fields.is_empty() && w.modes.is_empty() && w.routes.is_empty() && w.links.is_empty()
+    assert !by_browser(w) && !on_web(w) && main_secret(w).is_none() && !by_folder(w.kind()) && !cookies_on(w, s)
+    assert shown("codex", s.plugins).is_some()
+}
+
+test "only an approved plugin with the same source is on, and config.json never names one" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-plugins")?
+        defer t.close_quiet()
+        let folder = t.path().clone()
+        std.sys.Fs.make_dir_all("$folder/providers")?
+        std.sys.write_text("$folder/providers/acme-usage.js", "defineProvider({})")?
+        let p = acme()
+        p.source = plugin_source(folder, "acme-usage")
+        assert save_shown(folder, [p.clone()])
+        assert load_shown(folder).is_empty()
+        std.sys.write_text("$folder/plugin-acme-usage.enabled", p.digest)?
+        assert load_shown(folder).len() == 1
+        // The settings carry it in memory only. Older versions would refuse or drop it.
+        assert save_settings(folder, Settings { providers: ["codex"], plugins: [p.clone()] })
+        assert !std.sys.Fs.read_text("$folder/config.json")?.contains("plugin")
+        let s = load_settings(folder) ?? Settings { providers: [] }
+        assert shown_ids(s) == ["codex", "plugin:acme-usage"]
+        std.sys.write_text("$folder/providers/acme-usage.js", "defineProvider({changed: true})")?
+        assert load_shown(folder).is_empty()
+        std.sys.write_text("$folder/providers/acme-usage.js", "defineProvider({})")?
+        assert load_shown(folder).len() == 1
+        let fresh = reset_settings(folder).0 ?? with_acme()
+        assert fresh.plugins.is_empty() && load_shown(folder).is_empty() && std.sys.Fs.exists("$folder/plugin-acme-usage.enabled")?
+        assert save_shown(folder, [p.clone()]) && load_shown(folder).len() == 1
+        std.sys.write_text("$folder/plugin-acme-usage.enabled", acme().source)?
+        assert load_shown(folder).is_empty()
+        std.sys.write_text("$folder/plugins.json", "damaged")?
+        assert load_shown(folder).is_empty() && load_settings(folder).is_some()
+    }
+}
+
+test "a plugin is asked by hand only, until background refresh is on" {
+    let s = with_acme()
+    assert plugins_due(s, false).is_empty() && plugins_due(s, true) == ["plugin:acme-usage"]
+    s.plugins[0].background = true
+    assert plugins_due(s, false) == ["plugin:acme-usage"]
+    assert s.providers == ["codex", "claude"] && shown_ids(s) == ["codex", "claude", "plugin:acme-usage"]
+}
+
+test "text from a plugin stays on one line and has a limit" {
+    assert foreign("  Acme\n\u{1b}[31m Usage\u{7f} ", 40) == "Acme  [31m Usage"
+    let cut = foreign(std.text.join(Vec.filled(200, "é"), ""), 40)
+    let n: u64 = 0
+    for _ in cut.chars() { n += 1 }
+    assert n <= 41 && cut.starts_with("éé")
+    let long = acme()
+    long.name = std.text.join(Vec.filled(41, "x"), "")
+    assert !valid_shown(long)
+    long.name = "two\nlines"
+    assert !valid_shown(long) && valid_shown(acme())
+}
+
+test "plugins stay out of the widgets' files, the feed, the Linux window and the web dashboard" {
+    let u = Snapshot { primary: .Some(Limit { usedPercent: 91.0, title: .Some("Private title") }) }
+    let r = Report { provider: acme().key(), at: PLUG_NOW, usage: .Some(u) }
+    let widgets = std.json.encode(widget_data(with_acme(), [r.clone()], PLUG_NOW, Habit {}))
+    let feed = std.json.encode(feed_accounts(with_acme(), [r.clone()], PLUG_NOW))
+    let figured = std.json.encode(figures(with_acme(), [r.clone()], [], PLUG_NOW, Habit {}))
+    let window = std.json.encode(desktop_frame(with_acme(), [r.clone()], [], PLUG_NOW, 0.0, Habit {}))
+    // Also when somebody asks the dashboard for the plugin by its ID.
+    let web = std.json.encode(board(with_acme(), ["codex", acme().key()], [r.clone()], BoardOptions { sight: .Full, habit: Habit {} }, PLUG_NOW))
+    let shell = std.json.encode(shell_board(with_acme(), ["codex", acme().key()], BoardOptions { sight: .Full, habit: Habit {} }, PLUG_NOW))
+    // The built-in provider is there, so an empty answer cannot pass.
+    for text in [figured.clone(), window.clone(), web.clone(), shell.clone()] { assert text.contains("codex") }
+    for text in [widgets, feed, figured, window, web, shell] { assert !text.contains("Acme") && !text.contains("Private title") && !text.contains("acme") }
+}
+
+test "a plugin that hangs holds up no provider and is not asked twice" {
+    provide { std.sys.Host, Family } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-hang")?
+        defer t.close_quiet()
+        // Stands in for BloodBar: the last argument is the ID, and the plugin takes far longer than the test.
+        let program = "${t.path()}/copy"
+        std.sys.write_text(program, "#!/bin/sh\nfor id; do :; done\n[ \"$$id\" = plugin:acme-usage ] && exec /bin/sleep 60\nprintf '{\"provider\":\"%s\",\"at\":1}\\n' \"$$id\"\n")?
+        let allow = std.sys.command("/bin/chmod")
+        allow.args = ["700", program.clone()]
+        let _ = std.sys.IoChild.close_exit(std.sys.spawn_io(allow, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)?
+        let at = Place { home: t.path().clone(), folder: t.path().clone() }
+        let s = with_acme()
+        let jobs = Vec.new_linear<Job>()
+        let plugging = Vec.new_linear<Job>()
+        let plugged: Vec<str> = []
+        let done: Vec<str> = []
+        let start = std.sys.Clock.now()
+        // Two refreshes in a row, the second while the plugin of the first still hangs.
+        for _ in 0..2 {
+            let queue = s.providers.clone()
+            queue_plugins(mut plugged, plugging, s, true)
+            while (jobs.len() > 0 || !queue.is_empty()) && std.sys.Clock.now() - start < 20000000000 {
+                let out: Vec<Report> = []
+                jobs = step_jobs(move jobs, mut queue, mut out, program, at, now_ms(), true)
+                plugging = step_plugins(move plugging, mut plugged, mut out, program, at, now_ms())
+                for r in out { done.push(r.provider.clone()) }
+            }
+            assert plugging.len() == 1 && plugged.is_empty()
+        }
+        stop_jobs(move jobs)
+        stop_jobs(move plugging)
+        assert done.len() == 4 && !done.contains("plugin:acme-usage")
+    }
+}
+
+priv fn acme_report(cost: f64) -> Report {
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-29", entries: [Entry { date: "2026-12-29", cost, requests: 1.0 }] }
+    Report { provider: acme().key(), at: PLUG_NOW, source: "plugin", usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 40.0, title: .Some("Requests") }), costUsage: .Some(h) }) }
+}
+priv fn texts_of(s: Scene) -> str {
+    let out: Vec<str> = []
+    for i in s.items { if i.shape is .Words { text, .. } { out.push(text.clone()) } }
+    std.text.join(out, "|")
+}
+
+test "a plugin has a tile, a page and letters in its colour like a provider" {
+    let s = with_acme()
+    s.theme = COLOR.clone()
+    let pages = menu_pages(s)
+    assert pages == [OVERVIEW.clone(), "codex", "claude", "plugin:acme-usage"]
+    let deck = menu_deck(pages, [acme_report(2.5)], [], PLUG_NOW, s, false)
+    let all = provide { Ruler.Even } { deck.scene(View { page: 1 }) }
+    let own = provide { Ruler.Even } { deck.scene(View { page: 4 }) }
+    assert texts_of(all).contains("Acme Usage") && texts_of(all).contains("AC") && texts_of(own).contains("Requests")
+    let colored = false
+    for i in all.items { if i.shape is .Words { text, ink, .. } { if text == "AC" && ink is .Rgb { rgb } { colored = rgb == 0x336699 } } }
+    assert colored
+    // Its page offers no key, no web page and no settings of a provider.
+    for z in own.zones { if z.turn is .Do { act } { assert act != DO_KEY && act != DO_WEB && act != DO_PANE } }
+    // Off means gone, also from what was kept.
+    let off = Settings { providers: ["codex", "claude"] }
+    let kept: Vec<Report> = [acme_report(2.5)]
+    let past: Vec<Track> = [Track { provider: acme().key(), account: "", label: "Requests", minutes: 300.0, reset: PLUG_NOW }]
+    forget_strangers(mut kept, mut past, off)
+    assert menu_pages(off).len() == 3 && kept.is_empty() && past.is_empty()
+}
+
+test "a plugin's costs count in the spending overview only while it is on" {
+    let s = with_acme()
+    let all: Vec<Report> = [acme_report(2.5)]
+    let sum = spent_lately(shown_ids(s), all, "2026-12-29", 0.0, s.plugins) ?? Lately {}
+    assert sum.today == 2.5 && sum.month == 2.5
+    assert spent_lately(shown_ids(s), all, "2026-12-29", 0.0, []).is_none()
+    assert texts_of(provide { Ruler.Even } { spending_scene(Settings { providers: shown_ids(s), plugins: s.plugins }, all, "2026-12-29") } ?? Scene { width: 0.0 }).contains("Acme Usage")
+}
+
+test "a failed check of a plugin keeps its last figures with the reason" {
+    let kept: Vec<Report> = [acme_report(2.5)]
+    merge(mut kept, [Report { provider: acme().key(), at: PLUG_NOW + 1000.0, kind: "script", error: "The plugin stopped with an error." }], PLUG_NOW + 1000.0)
+    assert kept.len() == 1 && kept[0].usage.is_some() && kept[0].at == PLUG_NOW && kept[0].error == "The plugin stopped with an error."
+}
+
+test "a plugin that is called like a provider says what it is, and its texts are cut" {
+    assert menu_name("codex") == "codex (plugin)" && menu_name("Acme") == "Acme" && menu_name("\n") == "Plugin"
+    let long = std.text.join(Vec.filled(200, "x"), "")
+    let u = tame(Snapshot { primary: .Some(Limit { usedPercent: 1.0, title: .Some("a\nb"), resetDescription: .Some(long.clone()) }), identity: .Some(Identity { email: .Some(long.clone()) }) }, "2026-12-30")
+    let l = u.primary ?? Limit { usedPercent: 0.0 }
+    assert foreign("one\u{2028}two\u{2029}three", 40) == "one two three"
+    assert l.title == .Some("a b") && (l.resetDescription ?? long).len() < 100 && ((u.identity ?? Identity {}).email ?? long).len() < 100
+}
+
+test "a plugin keeps its tile when providers are chosen, and its letters and percentage in small places" {
+    let s = with_acme()
+    assert apply_change(mut s, .Has { id: "claude", on: false }) == "" && s.overviewProviders == ["codex"]
+    assert overview_ids(s) == ["codex"] && tile_ids(s) == ["codex", "plugin:acme-usage"]
+    assert report_quota(.Some(acme_report(0.0)), PLUG_NOW, Habit {}) is .Some(q) && q.label == "Requests" && q.limit.usedPercent == 40.0
+    assert texts_of(status_icon("plugin:acme-usage", .Some(acme_report(0.0)), PLUG_NOW, false, s.plugins)) == "AC"
+    let only = Settings { providers: [], plugins: [acme()] }
+    assert menu_pages(only) == ["plugin:acme-usage"] && tile_ids(only) == ["plugin:acme-usage"]
+    let past: Vec<Track> = []
+    note_reports(mut past, [acme_report(0.0)])
+    assert past.is_empty()
+}
+
+test "a plugin in the menu bar has its own sign, and its balance next to its quota" {
+    let s = with_acme()
+    s.barText = true
+    s.barParts = ["balance"]
+    let u = Snapshot { primary: .Some(Limit { usedPercent: 40.0 }), cost: .Some(Cost { used: 1.0, balance: .Some(5.0) }) }
+    let r = Report { provider: acme().key(), at: PLUG_NOW, usage: .Some(u) }
+    let face = bar_face(.Some(r), s, acme().key(), PLUG_NOW, Habit {})
+    assert face.text == "60% · $$5.00"
+    assert texts_of(face.icon) == "AC"
+}
+
+test "a plugin with new names at every check keeps few charts, and nobody else loses one" {
+    let all: Vec<Track> = [Track { provider: "codex", account: "", label: "Weekly", minutes: 10080.0, reset: PLUG_NOW, samples: [Sample { at: PLUG_NOW, used: 5.0 }] }]
+    let lasting = Limit { usedPercent: 10.0, windowMinutes: .Some(300.0), title: .Some("Lasting") }
+    for n in 0..380 {
+        // A check every five minutes, and windows of five hours that end.
+        let at = PLUG_NOW + n.to_f64() * 300000.0
+        let reset = PLUG_NOW + (n / 60 + 1).to_f64() * 18000000.0
+        let u = Snapshot { primary: .Some(Limit { resetsAt: .Some(reset), ..lasting.clone() }) }
+        for i in 0..64 { u.extraWindows.push(Extra { id: "x$i", title: "Name $n-$i", window: Limit { usedPercent: 10.0, windowMinutes: .Some(300.0), resetsAt: .Some(reset) }, usageKnown: true }) }
+        note_reports(mut all, [Report { provider: acme().key(), at, usage: .Some(u) }])
+    }
+    assert all.len() == 13 && all[0].provider == "codex" && std.json.encode(all).len() < 65536
+    let kept = all.filter { t => t.label == "Lasting" }
+    assert kept.len() == 1 && kept[0].past.len() > 1
+    // A window that is long over goes by itself.
+    let later = PLUG_NOW + 30.0 * 86400000.0
+    note_reports(mut all, [Report { provider: acme().key(), at: later, usage: .Some(Snapshot { primary: .Some(Limit { resetsAt: .Some(later + 9000000.0), ..lasting.clone() }) }) }])
+    assert all.filter { t => t.provider == acme().key() }.len() == 1
+}
+
+priv fn acme_dated(id: str, day: str, cost: f64) -> Report {
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: day.clone(), entries: [Entry { date: day.clone(), cost, requests: 1.0 }] }
+    Report { provider: id.clone(), at: PLUG_NOW, usage: .Some(Snapshot { costUsage: .Some(h) }) }
+}
+test "a day that is still to come moves nobody's costs" {
+    let s = with_acme()
+    let mine = acme_dated("codex", "2026-12-30", 100.0)
+    for (day, sum) in [("2026-12-31", 101.0f64), ("2027-01-01", 100.0), ("2099-01-01", 100.0)] {
+        let theirs = acme_dated(acme().key(), day, 1.0)
+        theirs.usage = .Some(tame(theirs.usage ?? Snapshot {}, "2026-12-30"))
+        let out = spent_lately(shown_ids(s), [mine.clone(), theirs], "2026-12-30", 0.0, s.plugins) ?? Lately {}
+        assert out.today == sum && out.week == sum && out.month == sum
+    }
+}
+
+test "while names are hidden, a plugin shows its figures and none of its own texts" {
+    let s = with_acme()
+    s.providers = []
+    let h = History { historyDays: 30.0, historyLabel: "Costs of Ann", windowEnd: "2026-12-29", entries: [Entry { date: "2026-12-29", model: .Some("ann-model"), cost: 2.5, requests: 1.0 }] }
+    let u = Snapshot { primary: .Some(Limit { usedPercent: 40.0, windowMinutes: .Some(300.0), resetsAt: .Some(PLUG_NOW + 9000000.0), title: .Some("Ann's limit"), resetDescription: .Some("for Ann") }), costUsage: .Some(h)
+        cost: .Some(Cost { used: 1.0, limit: 2.0, period: .Some("Ann's budget") }), identity: .Some(Identity { email: .Some("ann@example.com"), organization: .Some("Ann Inc"), loginMethod: .Some("Ann's plan") })
+        extraWindows: [Extra { id: "ann", title: "Ann's extra", window: Limit { usedPercent: 7.0 }, usageKnown: true }], details: [Section { title: .Some("Ann"), rows: [Row { label: "Ann", value: "Ann" }] }] }
+    let r = Report { provider: acme().key(), at: PLUG_NOW, usage: .Some(u), kind: "api-failure", error: "The plugin says: Ann" }
+    let past: Vec<Track> = []
+    note_reports(mut past, [r.clone()])
+    for hide in [false, true] {
+        s.hidePersonal = hide
+        let deck = menu_deck(menu_pages(s), [r.clone()], past, PLUG_NOW, s, false)
+        let said = ""
+        for panel in [false, true] { let one = provide { Ruler.Even } { deck.scene(View { page: 1, panel }) }; said.push(texts_of(one)); said.push(one.spoken) }
+        said.push(texts_of(provide { Ruler.Even } { spending_scene(s_with_pages(s), deck.reports, "2026-12-30") } ?? Scene { width: 0.0 }))
+        assert said.contains("Ann") != hide && said.contains("ann@example.com") != hide && said.contains("ann-model") != hide && said.contains("Model 1 · Acme Usage") == hide
+        assert said.contains("Acme Usage") && said.contains("60%") && said.contains("$$2.50") && !said.contains(acme().key())
+        assert deck.tracks.len() == 1 && deck.tracks[0].label == (if hide { "Session" } else { "Ann's limit" })
+    }
+}
+priv fn s_with_pages(s: Settings) -> Settings { let out = s.clone(); out.providers = shown_ids(s); out }
+
+test "a plugin's limit counts on its page, and no message of a plugin brings a button to sign in" {
+    let s = with_acme()
+    let r = acme_report(0.0)
+    r.kind = "authentication-expired"
+    r.error = "The plugin says: Sign in again"
+    let deck = menu_deck(menu_pages(s), [r.clone()], [], PLUG_NOW, s, false)
+    assert (deck.need(4) ?? return assert false).label == "Requests"
+    // Everything that it could look at is empty, so only the plugin itself can bring a button.
+    provide { std.sys.Host, Tool.Fixed([], []) } { assert ways_back([r], s, Place { home: "/nowhere", folder: "/nowhere" }).is_empty() }
+}
+
+test "a page says that it is a plugin's, whatever the plugin calls itself" {
+    for name in ["Claude Code", "Claude.", "BloodBar", "Сlaude"] {
+        let s = with_acme()
+        s.plugins[0].name = name.clone()
+        let page = provide { Ruler.Even } { menu_deck(menu_pages(s), [acme_report(0.0)], [], PLUG_NOW, s, false).scene(View { page: 4 }) }
+        assert texts_of(page).contains("Plugin acme-usage") && page.spoken.contains("Plugin acme-usage")
+        assert !texts_of(provide { Ruler.Even } { menu_deck(menu_pages(s), [], [], PLUG_NOW, s, false).scene(View { page: 3 }) }).contains("Plugin acme-usage")
+    }
+}
+
+test "the largest answers of all plugins leave room for the providers" {
+    let h = History { historyDays: 62.0, historyLabel: "All", windowEnd: "2026-12-30" }
+    let sum = 0.0
+    for day in day_run("2026-01-01", "2026-12-30", 62) { for m in 0..160 { h.entries.push(Entry { date: day.clone(), model: .Some("model-$m"), cost: m.to_f64(), requests: 1.0, inputTokens: 5.0 }); sum += m.to_f64() } }
+    let long = Snapshot { costUsage: .Some(h.clone()) }
+    assert std.json.encode(long).len() > ANSWER_MOST
+    let short = fitting(long) ?? Snapshot {}
+    assert std.json.encode(short).len() <= ANSWER_MOST && ANSWER_MOST * PLUGINS_MOST < 3145728
+    let left = short.costUsage ?? h
+    let after = 0.0
+    for e in left.entries { after += e.cost }
+    assert after == sum && left.entries.any({ e => e.model == .Some("Other") }) && left.entries.any({ e => e.model == .Some("model-159") })
+    let words: Vec<Section> = []
+    for _ in 0..8 { words.push(Section { title: .Some(std.text.join(Vec.filled(30000, "x"), "")) }) }
+    assert fitting(Snapshot { details: words }).is_none()
+}
+
+test "a plugin that takes too long is asked less often, up to an hour, until it answers again" {
+    provide { std.sys.Host, Family } {
+        let s = with_acme()
+        s.plugins[0].background = true
+        let none = Vec.new_linear<Job>()
+        let slow: Vec<Slowness> = []
+        let late = Report { provider: acme().key(), at: PLUG_NOW, kind: PLUGIN_LATE.clone() }
+        let asked: Vec<u64> = []
+        // A refresh every five minutes for five hours.
+        for i in 0..60 {
+            let now = PLUG_NOW + i.to_f64() * 300000.0
+            let waiting: Vec<str> = []
+            queue_plugins(mut waiting, none, s, false, slow, now)
+            if !waiting.is_empty() { asked.push(i); note_slow(mut slow, late, 300000.0, now) }
+        }
+        assert asked == [0, 1, 3, 7, 15, 27, 39, 51]
+        let by_hand: Vec<str> = []
+        queue_plugins(mut by_hand, none, s, true, slow, PLUG_NOW)
+        note_slow(mut slow, Report { provider: acme().key(), at: PLUG_NOW }, 300000.0, PLUG_NOW)
+        stop_jobs(move none)
+        assert by_hand.len() == 1 && slow.is_empty()
+    }
+}
+
+test "an update stops the plugins that run, and they are asked again if BloodBar goes on" {
+    provide { std.sys.Host, Family } {
+        let at = Place { home: "/", folder: "/" }
+        let jobs = Vec.new_linear<Job>()
+        let pid: u32 = 0
+        if start_copy("/bin/sleep", at, ["60"]) is .Some(c) { pid = c.pid(); jobs.push_linear(Job { child: move c, id: acme().key(), since: now_ms(), text: std.bytes.Bytes.new() }) }
+        let started = jobs.len()
+        let waiting: Vec<str> = []
+        let begun = std.sys.Clock.now()
+        jobs = put_back(move jobs, mut waiting)
+        let left = jobs.len()
+        stop_jobs(move jobs)
+        assert started == 1 && left == 0 && waiting == [acme().key()] && std.sys.Clock.now() - begun < 10000000000
+        // The program that ran is gone too.
+        assert pid > 1 && (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+    }
+    assert rest_beside(0, 25.0) == 25.0 && rest_beside(1, 25.0) == 0.5 && rest_beside(1, 0.1) == 0.1
+}
+
+// The way of an answer from the plugin's host to the menu.
+priv fn arrived(u: Snapshot) -> Option<Report> {
+    let r = as_answered(Report { provider: acme().key(), at: PLUG_NOW, source: "plugin", usage: .Some(u.clone()) }, "2026-12-30")
+    if r.usage.is_some() { .Some(r) } else { .None }
+}
+priv fn costs_of(cost: f64, n: u64) -> History {
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30" }
+    for i in 0..n { h.entries.push(Entry { date: if i % 2 == 0 { "2026-12-30" } else { "2026-12-29" }, model: .Some("model-$i"), cost, requests: 1.0, inputTokens: 5.0 }) }
+    h
+}
+priv fn bars_of(kind: str, a: f64, b: f64) -> Vec<Section> { [Section { title: .Some("Use"), chart: .Some(Chart { kind: kind.clone(), unit: .Some("USD"), points: [Point { label: "a", value: a }, Point { label: "b", value: b }] }) }] }
+priv fn placed(b: Box) -> bool {
+    for v in [b.x, b.y, b.w, b.h] { if !std.f64.is_finite(v) || std.f64.abs(v) > 100000.0 { return false } }
+    b.w >= 0.0 && b.h >= 0.0
+}
+// Every place and size of a drawing is a number that macOS takes, and no text leaves the page.
+priv fn drawable(s: Scene) -> bool {
+    for i in s.items {
+        let ok = match i.shape {
+            .Fill { at, .. } => placed(at)
+            .Words { at, text, .. } => placed(at) && at.x >= 0.0 && at.x + at.w <= s.width + 0.5 && !text.contains("nfinity") && !text.contains("NaN")
+            .Icon { at, .. } => placed(at)
+            .Ring { at, .. } => placed(at)
+            .Drop { at, .. } => placed(at)
+            .Path { points, .. } => !points.any({ v => !std.f64.is_finite(v) || std.f64.abs(v) > 100000.0 })
+        }
+        if !ok { return false }
+    }
+    !s.zones.any({ z => !placed(z.at) })
+}
+
+priv fn limited_by(l: Limit) -> Snapshot { Snapshot { primary: .Some(l.clone()) } }
+test "a number that the menu cannot draw is refused, and the largest one allowed is drawn everywhere" {
+    let most_n = FIGURE_MOST
+    let refused: Vec<Snapshot> = [
+        Snapshot { costUsage: .Some(costs_of(1e308, 1)) }
+        // Each of these is allowed, and their sum is not.
+        Snapshot { costUsage: .Some(costs_of(most_n * 0.6, 2)) }
+        Snapshot { costUsage: .Some(costs_of(std.f64.NAN, 1)) }
+        Snapshot { costUsage: .Some(History { entries: [Entry { date: "2026-12-30", inputTokens: 1e308 }], ..costs_of(1.0, 0) }) }
+        Snapshot { costUsage: .Some(History { entries: [Entry { date: "2026-12-30", reasoningTokens: .Some(1e308) }], ..costs_of(1.0, 0) }) }
+        Snapshot { costUsage: .Some(History { entries: [Entry { date: "2026-12-30", unpricedRequestCount: .Some(std.u64.MAX) }], ..costs_of(1.0, 0) }) }
+        Snapshot { details: bars_of("bars", 1e308, 1e308) }
+        Snapshot { details: bars_of("line", 1e308, -1e308) }
+        Snapshot { cost: .Some(Cost { used: 1e308 }) }
+        Snapshot { cost: .Some(Cost { used: 1.0, balance: .Some(-1e308) }) }
+        limited_by(Limit { usedPercent: 1.0, quotaLimit: .Some(1e308) })
+        limited_by(Limit { usedPercent: std.f64.INFINITY })
+    ]
+    for h in [costs_of(1e308, 2), costs_of(most_n * 0.6, 2)] { assert fitting(Snapshot { costUsage: .Some(h.clone()) }).is_none() }
+    for i in 0..refused.len() { if (try finish(refused[i], true)).is_ok() { dbg(i); assert false } }
+    // What a service can send for "no limit" is nothing to refuse: the largest integer, and a percentage of a tiny quota.
+    let none = 9223372036854775807.0
+    let endless = finish(limited_by(Limit { usedPercent: 1e300, quotaLimit: .Some(none), quotaUsed: .Some(none) }), true)?
+    assert (endless.primary ?? return assert false).usedPercent == most_n
+    assert finish(Snapshot { cost: .Some(Cost { used: 0.0, limit: 18446744073709551615.0 }) }, false)?.cost.is_some()
+
+    let s = with_acme()
+    s.barText = true
+    s.barParts = ["percent", "balance", "name"]
+    let codex = acme_dated("codex", "2026-12-30", 100.0)
+    let cases: Vec<Snapshot> = [
+        Snapshot { costUsage: .Some(costs_of(most_n / 4.0, 4)) }
+        Snapshot { costUsage: .Some(costs_of(most_n, 1)) }
+        Snapshot { details: bars_of("bars", most_n, most_n) }
+        Snapshot { details: bars_of("line", most_n, -most_n) }
+        Snapshot { primary: .Some(Limit { usedPercent: 1e300, windowMinutes: .Some(300.0), resetsAt: .Some(PLUG_NOW + 3600000.0) }), cost: .Some(Cost { used: most_n, limit: most_n, balance: .Some(-most_n) }) }
+    ]
+    for i in 0..cases.len() {
+        let r = arrived(cases[i]) ?? return assert false
+        assert r.usage.is_some()
+        let past: Vec<Track> = []
+        note_reports(mut past, [r.clone()])
+        let deck = menu_deck(menu_pages(s), [codex.clone(), r.clone()], past, PLUG_NOW, s, false)
+        for page in 1..5 { for panel in [false, true] {
+            let one = provide { Ruler.Even } { deck.scene(View { page, panel, more: true }) }
+            if !drawable(one) { dbg((i, page, panel)); assert false }
+        } }
+        assert !bar_face(.Some(r), s, acme().key(), PLUG_NOW, Habit {}).text.contains("nfinity")
+    }
+}
+@target(os: "macos")
+test "macOS draws the largest numbers of a plugin" {
+    provide { std.sys.Host, Cocoa, Canvas } {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let s = with_acme()
+        let drawn: u64 = 0
+        for u in [Snapshot { costUsage: .Some(costs_of(FIGURE_MOST / 4.0, 4)) }, Snapshot { details: bars_of("bars", FIGURE_MOST, FIGURE_MOST) }, Snapshot { details: bars_of("line", FIGURE_MOST, -FIGURE_MOST) }] {
+            let deck = menu_deck(menu_pages(s), [arrived(u) ?? return assert false], [], PLUG_NOW, s, false)
+            for page in [1u64, 4] { for panel in [false, true] {
+                let one = provide { Ruler.System } { deck.scene(View { page, panel }) }
+                for z in 0..one.zones.len() + 1 { Cocoa.release(provide { ContrastAsk.Fixed(.None) } { scene_picture(one, z) } ?? return assert false); drawn += 1 }
+            } }
+        }
+        assert drawn > 12
+    }
+}
+
+test "a long name leaves the mark of a plugin its place, on its page, its tiles and the spending" {
+    let wide = std.text.join(Vec.filled(40, "W"), "")
+    for name in ["Acme", "Claude: your sign-in ended, see Terminal", wide] {
+        for other in [false, true] {
+            let s = with_acme()
+            s.plugins[0].name = menu_name(name)
+            // Without a provider the page has no tiles, so its header names it.
+            if !other { s.providers = [] }
+            let r = acme_report(2.5)
+            let pages = menu_pages(s)
+            let page = provide { Ruler.Even } { menu_deck(pages, [r.clone()], [], PLUG_NOW, s, false).scene(View { page: pages.len() }) }
+            let seen = false
+            for i in page.items { if i.shape is .Words { at, text, .. } { if text.starts_with("Plugin acme-usage") {
+                seen = at.w >= provide { Ruler.Even } { Ruler.width("Plugin acme-usage", 11.0, REGULAR) } && at.x + at.w <= CARD
+            } } }
+            assert seen
+            if !other { continue }
+            // Its tile with figures between two others, its small one without, and the list of who spent.
+            for has in [true, false] {
+                let reports: Vec<Report> = if has { [Report { provider: "codex", ..r.clone() }, Report { provider: "claude", ..r.clone() }, r.clone()] } else { [] }
+                let all = provide { Ruler.Even } { menu_deck(pages, reports, [], PLUG_NOW, s, false).scene(View { page: 1 }) }
+                assert texts_of(all).split("|").contains("Plugin") && all.spoken.contains(", plugin") && drawable(all)
+            }
+            let spent = provide { Ruler.Even } { spending_scene(Settings { providers: shown_ids(s), plugins: s.plugins.clone() }, [r], "2026-12-30") } ?? return assert false
+            assert texts_of(spent).contains("|Plugin · ${s.plugins[0].name}|") && drawable(spent)
+        }
+    }
+    let long = with_acme()
+    long.providers = []
+    long.plugins[0].id = std.text.join(Vec.filled(64, "a"), "")
+    let page = provide { Ruler.Even } { menu_deck(menu_pages(long), [], [], PLUG_NOW, long, false).scene(View { page: 1 }) }
+    for i in page.items { if i.shape is .Words { at, text, .. } { if text == "Acme Usage" { assert at.w >= 60.0 } } }
+}
+
+test "accents of a plugin's texts do not pile up, and every text of its charts is cut" {
+    let pile = std.text.join(Vec.filled(30, "\u{0301}"), "")
+    assert foreign("a${pile}b", 40) == "a\u{0301}\u{0301}b" && foreign("${pile}a", 40) == "\u{0301}\u{0301}a"
+    assert foreign("one\u{0085}two\u{009b}three", 40) == "one two three"
+    // What is cut stays the same when it is cut again, or a name would never pass as a valid one.
+    let gap = "${std.text.join(Vec.filled(39, "x"), "")} y"
+    assert foreign(foreign(gap, 40), 40) == foreign(gap, 40) && valid_shown(ShownPlugin { name: menu_name(gap), ..acme() })
+    // Vietnamese and Thai need two, and an emoji keeps its parts.
+    for text in ["e\u{0302}\u{0301}", "\u{0e01}\u{0e34}\u{0e48}", "\u{1f469}\u{200d}\u{1f4bb}", "Zoë"] { assert foreign(text, 40) == text }
+    let long = "a$pile\n${std.text.join(Vec.filled(119, "x"), "")}"
+    let u = Snapshot { details: [Section { chart: .Some(Chart { title: .Some(long.clone()), unit: .Some(long.clone()), points: [Point { label: long.clone(), value: 1.0 }] }) }] }
+    let done = tame(u, "2026-12-30")
+    let c = done.details[0].chart.clone() ?? return assert false
+    let texts: Vec<str> = [c.title.clone() ?? "", c.unit.clone() ?? "", c.points[0].label.clone()]
+    for text in texts { assert text.starts_with("a\u{0301}\u{0301} x") && text.len() < 130 }
+    assert texts[1].len() < 30 && texts[2].len() < 70 && c.points[0].value == 1.0
+}
+
+test "while names are hidden, a report of a plugin that is not on keeps its figures and none of its texts" {
+    let v = veil_of(Settings { providers: ["codex"], hidePersonal: true })
+    let h = History { historyDays: 30.0, historyLabel: "Costs of Ann", windowEnd: "2026-12-29", entries: [Entry { date: "2026-12-29", model: .Some("ann-model"), cost: 2.5, requests: 1.0 }] }
+    let u = Snapshot { primary: .Some(Limit { usedPercent: 40.0, windowMinutes: .Some(300.0), resetsAt: .Some(PLUG_NOW + 9000000.0), title: .Some("Ann's limit"), resetDescription: .Some("for Ann"), quotaUnit: .Some("Ann unit") }), cost: .Some(Cost { used: 1.0, limit: 2.0, period: .Some("Ann's budget"), note: .Some("Ann") }), costUsage: .Some(h.clone())
+        identity: .Some(Identity { email: .Some("ann@example.com"), organization: .Some("Ann Inc"), loginMethod: .Some("Ann plan") }), details: [Section { title: .Some("Ann"), rows: [Row { label: "Ann", value: "Ann" }] }]
+        extraWindows: [Extra { id: "ann", title: "Ann extra", window: Limit { usedPercent: 7.0 }, usageKnown: true }] }
+    let r = Report { provider: "plugin:gone-away", at: PLUG_NOW, usage: .Some(u), error: "The plugin says: Ann secret", hint: "Ann hint" }
+    let got = v.report(r)
+    let gu = got.usage ?? return assert false
+    let primary = gu.primary ?? Limit { usedPercent: 0.0 }
+    let cost = gu.cost ?? Cost { used: 0.0 }
+    let ch = gu.costUsage ?? h.clone()
+    let text = std.json.encode(got)
+    assert got.error == "The plugin reported a problem. The full message is hidden." && got.hint.is_empty() && gu.identity.is_none() && gu.details.len() == 0
+    assert primary.title == .Some("Session") && primary.resetDescription.is_none() && primary.quotaUnit.is_none()
+    assert cost.period.is_none() && cost.note.is_none() && gu.extraWindows.len() == 1 && gu.extraWindows[0].title == "Limit 4" && gu.extraWindows[0].id == "limit-4"
+    assert ch.historyLabel == "Last 30 days" && ch.entries.len() == 1 && ch.entries[0].model == .Some("Model 1") && ch.entries[0].cost == 2.5
+    assert primary.usedPercent == 40.0 && !text.contains("Ann") && !text.contains("ann") && !text.contains("The plugin says")
+}
+
+test "a history with a date before 2000 or no date is dropped cleanly" {
+    for end in ["0001-01-01", "1999-12-31", "not-a-date", ""] {
+        let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: end.clone(), entries: [Entry { date: "2026-12-30", cost: 5.0, requests: 1.0 }] }
+        let got = tame(Snapshot { costUsage: .Some(h) }, "2026-12-30").costUsage ?? return assert false
+        assert got.entries.is_empty() && got.windowEnd == "2026-12-30" && got.historyDays == 30.0
+    }
+    let h = History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: "2026-12-30", entries: [Entry { date: "0001-01-01", cost: 5.0, requests: 1.0 }, Entry { date: "2026-12-30", cost: 2.0, requests: 1.0 }] }
+    let good = tame(Snapshot { costUsage: .Some(h) }, "2026-12-30").costUsage ?? return assert false
+    assert good.entries.len() == 1 && good.entries[0].date == "2026-12-30"
+}

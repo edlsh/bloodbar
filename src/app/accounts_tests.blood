@@ -167,6 +167,58 @@ test "removing an account in the settings window deletes its keys first" {
     }
 }
 
+test "Droid uses the member's Standard limit and reports actual FSC separately" {
+    provide { std.sys.Host } {
+        let key: Vec<(str, str)> = [("FACTORY_API_KEY", "member"), ("SOURCE_MODE", "api")]
+        let usage = reply_to("/subscription/usage", r#"{"userId":"u","usage":{"startDate":1796112000000,"endDate":1798790399999,"standard":{"userTokens":750000,"userLimit":1000000,"totalAllowance":9007199254740991,"usedRatio":0},"premium":{"usedRatio":0.25}}}"#)
+        let ledger = reply_to("/cost/me/query?queryKey=cost_summary&startDate=2026-12-01&endDate=2026-12-28", r#"{"data":[{"fsc":812345}],"meta":{"org_id":"org_test"}}"#)
+        let u = run_case("factory", key, [acc_me_plan("enterprise", ""), usage.clone(), ledger])?
+        let l = u.primary.clone() ?? Limit { usedPercent: -1.0 }
+        assert l.usedPercent == 75.0 && l.quotaUsed == .Some(750000.0) && l.quotaLimit == .Some(1000000.0)
+        assert l.windowMinutes == .Some(44640.0) && l.resetsAt == .Some(1798790399999.0) && (l.resetDescription ?? "").contains("750,000")
+        assert (u.secondary ?? Limit { usedPercent: -1.0 }).usedPercent == 25.0
+        assert row_of(u, "FSC used") == "812,345"
+        // A refused cost report must keep the real quota, without inventing a credit total.
+        let plain = run_case("factory", key, [acc_me_plan("enterprise", ""), usage, CaseReply { matches: "/cost/me/query", status: 403, body: "{}" }])?
+        assert (plain.primary ?? Limit { usedPercent: -1.0 }).usedPercent == 75.0 && row_of(plain, "FSC used").is_empty()
+    }
+}
+test "Droid verifies a service key and only uses that service account's usage" {
+    provide { std.sys.Host } {
+        let key: Vec<(str, str)> = [("FACTORY_API_KEY", "robot"), ("SOURCE_MODE", "api")]
+        let refused = CaseReply { matches: "/app/auth/me", status: 401, body: "{}" }
+        let who = reply_to("/cli/whoami", r#"{"principalKind":"service","userId":"sa_test","orgId":"org_test","isEnterprise":true}"#)
+        let usage = reply_to("/subscription/usage", r#"{"userId":"sa_test","usage":{"standard":{"userTokens":4200,"userLimit":10000},"endDate":1798790399999}}"#)
+        let ledger = reply_to("/cost/me/query", r#"{"data":[{"fsc":4321}],"meta":{"org_id":"org_test"}}"#)
+        let u = provide { Http.Script([refused.clone(), who.clone(), usage.clone(), ledger], "Bearer robot"), Tool.Fixed([], []), Memory.Fixed([]) } {
+            run_provider("factory", ACC_NOW, "UTC", set_of(key), [])?
+        }
+        let i = u.identity ?? Identity {}
+        assert u.via == .Some("api") && i.accountID == .Some("sa_test") && i.email.is_none() && i.loginMethod == .Some("Service account")
+        assert (u.primary ?? Limit { usedPercent: -1.0 }).usedPercent == 42.0 && row_of(u, "FSC used") == "4,321"
+        let human = reply_to("/cli/whoami", r#"{"principalKind":"human","userId":"u","orgId":"org_test"}"#)
+        assert acc_kind(try run_case("factory", key, [refused.clone(), human, usage])) == "authentication-expired"
+        for body in [r#"{"userId":"other","usage":{"standard":{"userTokens":1}}}"#, r#"{"userId":"sa_test","usage":{}}"#] {
+            assert (try run_case("factory", key, [refused.clone(), who.clone(), reply_to("/subscription/usage", body)])).is_err()
+        }
+    }
+}
+test "Droid sums reported credits once for personal sessions opened this UTC month" {
+    provide { std.sys.Host } {
+        let key: Vec<(str, str)> = [("FACTORY_API_KEY", "mine")]
+        let limits = reply_to("/billing/limits", r#"{"usesTokenRateLimitsBilling":true,"limits":{"standard":{"fiveHour":{"usedPercent":12},"monthly":{"usedPercent":39}}}}"#)
+        let first = reply_to("/v0/sessions?", r#"{"sessions":[{"sessionId":"old","createdAt":1796083199999,"factoryCredits":10000},{"sessionId":"a","createdAt":1796083200000,"factoryCredits":1250},{"sessionId":"sub","parent_session_id":"a","createdAt":1796083200001,"factoryCredits":300}],"pagination":{"hasMore":true,"nextCursor":"next"}}"#)
+        let last = reply_to("cursor=next", r#"{"sessions":[{"sessionId":"a","createdAt":1796083200000,"factoryCredits":1250},{"sessionId":"b","createdAt":1796083200002,"factoryCredits":37}],"pagination":{"hasMore":false,"nextCursor":null}}"#)
+        let u = run_case("factory", key, [acc_me_plan("max", ""), limits.clone(), last, first.clone()])?
+        assert (u.tertiary ?? Limit { usedPercent: -1.0 }).usedPercent == 39.0
+        assert row_of(u, "Session FSC") == "1,287" && row_of(u, "FSC used").is_empty()
+        for tail in [first.clone(), reply_to("cursor=next", r#"{"sessions":[{"sessionId":"b","createdAt":1796083200002}],"pagination":{"hasMore":false}}"#)] {
+            let incomplete = run_case("factory", key, [acc_me_plan("max", ""), limits.clone(), tail.clone(), first.clone()])?
+            assert row_of(incomplete, "Session FSC").is_empty()
+        }
+    }
+}
+
 test "Droid shows the plan, the runtime of its computers and an organization's own limit" {
     provide { std.sys.Host } {
         let limits = reply_to("/billing/limits", "{\"usesTokenRateLimitsBilling\":true,\"overagePreference\":\"droidCore\",\"limits\":{\"standard\":{\"fiveHour\":{\"usedPercent\":1,\"secondsRemaining\":60},\"weekly\":{\"usedPercent\":16,\"secondsRemaining\":3600}}}}")

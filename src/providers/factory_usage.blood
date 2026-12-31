@@ -1,0 +1,119 @@
+namespace bloodbar
+
+// The app's profile is for people. The extended CLI identity also names the service account that owns a key.
+priv fn factory_service(ctx: Ctx, token: str) -> Option<(str, str)> needs { Net } {
+    let r = ctx.send(factory_ask("https://api.factory.ai/api/cli/whoami", "", token).with("X-Factory-Whoami-Extended", "true")) ?? return .None
+    if r.status != 200 { return .None }
+    let d = r.doc() ?? return .None
+    let j = J.of(d)
+    if j.get("principalKind").text() != .Some("service") { return .None }
+    let id = j.get("userId").text() ?? return .None
+    let org = j.get("orgId").text() ?? return .None
+    if id == token { return .None }
+    .Some((id, org))
+}
+
+priv fn factory_amount(used: f64, cap: f64) -> str { "${number(used)} of ${compact(cap)} credits" }
+
+// The organization's ratio can be zero even when the member has almost exhausted an individual allowance.
+priv fn factory_quota(j: J, start: Option<f64>, end: Option<f64>) -> Option<Limit> {
+    if !j.is_obj() { return .None }
+    let cap = j.get("userLimit").count() ?? 0.0
+    let used = j.get("userTokens").count()
+    if cap > 0.0 && cap < MAX_SAFE {
+        let n = used ?? return .None
+        let until = end ?? 0.0
+        let minutes = round((until - (start ?? until)) / 60000.0)
+        return .Some(Limit {
+            usedPercent: pct(n, cap), resetsAt: end, quotaLimit: .Some(cap), quotaUsed: used, quotaUnit: .Some("credits")
+            windowMinutes: if minutes > 0.0 { .Some(minutes) } else { .None }
+            resetDescription: .Some(factory_amount(n, cap))
+        })
+    }
+    // An unlimited pool without a share has no percentage bar.
+    if j.get("totalAllowance").num() == .Some(MAX_SAFE) && (j.get("usedRatio").num() ?? 0.0) == 0.0 { return .None }
+    .Some(Limit { usedPercent: factory_share(j), resetsAt: end })
+}
+
+priv fn factory_subscription(ctx: Ctx, base: str, owner: str, service: bool, cookies: str, token: str, mut out: Snapshot) needs { Net } fails { Failure } {
+    let suffix = if service || owner.is_empty() { "" } else { "&userId=${encode(owner)}" }
+    let r = factory_get(ctx, "$base/api/organization/subscription/usage?useCache=true$suffix", cookies, token, false)?
+    let bad = garbled("Could not read the usage of this Factory account.")
+    let d = r.json(bad)?
+    let j = J.of(d)
+    let u = j.get("usage")
+    if service && (j.get("userId").text() != .Some(owner.clone()) || u.get("standard").get("userTokens").count().is_none()) { fail bad }
+    let start = u.get("startDate").int64()
+    let end = u.get("endDate").int64()
+    out.primary = factory_quota(u.get("standard"), start, end)
+    out.secondary = factory_quota(u.get("premium"), start, end)
+    if out.primary.is_none() && out.secondary.is_none() {
+        let used = u.get("standard").get("userTokens").count() ?? fail bad
+        out.details.push(Section { rows: [Row { label: "Standard used", value: number(used), usageValue: .Some(used) }] })
+    }
+}
+
+// The authenticated user's Factory Standard Credits are a separate figure from the subscription limit.
+priv fn factory_month(ctx: Ctx, cookies: str, token: str, org: str) -> Option<f64> needs { Net } {
+    let end = iso_day(ctx.now)
+    let start = "${end[0..7]}-01"
+    let url = "https://api.factory.ai/api/v1/analytics/cost/me/query?queryKey=cost_summary&startDate=$start&endDate=$end"
+    let r = ctx.send(factory_ask(url, cookies, token).within(5).if_time()) ?? return .None
+    if r.status != 200 { return .None }
+    let d = r.doc() ?? return .None
+    let j = J.of(d)
+    let meta = j.get("meta")
+    if !org.is_empty() && meta.get("org_id").text() != .Some(org.clone()) { return .None }
+    if (meta.get("start_date").text() ?? start) != start || (meta.get("end_date").text() ?? end) != end { return .None }
+    let rows = j.get("data").list()
+    if rows.len() != 1 { return .None }
+    rows[0].get("fsc").count()
+}
+
+// Individual plans have no analytics ledger. Each root session reports its own lifetime FSC including its children.
+// A session can move between pages. Count it once, only if it began this month, and never show a partial page sum.
+priv fn factory_sessions(ctx: Ctx, cookies: str, token: str) -> Option<f64> needs { Net } {
+    let today = civil(ctx.now)
+    let start = utc(today.year, today.month, 1)
+    let url = "https://api.factory.ai/api/v0/sessions?limit=100&excludeSubagents=true&updatedAfter=${fixed(start, 0)}&updatedBefore=${fixed(ctx.now, 0)}"
+    let seen: Set<str> = Set.new()
+    let cursors: Set<str> = Set.new()
+    let suffix = ""
+    let total = 0.0
+    for _ in 0..20 {
+        let r = ctx.send(factory_ask("$url$suffix", cookies, token).within(5).if_time()) ?? return .None
+        if r.status != 200 { return .None }
+        let d = r.doc() ?? return .None
+        let j = J.of(d)
+        let sessions = j.get("sessions")
+        if !sessions.is_list() { return .None }
+        for x in sessions.list() {
+            if x.get("parent_session_id").text().is_some() { continue }
+            let created = x.get("createdAt").count() ?? return .None
+            if created < start || created > ctx.now { continue }
+            let id = x.get("sessionId").text() ?? return .None
+            if !seen.insert(id) { continue }
+            total += x.get("factoryCredits").count() ?? return .None
+            if total > MAX_SAFE { return .None }
+        }
+        let page = j.get("pagination")
+        if page.get("hasMore").is_false() { return if seen.is_empty() { .None } else { .Some(total) } }
+        if !page.get("hasMore").is_true() { return .None }
+        let cursor = page.get("nextCursor").text() ?? return .None
+        if cursor.len() > 2048 || !cursors.insert(cursor.clone()) { return .None }
+        suffix = "&cursor=${encode(cursor)}"
+    }
+    .None
+}
+
+priv const FACTORY_FSC: str = "FSC used"
+priv const FACTORY_SESSION_FSC: str = "Session FSC"
+priv fn factory_credits(ctx: Ctx, cookies: str, token: str, org: str, personal: bool, mut out: Snapshot) needs { Net } {
+    if !ctx.wants_extra() { return }
+    let amount = if personal { factory_sessions(ctx, cookies, token) } else { factory_month(ctx, cookies, token, org) }
+    let n = amount ?? return
+    let month = MONTHS[(civil(ctx.now).month - 1).to_u64()]
+    let title = if personal { "Sessions started in $month (UTC)" } else { "$month (UTC)" }
+    let label = if personal { FACTORY_SESSION_FSC.clone() } else { FACTORY_FSC.clone() }
+    out.details.push(section(title, [Row { label, value: number(n), usageValue: amount }]))
+}

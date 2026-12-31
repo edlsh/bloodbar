@@ -27,6 +27,10 @@ pub struct Report {
     retry: Option<f64> = .None
     // When the last check failed, if the figures are kept from an earlier one. `at` is the time of the figures.
     @std.Json(omit_empty) tried: Option<f64> = .None
+    // The kind of a first failed check that is not shown yet, because the next one may work.
+    @std.Json(omit_empty) missed: str = ""
+    // Whether the user started this check, who then wants to see that it failed.
+    @std.Json(omit_empty) hand: Option<bool> = .None
     // Whose figures could not be read, where that can change from one check to the next. See same_owner.
     @std.Json(omit_empty) owner: str = ""
     // The key's turn when the check began, see turn_key, and after a "|" the mark of a key from the environment, or of Copilot's token.
@@ -107,6 +111,9 @@ pub fn chosen_routes(w: Wiring, mode: str, r: Resolved) -> Vec<Route> {
     }
     out
 }
+// In BloodBar's own folder for an added account nobody uses the tool, so only a new sign-in helps, and it replaces no other. In a folder
+// that the user chose, the tool renews it as usual.
+priv fn own_remedy(f: Failure, at: Place) -> Remedy { if f.way == .Use && at.managed { .SignIn } else { f.way } }
 // What helps when an account with a chosen folder needs a sign-in of that folder, or "" for all others. BloodBar signs nobody in there.
 priv fn folder_advice(f: Failure, w: Wiring, s: Settings, typed: bool) -> str {
     // A source that is explicitly the browser or an API key does not use the folder's sign-in.
@@ -137,8 +144,8 @@ priv fn explain(f: Failure, w: Wiring, locked: bool, hint: str, folder: str = ""
         "rate-limited" if w.kind() == "claude" && !f.message.contains("claude.ai") => "Anthropic limits how often a sign-in may ask for its usage, and other apps with the same sign-in count too. BloodBar asks again by itself."
         // The advice to open the tool would renew the main account.
         "authentication-expired" if !folder.is_empty() && (f.way == .Use || f.message.contains("`")) => folder.clone()
-        // The services' advice names commands, which would sign in the main account.
-        "authentication-expired" | "missing-credential" if w.added() && f.message.contains("`") => "${if f.kind == "missing-credential" { "Not signed in." } else { "The sign-in has ended." }} Open ${w.name} in BloodBar's Settings and choose Sign In."
+        // The services' advice names commands or an app, which would sign in or renew the main account.
+        "authentication-expired" | "missing-credential" if w.added() && (f.message.contains("`") || f.message.contains(" once")) => "${if f.kind == "missing-credential" { "Not signed in." } else { "The sign-in has ended." }} Open ${w.name} in BloodBar's Settings and choose Sign In."
         // In a terminal the command would say something about the main account.
         "api-failure" if w.added() && f.message.contains(" Run `") => f.message[0..f.message.find(" Run `") ?? 0].clone()
         _ => f.message.clone()
@@ -172,8 +179,9 @@ pub fn cost_history(c: CostReport, today: str) -> Option<History> {
 pub fn costs_note(r: Report) -> str { if r.costs is .Some(h) { h.note.clone() ?? "" } else { "" } }
 /// What the logs add up to, for people to read. An entry that only counts requests which never finished has no day or model to show: it
 /// would stretch a chart to an old day and add lines of $0.00. The snapshot and the JSON keep it.
-pub fn shown_costs(r: Report) -> Option<History> {
-    let h = r.costs.clone() ?? return .None
+pub fn shown_costs(r: Report) -> Option<History> { with_use(r.costs) }
+pub fn with_use(all: Option<History>) -> Option<History> {
+    let h = all.clone() ?? return .None
     h.entries.retain { e => e.cost != 0.0 || e.inputTokens + e.outputTokens > 0.0 || e.requests > 0.0 }
     if h.entries.is_empty() { .None } else { .Some(h) }
 }
@@ -194,6 +202,7 @@ priv fn refresh_prices(folder: str) needs { Http, std.sys.Fs, std.sys.Clock } {
 /// The folders for a scan that the environment or the settings name.
 pub fn cost_env(id: str, s: Settings, at: Place) -> Vec<Header> {
     let out = if more_costs(kind_of(id)) { more_env(id, s, at) } else { [] }
+    if id == OCX { let value = at.var("OPENCODEX_HOME"); if !value.is_empty() { out.push(header("OPENCODEX_HOME", at.path(value))) } }
     for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] { let value = at.var(name); if !value.is_empty() { out.push(Header { name: name.clone(), value }) } }
     out
 }
@@ -221,9 +230,17 @@ pub fn scan_costs(mut r: Report, at: Place, base: Place, s: Settings) needs { Ht
     let zone = zone_name()
     let env = cost_env(id, s, at)
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
-    let c = cost_scan(id, mark, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, room(at.until, (COST_BUDGET * 1000000.0).to_u64()).to_f64() / 1000000.0, owners)
+    let budget = room(at.until, (COST_BUDGET * 1000000.0).to_u64()).to_f64() / 1000000.0
+    let own = id == "codex" || id == "claude" || more_costs(id)
+    let c = if own { cost_scan(id, mark, at.home, at.folder, env, now, zone, ACTIVITY_DAYS, budget, owners) } else { CostReport {} }
+    let proxied = ocx_counts(r.provider, s)
+    if proxied {
+        let through = cost_scan(OCX, "", at.home, at.folder, cost_env(OCX, s, at), now, zone, ACTIVITY_DAYS, budget, CostOwn {}, id)
+        c = ocx_beside(c, through, ocx_alone(s) && id == "codex")
+    }
     let today = cost_day_name(now, zone)
     r.take_costs(c, today)
+    if r.costs is .Some(h) { if proxied { let marked = h.clone(); marked.proxied = .Some(true); r.costs = .Some(marked) } }
 }
 /// Keeps what a scan found.
 pub fn Report.take_costs(mut r: Report, c: CostReport, today: str) {
@@ -238,7 +255,8 @@ pub fn Report.take_costs(mut r: Report, c: CostReport, today: str) {
 /// `by_hand` means that the user asked for new figures now, also where an answer costs money.
 /// Call fetch_report, which also keeps the notes.
 pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand: bool, mut keys: BrowserKeys) -> Report needs { Vault, Net, Crypt, Notes } {
-    let out = Report { provider: id.clone(), at: now_ms() }
+    // The user also waits for the answer after a Keychain prompt.
+    let out = Report { provider: id.clone(), at: now_ms(), hand: if by_hand || !approval.is_empty() { .Some(true) } else { .None } }
     let .Some(w) = wiring(id) else { out.kind = "missing-credential"; out.error = "Unknown provider"; return out }
     // Its key could also manage the organization, so no check looks for it before the user turned this on.
     if w.kind() == "claudeapi" && !s.providers.contains(id) { out.kind = "api-failure"; out.error = "${w.name} is off. BloodBar uses its key only after you turn it on."; return out }
@@ -254,7 +272,8 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
         let words = lost_words(at, if w.kind() == "grok" { "grok" } else { "agy" }, s)
         if !words.is_empty() { r.refused = .Some(api("$words${if w.kind() == "antigravity" && mode != "cli" { talks_words(at) } else { "" }}")) }
     }
-    let found = if r.refused.is_none() && !key_first(w.kind(), r) { find_sessions(w, s, mut r, at, mut keys) } else { Found {} }
+    // claude.ai's additions come later, see claude_additions.blood. These figures never wait for a browser.
+    let found = if r.refused.is_none() && !key_first(w.kind(), r) && !claude_adds(w, s) { find_sessions(w, s, mut r, at, mut keys) } else { Found {} }
     note_browsers(found.browsers)
     out.approvals = r.items.clone()
     for item in r.older { out.approvals.push(item.clone()) }
@@ -270,7 +289,7 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
         note_source(route.id, got, started)
         match got {
             .Ok(x) => {
-                out.hint = missing_hint(w, s, r, found, x, cookies_on(w, s))
+                out.hint = if route.id == CLAUDE_WEB { claude_extras_why() } else { missing_hint(w, s, r, found, x, cookies_on(w, s)) }
                 // A browser that is still locked can have better figures than these.
                 if !mimo_stands_in(x) { out.approvals = r.older.clone() }
                 if x.setback is .Some(b) { x.setback = .Some(Setback { kind: b.kind.clone(), message: explain(Failure { kind: b.kind.clone(), message: b.message.clone() }, w, r.locked, found.hint) }) }
@@ -292,6 +311,7 @@ pub fn report_with_notes(id: str, s: Settings, at: Place, approval: str, by_hand
         }
     }
     let f = worst ?? missing("")
+    f.way = own_remedy(f, at)
     out.kind = f.kind.clone()
     out.owner = f.owner.clone()
     let advice = folder_advice(f, w, s, r.typed)
@@ -324,12 +344,24 @@ pub fn window_line(w: Limit, label: str, now: f64, show_used: bool) -> str {
 }
 pub fn money_in(x: f64, code: str) -> str { if code == "Credits" { "${number_in(x, 0, 2)} credits" } else { currency(x, code) } }
 /// Whether this is less than a cent. When a sum leaves use out as well, it says nothing: "over $0.00" would look like free use.
-pub fn under_cent(sum: f64) -> bool { sum * 100.0 + 0.000001 < 1.0 }
+pub fn under_cent(sum: f64) -> bool { sum >= 0.0 && sum * 100.0 + 0.000001 < 1.0 }
 /// A sum in which requests without a known price are missing: "over $5.00", or "no known price" when it has nothing else.
 pub fn short_cost(sum: f64, code: str) -> str {
     if under_cent(sum) { return NO_PRICE.clone() }
     // Rounded up, it could be more than what was spent. A sum in binary can be a little below the cent that it stands for.
     "over ${money_in(std.f64.floor(sum * 100.0 + 0.000001) / 100.0, code)}"
+}
+/// An amount to which something may still come: "over $5.00", or "cost not known yet" while there is nothing else.
+pub fn cost_so_far(sum: f64, code: str, incomplete: bool) -> str {
+    if !incomplete { money_in(sum, code) } else if sum == 0.0 { NO_COST_YET.clone() } else { short_cost(sum, code) }
+}
+pub const NO_COST_YET: str = "cost not known yet"
+pub fn Cost.so_far(c: Cost) -> str { c.amount() }
+/// "$5.00 used", or only that nobody knows it yet. `brief` leaves out the cents of large amounts.
+pub fn Cost.used_words(c: Cost, brief: bool) -> str {
+    if c.incomplete == .Some(true) { let text = c.so_far(); return if text == NO_COST_YET { text } else { "$text used" } }
+    let text = if c.is_short() { if brief { over_money(c.used, c.currency, 1000.0) } else { c.so_far() } } else if brief { spent_short(c.used, true, c.currency) } else { c.so_far() }
+    "$text used"
 }
 /// What these days cost, in words.
 pub fn history_cost(h: History) -> str {
@@ -342,10 +374,13 @@ pub fn history_cost(h: History) -> str {
 pub fn over_money(sum: f64, code: str, whole: f64) -> str { if sum >= whole { "over ${money_in(std.f64.floor(sum + 0.000001), code).replace(".00", "")}" } else { short_cost(sum, code) } }
 pub fn Cost.is_short(c: Cost) -> bool { c.short == .Some(true) }
 /// What was used, and that it was more when some of it has no known price.
-pub fn Cost.amount(c: Cost) -> str { if c.is_short() { short_cost(c.used, c.currency) } else { money_in(c.used, c.currency) } }
+pub fn Cost.amount(c: Cost) -> str {
+    if c.incomplete == .Some(true) { return cost_so_far(c.used, c.currency, true) }
+    if c.is_short() { short_cost(c.used, c.currency) } else { money_in(c.used, c.currency) }
+}
 priv fn cost_line(c: Cost) -> str {
     let parts: Vec<str> = []
-    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(c.amount()) }
+    if c.limit > 0.0 { parts.push("${money_in(c.used, c.currency)} of ${money_in(c.limit, c.currency)}") } else if c.balance != .Some(c.used) { parts.push(c.so_far()) }
     if c.balance is .Some(b) { parts.push("${money_in(b, c.currency)} left") }
     if c.note is .Some(t) { parts.push(t.clone()) }
     "${c.period ?? "Spend"}  ${std.text.join(parts, "  ·  ")}"
@@ -372,9 +407,9 @@ pub fn lines_for(r: Report, w: Wiring, now: f64, show_used: bool) -> Lines {
         if out.main.len() == 0 { for x in d.rows { if out.main.len() < 3 { out.main.push("${x.label}  ${x.value}") } } }
         out.more.push(d.clone())
     }
-    if u.costUsage is .Some(h) {
+    if u.costUsage.is_some() { if all_costs(r) is .Some(h) {
         out.more.push(section(h.historyLabel, [row("Cost", history_cost(h))]))
-    }
+    } }
     for d in switcher_sections(r, now, show_used) { out.more.push(d.clone()) }
     let who: Vec<str> = []
     if u.identity is .Some(i) { for x in [plan_of(w.kind(), u), i.organization.clone(), i.email.clone()] { if x is .Some(s) { who.push(s.clone()) } } }
@@ -397,7 +432,7 @@ pub fn main_figure(r: Report, now: f64, show_used: bool) -> str {
         if (w.resetsAt ?? std.f64.INFINITY) <= now { continue }
         return percent_text(w.usedPercent, show_used)
     }
-    if u.cost is .Some(c) { return if c.balance is .Some(b) { money_in(b, c.currency) } else { c.amount() } }
+    if u.cost is .Some(c) { return if c.balance is .Some(b) { money_in(b, c.currency) } else if c.so_far() == NO_COST_YET { "–" } else { c.so_far() } }
     for d in u.details { for x in d.rows { return first_chars(x.value, 16) } }
     "–"
 }

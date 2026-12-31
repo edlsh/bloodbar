@@ -1,0 +1,263 @@
+namespace bloodbar
+
+// What went through OpenCodex, a proxy that serves Codex with models of other providers. It writes a line for each request into one
+// file. A later line with the same name replaces an earlier one.
+
+/// `priced` is false when a price could not be right, `empty` when the line has no tokens at all, and `failed` when the service refused the
+/// request. `reasoning` is a part of `output`.
+pub struct OcxUse {
+    key: u64, at: f64, provider: str, model: str, session: str = "", priced: bool = false, empty: bool = false, failed: bool = false
+    input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0
+}
+/// `next`: where to go on reading. The last line may still grow, so it is read again. `lost`: complete lines that could not be read.
+pub struct OcxRead { uses: Vec<OcxUse> = [], next: u64 = 0, sure: bool = true, lost: u64 = 0 }
+
+priv const OCX_ROUTES: [str; 8] = ["deepseek", "kimi-coding", "kimi-for-coding", "nous", "openai", "opencode", "opencode-free", "opencode-go"]
+priv fn ocx_prefix(model: str) -> str { let s = trim(model); s[0..s.find("/") ?? 0].lower() }
+/// Whose prices apply. Older versions called every request "openai" and put the real route in front of the model. Elsewhere the part
+/// before the "/" is only the vendor of a model that somebody else serves.
+pub fn ocx_route(provider: str, model: str) -> str {
+    let p = trim(provider).lower()
+    let route = ocx_prefix(model)
+    if p == "openai" && OCX_ROUTES.any({ x => x == route }) { route } else { p }
+}
+/// The provider in BloodBar whose subscription served the request, or "".
+pub fn ocx_owner(provider: str, model: str) -> str {
+    match ocx_route(provider, model) {
+        "openai" => "codex"
+        "opencode-go" => "opencodego"
+        "kimi-coding" | "kimi-for-coding" => "kimi"
+        "deepseek" => "deepseek"
+        "nous" => "nous"
+        _ => ""
+    }
+}
+
+priv fn ocx_text(b: [u8], s: CostSpan) -> str { trim(s.text(b)) }
+priv fn ocx_time(b: [u8], s: CostSpan) -> Option<f64> {
+    let x = if s.is_text(b) { to_number(ocx_text(b, s)) } else { s.num(b) ?? return .None }
+    if !std.f64.is_finite(x) { return cost_time(b, s) }
+    if x <= 0.0 { return .None }
+    let at = if x >= 1000000000000.0 { x } else { x * 1000.0 }
+    if valid_date(at) { .Some(at) } else { .None }
+}
+// A count, or nothing when it is missing, negative or too large to be one.
+priv fn ocx_count(b: [u8], s: CostSpan) -> Option<f64> {
+    let x = std.f64.trunc(s.num(b) ?? return .None)
+    if x >= 0.0 && x <= MAX_SAFE { .Some(x + 0.0) } else { .None }
+}
+// A request the service refused without tokens. 499 is a client that closed the request itself, which may have spent tokens.
+priv fn ocx_failed(code: f64) -> bool { code >= 400.0 && code != 499.0 }
+pub fn ocx_line(b: [u8]) -> Option<OcxUse> {
+    let s = cost_whole(b)
+    let id = ocx_text(b, s.get(b, "requestId"))
+    let provider = ocx_text(b, s.get(b, "provider"))
+    let model = ocx_text(b, s.get(b, "model"))
+    if id.is_empty() || provider.is_empty() || model.is_empty() { return .None }
+    let at = ocx_time(b, s.get(b, "timestamp")) ?? return .None
+    let out = OcxUse { key: cost_hash(id), at, provider, model, session: ocx_text(b, s.get(b, "conversationId")), failed: ocx_failed(s.get(b, "status").num(b) ?? 0.0) }
+    let u = s.get(b, "usage")
+    let input = ocx_count(b, u.get(b, "inputTokens"))
+    let output = ocx_count(b, u.get(b, "outputTokens"))
+    let read = ocx_count(b, u.get(b, "cacheReadInputTokens"))
+    if read.is_none() { read = ocx_count(b, u.get(b, "cachedInputTokens")) }
+    let written = ocx_count(b, u.get(b, "cacheCreationInputTokens"))
+    if input.is_none() && output.is_none() && read.is_none() && written.is_none() {
+        // Only a sum: these are tokens, but nobody knows of which kind.
+        let total = ocx_count(b, s.get(b, "totalTokens"))
+        if total.is_none() { total = ocx_count(b, u.get(b, "totalTokens")) }
+        out.input = total ?? 0.0
+        out.empty = total.is_none()
+        return .Some(out)
+    }
+    out.input = input ?? 0.0
+    out.output = output ?? 0.0
+    out.cached = read ?? 0.0
+    out.written = written ?? 0.0
+    out.reasoning = least(ocx_count(b, u.get(b, "reasoningOutputTokens")) ?? 0.0, out.output)
+    // OpenAI counts cached and written tokens as input too; the others count them apart.
+    if ocx_route(out.provider, out.model) == "openai" && input.is_some() {
+        out.cached = least(out.cached, out.input)
+        out.written = least(out.written, out.input - out.cached)
+        out.input -= out.cached + out.written
+    }
+    let status = ocx_text(b, s.get(b, "usageStatus"))
+    out.priced = (status == "reported" || status == "estimated") && input.is_some() && output.is_some()
+    .Some(out)
+}
+
+pub fn ocx_path(home: str, own: str) -> str { let dir = trim(own); if dir.starts_with("/") { "$dir/usage.jsonl" } else { "$home/.opencodex/usage.jsonl" } }
+priv fn ocx_blank(b: [u8]) -> bool { for c in b { if c != ' ' && c != '\t' && c != '\r' { return false } }; true }
+/// Reads the file from this offset on.
+/// `sure` is false when the file cannot be opened or read: a file that was listed but is gone may have been renamed or compressed since.
+pub fn ocx_read(path: str, from: u64) -> OcxRead needs { std.sys.Fs } {
+    let out = OcxRead { next: from }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { out.sure = false; return out }
+    let l = LogLines { base: from, done: from }
+    while l.next(fd) {
+        // A row is at most 1 MiB. A longer or damaged line is a request that could not be read.
+        // A line that is still being written is read again, not counted twice.
+        if l.long { if !l.open { out.lost += 1 } } else if ocx_line(l.view()) is .Some(u) { out.uses.push(u) } else if !l.open && !ocx_blank(l.view()) { out.lost += 1 }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out.next = l.done
+    out.sure = !l.failed
+    out
+}
+
+// ---- As a source of costs. Each request counts for the provider whose subscription served it.
+
+/// The switch, at Codex' main account. "on" or "off".
+pub const OCX_COSTS: str = "OPENCODEX_COSTS"
+/// Leaves Codex' own logs out while OpenCodex has requests of Codex.
+pub const OCX_ONLY: str = "OPENCODEX_HIDES_CODEX"
+/// The name of its sums. No provider is called that.
+pub const OCX: str = "opencodex"
+priv const OCX_OWNERS: [str; 5] = ["codex", "opencodego", "kimi", "deepseek", "nous"]
+pub const OCX_NOTE: str = "BloodBar then reads the usage log of OpenCodex, a proxy for Codex, on this Mac. Its requests count for Codex, OpenCode Go, Kimi, DeepSeek or Nous, whichever served them. Costs are list prices, not what you pay."
+pub const OCX_ONLY_NOTE: str = "Codex also logs what it sends through OpenCodex. With this on, Codex’s own logs do not count while OpenCodex has requests of Codex, so nothing counts twice. What Codex did without OpenCodex is then missing."
+priv const OCX_TWICE: str = "Codex also logs what it sends through OpenCodex, so requests can count twice. To avoid that, leave out Codex’s own logs in Codex’s settings."
+priv const OCX_ALONE: str = "Only what went through OpenCodex. Codex’s own logs are left out."
+
+priv fn ocx_switch(s: Settings, name: str) -> bool { clean(s.values.lookup(secret_name("codex", name)) ?? "") == "on" }
+pub fn ocx_on(s: Settings) -> bool { ocx_switch(s, OCX_COSTS) }
+pub fn ocx_alone(s: Settings) -> bool { ocx_on(s) && ocx_switch(s, OCX_ONLY) }
+/// Whether costs of this kind of provider can come from OpenCodex.
+pub fn ocx_serves(kind: str) -> bool { OCX_OWNERS.any({ x => x == kind }) }
+/// Whether OpenCodex' log counts for this account. It says nothing about accounts, so it is the main one's.
+pub fn ocx_counts(id: str, s: Settings) -> bool { ocx_serves(id) && ocx_on(s) }
+
+/// The log and those that OpenCodex renamed because they were large. It compresses these later, and their sums then stay as those of a
+/// deleted log do. Nothing when the folder of the renamed ones cannot be listed.
+priv fn ocx_logs(path: str) -> Option<Vec<MoreFound>> needs { std.sys.Fs } {
+    let paths: Vec<str> = [path.clone()]
+    let dir = "${std.path.parent(path) ?? ""}/usage-segments"
+    let old: Vec<str> = []
+    match try std.sys.Fs.list(dir) { .Ok(all) => { for e in all { if e.name.ends_with(".pending.jsonl") { old.push("$dir/${e.name}") } } }, .Err(e) => { if !(e.kind is .NotFound) { return .None } } }
+    // The newest first, because of two lines with the same name the later one counts.
+    old.sort()
+    for i in 0..old.len() { paths.push(old[old.len() - 1 - i].clone()) }
+    let out: Vec<MoreFound> = []
+    // The name has to stay the same when the file gets another one.
+    for p in paths { if cost_stat(p) is .Some(stat) { out.push(MoreFound { name: "usage-${stat.inode}", stat, paths: [p.clone()] }) } }
+    .Some(out)
+}
+pub fn ocx_there(path: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    for f in ocx_logs(path) ?? [] { let _ = out.insert(f.name.clone()) }
+    out
+}
+pub fn ocx_scan(mut run: CostRun, mut book: CostBook, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let found = ocx_logs(path) ?? { run.partial = true; book.partial = run.partial; return }
+    let order = more_logs(mut run, mut book, mut found)
+    run.begin()
+    for i in order {
+        if run.over() { run.partial = true; run.again = true; break }
+        run.read = true
+        ocx_log(mut run, mut book.logs[i], found[i])
+    }
+    if run.changed { more_total(mut run, mut book) }
+    book.partial = run.partial
+}
+priv fn ocx_log(mut run: CostRun, mut f: CostLog, found: MoreFound) needs { std.sys.Fs } {
+    let path = found.paths[0].clone()
+    let rows = MoreRows {}
+    let from: u64 = 0
+    if f.at > 0 && f.at <= found.stat.size && more_mark(path, f.at) == f.mark { if more_unpack(more_bytes(run, f)) is .Some(x) { rows = x; from = f.at } }
+    let r = ocx_read(path, from)
+    if !r.sure { more_missed(mut run, mut f, found.stat); return }
+    if from == 0 { f.sessions = [] }
+    rows.lost += r.lost
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..rows.list.len() { at.insert(rows.list[i].key, i) }
+    for u in r.uses {
+        let by = ocx_owner(u.provider, u.model)
+        let i = at.lookup(u.key) ?? rows.list.len()
+        // Another subscription that BloodBar has no place for, or a request that was refused and used nothing.
+        let counts = !by.is_empty() && u.at >= run.oldest && !(u.empty && u.failed)
+        if !counts && i == rows.list.len() { continue }
+        let x = MoreRow { key: u.key, sure: true, sum: CostRow {} }
+        if counts {
+            let route = ocx_route(u.provider, u.model)
+            let model = run.model(CostName { whose: "$OCX/$route", name: ocx_model(route, u.model), by })
+            let session = f.session_of(mut run, if u.session.is_empty() { "request" } else { u.session }, "")
+            x.sum = CostRow { session, model, marks: if u.empty { COST_UNFINISHED } else if u.priced { 0 } else { COST_UNPRICED }, input: u.input, cached: u.cached, written: u.written, output: u.output, reasoning: u.reasoning, requests: 1.0 }.placed(u.at)
+        }
+        if i == rows.list.len() { at.insert(u.key, i); rows.list.push(x) } else { rows.list[i] = x }
+    }
+    rows.list.retain { x => x.sum.requests > 0.0 }
+    f.put_bytes(more_pack(rows))
+    f.at = r.next
+    f.mark = more_mark(path, r.next)
+    more_read(mut run, mut f, found.stat)
+}
+// The model without the route in front of it.
+priv fn ocx_model(route: str, model: str) -> str { let m = trim(model); if ocx_prefix(m) == route { m[route.len() + 1..m.len()].clone() } else { m } }
+/// The price of a model on this route. Only OpenAI's own route has OpenAI's prices.
+pub fn ocx_price(route: str, model: str, list: CostPrices) -> CostModel {
+    if route == "openai" { return cost_model("codex", model, list) }
+    let places: Vec<str> = if route == "kimi-coding" { ["kimi-coding", "kimi-for-coding"] } else { [route.clone()] }
+    for p in places { if cost_listed(list, p, model) is .Some(r) { return CostModel { rate: .Some(r), strict_cache: true } } }
+    CostModel {}
+}
+
+// ---- Next to what else is known of a provider.
+
+priv fn ocx_and(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a $b" } }
+/// Codex' own logs together with its requests in OpenCodex' log, or with `alone` only the latter. That needs at least one request that used
+/// something: a refused one must not make all other costs go.
+pub fn ocx_beside(own: CostReport, through: CostReport, alone: bool) -> CostReport {
+    let some = through.days.any { d => d.requests > 0.0 }
+    if alone && some { let out = CostReport { partial: through.partial, short: through.short, missing: ocx_and(through.missing, OCX_ALONE), note: "" }; for d in through.days { out.days.push(d.clone()) }; return out }
+    let twice = some && own.days.any({ d => d.requests > 0.0 })
+    let out = CostReport { partial: own.partial || through.partial, note: own.note.clone(), folders: own.folders.clone(), short: (own.short || through.short) && !twice, missing: ocx_and(ocx_and(own.missing, through.missing), if twice { OCX_TWICE } else { "" }) }
+    for list in [own.days.clone(), through.days.clone()] { for d in list {
+        let at = out.days.len()
+        for i in 0..out.days.len() { if out.days[i].day == d.day && out.days[i].model == d.model { at = i } }
+        if at == out.days.len() { out.days.push(d.clone()); continue }
+        let x = out.days[at].clone()
+        x.input += d.input
+        x.cached += d.cached
+        x.written += d.written
+        x.output += d.output
+        x.reasoning += d.reasoning
+        x.requests += d.requests
+        x.left_out += d.left_out
+        x.unpriced += d.unpriced
+        if d.cost is .Some(c) { x.cost = .Some((x.cost ?? 0.0) + c) }
+        out.days[at] = x
+    } }
+    out
+}
+/// Whether the provider reports its costs itself.
+pub fn Report.reports_costs(r: Report) -> bool { if r.usage is .Some(u) { u.costUsage.is_some() } else { false } }
+/// Whether its costs from logs have those of OpenCodex.
+pub fn Report.proxied(r: Report) -> bool { if r.costs is .Some(h) { h.proxied == .Some(true) } else { false } }
+/// All costs, for people to read, see shown_costs.
+pub fn known_costs(r: Report) -> Option<History> { if r.reports_costs() && !r.proxied() { all_costs(r) } else { with_use(all_costs(r)) } }
+/// All that is known of a provider's spending: what it reports itself, with what OpenCodex sent there, or what the logs say.
+pub fn all_costs(r: Report) -> Option<History> {
+    let u = r.usage ?? return r.costs.clone()
+    let own = u.costUsage.clone() ?? return r.costs.clone()
+    let more = r.costs.clone() ?? return .Some(own)
+    if !r.proxied() || own.currency != more.currency { return .Some(own) }
+    for e in more.entries {
+        let at = own.entries.len()
+        for i in 0..own.entries.len() { if own.entries[i].date == e.date && own.entries[i].model == e.model { at = i } }
+        if at == own.entries.len() { own.entries.push(e.clone()); continue }
+        let x = own.entries[at].clone()
+        x.inputTokens += e.inputTokens
+        x.outputTokens += e.outputTokens
+        x.requests += e.requests
+        x.cost += e.cost
+        x.incompleteRequestCount = some_count((x.incompleteRequestCount ?? 0) + (e.incompleteRequestCount ?? 0))
+        x.unpricedRequestCount = some_count((x.unpricedRequestCount ?? 0) + (e.unpricedRequestCount ?? 0))
+        own.entries[at] = x
+    }
+    if more.windowEnd > own.windowEnd { own.windowEnd = more.windowEnd.clone() }
+    if more.historyLabel == COSTS_SO_FAR { own.historyLabel = more.historyLabel.clone() }
+    if more.short.is_some() { own.short = more.short }
+    let note = ocx_and(own.note.clone() ?? "", more.note.clone() ?? "")
+    if !note.is_empty() { own.note = .Some(note) }
+    .Some(own)
+}

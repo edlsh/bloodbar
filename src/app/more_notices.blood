@@ -34,16 +34,28 @@ pub fn more_notice_lines(s: Settings) -> Vec<DeskLine> {
 priv struct Topic { name: str, end: f64 = 0.0, span: f64 = 0.0 }
 priv fn Told.on(t: Told, r: Report, x: Topic) -> bool { t.provider == r.provider && t.window == x.name && ends_alike(t.reset, x.end, x.span) }
 /// Whether this was not told yet, or only at a higher level. The log then has it.
-pub fn NoticeLog.is_new(mut log: NoticeLog, r: Report, account: str, x: Topic, level: u64) -> bool {
-    let quiet = others_told(mut log.more, account, log.last.lookup(r.provider) ?? "", { t => t.on(r, x) }, { _ => false })
-    let own = Told { provider: r.provider.clone(), account: account.clone(), window: x.name.clone(), level: 100 }
-    for t in log.more { if t.on(r, x) && t.account == account { own = t.clone() } }
-    log.more.retain { t => !t.on(r, x) || t.account != account }
-    let news = level < own.level && level < quiet
-    // What was told about nobody in particular goes on under the name that comes later, not the other way round.
-    if news { own.level = level } else if !account.is_empty() { own.level = std.num.min(own.level, quiet) }
-    own.reset = x.end
-    if own.level < 100 { log.more.push(own) }
+pub fn NoticeLog.is_new(mut log: NoticeLog, r: Report, account: str, x: Topic, level: u64) -> bool { log.any_new(r, account, [x.clone()], level) }
+/// The same for several that are told together: whether one of them is new. The log then has each, so that the others stay told when one
+/// goes away.
+pub fn NoticeLog.any_new(mut log: NoticeLog, r: Report, account: str, all: Vec<Topic>, level: u64) -> bool {
+    let news = false
+    let own: Vec<Told> = []
+    // All are looked up before any is written, because two that are close to each other also find each other's note.
+    for x in all {
+        let quiet = others_told(mut log.more, account, log.last.lookup(r.provider) ?? "", { t => t.on(r, x) }, { _ => false })
+        let one = Told { provider: r.provider.clone(), account: account.clone(), window: x.name.clone(), level: 100 }
+        for t in log.more { if t.on(r, x) && t.account == account { one = t.clone() } }
+        if level < one.level && level < quiet { news = true }
+        // What was told about nobody in particular goes on under the name that comes later, not the other way round.
+        else if !account.is_empty() { one.level = std.num.min(one.level, quiet) }
+        one.reset = x.end
+        own.push(one)
+    }
+    log.more.retain { t => t.account != account || !all.any({ x => t.on(r, x) }) }
+    for one in own {
+        let level_now = if news { std.num.min(level, one.level) } else { one.level }
+        if level_now < 100 { log.more.push(Told { level: level_now, ..one.clone() }) }
+    }
     news
 }
 /// It is not so any more, so it can be told again. Figures without a name that still say it are then somebody else's.
@@ -55,7 +67,7 @@ pub fn NoticeLog.forget(mut log: NoticeLog, r: Report, account: str, x: Topic) {
     for i in 0..stood.len() { if stood[i] { log.more[i].taken = account.clone() } }
 }
 
-priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, mut out: Vec<Notice>) {
+priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, s: Settings, now: f64, habit: Habit, mut out: Vec<Notice>) {
     let kind = w.kind()
     if kind != "codex" && kind != "claude" { return }
     let names = window_labels(w, u, r.at)
@@ -64,13 +76,13 @@ priv fn pace_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account
         let .Some(l) = slots[i] else { continue }
         // Nothing is left of a session while the week is used up, however it is used.
         if i == 0 && blocked_window(kind, u, r.at).is_some() { continue }
-        let p = pace_of(kind, l, r.at) ?? continue
+        let p = pace_since(kind, l, r.seen(), now, habit) ?? continue
         let reset = l.resetsAt ?? continue
         let title = window_title(l, names[i])
         // The title can change with the time that is left, the place does not.
         let topic = Topic { name: "$TELL_PACE/${i + 1}", end: reset, span: (l.windowMinutes ?? 300.0) * 60000.0 }
-        // It lasts again, so running out is news the next time.
-        if p.empty_in >= p.rest { log.forget(r, account, topic); continue }
+        // It lasts again, or the moment it named has passed, so running out is news the next time.
+        if p.passed() || p.empty_in >= p.rest { log.forget(r, account, topic); continue }
         if !p.early { continue }
         if log.is_new(r, account, topic, 0) { out.push(Notice { title: "${w.name}: ${title} will not last", words: "At this speed it runs out in ${span_text(p.empty_in)}, ${span_text(p.rest - p.empty_in)} before the reset.", large: true }) }
     }
@@ -167,6 +179,8 @@ priv fn unused_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, accou
 }
 // Saved resets that end this soon after each other are told together.
 priv const TOGETHER: f64 = 600000.0
+// One source gives an end to the second, another one more exactly. So a note also outlives its end by a little.
+priv const SAME_END: f64 = 120000.0
 priv fn saved_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, account: str, now: f64, mut out: Vec<Notice>) {
     let ends: Vec<f64> = []
     for d in u.details { for end in d.ends { if end > now { ends.push(end) } } }
@@ -178,8 +192,9 @@ priv fn saved_news(mut log: NoticeLog, r: Report, u: Snapshot, w: Wiring, accoun
         let to = from + 1
         while to < ends.len() && ends[to] - ends[to - 1] <= TOGETHER { to += 1 }
         if stage_of(ends[from] - now, [72, 24, 1]) is .Some(hours) {
-            // They go by the last one, which is there the longest. One source gives an end to the second, another one more exactly.
-            if log.is_new(r, account, Topic { name: TELL_SAVED, end: ends[to - 1], span: 8.0 * 60000.0 }, hours) { count += to - from; first = least(first, ends[from]) }
+            let all: Vec<Topic> = []
+            for i in from..to { all.push(Topic { name: TELL_SAVED, end: ends[i], span: 4.0 * SAME_END }) }
+            if log.any_new(r, account, all, hours) { count += to - from; first = least(first, ends[from]) }
         }
         from = to
     }
@@ -207,10 +222,10 @@ pub fn signed_in_notice(d: Desk, id: str) -> Option<Notice> {
     .Some(n)
 }
 /// What these kinds have to tell after a refresh. `log` then has it. `said` are the notices that this refresh already brings.
-priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, said: Vec<Notice>, s: Settings, now: f64) -> Vec<Notice> {
+priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, said: Vec<Notice>, s: Settings, now: f64, habit: Habit) -> Vec<Notice> {
     let out: Vec<Notice> = []
     for id in log.last.keys() { if !s.providers.contains(id) { let _ = log.last.remove(id) } }
-    log.more.retain { t => s.providers.contains(t.provider) && tells(s, t.window.split("/")[0]) && (t.reset == 0.0 || t.reset > now) }
+    log.more.retain { t => s.providers.contains(t.provider) && tells(s, t.window.split("/")[0]) && (t.reset == 0.0 || t.reset > now - SAME_END) }
     log.seen.retain { t => s.providers.contains(t.provider) && tells(s, TELL_RESET) }
     for r in after {
         if !s.providers.contains(r.provider) || now - r.asked() > 900000.0 || r.asked() - now > AHEAD { continue }
@@ -219,7 +234,7 @@ priv fn more_news(mut log: NoticeLog, before: Vec<Report>, after: Vec<Report>, s
         if !r.kind.is_empty() || !tells_of_now(r, now) { continue }
         let u = r.usage ?? continue
         let account = account_mark(w.kind(), u)
-        if tells(s, TELL_PACE) { pace_news(mut log, r, u, w, account, mut out) }
+        if tells(s, TELL_PACE) { pace_news(mut log, r, u, w, account, s, now, habit, mut out) }
         if tells(s, TELL_RESET) { reset_news(mut log, before, r, u, w, account, said, s, now, mut out) }
         if tells(s, TELL_UNUSED) { unused_news(mut log, r, u, w, account, now, mut out) }
         if tells(s, TELL_SAVED) { saved_news(mut log, r, u, w, account, now, mut out) }

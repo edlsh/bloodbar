@@ -62,6 +62,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
   - `safari_storage`: Droid's access token in Safari. It never looks there unless Safari's cookies can be opened.
   - `key_pages`: the buttons to the page where a key is made and to a tool's sign-in file.
   - `claude_web` in `src/providers`: claude.ai as Claude's source. An error there has only BloodBar's own words, never an answer's.
+  - `claude_additions`: what claude.ai adds to Claude Code's figures for the very same account and organization. It is the last step of a
+    check and has a time limit of its own. `--lines` says the complete figures before it; plain `usage` and `--json` print once, after it.
   - `switchers`: Claude accounts of claude-swap and tcr, read only. `switching`: the two clicks that start claude-swap.
   - `accounts`: added accounts, and what they may see. `wiring(id)` and `look(id)` accept `factory@Work` everywhere;
     `kind_of(id)` gives the provider.
@@ -69,7 +71,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
     `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
-    `quota` decides which one needs attention first, `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
+    `quota` decides which one needs attention first and has the forecast (always give `quota_of` the time of the figure, `r.seen()`, and the time now), `tabs` has the open tile, the icons and what a click changes, `theme` the colours.
     `canvas` draws it with Core Graphics.
   - `bar`: the quota that the menu bar shows and the only place that turns settings into its text. A new value is a line in
     `BAR_PARTS` and a case in `bar_part`, which gets the report, the quota behind the figure, the settings and the time.
@@ -92,7 +94,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     provider or the icon choice goes. In "the one chosen in the menu", `icon.chosen` remembers the page opened last.
 - `src/preview`, `src/settings_preview`: save any card or settings pane as a picture without opening a window. `UPDATE` and
   `UPDATE_PREVIEW` draw the states of an update, `SWAP` those of claude-swap. `HIDE=1` hides names, and `RESETS` is `clock` or `both`.
-  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas.
+  `AGAIN` is a list of new sign-ins, and `LEFT_OUT` the hidden figures, separated by commas. `PACE`, `WORK_DAYS` and `DAY_MARKS`
+  have the values from `habits.blood`.
 - `veil` hides personal information. A provider that adds a text with the name of a person, team, project, key or computer needs a
   line there. `wall` has the clock times. `mac_day` says which day is today: add up or draw a
   provider's costs only after `by_clock`, because many services count in UTC. A sum is "so far" while a
@@ -140,6 +143,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
    In `wiring`, `dashboards` has the usage pages of other regions or tenants, and `charges` says what being asked costs.
    `key_pages` has the page where the user creates a key, when the dashboard is another one. Its button is called
    "Open API Keys"; `key_label` is for a page that is something else.
+   `pages` has buttons for other pages of the service.
    Credits and spending next to a quota belong in `src/providers/extra.blood`, for the "Show extra usage" switch.
 3. Run `bun tools/generate.mjs` and `swift tools/masks.swift`.
 4. Test it with invented answers, as in `src/app/accounts_tests.blood`.
@@ -194,6 +198,18 @@ finished since the row before it, whichever turn started it (codeburn, checked o
 first turn of its parent that ends after it. Where that turn is too small or names other models, it counts on its own, and the note says
 that it may count twice. Turning the switch off takes the costs away at once (`only_counted`) and deletes the sums, except where they have
 logs that are already deleted (`drop_more_costs`).
+
+OpenCodex is a proxy for Codex that serves other providers' models and writes one line for each request into `~/.opencodex/usage.jsonl`
+(or under `OPENCODEX_HOME`). With `OPENCODEX_COSTS` at Codex, off at first, `cost_opencodex.blood` counts its requests for Codex, OpenCode
+Go, Kimi, DeepSeek or Nous, whichever served them, in one `opencodex` source of its own. `cost_scan` takes the provider that was served, so
+each provider sees only its own requests. Only OpenAI's own route uses OpenAI's prices; the other routes use the price list, and what has
+none stays unknown, never $0.00; `nous` is a price-list provider as well. A non-OpenAI route whose price list lacks a cache price
+leaves a request that used that cache class without a price, instead of charging it as input; OpenAI's own route keeps that fallback. A log OpenCodex renamed to `usage-segments/*.pending.jsonl`
+keeps its name and is read on; compressed ones stay as sums of deleted logs. A refused line (`status` 400 or more) without tokens is
+ignored, except 499, a client that closed the request itself; an empty line that is not refused counts as a request that never finished.
+`OPENCODEX_HIDES_CODEX` looks at the days BloodBar read (91 days for reports and the usual periods): while OpenCodex has requests of Codex
+there, Codex's own logs are left out of the view, but are still read so their sums return when the switch counts again. Otherwise the total
+says that requests can count twice. Added accounts have neither switch.
 
 Pi, OMP and OpenCode Go report costs by day and model themselves, with the amounts that these programs wrote down. A forked
 session starts with copies of old answers, which count once. While another provider reports its own costs, such as LiteLLM,

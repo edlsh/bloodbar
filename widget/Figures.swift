@@ -14,6 +14,9 @@ struct FigureWindow: Codable, Equatable {
     /// Where the present speed leads, as BloodBar decided it: "short", "lasts", or "start" when it is too early to say. Nothing for a quota
     /// that BloodBar does not forecast.
     var forecast: String?
+    /// When nothing is left, in milliseconds since 1970, or the percentage used at the reset, where the way there is no straight line.
+    var emptyAt: Double?
+    var end: Int?
     /// The longer quota that blocks this one, which then counts as used up, and what this one itself has used.
     var blockedBy: String?
     var own: Int?
@@ -28,7 +31,7 @@ struct FigureWindow: Codable, Equatable {
         func pairs(_ all: [[Int]]?, _ most: Int, _ first: ClosedRange<Int>) -> Bool {
             (all ?? []).count <= most && (all ?? []).allSatisfy { $0.count == 2 && first.contains($0[0]) && (0...100).contains($0[1]) }
         }
-        return (0...100).contains(used) && (0...100).contains(own ?? 0) && (forecast ?? "").count <= 40 && (blockedBy ?? "").count <= 80 && label.count <= 40 && figure.count <= 8 && (minutes ?? 1) > 0
+        return (0...100).contains(used) && (0...100).contains(own ?? 0) && (0...100).contains(end ?? 0) && (forecast ?? "").count <= 40 && (blockedBy ?? "").count <= 80 && label.count <= 40 && figure.count <= 8 && (minutes ?? 1) > 0
             && pairs(points, 60, 0...1000) && pairs(past, 30, 0...Int(Int32.max))
     }
 }

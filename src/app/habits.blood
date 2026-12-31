@@ -1,0 +1,110 @@
+namespace bloodbar
+
+// How the user works, for the forecast: on which days, and how much of it to show. The rules are CodexBar's. Without a choice the
+// forecast is an even spread over the whole window.
+
+/// Pairs of value and title. "short" is the default: a mark on the bar, and a line when a quota ends early.
+pub const PACE_STYLES: [(str, str); 3] = [("off", "Off"), ("short", "Marks and warnings"), ("full", "Marks and words")]
+/// For the marks between working days.
+pub const DAY_MARKS: [(str, str); 3] = [("hidden", "Hidden"), ("subtle", "Subtle"), ("strong", "High contrast")]
+/// 0 stands for no choice.
+pub const WORK_DAYS: [(str, str); 5] = [("0", "Automatic"), ("4", "4 days"), ("5", "5 days"), ("6", "6 days"), ("7", "7 days")]
+
+/// A local day: when it begins, and which one of the week it is. Monday is 1.
+@derive(std.Json)
+pub struct LocalDay { at: f64, week: u64 }
+/// The user's choices and what the clock says, so that a drawing does not ask the system.
+@derive(std.Json)
+pub struct Habit {
+    style: str = "short"
+    // Working days a week, from Monday.
+    days: u64 = 0
+    marks: str = "subtle"
+    // Those around now, in order. Empty when all days count the same.
+    calendar: Vec<LocalDay> = []
+}
+pub fn habit_at(s: Settings, now: f64) -> Habit needs { std.sys.Clock } {
+    let out = Habit { style: s.paceStyle.clone(), days: s.workDays, marks: s.dayMarks.clone() }
+    if out.days < 2 || out.days > 6 { return out }
+    let today = std.f64.floor((now + offset(now)) / DAY)
+    for k in 0..19u64 {
+        let day = today + k.to_f64() - 9.0
+        // Midnight has the offset of that day, which can differ from today's when summer time begins or ends.
+        let near = day * DAY - offset(now)
+        // 1970-01-01 was a Thursday.
+        out.calendar.push(LocalDay { at: day * DAY - offset(near), week: (day.to_u64() + 3) % 7 + 1 })
+    }
+    out
+}
+/// For the command line and the web page, which always say what they know. As in CodexBar, only the working days count there.
+pub fn work_habit(s: Settings, now: f64) -> Habit needs { std.sys.Clock } { habit_at(s, now).always() }
+/// For places where the user chose a forecast on its own, such as the menu bar. Turning it off is about the page, as in CodexBar.
+pub fn Habit.always(h: Habit) -> Habit { Habit { style: "short", ..h.clone() } }
+pub fn Habit.silent(h: Habit) -> bool { h.style == "off" }
+pub fn Habit.tells(h: Habit) -> bool { h.style == "full" }
+priv const WEEK_LONG: f64 = 10080.0
+/// Whether the working days change the forecast of a window.
+pub fn Habit.counts(h: Habit, minutes: f64) -> bool { minutes == WEEK_LONG && h.calendar.len() > 1 }
+// The parts of a time that fall on working days, cut at local midnights.
+priv fn Habit.shifts(h: Habit, from: f64, to: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 1..h.calendar.len() {
+        let day = h.calendar[i - 1]
+        let a = most(day.at, from)
+        let b = least(h.calendar[i].at, to)
+        if day.week <= h.days && a < b { out.push((a, b)) }
+    }
+    out
+}
+/// Milliseconds of work in a time.
+pub fn Habit.work(h: Habit, from: f64, to: f64) -> f64 { let sum = 0.0; for (a, b) in h.shifts(from, to) { sum += b - a }; sum }
+/// The even use of a time as points: when, and which share of the work is done then.
+pub fn Habit.steps(h: Habit, from: f64, to: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let all = h.work(from, to)
+    if all <= 0.0 { return out }
+    let done = 0.0
+    for (a, b) in h.shifts(from, to) { out.push((a, done / all)); done += b - a; out.push((b, done / all)) }
+    out
+}
+/// How long it takes, by the clock, until this much work is done; nothing when it does not end before `to`.
+pub fn Habit.after(h: Habit, work: f64, from: f64, to: f64) -> Option<f64> {
+    let rest = work
+    for (a, b) in h.shifts(from, to) { if rest <= b - a { return .Some(a + rest - from) }; rest -= b - a }
+    .None
+}
+/// Where one working day ends and the next begins on the bar of a week, in percent.
+pub fn Habit.day_marks(h: Habit, minutes: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if minutes != WEEK_LONG || h.days < 2 || h.days > 7 || h.marks == "hidden" { return out }
+    for i in 1..h.days { out.push(i.to_f64() * 100.0 / h.days.to_f64()) }
+    out
+}
+
+/// "12% in reserve", "8% in deficit" or "On pace". As in CodexBar, two percent are close enough.
+pub fn Pace.standing(p: Pace, used: f64) -> str {
+    let gap = clamp(used, 0.0, 100.0) - p.expected
+    let size = round(std.f64.abs(gap))
+    if std.f64.abs(gap) <= 2.0 || size == 0.0 { "On pace" } else { "${fixed(size, 0)}% in ${if gap > 0.0 { "deficit" } else { "reserve" }}" }
+}
+/// How the quota stands and what comes of it, for someone who wants words: "20% in reserve · Lasts until reset · 1.5× headroom".
+/// The hint that more speed is possible is for Codex, as in CodexBar.
+pub fn Need.verdict(q: Need, kind: str) -> str {
+    let p = q.pace ?? return ""
+    if p.passed() { return p.standing(q.limit.usedPercent) }
+    let out = "${p.standing(q.limit.usedPercent)} · "
+    if p.empty_in < p.rest { return "${out}Runs out in ${span_text(p.empty_in)}" }
+    out.push("Lasts until reset")
+    if kind == "codex" && q.limit.usedPercent - p.expected < -15.0 && p.room >= 1.5 && p.room < std.f64.INFINITY { out.push(" · 1.5× headroom") }
+    out
+}
+/// As many parts of a text on each line as have room.
+pub fn packed(text: str, mark: str, size: f64, wide: f64) -> Vec<str> needs { Ruler } {
+    let out: Vec<str> = []
+    for part in text.split(mark) {
+        let n = out.len()
+        let longer = if n == 0 { "" } else { "${out[n - 1]}$mark$part" }
+        if n > 0 && Ruler.width(longer, size, REGULAR) <= wide { out[n - 1] = longer } else { out.push(part.clone()) }
+    }
+    out
+}

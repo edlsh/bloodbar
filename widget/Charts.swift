@@ -60,10 +60,10 @@ struct Burn: Equatable {
         line = [Spot(time: 0, used: 0)] + (w.points ?? []).map { Spot(time: Double($0[0]) / 1000, used: Double($0[1])) }.filter { $0.time > 0 && $0.time < now } + [Spot(time: now, used: used)]
         switch w.forecast {
         case "short" where used > 0:
-            let end = min(1, now * 100 / used)
+            let end = w.emptyAt.map { max(now, min(1, 1 - reset.timeIntervalSince(Date(timeIntervalSince1970: $0 / 1000)) / span)) } ?? min(1, now * 100 / used)
             (ahead, empty) = (Spot(time: end, used: 100), checked + (end - now) * span)
         // As in the menu, a little less than an even pace needs still ends at the reset.
-        case "lasts" where now > 0: (ahead, empty) = (Spot(time: 1, used: min(100, used / now)), nil)
+        case "lasts" where now > 0: (ahead, empty) = (Spot(time: 1, used: w.end.map(Double.init) ?? min(100, used / now)), nil)
         default: (ahead, empty) = (nil, nil)
         }
     }

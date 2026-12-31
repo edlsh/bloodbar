@@ -93,10 +93,14 @@ python3 -I tools/bench/run.py /Applications/BloodBar.app /Applications/CodexBar.
 **Everything at a glance.** Every provider has a tile with its limits. Click one to open it, click again to close it.
 
 **Will it last?** A mark on each bar shows where even use would be. A line in red says when you will run out at this speed.
-The chart icon shows it over time.
+The chart icon shows it over time. **Settings → Menu Bar & Menu → Forecast** can put it in words, such as "12% in reserve",
+count only your working days, or turn it off. While no check works, the forecast stays as it was at the last figure and only the
+time goes on.
 
 **What it costs.** Spend per day and model, from the Codex, Claude, Pi, OMP and OpenCode Go logs on your Mac, LiteLLM and
-Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings.
+Cloudflare AI Gateway. The logs of the Grok CLI, Muse Code and Antigravity count too once you turn that on in their settings. If
+OpenCodex, a proxy for Codex, is on this Mac, its log can count too once you turn on **Count costs from OpenCodex's log** in Codex's
+settings: each request counts for Codex, OpenCode Go, Kimi, DeepSeek or Nous, whichever served it.
 Many programs write $0 both for free use and for a model that they know no price for. BloodBar takes that for free only with a
 local engine such as Ollama, or when the model's name ends in `free`. Otherwise it says that the price is not known.
 **Claude API** shows what your organization pays Anthropic; see [below](#claude-api-spending).
@@ -123,6 +127,10 @@ Claude, Codex, OpenAI, Augment and ZoomMate, a click shows which parts have trou
 **Only the figures you want.** Each provider's page in Settings has a switch for every quota, amount and list in the menu.
 
 **Back in with one click.** When a sign-in is missing or has ended, the page has a button that starts a new one.
+
+**Fresh when it matters.** BloodBar asks more often while you use the menu, once more right after a quota starts again, and soon
+again when the network was missing at the start. **Refresh** on an open provider asks only that one. If you want no automatic
+checks, choose **Settings → General → Refresh → Only by hand**. A single failed check stays quiet; the second one in a row shows.
 
 **Two themes.** Blood is neutral and red. Color gives every provider its own. Choose in **Settings → Menu Bar & Menu → Theme**.
 
@@ -342,6 +350,13 @@ an update of it. Claude Code is not started: its version comes from its files.
 
 - **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
   is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
+- **Add balance and plan from claude.ai** is off by default. It adds the balance, the renewal or end date and the kind of team seat to
+  the figures of Claude Code's sign-in, but only when the browser is signed in to the same account and has the same organization.
+  Otherwise nothing is added, and Settings says why. Figures from the status line don't say whose they are, so nothing is added to them.
+  The menu shows the usual figures at once, and the balance follows or is left out after at most 4 seconds. `bloodbar usage` prints
+  everything together, so it can take that much longer. `bloodbar guard` doesn't ask claude.ai.
+- **Browser profile → Claude desktop app** uses the sign-in of that app instead of a browser's. BloodBar looks at it only after you choose
+  it, and macOS asks you only after you click **Allow…**.
 - **Organization** lists those of the browser's sign-in after the first check. If the chosen one is gone, BloodBar says so and never shows
   another one instead. In a terminal: `bloodbar set --provider claude --name CLAUDE_ORGANIZATION --value "Name or ID"`.
 - BloodBar sends only the session key, only to claude.ai, and only reads there. It never signs you in or out.
@@ -392,6 +407,8 @@ After you installed something, **Refresh Now** and **Check Now** ask again. The 
 | `claude` | `CLAUDE_CLI_PATH` | Error |
 | `codex` | `CODEX_CLI_PATH` | The search goes on |
 | `aws` | `AWS_CLI_PATH` | The search goes on |
+| `hermes` | `HERMES_CLI_PATH`. For Google AI Ultra, OMP is then not asked. | The search goes on |
+| `omp` | `OMP_CLI_PATH`. For Google AI Ultra, Hermes Agent is then not asked. | Error |
 
 Settings counts before the variable, and a choice is for all accounts. Apps opened from Finder usually don't get variables that you set
 in your shell's files. During a check, a tool gets no program that opens a browser, so no sign-in page appears by itself.
@@ -561,7 +578,7 @@ log off, until you click **Delete** there. No figure waits for the log, so an en
 On the command line, `--verbose` (or `-v`) with `usage`, `guard` or `diagnose` says on standard error what BloodBar asks and what came of it,
 while the check runs.
 
-**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL.
+**Web dashboard.** On a Mac, turn it on under Settings › Advanced; it is off by default. In a terminal, set `BLOODBAR_DASHBOARD_TOKEN` to a random value of at least 32 characters, then run `bloodbar serve`. The server listens on `127.0.0.1:8080` by default. Use the token in the page or send it as a bearer token. Don't put it in a URL. While the page is open it asks the providers again about once a minute: that is the server's own rule, and **Only by hand** in BloodBar's settings does not stop it. Close the page or stop `serve` to end it.
 
 [Cards and HTTP API](docs/HEADLESS.md) · [Sessions and hooks](docs/AUTOMATION.md) · [Plugin guide](docs/PLUGINS.md)
 

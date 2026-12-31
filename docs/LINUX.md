@@ -20,7 +20,7 @@ sudo apt install curl ca-certificates libsecret-1-0 python3 sqlite3
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common gir1.2-ayatanaappindicator3-0.1
 ```
 
-**Settings** opens with the general ones: how often to refresh, whether percentages show what is left or used, extra usage, service incidents and notifications. Pick a provider to turn it on or off, to save its keys, or to move it up or down. The first one is also the figure in the tray.
+**Settings** opens with the general ones: how often to refresh, or only by hand, whether percentages show what is left or used, extra usage, service incidents and notifications. Pick a provider to turn it on or off, to save its keys, or to move it up or down. The first one is also the figure in the tray.
 
 **Hide personal information** leaves out emails, names and organizations in the window, the tray, notices and the summary, for example while you share your screen. Added accounts then have numbers, and errors are shortened. It does not cover the command line, which also means the terminal that a sign-in opens, nor what you type yourself. It is off until you turn it on.
 

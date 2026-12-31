@@ -33,12 +33,13 @@ Exit code: 0, 3 when a provider failed, 1 for a wrong flag, 130 when stopped.
 ## `bloodbar cost`
 
 Adds up the session logs of Codex and Claude on this computer, at list prices, and those of Antigravity, the Grok CLI and Muse Code once
-you turn that on in their settings. Without the flags below it shows the last 30 days, and its
+you turn that on in their settings, and of OpenCodex once **Count costs from OpenCodex's log** is on in Codex's settings, for Codex,
+OpenCode Go, Kimi, DeepSeek and Nous. Without the flags below it shows the last 30 days, and its
 JSON stays as it was. There a request without a known price has the cost 0, and `unpricedRequestCount` in the same entry says so.
 
 | Flag | Meaning |
 | --- | --- |
-| `--provider codex\|claude\|both` | One of them, both, or an account such as `codex@Work`. Otherwise those that are on. |
+| `--provider ID\|both` | One provider (`codex`, `claude`, `antigravity`, `grok`, `muse`, `opencodego`, `kimi`, `deepseek`, `nous`), both Codex and Claude, or an account such as `codex@Work`. Otherwise those that are on. |
 | `--days N` | The last 1 to 365 days, today included. |
 | `--period month-to-date\|all` | This month so far, or everything that the logs still have. |
 | `--breakdown` | A line per day as well. |
@@ -156,7 +157,7 @@ off cannot be asked. The page keeps the token in the tab's session storage and n
 - `pluginDetails[]`: the provider's own details, such as models or keys: `title` and `rows[]` with `label`, `value` and `amount`.
 - `windows[]`: `kind`, `label`, `usedPercent`, `remainingPercent`, `resetAt`; `idle` marks a model family that was not used. `blocked`
   says that a longer window is used up, so nothing is left of this one until `blockedUntil`, if that is known; `usedPercent` stays what the service said.
-- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. Claude also lists the accounts of claude-swap
+- `accounts[]`: `id`, `label`, `active`, `identity`, `windows`, `pace`, `error`, `updatedAt`, `pluginDetails`. `pace` counts the working days chosen in Settings. Claude also lists the accounts of claude-swap
   and tcr here when they are on, with IDs such as `claude-swap:2` or `tcr:1`. Their `updatedAt` is when that program measured them.
 
 `redacted` replaces the part before the @ of email addresses. Other names in `pluginDetails` stay visible, as in CodexBar: those of keys

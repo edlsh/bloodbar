@@ -726,35 +726,55 @@ test "a report has more than its file on the day that was not saved" {
     assert f.lacks(older)
 }
 
+// The day of 150 days before the day of `now`, by the clock of `zone`.
+priv fn older_day_in(now: f64, zone: str) -> u64 needs { std.sys.Fs } { (day_number(cost_day_name(now, zone.clone())) ?? 151) - 150 }
 // The day of 150 days before the day of `now`, by the clock of UTC.
-priv fn older_day(now: f64) -> u64 needs { std.sys.Fs } { (day_number(cost_day_name(now, "UTC")) ?? 150) - 150 }
-// A log from 150 days before the day of `now` and one from a minute ago, a chosen period, and a complete cost file of the usual 91 days.
-// Nothing has read the older days into the file.
-priv fn long_desk(home: str, period: str, now: f64) -> SpendDesk needs { std.sys.Host, std.sys.Signals } fails { std.sys.IoError } {
-    let z = cost_zone("UTC")
-    costs_put("$home/.claude/projects/-tmp-app/s1.jsonl", [sheet_line(iso(z.start(older_day(now).to_i64()) + 36000000.0), "m1", "claude-opus-4-6", 1000000), sheet_line(iso(now - 60000.0), "m2", "claude-opus-4-6", 2000000)])?
+priv fn older_day(now: f64) -> u64 needs { std.sys.Fs } { older_day_in(now, "UTC") }
+// A log from 150 days before the day of `now` and one from a minute ago, a chosen period and cost zone, and a complete cost file of the usual
+// 91 days. Nothing has read the older days into the file. With `mid`, the log has a line from 10 days ago too, which the file holds.
+priv fn long_desk(home: str, period: str, now: f64, mid: bool = false, zone: str = "UTC") -> SpendDesk needs { std.sys.Host, std.sys.Signals } fails { std.sys.IoError } {
+    let z = cost_zone(zone.clone())
+    let today = z.day(now).to_u64()
+    let older = older_day_in(now, zone.clone())
+    let lines: Vec<str> = [sheet_line(iso(z.start(older.to_i64()) + 36000000.0), "m1", "claude-opus-4-6", 1000000)]
+    if mid { lines.push(sheet_line(iso(z.start((today - 10).to_i64()) + 36000000.0), "m3", "claude-opus-4-6", 1000000)) }
+    lines.push(sheet_line(iso(now - 60000.0), "m2", "claude-opus-4-6", 2000000))
+    costs_put("$home/.claude/projects/-tmp-app/s1.jsonl", lines)?
     let x = sheet_desk(home)
-    x.settings = Settings { providers: ["claude"], costPeriod: period.clone(), costZone: "UTC" }
+    x.settings = Settings { providers: ["claude"], costPeriod: period.clone(), costZone: zone.clone() }
     let _ = save_settings(home, x.settings)
-    let _ = cost_scan("claude", "", home, home, [], now, "UTC", ACTIVITY_DAYS, 60000.0)
+    let _ = cost_scan("claude", "", home, home, [], now, zone.clone(), ACTIVITY_DAYS, 60000.0)
     x
 }
-// Offers Finish Now for the usual file, reads the account to the end for the chosen period, and says whether reading is over afterwards,
-// the cost of the whole period, and whether the file holds the day of 150 days ago.
-priv fn long_read(home: str, period: str, now: f64) -> (bool, bool, f64, bool) needs { std.sys.Host, std.sys.Signals } fails { std.sys.IoError } {
-    let x = long_desk(home, period, now)?
-    x.load(now)
-    // The file of the usual 91 days does not reach the first day of the period, so nothing says that reading is over.
-    let offered = x.steps.len() == 1 && !x.steps[0].over && sheet_place(sheet_scene(x), SHEET_READ).is_some()
-    let queued = x.click(sheet_place(sheet_scene(x), SHEET_READ) ?? sheet_nowhere()) == SHEET_READ && x.queue == ["claude"]
+// Finish Now, as the window does it: the reading copy reads the account for the chosen period, then the window loads the new figures.
+priv fn finish_now(mut x: SpendDesk, now: f64) needs { std.sys.Host, std.sys.Signals, std.sys.Clock, std.sys.Process } {
+    assert sheet_place(sheet_scene(x), SHEET_READ).is_some() && x.click(sheet_place(sheet_scene(x), SHEET_READ) ?? sheet_nowhere()) == SHEET_READ && x.queue == ["claude"]
     assert read_logs("claude", x.settings, x.at, 60000.0, { _ => () })
     x.queue = []
     x.done.push(("claude", day_number(x.today) ?? 0))
     x.load(now)
-    let done = x.steps.len() == 1 && x.steps[0].over && x.note.is_empty() && sheet_place(sheet_scene(x), SHEET_READ).is_none()
-    let l = sheet_ledger(x)
-    let old = x.files.len() == 1 && x.files[0].lines.any({ l => l.day == day_text(older_day(now)) })
-    (offered && queued, done, l.sum(l.whole(), 0).cost, old)
+}
+// The window after Finish Now for a cost file that was read for the usual period, with what the menu left behind in reports.json.
+priv fn finished(home: str, period: str, now: f64, zone: str, reports: Vec<Report>) -> SpendDesk needs { std.sys.Host, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let x = long_desk(home, period, now, false, zone)?
+    if !reports.is_empty() { assert (try std.sys.write_text("$home/reports.json", std.json.encode(reports))).is_ok() }
+    x.load(now)
+    finish_now(mut x, now)
+    x
+}
+// What the menu's last check leaves for an account whose logs it read for the usual period: no period of its own, and costs of today.
+priv fn stale_report(now: f64, zone: str) -> Report needs { std.sys.Fs } {
+    let today = cost_day_name(now, zone.clone())
+    Report { provider: "claude", at: 1.0, usage: .Some(Snapshot { empty: true }), costs: .Some(History { historyDays: 30.0, historyLabel: "Last 30 days", windowEnd: today.clone(), entries: [spent_use(today, "claude-opus-4-6", 10.0, 0.0)] }) }
+}
+// The menu's report for All, whose days begin `days` before today and end today.
+priv fn all_report(now: f64, zone: str, days: u64) -> Report needs { std.sys.Fs } {
+    let last = cost_day_name(now, zone.clone())
+    let first = day_text((day_number(last.clone()) ?? days) - days)
+    let costs: Vec<f64> = []
+    let tokens: Vec<f64> = []
+    for i in 0..(days + 1) { costs.push(if i == days { 10.0 } else { 0.0 }); tokens.push(0.0) }
+    Report { provider: "claude", at: 1.0, usage: .Some(Snapshot { empty: true }), period: .Some(PeriodCosts { name: ALL_DAYS, label: "All", first, last, costs, tokens }) }
 }
 test "with All chosen, a cost file read for the usual period is not whole, and Finish Now reads the older days too" {
     provide { std.sys.Host } {
@@ -785,6 +805,73 @@ test "with All chosen, a cost file read for the usual period is not whole, and F
         assert sheet_ledger(x).sum(log, 0).cost == 15.0 && sheet_place(sheet_scene(x), SHEET_READ).is_none()
     }
 }
+test "with All chosen in New York and no report of the menu, Finish Now shows the whole history that the cost file holds" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window all none")?
+        defer t.close_quiet()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let zone = "America/New_York"
+        let older = older_day_in(now, zone)
+        let x = finished(t.path().clone(), ALL_DAYS, now, zone, [])?
+        assert x.steps.len() == 1 && x.steps[0].over && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+        assert x.files.len() == 1 && x.files[0].lines.any({ c => c.day == day_text(older) })
+        let l = sheet_ledger(x)
+        // The page and its period begin on the first day that the file holds, and the whole sum counts both days of the log.
+        assert l.first == older && l.period.from == older && l.period.days >= 150 && l.sum(l.whole(), 0).cost == 15.0 && l.behind == 0
+        assert sheet_row(x, day_text(older)).starts_with("Claude")
+    }
+}
+test "with All chosen in New York and a stale report of the last 30 days, Finish Now shows the whole history that the cost file holds" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window all stale")?
+        defer t.close_quiet()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let zone = "America/New_York"
+        let older = older_day_in(now, zone)
+        let x = finished(t.path().clone(), ALL_DAYS, now, zone, [stale_report(now, zone)])?
+        assert x.steps.len() == 1 && x.steps[0].over
+        let l = sheet_ledger(x)
+        assert l.first == older && l.period.from == older && l.sum(l.whole(), 0).cost == 15.0 && l.behind == 0
+        assert sheet_row(x, day_text(older)).starts_with("Claude")
+    }
+}
+test "with All chosen, the page holds the older days of the cost file although the report of the menu for All begins later" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window all later")?
+        defer t.close_quiet()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let zone = "America/New_York"
+        let today = day_number(cost_day_name(now, zone.clone())) ?? 0
+        let older = older_day_in(now, zone)
+        let x = long_desk(t.path().clone(), ALL_DAYS, now, false, zone)?
+        let kept: Vec<Report> = [all_report(now, zone, 30)]
+        assert (try std.sys.write_text("${t.path()}/reports.json", std.json.encode(kept))).is_ok()
+        x.load(now)
+        // Before Finish Now the file holds the last day only, so the page begins where the report does, and reading is not over.
+        assert sheet_ledger(x).period.from == today - 30 && x.steps.len() == 1 && !x.steps[0].over
+        finish_now(mut x, now)
+        let l = sheet_ledger(x)
+        assert l.first == older && l.period.from == older && l.sum(l.whole(), 0).cost == 15.0 && l.behind == 0
+        assert sheet_row(x, day_text(older)).starts_with("Claude")
+    }
+}
+// Offers Finish Now for the usual file, reads the account to the end for the chosen period, and says whether reading is over afterwards,
+// the cost of the whole period, and whether the file holds the day of 150 days ago.
+priv fn long_read(home: str, period: str, now: f64) -> (bool, bool, f64, bool) needs { std.sys.Host, std.sys.Signals } fails { std.sys.IoError } {
+    let x = long_desk(home, period, now)?
+    x.load(now)
+    // The file of the usual 91 days does not reach the first day of the period, so nothing says that reading is over.
+    let offered = x.steps.len() == 1 && !x.steps[0].over && sheet_place(sheet_scene(x), SHEET_READ).is_some()
+    let queued = x.click(sheet_place(sheet_scene(x), SHEET_READ) ?? sheet_nowhere()) == SHEET_READ && x.queue == ["claude"]
+    assert read_logs("claude", x.settings, x.at, 60000.0, { _ => () })
+    x.queue = []
+    x.done.push(("claude", day_number(x.today) ?? 0))
+    x.load(now)
+    let done = x.steps.len() == 1 && x.steps[0].over && x.note.is_empty() && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+    let l = sheet_ledger(x)
+    let old = x.files.len() == 1 && x.files[0].lines.any({ l => l.day == day_text(older_day(now)) })
+    (offered && queued, done, l.sum(l.whole(), 0).cost, old)
+}
 test "a rolling period longer than the usual one has its own days read, and Finish Now ends" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("window rolling year")?
@@ -801,6 +888,51 @@ test "a rolling period that reaches back further than the usual file, but not to
         // The day of 150 days ago is outside 120 days.
         let (offered, done, cost, old) = long_read(t.path().clone(), "rolling:120", std.sys.Clock.wall().ns.to_f64() / 1000000.0)?
         assert offered && done && cost == 10.0 && !old
+    }
+}
+// The explanation of the reading box while older days of the period are not read.
+priv const OLDER_MISSING: str = "The logs were not read for the whole period. Older costs are missing."
+test "with a rolling year chosen in Los Angeles and a cost file read for the usual period, the window says so far and what is missing until Finish Now has read the older days" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window rolling so far")?
+        defer t.close_quiet()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let zone = "America/Los_Angeles"
+        let x = long_desk(t.path().clone(), "rolling:365", now, false, zone)?
+        x.load(now)
+        let words = spent_rest(sheet_scene(x))
+        let l = sheet_ledger(x)
+        // The file was read for 91 days. The page covers the whole year, its sums say so far, and the window says what is missing.
+        assert x.steps.len() == 1 && !x.steps[0].over && sheet_place(sheet_scene(x), SHEET_READ).is_some() && l.period.days == 365 && l.behind > 0
+        assert words.contains("Some session logs are not read yet") && words.contains(OLDER_MISSING) && words.contains("Most expensive day so far")
+        assert l.words_of(l.period, 0).contains("so far") && l.sum(l.whole(), 0).cost == 10.0
+        finish_now(mut x, now)
+        let after = spent_rest(sheet_scene(x))
+        let l = sheet_ledger(x)
+        // Read to the beginning of the year: both days of the log count, and nothing says so far.
+        assert x.steps.len() == 1 && x.steps[0].over && l.sum(l.whole(), 0).cost == 15.0 && l.period.days == 365 && l.behind == 0
+        assert !after.any({ w => w.contains("so far") }) && !after.contains(OLDER_MISSING) && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+    }
+}
+test "with All chosen and a cost file read for the usual period that holds recent days, the window says so far and what is missing until Finish Now has read the older days" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window all so far")?
+        defer t.close_quiet()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let today = day_number(cost_day_name(now, "UTC")) ?? 0
+        let older = older_day(now)
+        let x = long_desk(t.path().clone(), ALL_DAYS, now, true)?
+        x.load(now)
+        let words = spent_rest(sheet_scene(x))
+        // The page begins 10 days ago, at the first day that the file holds: its days are read, and the window says that older ones are missing.
+        assert sheet_ledger(x).first == today - 10 && sheet_ledger(x).sum(sheet_ledger(x).whole(), 0).cost == 15.0
+        assert words.contains("Some session logs are not read yet") && words.contains(OLDER_MISSING) && words.contains("Most expensive day so far") && sheet_place(sheet_scene(x), SHEET_READ).is_some()
+        finish_now(mut x, now)
+        let after = spent_rest(sheet_scene(x))
+        // Read to the beginning: All counts the day of 150 days ago too, and nothing says so far.
+        let l = sheet_ledger(x)
+        assert l.first == older && l.sum(l.whole(), 0).cost == 20.0 && l.behind == 0
+        assert !after.any({ w => w.contains("so far") }) && !after.contains(OLDER_MISSING) && sheet_place(sheet_scene(x), SHEET_READ).is_none()
     }
 }
 // Two reports of 60 days at $$1 a day: the main account's counted folder 7, and the added account's counted folders 7 and 9.

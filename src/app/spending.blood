@@ -86,6 +86,12 @@ priv fn behind_of(id: str, reports: Vec<Report>, today: u64, began: f64, steps: 
     // The first check reads the logs of Codex and Claude. What other providers will report is not known before.
     if has_logs(id) { PAGE_DAYS } else { 0 }
 }
+/// The first day of the period whose days before it are not read yet, of an account whose cost file was read for a shorter period.
+/// Without such a day, nothing.
+priv fn unread_from_of(id: str, steps: Vec<ScanStep>, from: u64) -> Option<u64> {
+    for a in steps { if a.id == id && a.unread_from > 0 { return .Some(if a.unread_from > from { a.unread_from } else { from }) } }
+    .None
+}
 priv fn most_behind(ids: Vec<str>, reports: Vec<Report>, today: u64, began: f64, steps: Vec<ScanStep> = []) -> u64 {
     let out: u64 = 0
     let unique = without_covered(reports, ids)
@@ -196,7 +202,10 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str, began: f64 = 0
     // Every name that the page draws or speaks comes from here.
     let veil = veil_of(set)
     let last = day_number(today) ?? return .None
-    let period = page_period(set, ids, reports, last)
+    // The earliest day that the cost files hold, from which the page can show a chosen period without a report of the menu.
+    let file_first: Option<u64> = .None
+    for f in files { if ids.contains(f.id) { for l in f.lines { if day_number(l.day) is .Some(n) { if file_first is .None || n < (file_first ?? 0) { file_first = .Some(n) } } } } }
+    let period = page_period(set, ids, reports, last, file_first)
     let read = files.filter { f => ids.contains(f.id) && file_history(f).entries.any({ e => !e.loose() }) }
     let all = spenders_on(ids, reports, today, began, set.plugins).filter { a => !read.any({ f => f.id == a.id }) }
     for f in read { let h = file_history(f); all.push(Spender { id: f.id.clone(), name: "", history: History { entries: h.entries.filter { e => !e.loose() }, ..h.clone() }, loose: h.entries.filter { e => e.loose() }, whole: true }) }
@@ -211,7 +220,9 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str, began: f64 = 0
     // Some providers report months or other labels, which have no place on a chart of days.
     for a in all { for e in a.history.entries { if day_number(e.date) is .Some(n) { if n < first { first = n } } } }
     if first <= last && last - first >= PAGE_DAYS { first = last - PAGE_DAYS + 1 }
-    let l = Ledger { sources: all.map { a => Source { id: a.id.clone(), name: a.name.clone(), torn: a.history.short == .Some(true), own: a.own, behind: behind_of(a.id, reports, last, began, steps) } }, first, last, behind: most_behind(ids, reports, last, began, steps), unread: most_behind(ids.filter { id => has_logs(id) }, reports, last, began, steps), period }
+    let unread_from: Option<u64> = .None
+    for id in ids { if unread_from_of(id, steps, period.from) is .Some(d) { if unread_from.is_none() || d < (unread_from ?? 0) { unread_from = .Some(d) } } }
+    let l = Ledger { sources: all.map { a => Source { id: a.id.clone(), name: a.name.clone(), torn: a.history.short == .Some(true), own: a.own, behind: behind_of(a.id, reports, last, began, steps), unread_from: unread_from_of(a.id, steps, period.from) } }, first, last, behind: most_behind(ids, reports, last, began, steps), unread: most_behind(ids.filter { id => has_logs(id) }, reports, last, began, steps), unread_from, period }
     for k in 0..all.len() { for e in all[k].history.entries {
         let day = day_number(e.date) ?? continue
         l.parts.push(SpentPart { day, source: k, model: model_name(e.model ?? all[k].name), spent: Spent { cost: e.cost, input: e.inputTokens, output: e.outputTokens, requests: e.requests
@@ -246,18 +257,22 @@ pub fn ledger_of(set: Settings, reports: Vec<Report>, today: str, began: f64 = 0
     .Some(l)
 }
 /// The days that the page is about: those that the user chose, or the last 30 while the reports are still from another choice.
-priv fn page_period(set: Settings, ids: Vec<str>, reports: Vec<Report>, last: u64) -> Stretch {
+/// `file_first` is the earliest day of the cost files of the window. Where there are any, they answer the chosen period for their own
+/// accounts, so the reports of the menu hold the page back no longer.
+priv fn page_period(set: Settings, ids: Vec<str>, reports: Vec<Report>, last: u64, file_first: Option<u64> = .None) -> Stretch {
     let p = period_of(set.costPeriod, last)
     let usual = Stretch { from: if last >= PAGE_DAYS { last - PAGE_DAYS + 1 } else { 0 }, days: PAGE_DAYS }
     if p.name == period_of("", last).name { return usual }
     if p.days() <= PAGE_DAYS { return Stretch { from: p.first, days: p.days() } }
     // All history begins on the first day that the logs still hold.
     let first = if p.name == ALL_DAYS { last + 1 } else { p.first }
+    let files = file_first is .Some(_)
     for r in without_covered(reports, ids.clone()) {
         if !ids.contains(r.provider) || (r.costs.is_none() && r.activity.is_empty() && r.period.is_none()) { continue }
-        if r.period is .Some(q) { if q.name != p.name { return usual }; if p.name == ALL_DAYS { first = lesser(first, day_number(q.first) ?? first) }; continue }
-        if r.activity.len() < p.days() { return usual }
+        if r.period is .Some(q) { if q.name != p.name { if !files { return usual }; continue }; if p.name == ALL_DAYS { first = lesser(first, day_number(q.first) ?? first) }; continue }
+        if r.activity.len() < p.days() && !files { return usual }
     }
+    if file_first is .Some(v) { if p.name == ALL_DAYS { first = lesser(first, v) } }
     if p.name == ALL_DAYS && first > last { first = usual.from }
     Stretch { from: first, days: last - first + 1 }
 }
@@ -635,9 +650,9 @@ pub fn spending_scene(set: Settings, reports: Vec<Report>, today: str, p: Picked
     s.stats(stats)
     // The chosen period, and a quarter of a year next to a longer one.
     let own: Vec<(str, Spent)> = []
-    if period.days > RECENT_DAYS { let x = l.recent(RECENT_DAYS); own.push(("$RECENT_DAYS days${if still_open(l.behind, RECENT_DAYS) && !x.unknown() { " so far" } else { "" }}", x)) }
+    if period.days > RECENT_DAYS { let x = l.recent(RECENT_DAYS); own.push(("$RECENT_DAYS days${if l.open(l.last_days(RECENT_DAYS), 0) && !x.unknown() { " so far" } else { "" }}", x)) }
     let own_name = page_name(set, period)
-    if (period.days != PAGE_DAYS || set.costPeriod == MONTH_SO_FAR || set.costPeriod == ALL_DAYS) && own_name != "7 days" { let x = whole; own.push(("${own_name}${if still_open(l.behind, period.days) && !x.unknown() { " so far" } else { "" }}", x)) }
+    if (period.days != PAGE_DAYS || set.costPeriod == MONTH_SO_FAR || set.costPeriod == ALL_DAYS) && own_name != "7 days" { let x = whole; own.push(("${own_name}${if l.open(period, 0) && !x.unknown() { " so far" } else { "" }}", x)) }
     if own.len() > 0 {
         let row = own.map { x => Stat { name: x.0.clone(), value: if x.1.unknown() { "–" } else { spent_dollars(x.1.cost, x.1.short(), 1000.0) }, note: "" } }
         // Below the three of the first row.

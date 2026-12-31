@@ -69,6 +69,8 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
     `kind_of(id)` gives the provider.
   - `copies`: asks every provider in a short-lived process of its own, six at a time, so a slow provider, a hang or a trap
     delays or costs only that one. Inside a provider, `ctx.send_all` sends requests that don't need each other together.
+  - `plugins`: runs a plugin. `plugin_list`: those that show in the menu. `wiring(id)` never answers for a plugin, so nothing that
+    handles keys or sign-ins takes one for a provider; only what draws asks `shown(id, plugins)`.
   - `scene`, `charts`, `card`, `overview`, `history`, `spending` and `meter`: lay out what the menu shows, without AppKit.
     `ledger` has what was spent by day, source and model, and what a click on the spending page changes.
     `periods` has the days that the user chose for costs, `period_view` how a provider's page shows them and their lines in Settings.
@@ -136,7 +138,7 @@ BLOODBAR_HOME=/tmp/bloodbar-sample bloodbar providers
 | `tools/check-plugins.py PATH_TO_BINARY` | Exercises the packaged QuickJS host using a loopback test service. |
 | `python3 -I tools/check-details.py PATH_TO_BINARY` | Runs `bloodbar diagnose` with invented secrets in every sign-in and program, without a network, and fails when one is in the output, the JSON, the file, `--verbose` or the log. It also starts many copies at once and looks for damaged lines in the log, and holds the log to see that no result waits for it. `--show` prints the output. |
 | `tools/check-web.py PATH_TO_BINARY` | Runs the menu app's web server in a temporary home: the switch, the key, the address, a port in use and the end. |
-| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter. |
+| `node --test tools/plugins.test.mjs` | Compares the plugin host's date and money rules with answers of Apple's calendar and formatter, and checks which icons it refuses. |
 | `tools/compare` | Runs a port and CodexBar's own code on the same recorded and damaged answers. |
 | `tools/t3-connect.mjs` | Connects T3 Code to the quota feed; `--check` shows the source, `--off` removes it. |
 

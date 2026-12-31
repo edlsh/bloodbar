@@ -105,6 +105,17 @@ class Plugins:
                     "settings": [{"key": "TENANT", "type": "plain"}], **fields}
         self.source.write_text("defineProvider({..." + json.dumps(manifest) + ", async fetchUsage(ctx) { " + body + " }});")
 
+    def forget(self):
+        """Removes the plugin's keys too, so it must never reach a real Keychain. Without one it says that keys may be left."""
+        guard = []
+        if sys.platform == "darwin":
+            names = " ".join(f'(global-name "{x}")' for x in ["com.apple.SecurityServer", "com.apple.securityd", "com.apple.securityd.xpc", "com.apple.secd"])
+            guard = ["/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny mach-lookup {names})"]
+        env = {k: v for k, v in self.env.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")}
+        done = subprocess.run([*guard, self.binary, "plugins", "forget", "unit"], text=True, capture_output=True, env=env, timeout=90, stdin=subprocess.DEVNULL)
+        assert done.returncode == 1 and "stored values of unit are gone" in done.stdout and "still there" in done.stderr, done
+        return done.stderr
+
     def usage(self):
         return json.loads(self.cli("fetch", "unit"))["usage"]
 
@@ -228,7 +239,7 @@ def verify_helpers(p):
     # A failure that the plugin names is shown. Any other error can contain an answer of the service.
     p.make('throw ctx.fail.rateLimited("Too many checks");')
     p.approve()
-    assert p.refused("fetch", "unit").strip() == "Too many checks"
+    assert p.refused("fetch", "unit").strip() == "The plugin says: Too many checks"
     p.make('throw new Error("private detail");')
     p.approve()
     assert "private detail" not in p.refused("fetch", "unit")
@@ -272,6 +283,11 @@ def verify_figures(p):
         ("2026-12-22", None, 1, 1, 0.25), ("2026-12-28", "a", 30, 3, 1.5)]
     assert spent["historyLabel"] == "Last 7 days"
     assert got["identity"]["email"] == "someone@example.com"
+    # Nobody knows this price, which is something else than free.
+    p.make('return {costUsage: {currency: "USD", historyDays: 1, windowEnd: "2026-12-28", entries: [{date: "2026-12-28", inputTokens: 5, outputTokens: 1, requests: 3, cost: null}]}};')
+    p.approve()
+    entry = p.usage()["costUsage"]["entries"][0]
+    assert (entry["cost"], entry["unpricedRequestCount"], entry["requests"]) == (0, 3, 3)
     assert got["subscriptionRenewsAt"] == 1799971200000
     assert got["dataConfidence"] == "estimated"
     row, chart = got["details"][0]["rows"][0], got["details"][0]["chart"]
@@ -410,11 +426,105 @@ def verify_storage(p):
     # Values also survive a run that fails later, and a damaged file is never replaced.
     p.make('ctx.storage.set("seen", "yes"); throw ctx.fail.apiFailure("Down");', settings=keyed, capabilities=["persistent-storage"])
     p.approve()
-    assert p.refused("fetch", "unit").strip() == "Down"
+    assert p.refused("fetch", "unit").strip() == "The plugin says: Down"
     assert json.loads(p.values.read_text())["values"] == {"runs": "3", "seen": "yes"}
     p.values.write_text("damaged")
     assert "stored values" in p.refused("fetch", "unit")
     assert p.values.read_text() == "damaged"
+
+
+def verify_menu(p):
+    """What the menu does with a plugin, without a menu: turn it on, ask it, change it."""
+    home = p.folder.parent
+    listed, config = home / "plugins.json", home / "config.json"
+
+    def ask():
+        result = subprocess.run([p.binary, "usage", "--lines", "--provider", "plugin:unit"], text=True, capture_output=True,
+                                env=p.env, timeout=30, stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout)
+
+    look = {"icon": {"monogram": "U1", "tint": "#336699"}}
+    p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", **look)
+    p.cli("show", "unit", ok=False)
+    assert not listed.exists()
+    count = len(p.server.received)
+    assert ask()["kind"] == "permission-denied"
+    p.approve()
+    assert ask()["kind"] == "permission-denied"
+    p.cli("show", "unit")
+    entry = json.loads(listed.read_text())["plugins"][0]
+    assert (entry["id"], entry["name"], entry["letters"], entry["color"], entry["background"]) == ("unit", "Meter", "U1", 0x336699, False)
+    report = ask()
+    assert (report["provider"], report["usage"]["primary"]["usedPercent"], report["error"]) == ("plugin:unit", 12, "")
+    assert "mask" not in entry
+    if sys.platform == "darwin":
+        # The left half is solid. The shape is stored from the bottom up, 0 where it is solid.
+        half = '<svg viewBox="0 0 16 16"><path d="M0 0h8v16H0z"/></svg>'
+        p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", icon={"monogram": "U1", "svg": half})
+        p.approve()
+        p.cli("show", "unit")
+        shape = base64.b64decode(json.loads(listed.read_text())["plugins"][0]["mask"])
+        assert len(shape) == 1024 and (shape[0], shape[15], shape[16], shape[1023]) == (0, 0, 255, 255)
+        p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", icon={"svg": half.replace("<path", "<image/><path")})
+        p.approve()
+        p.cli("show", "unit")
+        assert "mask" not in json.loads(listed.read_text())["plugins"][0]
+        p.make("return {primary: {usedPercent: 12, title: 'Requests'}}", **look)
+        p.approve()
+    p.cli("show", "unit", "--background")
+    assert json.loads(listed.read_text())["plugins"][0]["background"] is True
+    # No other command knows it as a provider, so none can save a key for it or change its settings.
+    for command in (["enable"], ["key", "set"], ["key", "delete"], ["set", "--name", "X", "--value", "y"], ["login"], ["account", "add", "--name", "Work"],
+                    ["source", "--set", "api"], ["browser", "--set", "on"], ["guard"], ["cost"], ["usage"], ["allow", "--name", "saved"]):
+        done = subprocess.run([p.binary, *command, "--provider", "plugin:unit"], text=True, capture_output=True, env=p.env, timeout=30, input="invented-key")
+        assert done.returncode != 0, command
+    assert not config.exists() or "plugin" not in config.read_text()
+    # Changed since the approval: neither asked nor listed, until it is approved and turned on again.
+    p.make("return {primary: {usedPercent: 13}}", **look)
+    assert ask()["kind"] == "permission-denied"
+    assert len(p.server.received) == count
+    p.approve()
+    p.cli("show", "unit")
+    assert ask()["usage"]["primary"]["usedPercent"] == 13
+    p.cli("hide", "unit")
+    assert ask()["kind"] == "permission-denied" and p.inspect()["approved"]
+    # Two at the same time: neither change gets lost.
+    names = [f"twin{i}" for i in range(6)]
+    for name in names:
+        (p.folder / f"{name}.js").write_text(p.source.read_text().replace('"id": "unit"', f'"id": "{name}"'))
+        p.cli("approve", name, json.loads(p.cli("inspect", name))["digest"])
+    running = [subprocess.Popen([p.binary, "plugins", "show", name], env=p.env, stdin=subprocess.DEVNULL) for name in names]
+    assert [r.wait(30) for r in running] == [0] * 6
+    assert sorted(x["id"] for x in json.loads(listed.read_text())["plugins"]) == names
+    for name in names:
+        p.cli("disable", name)
+        (p.folder / f"{name}.js").unlink()
+    p.cli("show", "unit")
+    p.cli("disable", "unit")
+    assert json.loads(listed.read_text())["plugins"] == []
+    # Stored values stay when a plugin is turned off, and go when it is forgotten, also without its file.
+    p.make('ctx.storage.set("a", "1"); return {primary: {usedPercent: 1}};', capabilities=["persistent-storage"])
+    p.values.unlink(missing_ok=True)
+    p.approve()
+    p.cli("show", "unit")
+    ask()
+    p.cli("hide", "unit")
+    assert p.values.exists()
+    p.cli("show", "unit")
+    # Without the Keychain the keys stay, and it says how to remove them. Their names come from the file. Without it,
+    # that command must still work. A name that no key can have shows it without a look into the Keychain.
+    p.make("return {primary: {usedPercent: 1}};", settings=[{"key": "SERVICE_KEY", "type": "secure"}])
+    assert "unset unit SERVICE_KEY" in p.forget()
+    assert "did not declare" in p.refused("secret", "unset", "unit", "OTHER_KEY")
+    for lose in [lambda: p.source.write_text("damaged("), p.source.unlink]:
+        lose()
+        p.values.parent.mkdir(exist_ok=True)
+        p.values.write_text('{"version": 1, "values": {"a": "1"}}')
+        assert "unset unit KEY" in p.forget()
+        assert "cannot be the name of a key" in p.refused("secret", "unset", "unit", "not-a-name")
+        assert not p.values.exists()
+    assert not p.values.exists() and not (home / "plugin-unit.enabled").exists() and json.loads(listed.read_text())["plugins"] == []
+    p.forget()
 
 
 def verify_limits(p):
@@ -431,6 +541,9 @@ def verify_limits(p):
     done = "return {primary: {usedPercent: 1}};"
     sends(f'for (let i = 0; i < 64; i++) await ctx.http.get(ORIGIN + "/usage"); {done}', 64, ok=True)
     assert "more than 64 requests" in sends('for (;;) await ctx.http.get(ORIGIN + "/usage");', 64)
+    # A script that swallows the error must not come out with a total that is too low.
+    short = 'let n = 0; for (let i = 0; i < 70; i++) { try { await ctx.http.get(ORIGIN + "/usage"); n++; } catch {} } return {primary: {usedPercent: n}};'
+    assert "more than 64 requests" in sends(short, 64)
     # Also over a second attempt, repeated requests and optional ones.
     again = 'for (let i = 0; i < 40; i++) await ctx.http.get(ORIGIN + "/usage"); throw ctx.fail.rateLimited("x", {retryAfterSeconds: 0});'
     assert "more than 64 requests" in sends(again, 64)
@@ -441,6 +554,11 @@ def verify_limits(p):
     p.make('const all = []; for (let i = 0; i < 40; i++) all.push("x".repeat(1 << 20) + i); return {primary: {usedPercent: all.length}};')
     p.approve()
     assert p.usage()["primary"]["usedPercent"] == 40
+    # One that never ends is told so, also when it catches errors.
+    for body in ["for (;;);", 'await ctx.http.get(ORIGIN + "/usage"); try { for (;;); } catch {} ' + done]:
+        p.make(body.replace("ORIGIN", json.dumps(p.origin)))
+        p.approve()
+        assert "calculated for more than 10 seconds" in p.refused("fetch", "unit")
     # A script can fill only its own small memory, also before anybody approved it.
     fill = "const a = []; try { for (;;) a.push(new Uint8Array(65536)); } catch {} a.length = 0;"
     p.make(f"{fill} {done}")
@@ -656,7 +774,7 @@ def verify_proxy(p):
     assert asked[0] == "CONNECT service.test:8443 HTTP/1.1" and asked[2].split(": ")[1] == "service.test:8443", asked
     # Never around a proxy that fails, and always with the same words, so that a plugin learns nothing about the proxy's network. Whoever
     # runs the proxy could stand in for the service, so its certificate has to be one that this computer trusts.
-    failed = "The service could not be reached through the proxy."
+    failed = "The plugin says: The service could not be reached through the proxy."
     for scheme, port, trusted, count in [("http", ports["refuses"], True, 1), ("socks5", ports["unwilling"], True, 1), ("http", 1, True, 0),
                                          ("http", ports["http"], False, 1), ("https", ports["https"], False, 0), ("https", ports["http"], True, 0)]:
         assert fetch("https://service.test", scheme, port, trusted) == failed, (scheme, port, trusted)
@@ -683,9 +801,9 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names, verify_proxy]:
+            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names, verify_proxy, verify_menu]:
                 plugins.settings(TENANT="usage")
                 check(plugins)
         finally:
             server.shutdown()
-    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values, limits and proxies passed.")
+    print("Plugin isolation, approval, functions, figures, addresses, keys, stored values, limits, proxies and menu passed.")

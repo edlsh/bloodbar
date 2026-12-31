@@ -408,9 +408,9 @@ priv fn draw_button(button: Obj, state: State, pick: BarPick, group: str, now: f
     let several: Option<BarFace> = if group.is_empty() { provide { Ruler.System } { wall_face(chosen, state.reports, now, habit) } } else { .None }
     let face = several.clone() ?? bar_face(first, chosen, group, now, habit)
     face.redden(red_ids(state.red, state.settings, now), icon_accounts(state.settings, id))
-    let words = if group.is_empty() { "BloodBar" } else { short_name(group) }
+    let words = if group.is_empty() { "BloodBar" } else { short_name(group, state.settings.plugins) }
     if first is .Some(x) {
-        if veil.wiring(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
+        if veil.shown(id) is .Some(w) { words = "${w.name}\n${std.text.join(lines_for(x, w, now, state.settings.showUsed).main, "\n")}" }
     }
     if several.is_some() { words = wall_words(chosen, state.reports, now) }
     show_face(button, face, chosen)
@@ -540,7 +540,7 @@ priv fn start_feed(program: str, at: Place) -> Option<std.sys.IoChild> needs { s
     (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
 }
 // When the settings were last written, by the settings window, the command line or this menu.
-priv fn settings_stamp(folder: str) -> u64 needs { std.sys.Fs } { file_stamp("$folder/config.json") }
+priv fn settings_stamp(folder: str) -> (u64, u64) needs { std.sys.Fs } { (file_stamp("$folder/config.json"), file_stamp("$folder/plugins.json")) }
 priv fn file_stamp(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { s.modified.ns.to_u64() } else { 0 } }
 // The last figures and troubles, for the feed and so that a restart does not begin with nothing. No keys or cookies are in them.
 // A one-account check in Settings and a longer menu refresh can overlap. Only
@@ -554,11 +554,12 @@ priv fn publish_in(folder: str, fresh: Vec<Report>, start: Option<Place>) -> Opt
     defer std.sys.Fs.Lock.release(move lock)
     let s = load_settings(folder) ?? return .None
     let reports = all_reports(folder)
-    reports.retain { r => s.providers.contains(r.provider) && in_space(r, s) }
+    let on = shown_ids(s)
+    reports.retain { r => on.contains(r.provider) && in_space(r, s) }
     if start is .Some(at) { reports.retain { r => same_shell(r, at) } }
     for i in 0..reports.len() { reports[i].switchers = switchers_of(reports[i], s) }
     for r in fresh {
-        if s.providers.contains(r.provider) && in_space(r, s) { merge(mut reports, [r.clone()], now_ms()) }
+        if on.contains(r.provider) && in_space(r, s) { merge(mut reports, [r.clone()], now_ms()) }
     }
     only_counted(mut reports, s)
     let body = std.json.encode(reports)
@@ -625,6 +626,10 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     // The copies that are asking.
     let jobs = Vec.new_linear<Job>()
     let clock = now_ms()
+    // Plugins, which never hold up the providers.
+    let plugging = Vec.new_linear<Job>()
+    let plugged: Vec<str> = []
+    let slow: Vec<Slowness> = []
     let feed = Vec.new_linear<std.sys.IoChild>()
     let feed_due: f64 = 0.0
     let web = Vec.new_linear<WebCopy>()
@@ -770,7 +775,14 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 redraw = 0.0
             }
         }
+        let asked_before = rounds.asked
         if rounds.next(mut swap, mut state, at.folder, jobs.len(), now, search.open()) { redraw = 0.0 }
+        // A round that has just begun, which rounds.next says by the new time that it asked.
+        if rounds.asked != asked_before {
+            // One that was edited since does not count any more.
+            state.settings.plugins = load_shown(at.folder)
+            queue_plugins(mut plugged, plugging, state.settings, rounds.by_hand, slow, now)
+        }
         let changed = agents.step(mut state, now) { s => running_agents(at, s, now) }
         if changed { redraw = 0.0 }
         let far = remote.step(mut state, again, rounds.opened, now) { held => start_remote(program, at, held) }
@@ -779,9 +791,11 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         // Each provider's figures show as soon as they are there.
         let fresh: Vec<Report> = []
         jobs = step_jobs(move jobs, mut rounds.queue, mut fresh, program, at, now, rounds.by_hand)
+        plugging = step_plugins(move plugging, mut plugged, mut fresh, program, at, now)
+        for r in fresh { note_slow(mut slow, r, state.settings.refreshSeconds.to_f64() * 1000.0, now) }
         if fresh.len() > 0 {
             state.note = ""
-            rounds.start.heard(fresh)
+            rounds.start.heard(fresh.filter { r => !is_plugin(r.provider) })
             let active = fresh.filter { r => state.settings.providers.contains(r.provider) && in_space(r, state.settings) }
             run_menu_hooks(mut hooks, mut running, at, state.reports, active)
             let told = take_in_reports(mut state, mut book, fresh, now)
@@ -851,6 +865,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 }
                 .Finish => {
                     let asked = plan.asked
+                    plugging = put_back(move plugging, mut plugged)
                     plan.put_off(give_way(program, at, asked), now)
                     plan.look_around(asked, INSTALLED_APP)
                     redraw = 0.0
@@ -859,7 +874,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         }
         if plan.broke { plan.broke = false; note_broken(at.folder) }
         if running.len() > 0 { running = check_hooks(move running) }
-        let used = pump(app, if jobs.len() > 0 || search.open() || granting.len() > 0 || running.len() > 0 { 0.1 } else if redraw == 0.0 { 0.0 } else if swap.run.is_some() || remote.busy() { 1.0 } else if plan.asked { if plan.blocked { 1.0 } else { 0.1 } } else { rest_for(least(redraw, rounds.wake(state, now)) - now, copies) })
+        let used = pump(app, rest_beside(plugging.len(), if jobs.len() > 0 || search.open() || granting.len() > 0 || running.len() > 0 { 0.1 } else if redraw == 0.0 { 0.0 } else if swap.run.is_some() || remote.busy() { 1.0 } else if plan.asked { if plan.blocked { 1.0 } else { 0.1 } } else { rest_for(least(redraw, rounds.wake(state, now)) - now, copies) }))
         let asked_for = follow_keys(keys, mut state, bars, at.folder) { status => click_status(status) }
         if asked_for == ICON_KEYS { redraw = 0.0 }
         if used || asked_for == OPEN_KEYS {
@@ -881,6 +896,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     RemoteWatch.leave(move remote)
     syncing.drain_with { move c => std.sys.IoChild.abort(move c) }
     stop_jobs(move jobs)
+    stop_jobs(move plugging)
     sweep_requests(at.folder, std.sys.Clock.wall().ns)
     feed.drain_with { move c => std.sys.IoChild.abort(move c) }
     web.drain_with { move c => stop_web(move c) }

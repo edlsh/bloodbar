@@ -274,10 +274,11 @@ async function sandbox(js) {
   const c = engine.newContext();
   c.runtime.setMemoryLimit(64 * size);
   c.runtime.setMaxStackSize(256 * 1024);
-  let deadline;
-  c.runtime.setInterruptHandler(() => Date.now() >= deadline);
+  let deadline, late = false;
+  // What was stopped here can come back as an ordinary error of the script.
+  c.runtime.setInterruptHandler(() => Date.now() >= deadline && (late = true));
   const value = result => {
-    if (result.error) { result.error.dispose(); throw Date.now() >= deadline ? new Slow() : new Error("Plugin failed"); }
+    if (result.error) { result.error.dispose(); throw late ? new Slow() : new Error("Plugin failed"); }
     return result.value;
   };
   const calc = c.newFunction("calc", (...args) => {
@@ -291,6 +292,7 @@ async function sandbox(js) {
   const entry = value(c.callFunction(install, c.undefined, calc));
   value(c.evalCode(js, "provider.js", {type:"global"})).dispose();
   return {
+    late: () => late,
     call(name, limit, text) {
       deadline = Date.now() + limit;
       const f = c.getProp(entry, name), given = text === undefined ? [] : [c.newString(text)];
@@ -307,9 +309,9 @@ async function sandbox(js) {
     settle(limit) {
       deadline = Date.now() + limit;
       while (c.runtime.hasPendingJob()) {
-        if (Date.now() >= deadline) throw new Error("Plugin job failed");
+        if (Date.now() >= deadline) throw new Slow();
         const jobs = c.runtime.executePendingJobs(512);
-        if (jobs.error) { jobs.error.dispose(); throw new Error("Plugin job failed"); }
+        if (jobs.error) { jobs.error.dispose(); throw late ? new Slow() : new Error("Plugin job failed"); }
       }
     },
   };
@@ -338,7 +340,8 @@ async function attempt(plugin, web, input, until) {
     for (const {id, ...call} of turn.calls) {
       running.set(id, web.answer(call).then(result => ({id, ...result}), stopped => ({id, stopped})));
     }
-    requireThat(running.size && Date.now() < until, running.size ? "The plugin took longer than 20 seconds" : "The plugin never finished");
+    requireThat(running.size, "The plugin never finished");
+    if (Date.now() >= until) throw new Slow();
     const done = await Promise.race(running.values());
     running.delete(done.id);
     if (done.stopped) throw done.stopped;
@@ -362,7 +365,7 @@ async function fetchUsage(plugin, checked, {settings, secrets, values, proxies =
     now: Date.now(), timeZone: zone()};
   // Short values, such as a number that identifies an account, can occur anywhere by chance.
   const known = Object.values(secrets).filter(secret => secret.length >= 8);
-  const clean = text => known.reduce((t, secret) => t.replaceAll(secret, "[key]"), String(text)).replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+  const clean = text => known.reduce((t, secret) => t.replaceAll(secret, "[key]"), String(text)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
   const web = network(checked, secrets, proxies, until);
   const out = {};
   try {
@@ -372,10 +375,11 @@ async function fetchUsage(plugin, checked, {settings, secrets, values, proxies =
       await rest(wait);
       turn = await attempt(plugin, web, {...input, now: Date.now()}, until);
     }
+    if (plugin.late()) throw new Slow();
     if (turn.failure) {
       const named = KINDS.includes(turn.failure.kind);
       out.kind = named ? turn.failure.kind : "script";
-      out.error = named ? clean(turn.failure.message ?? "").slice(0, 240) || `The plugin reported ${out.kind}.` : "The plugin stopped with an error. Add --log to see it.";
+      out.error = named ? `The plugin says: ${clean(turn.failure.message ?? "").slice(0, 220) || out.kind}` : "The plugin stopped with an error. Add --log to see it.";
     } else {
       out.usage = usage(turn.data);
       const text = JSON.stringify(out.usage);
@@ -385,8 +389,8 @@ async function fetchUsage(plugin, checked, {settings, secrets, values, proxies =
     }
   } catch (error) {
     out.usage = undefined;
-    out.kind = "script";
-    out.error = error instanceof Refusal ? clean(error.message) + "." : "The plugin stopped with an error or took too long.";
+    out.kind = error instanceof Slow ? "plugin-slow" : "script";
+    out.error = error instanceof Slow ? `The plugin ${Date.now() >= until ? "took longer than 20 seconds" : `calculated for more than ${STRETCH / 1000} seconds at a stretch`}.` : error instanceof Refusal ? clean(error.message) + "." : "The plugin stopped with an error or took too long.";
   } finally { web.stop(); }
   try {
     const kept = plugin.call("kept", LOAD);
@@ -408,7 +412,7 @@ async function run() {
   const plugin = await sandbox(js);
   const checked = validate(plugin.call("manifest", LOAD), given.settings);
   const digest = createHash("sha256").update(JSON.stringify([raw, checked.manifest])).digest("hex");
-  if (mode === "inspect") return {...checked.manifest, digest};
+  if (mode === "inspect") return {...checked.manifest, digest, ...checked.look};
   requireThat(mode === "fetch" && digest === approval && !checked.manifest.missingSettings);
   return fetchUsage(plugin, checked, given);
 }

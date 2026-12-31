@@ -725,3 +725,108 @@ test "a report has more than its file on the day that was not saved" {
     let older = History { historyDays: 30.0, historyLabel: "", windowEnd: SPENT_LAST.clone(), entries: [Entry { date: "2026-12-20", requests: 1.0, inputTokens: 1000000.0 }] }
     assert f.lacks(older)
 }
+
+// The day of 150 days before the day of `now`, by the clock of UTC.
+priv fn older_day(now: f64) -> u64 needs { std.sys.Fs } { (day_number(cost_day_name(now, "UTC")) ?? 150) - 150 }
+// A log from 150 days before the day of `now` and one from a minute ago, a chosen period, and a complete cost file of the usual 91 days.
+// Nothing has read the older days into the file.
+priv fn long_desk(home: str, period: str, now: f64) -> SpendDesk needs { std.sys.Host, std.sys.Signals } fails { std.sys.IoError } {
+    let z = cost_zone("UTC")
+    costs_put("$home/.claude/projects/-tmp-app/s1.jsonl", [sheet_line(iso(z.start(older_day(now).to_i64()) + 36000000.0), "m1", "claude-opus-4-6", 1000000), sheet_line(iso(now - 60000.0), "m2", "claude-opus-4-6", 2000000)])?
+    let x = sheet_desk(home)
+    x.settings = Settings { providers: ["claude"], costPeriod: period.clone(), costZone: "UTC" }
+    let _ = save_settings(home, x.settings)
+    let _ = cost_scan("claude", "", home, home, [], now, "UTC", ACTIVITY_DAYS, 60000.0)
+    x
+}
+// Offers Finish Now for the usual file, reads the account to the end for the chosen period, and says whether reading is over afterwards,
+// the cost of the whole period, and whether the file holds the day of 150 days ago.
+priv fn long_read(home: str, period: str, now: f64) -> (bool, bool, f64, bool) needs { std.sys.Host, std.sys.Signals } fails { std.sys.IoError } {
+    let x = long_desk(home, period, now)?
+    x.load(now)
+    // The file of the usual 91 days does not reach the first day of the period, so nothing says that reading is over.
+    let offered = x.steps.len() == 1 && !x.steps[0].over && sheet_place(sheet_scene(x), SHEET_READ).is_some()
+    let queued = x.click(sheet_place(sheet_scene(x), SHEET_READ) ?? sheet_nowhere()) == SHEET_READ && x.queue == ["claude"]
+    assert read_logs("claude", x.settings, x.at, 60000.0, { _ => () })
+    x.queue = []
+    x.done.push(("claude", day_number(x.today) ?? 0))
+    x.load(now)
+    let done = x.steps.len() == 1 && x.steps[0].over && x.note.is_empty() && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+    let l = sheet_ledger(x)
+    let old = x.files.len() == 1 && x.files[0].lines.any({ l => l.day == day_text(older_day(now)) })
+    (offered && queued, done, l.sum(l.whole(), 0).cost, old)
+}
+test "with All chosen, a cost file read for the usual period is not whole, and Finish Now reads the older days too" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window all now")?
+        defer t.close_quiet()
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        let today = day_number(cost_day_name(now, "UTC")) ?? 0
+        let older = older_day(now)
+        let x = long_desk(t.path().clone(), ALL_DAYS, now)?
+        x.load(now)
+        // The file is complete as far as it goes: only the last day. All begins before it, so nothing may say that reading is over.
+        assert x.files.len() == 1 && x.files[0].lines.len() == 1 && !x.files[0].lines.any({ l => l.day == day_text(older) })
+        assert x.steps.len() == 1 && !x.steps[0].over && !x.steps[0].stuck && x.steps[0].read_to == today
+        let before = sheet_scene(x)
+        assert sheet_place(before, SHEET_READ).is_some()
+        // Until then only the last day counts, over the days of the log as over the last 30.
+        let log = Stretch { from: older, days: today - older + 1 }
+        assert sheet_ledger(x).sum(log, 0).cost == 10.0
+        // Finish Now queues the account, and the reading copy reads it for All.
+        assert x.click(sheet_place(before, SHEET_READ) ?? sheet_nowhere()) == SHEET_READ && x.queue == ["claude"]
+        assert read_logs("claude", x.settings, x.at, 60000.0, { _ => () })
+        x.queue = []
+        x.done.push(("claude", today))
+        x.load(now)
+        assert x.steps.len() == 1 && x.steps[0].over && x.note.is_empty()
+        assert x.files.len() == 1 && x.files[0].lines.any({ l => l.day == day_text(older) })
+        // Both days of the log count now, as the menu's ledger counts them.
+        assert sheet_ledger(x).sum(log, 0).cost == 15.0 && sheet_place(sheet_scene(x), SHEET_READ).is_none()
+    }
+}
+test "a rolling period longer than the usual one has its own days read, and Finish Now ends" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window rolling year")?
+        defer t.close_quiet()
+        // The day of 150 days ago is inside a year.
+        let (offered, done, cost, old) = long_read(t.path().clone(), "rolling:365", std.sys.Clock.wall().ns.to_f64() / 1000000.0)?
+        assert offered && done && cost == 15.0 && old
+    }
+}
+test "a rolling period that reaches back further than the usual file, but not to the older day, ends without it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("window rolling short")?
+        defer t.close_quiet()
+        // The day of 150 days ago is outside 120 days.
+        let (offered, done, cost, old) = long_read(t.path().clone(), "rolling:120", std.sys.Clock.wall().ns.to_f64() / 1000000.0)?
+        assert offered && done && cost == 10.0 && !old
+    }
+}
+// Two reports of 60 days at $$1 a day: the main account's counted folder 7, and the added account's counted folders 7 and 9.
+priv fn covered_reports() -> (Vec<Report>, Settings, str, u64) {
+    let today = "2026-12-28"
+    let last = spent_day(today)
+    let first = last - 59
+    let costs: Vec<f64> = []
+    let tokens: Vec<f64> = []
+    for i in 0..60 { costs.push(1.0); tokens.push(0.0) }
+    let main = Report { provider: "claude", at: 1.0, usage: .Some(Snapshot { empty: true }), period: .Some(PeriodCosts { name: "rolling:60", label: "Last 60 days", first: day_text(first), last: today.clone(), folders: [7], costs: costs.clone(), tokens: tokens.clone() }) }
+    let added = Report { provider: "claude@Work", at: 1.0, usage: .Some(Snapshot { empty: true }), period: .Some(PeriodCosts { name: "rolling:60", label: "Last 60 days", first: day_text(first), last: today.clone(), folders: [7, 9], costs: costs.clone(), tokens: tokens.clone() }) }
+    ([main, added], Settings { providers: ["claude", "claude@Work"], accounts: ["claude@Work"], costPeriod: "rolling:60" }, today, first)
+}
+test "the window leaves out the same period report as the menu when an added account with a cost file counted all the folders of the main account" {
+    let (reports, set, today, first) = covered_reports()
+    // The menu counts the shared folders once.
+    let menu = ledger_of(set, reports.clone(), today, 0.0) ?? Ledger { sources: [], first: 0, last: 0 }
+    assert menu.sum(menu.period, 0).cost == 60.0 && menu.sources.len() == 1
+    // The window has the added account's cost file, which holds the days of both folders.
+    let lines: Vec<CostLine> = []
+    for i in 0..60 { lines.push(CostLine { day: day_text(first + i), model: "m", requests: 1.0, cost: .Some(1.0) }) }
+    let file = FileCosts { id: "claude@Work", today: spent_day(today), since: first, lines }
+    let window = ledger_of(set, reports.clone(), today, 0.0, [file.clone()]) ?? Ledger { sources: [], first: 0, last: 0 }
+    assert window.sum(window.period, 0).cost == 60.0
+    // Without the added account's report nothing covers the main account's, which then counts next to the file.
+    let alone = ledger_of(set, [reports[0].clone()], today, 0.0, [file]) ?? Ledger { sources: [], first: 0, last: 0 }
+    assert alone.sum(alone.whole(), 0).cost == 120.0 && alone.sources.len() == 2
+}

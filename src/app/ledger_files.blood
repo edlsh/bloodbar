@@ -54,7 +54,7 @@ pub fn file_written(id: str, s: Settings, at: Place) -> f64 needs { std.sys.Fs }
 /// leaves the file behind, and only when it found something new, so the true day can be later.
 pub fn last_read(id: str, s: Settings, at: Place, reports: Vec<Report>) -> u64 needs { std.sys.Fs } {
     let out: u64 = 0
-    let zone = zone_name()
+    let zone = cost_zone_name(s)
     let mark = logs_mark(id, account_place(at, id, s))
     for r in reports {
         if r.provider != id || r.logs != mark { continue }
@@ -70,30 +70,43 @@ pub fn file_costs(id: str, s: Settings, at: Place, prices: CostPrices, now: f64)
     let own = account_place(at, id, s)
     let book = cost_open(at.folder, cost_source(kind_of(id), account_of(id), own.home, own.folder, logs_env(own))) ?? return .None
     if !book.whole { return .None }
-    let zone = cost_zone(zone_name())
+    let zone = cost_zone(cost_zone_name(s))
     let today = zone.day(now)
     if today < ACTIVITY_DAYS.to_i64() { return .None }
     let from = most(book.from, 0.0)
     let since = zone.day(from)
     if zone.start(since) < from { since += 1 }
     let partial = book.partial
-    let ask = CostAsk { from: day_text((today + 1).to_u64() - ACTIVITY_DAYS), to: day_text(today.to_u64()), zone, by: [.Day, .Model], served: [kind_of(id)] }
+    // The usual map keeps its 91 days, and a chosen longer period reaches back as far as it says. All takes everything that the file holds.
+    let all = s.costPeriod == ALL_DAYS
+    let span = if all { 0 } else { scan_days(s, today.to_u64()) }
+    let ask = CostAsk { from: if all { "" } else { day_text((today + 1).to_u64() - span) }, to: day_text(today.to_u64()), zone, by: [.Day, .Model], served: [kind_of(id)] }
     .Some(FileCosts { id: id.clone(), today: today.to_u64(), since: since.to_u64(), partial, lines: cost_table([book], prices, ask) })
 }
 pub fn kept_prices(folder: str) -> CostPrices needs { std.sys.Fs } {
     cost_prices(match try std.sys.Fs.read_regular_bounded_nofollow("$folder/prices.txt", 4194304) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" })
 }
 
-/// How far the logs of one account are read. `over`: nothing is left to do. While it is not, days from `read_to` on are not read
-/// completely; 0 when that can be any day.
+/// How many days a scan of these settings reads. Never fewer than usual, or the sums of an older BloodBar for the days between would be lost.
+/// All reads everything that the logs still hold, as the menu does.
+pub fn scan_days(s: Settings, today: u64) -> u64 { let days = period_of(s.costPeriod, today).days(); if days > ACTIVITY_DAYS { days } else { ACTIVITY_DAYS } }
+/// Whether a cost file reaches back as far as a period of this many days asks. A file that was read for the usual period is not whole for
+/// a longer one: its older days are still in the logs. `since` is the first day that the file read completely.
+pub fn FileCosts.reaches(f: FileCosts, span: u64, today: u64) -> bool { f.since.to_i64() <= today.to_i64() + 1 - span.to_i64() }
+
+/// How far the logs of one account are read. `over`: nothing is left to do for the chosen period. While it is not, days from `read_to` on
+/// are not read completely; 0 when that can be any day.
 @derive(std.Json)
 pub struct ScanStep { id: str, read: f64 = 0.0, size: f64 = 0.0, logs: u64 = 0, left: u64 = 0, over: bool = false, stuck: bool = false, read_to: u64 = 0 }
 /// How many days up to today are not read completely, as days_behind has it for a report.
 pub fn ScanStep.behind(a: ScanStep, today: u64) -> u64 { if a.over { 0 } else if a.read_to > today { today + 1 } else { today - a.read_to + 1 } }
-pub fn scan_step(id: str, s: Settings, at: Place) -> ScanStep needs { std.sys.Fs } {
+pub fn scan_step(id: str, s: Settings, at: Place, now: f64) -> ScanStep needs { std.sys.Fs } {
     let out = ScanStep { id: id.clone() }
     let book = cost_load(logs_file(id, s, at)) ?? return out
-    out.over = book.whole && !book.partial
+    let zone = cost_zone(cost_zone_name(s))
+    let today = zone.day(now).to_u64()
+    // Whole for the chosen period only: a file that was read for the usual period has none of the days before it.
+    out.over = book.whole && !book.partial && book.from <= zone.start(today.to_i64() + 1 - scan_days(s, today).to_i64())
     for f in book.logs {
         if f.kept { continue }
         let stat = cost_stat(f.name) ?? continue
@@ -105,26 +118,31 @@ pub fn scan_step(id: str, s: Settings, at: Place) -> ScanStep needs { std.sys.Fs
 }
 priv fn file_has(id: str, s: Settings, at: Place, c: CostReport, now: f64) -> bool needs { std.sys.Fs } {
     let f = file_costs(id, s, at, cost_prices(""), now) ?? return false
-    if cost_history(c, cost_day_name(now, zone_name())) is .Some(h) { !f.lacks(h) } else { true }
+    if cost_history(c, cost_day_name(now, cost_zone_name(s))) is .Some(h) { !f.lacks(h) } else { true }
 }
 // Each round saves what it read, so that stopping loses at most this much.
 priv const SCAN_ROUND: f64 = 3000.0
 priv const SCAN_IDLE: u64 = 5
-/// Reads all logs of one account to the end, in rounds, and tells how far it is after each. The usual refresh reads for a few seconds only.
+/// Reads all logs of one account to the end, in rounds, and tells how far it is after each, for as many days as the chosen period asks.
+/// The usual refresh reads for a few seconds only.
 pub fn read_logs(id: str, s: Settings, at: Place, round: f64, tell: ScanStep -> ()) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let own = account_place(at, id, s)
     if !logs_there(id, own) { return false }
     let owners = log_owners(kind_of(id), at, s)
     if !log_shared_note(kind_of(id), id, at, s, owners).is_empty() { return false }
-    let before = scan_step(id, s, at)
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+    let zone = cost_zone_name(s)
+    let z = cost_zone(zone.clone())
+    let span = scan_days(s, z.day(now).to_u64())
+    let before = scan_step(id, s, at, now)
     // The file can be from an earlier day, so nothing is known to be complete before the first round.
     before.over = false
     tell(before)
     let idle: u64 = 0
     loop {
         let now = std.sys.Clock.wall().ns.to_f64() / 1000000.0
-        let c = cost_scan(kind_of(id), account_of(id), own.home, own.folder, logs_env(own), now, zone_name(), ACTIVITY_DAYS, round, owners)
-        let step = scan_step(id, s, at)
+        let c = cost_scan(kind_of(id), account_of(id), own.home, own.folder, logs_env(own), now, zone, span, round, owners)
+        let step = scan_step(id, s, at, now)
         step.over = !c.partial
         // Read, but the file could not be saved, so nobody can show it.
         if step.over && !file_has(id, s, at, c, now) { step.over = false; step.stuck = true; tell(step); return false }

@@ -511,6 +511,13 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 - Background reads are noninteractive. **Allow Keychain Access…** in the menu has macOS ask at once, for that one item. Only the named
   **Allow…** or **Import…** action can request an interactive read. For the CLI, use
   `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
+- **Settings → Advanced → Keychain access** can be turned off. BloodBar then reads, saves and deletes nothing in the login Keychain, also
+  not in its helpers, plugins, the command line, the web server or notices. Saved keys stay where they are and work again when it is
+  turned back on. Stops: saved keys, Claude Code's sign-in from the Keychain, browser sign-ins that need the Keychain, and app or editor
+  sign-ins kept in the Keychain (Cursor and Devin Safe Storage, Zed, Muse, and providers whose local files are decrypted with a Keychain
+  password). Providers that read a file or an environment variable go on. A provider that needed the Keychain says **Keychain access is
+  off** until you turn it back on. Keys of accounts removed meanwhile are deleted once access is back on. Linux has no such switch: its desktop keyring is
+  handled there. Turning the switch off in this version is not understood by 0.11.1, which would use the Keychain again if you went back.
 - BloodBar reads a browser's sign-in anew for each check and stores no copy of it. After you sign in again in the browser, the next
   check uses the new one, and there is nothing to clear. `bloodbar allow` is needed only while macOS keeps the browser's key locked.
 - Private sign-ins live in `~/.config/bloodbar/accounts/`, accessible only to your Mac user. External tools decide

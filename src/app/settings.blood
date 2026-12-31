@@ -150,6 +150,10 @@ pub struct Settings {
     resetStyle: str = "countdown"
     // Leaves out emails, names and organizations, see veil.blood.
     hidePersonal: bool = false
+    // No use of the Keychain at all, see KeychainGate. The keys of accounts that were removed meanwhile wait here, by their place in it.
+    // Both stay out of config.json while they are empty, so that older versions see the file they know.
+    @std.Json(omit_empty) keychainOff: Option<bool> = .None
+    @std.Json(omit_empty) keysToDelete: Vec<str> = []
     // Whether what is under the pointer lights up.
     hoverLight: bool = true
     // Figures that the menu leaves out, as "claude/x-..." or "codex/cost", see choose.blood.
@@ -231,6 +235,7 @@ pub fn load_settings(folder: str) -> Option<Settings> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? true) { return .Some(Settings { plugins: load_shown(folder) }) }
     let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow(path, SETTINGS_ROOM) else { return .None }
     let .Ok(s) = try std.json.decode_bytes<Settings>(b) else { return .None }
+    if s.keychainOff is .Some(false) { s.keychainOff = .None }
     if !valid_settings(s) { return .None }
     s.plugins = load_shown(folder)
     .Some(move s)
@@ -248,36 +253,52 @@ pub const UNREADABLE: str = "BloodBar could not read config.json in its settings
 /// The same for the menu, which has less room.
 pub const DAMAGED: str = "config.json is damaged. Nothing was changed."
 pub fn save_settings(folder: str, s: Settings) -> bool needs { std.sys.Fs } {
-    if !valid_settings(s) || folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
-    let own = s.clone()
-    own.plugins = []
-    let text = std.json.encode_pretty(own)
+    // A hand-edited false is the same as no choice at all, and must not stay in the file.
+    let tidy = s.clone()
+    if tidy.keychainOff is .Some(false) { tidy.keychainOff = .None }
+    if !valid_settings(tidy) || folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
+    tidy.plugins = []
+    let text = std.json.encode_pretty(tidy)
     // What is too long to be read again must not replace settings that work.
     text.len() <= SETTINGS_ROOM && (try write_private("$folder/config.json", text)).is_ok()
 }
 /// Starts again with the settings of a new install, also when the file cannot be read; that file is then kept next to it.
-/// Added accounts stay, or nothing could remove their keys any more. So does the choice for updates: a reset must not begin to
-/// install them for someone who turned that off, and an unreadable file may have said so. Returns what to tell the user, or why
+/// Added accounts stay, or nothing could remove their keys any more. So do the choice for updates and the Keychain switch: a reset
+/// must not begin to install updates or to use the Keychain for someone who turned that off, and an unreadable file may have said so. Returns what to tell the user, or why
 /// it did not work.
 pub fn reset_settings(folder: str) -> (Option<Settings>, str) needs { std.sys.Fs } {
     let fresh = Settings {}
     let note = ""
-    if load_settings(folder) is .Some(s) { fresh.accounts = s.accounts.clone(); fresh.accountNames = s.accountNames.clone(); fresh.updates = s.updates.clone(); fresh.accountSerial = s.accountSerial.clone(); fresh.accountTurns = s.accountTurns.clone(); keep_regions(s, mut fresh) } else {
+    if load_settings(folder) is .Some(s) { fresh.accounts = s.accounts.clone(); fresh.accountNames = s.accountNames.clone(); fresh.updates = s.updates.clone(); fresh.keychainOff = s.keychainOff; fresh.keysToDelete = s.keysToDelete.clone(); fresh.accountSerial = s.accountSerial.clone(); fresh.accountTurns = s.accountTurns.clone(); keep_regions(s, mut fresh) } else {
         fresh.updates = UPDATES_OFF.clone()
+        // An unreadable file may have turned Keychain access off, so a reset keeps it off until the user turns it on.
+        fresh.keychainOff = .Some(true)
         if (try std.sys.Fs.read_regular_bounded_nofollow("$folder/config.json", 16777216)) is .Ok(b) {
-            for word in (b.to_str() ?? "").split("\"") { if word.contains("@") && word.len() < 80 && wiring(word).is_some() && !fresh.accounts.contains(word) && fresh.accounts.len() < 100 { fresh.accounts.push(word.clone()) } }
+            for word in (b.to_str() ?? "").split("\"") {
+                if word.contains("@") && word.len() < 80 && wiring(word).is_some() && !fresh.accounts.contains(word) && fresh.accounts.len() < 100 { fresh.accounts.push(word.clone()) }
+                if !word.contains("/") || word.len() >= 80 || fresh.keysToDelete.contains(word) || fresh.keysToDelete.len() >= 300 { continue }
+                let owner = place_owner(word)
+                let name = word.split("/").get_cloned(1) ?? ""
+                if wiring(owner) is .Some(w) { if w.fields.any({ f => f.name == name && f.secret && f.open() }) { fresh.keysToDelete.push(word.clone()) } }
+            }
         }
         lose_regions(mut fresh)
         if (try std.sys.Fs.rename("$folder/config.json", "$folder/config-damaged.json")).is_err() { return (.None, "BloodBar could not set the damaged settings aside.") }
-        note = "The settings that could not be read are now in config-damaged.json. Automatic updates are off."
+        note = "The settings that could not be read are now in config-damaged.json. Automatic updates and Keychain access are off."
     }
     // A new install shows no plugins. Their approvals and keys stay, like added accounts.
     if (std.sys.Fs.exists("$folder/plugins.json") ?? false) && !save_shown(folder, []) { return (.None, "BloodBar could not turn the plugins off.") }
     if save_settings(folder, fresh) { (.Some(fresh), note) } else { (.None, "BloodBar could not save the settings.") }
 }
+/// Whether the user turned all Keychain access off. Linux has its own keyring and no such switch, so a config copied from macOS
+/// with the switch off does not keep Linux out of its keyring.
+pub fn keychain_is_off(s: Settings) -> bool { keychain_off_on(s, std.os.target_os() != 0u8) }
+pub fn keychain_off_on(s: Settings, mac: bool) -> bool { mac && s.keychainOff is .Some(true) }
+/// The provider or account of a key's place, such as "claudeapi@Work" for "claudeapi@Work/ANTHROPIC_ADMIN_KEY".
+pub fn place_owner(place: str) -> str { place.split("/").get_cloned(0) ?? "" }
 /// Whether a change of the settings can change what the providers answer.
 pub fn asks_again(a: Settings, b: Settings) -> bool {
-    a.providers != b.providers || a.modes != b.modes || a.cookies != b.cookies || a.values != b.values || a.optionalUsage != b.optionalUsage || a.proxy != b.proxy || a.plugins != b.plugins
+    a.providers != b.providers || a.modes != b.modes || a.cookies != b.cookies || a.values != b.values || a.optionalUsage != b.optionalUsage || a.keychainOff != b.keychainOff || a.proxy != b.proxy || a.plugins != b.plugins
 }
 pub fn set_enabled(mut s: Settings, id: str, on: bool) {
     s.providers.retain { p => p != id }
@@ -345,6 +366,8 @@ pub struct Resolved {
     older: Vec<str> = []
     // Some value was in the Keychain, but macOS would not hand it over without asking.
     locked: bool = false
+    // Some value could be in the Keychain, but the user turned all access to it off.
+    shut: bool = false
     // A value that must not be used, so that no key goes to the wrong place.
     refused: Option<Failure> = .None
     // The settings whose value came from the environment.
@@ -380,6 +403,8 @@ priv fn given(id: str, f: Field, s: Settings, at: Place, mut r: Resolved) -> str
         match r.read_key(f.name, KEYCHAIN_SERVICE, secret_name(id, f.name), false) {
             .Found(found) => { saved = clean(found) }
             .Locked => { r.locked = true }
+            // Only when nothing else supplied a value: a key from the environment still works.
+            .Off => if saved.is_empty() && shell.is_empty() { r.shut = true }
             _ => ()
         }
     }

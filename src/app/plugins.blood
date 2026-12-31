@@ -187,16 +187,19 @@ priv fn readable_plugin(base: str, id: str) -> Option<Plugin> needs { LocalAgent
     let .Ok((node, script)) = plugin_host() else { return .None }
     match plugin_at(node, script, base, id) { .Ok((p, _)) => .Some(p), .Err(_) => .None }
 }
-priv fn plugin_keys(home: str, p: Plugin, args: Vec<str>) -> u8 needs { Security, std.sys.Stdio, std.sys.Fs } {
+priv fn plugin_keys(folder: str, home: str, p: Plugin, args: Vec<str>) -> u8 needs { KeychainItems, KeychainGate, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if args.len() != 5 { return 64 }
     if p.keys().is_empty() { return plugin_error("This plugin did not declare a key.") }
     if !p.keys().contains(args[4]) { return plugin_error("This plugin did not declare that key. It has: ${std.text.join(p.keys(), ", ")}") }
     let key = "plugin/${p.id}/${args[4]}"
+    if !KeychainGate.open() { return plugin_error(KEYCHAIN_OFF_WORDS) }
     if args[2] == "unset" { return if forget_secret(home, key) { 0 } else { 1 } }
     if args[2] != "set" || std.sys.Stdio.is_tty(0) { return plugin_error("Use plugin secret set ID KEY with the value piped to stdin.") }
     let value = trim((std.sys.Stdio.read_all_bytes(4097) ?? return 1).to_str() ?? return 1)
     if value.is_empty() || value.len() > 4096 || has("[^ -~]", value) { return plugin_error("Expected a single header value.") }
-    if save_secret(home, key, std.json.encode(BoundKey { digest: p.digest.clone(), value })) { 0 } else { plugin_error("Could not save the plugin key. Check your keyring.") }
+    if !save_secret(home, key, std.json.encode(BoundKey { digest: p.digest.clone(), value })) { return plugin_error("Could not save the plugin key. Check your keyring.") }
+    if !clear_pending_key(folder, key) { return plugin_error("The plugin key was saved, but BloodBar could not update its settings.") }
+    0
 }
 // A Keychain that is locked keeps the keys, so forgetting says how to remove them later. `keys` is empty when nothing can read the plugin.
 priv fn keys_that_stay(id: str, keys: Vec<str>) -> Vec<str> {
@@ -231,12 +234,14 @@ test "each of a plugin's keys is bound to the approved source and address" {
         assert p.unlock(key, "invented").is_err()
     }
 }
-priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { Security, std.sys.Env } {
+priv fn plugin_secrets(p: Plugin) -> Result<Map<str, str>, str> needs { KeychainItems, KeychainGate, std.sys.Env } {
     let out: Map<str, str> = Map.new()
     for key in p.keys() {
         let needed = p.auth is .Some(a) && a.secret == key
         if std.sys.Env.var(plugin_variable(p.id, key)) is .Some(value) {
             if !value.is_empty() { out.insert(key.clone(), value.clone()); continue }
+        } else if !KeychainGate.open() {
+            if needed { return .Err(KEYCHAIN_OFF_WORDS.clone()) }
         } else if plugin_credential("plugin/${p.id}/$key") is .Some(stored) {
             match p.unlock(key, stored) {
                 .Ok(value) => { out.insert(key.clone(), value) }
@@ -284,7 +289,7 @@ priv fn plugin_ask(node: str, script: str, path: str, p: Plugin, input: PluginIn
     }
     answer
 }
-priv fn plugin_fetch(base: str, node: str, script: str, path: str, p: Plugin) -> PluginAnswer needs { LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn plugin_fetch(base: str, node: str, script: str, path: str, p: Plugin) -> PluginAnswer needs { LocalAgents, Security, KeychainItems, KeychainGate, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let input = PluginInput { settings: plugin_settings(base, p.id) ?? return no_answer("script", "Cannot read ${p.id}.json.") }
     match plugin_secrets(p) {
         .Ok(all) => { input.secrets = all }
@@ -320,7 +325,7 @@ priv fn plugin_host() -> Result<(str, str), str> needs { std.sys.Process, std.sy
     .Err("Plugins require Node.js in /usr/bin, /opt/homebrew/bin or /usr/local/bin.")
 }
 /// Asks a plugin for the menu. It must be on and still be exactly what was approved.
-pub fn plugin_report(id: str, s: Settings, folder: str) -> Report needs { LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn plugin_report(id: str, s: Settings, folder: str) -> Report needs { LocalAgents, Security, KeychainItems, KeychainGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let out = Report { provider: id.clone(), at: now_ms(), source: "plugin", kind: "permission-denied" }
     let on = plugin_of(id, s.plugins) ?? { out.error = "This plugin is off, or it changed since you approved it."; return out }
     let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => { out.kind = "script"; out.error = why; return out } }
@@ -356,7 +361,7 @@ priv fn plugin_hide(base: str, id: str) -> u8 needs { std.sys.Stdio, std.sys.Fs,
     if left.len() == all.len() || save_shown(base, left) { 0 } else { plugin_error("Could not save plugins.json.") }
 }
 // Also for a plugin whose file is gone. Its keys have names that only the file knows.
-priv fn plugin_forget(home: str, base: str, id: str, approval: str, keys: Vec<str>) -> u8 needs { Security, std.sys.Stdio, std.sys.Fs } {
+priv fn plugin_forget(home: str, base: str, id: str, approval: str, keys: Vec<str>) -> u8 needs { KeychainItems, std.sys.Stdio, std.sys.Fs } {
     if (std.sys.Fs.exists(approval) ?? true) && (try std.sys.Fs.remove(approval)).is_err() { return plugin_error("Could not remove the approval.") }
     let file = "$base/plugin-storage/$id.json"
     if std.sys.Fs.exists(file) ?? true {
@@ -378,7 +383,7 @@ priv fn plugin_forget(home: str, base: str, id: str, approval: str, keys: Vec<st
     say(if n == 0 { "The approval and the stored values of $id are gone. It had no saved keys. Its file stays." } else { "The approval, the stored values and ${if n == 1 { "1 saved key" } else { "$n saved keys" }} of $id are gone. Its file stays." })
     0
 }
-pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents, Security, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents, Security, KeychainItems, KeychainGate, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let home = std.sys.Env.var("HOME") ?? ""
     let base = settings_folder(home, std.sys.Env.var("BLOODBAR_HOME") ?? "")
     let args = given.filter { arg => arg != "--json" && arg != "--json-only" && arg != "--pretty" && arg != "--log" && arg != "--background" }
@@ -398,7 +403,7 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents
     // A saved key must be removable when nothing can read the plugin: its file is gone or damaged, or Node.js is missing.
     if verb == "secret" && args.len() == 5 && args[2] == "unset" {
         if !has("^[a-zA-Z][a-zA-Z0-9_]{0,63}$", args[4]) { return plugin_error("${args[4]} cannot be the name of a key.") }
-        if readable_plugin(base, id) is .Some(p) { return plugin_keys(home, p, args) }
+        if readable_plugin(base, id) is .Some(p) { return plugin_keys(base.clone(), home, p, args) }
         return if forget_secret(home, "plugin/$id/${args[4]}") { 0 } else { 1 }
     }
     let (node, script) = match plugin_host() { .Ok(x) => x, .Err(why) => return plugin_error(why) }
@@ -435,9 +440,9 @@ pub fn plugins_command(given: Vec<str>) -> u8 needs { Cocoa, Canvas, LocalAgents
         for line in p.key_notes() { say(line) }
         return 0
     }
-    if verb == "secret" && args.get_cloned(2) == .Some("unset") { return plugin_keys(home, p, args) }
+    if verb == "secret" && args.get_cloned(2) == .Some("unset") { return plugin_keys(base.clone(), home, p, args) }
     if !p.approved { return plugin_error("Inspect this plugin, then approve its exact digest first.") }
-    if verb == "secret" { return plugin_keys(home, p, args) }
+    if verb == "secret" { return plugin_keys(base.clone(), home, p, args) }
     if verb == "show" && args.len() == 3 { return plugin_show(base, p, given.contains("--background")) }
     if verb != "fetch" || args.len() != 3 { return 64 }
     let answer = plugin_fetch(base, node, script, path, p)

@@ -205,7 +205,7 @@ priv fn draw_provider(mut m: Menu, menu: Obj, page: u64, deck: Deck, state: Stat
     if deck.veil.wiring(id) is .Some(w) {
         if !state.busy { let _ = m.own(menu, "Refresh ${w.name}", "arrow.clockwise", page, DO_REFRESH, .Only { id: w.id.clone() }) }
         if !deck.failure(page).is_empty() { let _ = m.own(menu, "Copy Error", "doc.on.doc", page, DO_COPY, .Copy { text: deck.failure(page) }) }
-        if deck.back(page) is .Some(a) { let _ = m.own(menu, "${a.title}…", "person.crop.circle", page, DO_SIGN, if a.way.is_empty() { .Window { pane: w.id.clone() } } else { .Sign { id: w.id.clone(), way: a.way.clone() } }) }
+        if deck.back(page) is .Some(a) { let _ = m.own(menu, "${a.title}…", if a.pane.is_empty() { "person.crop.circle" } else { "lock.open" }, page, DO_SIGN, if !a.pane.is_empty() { .Window { pane: a.pane.clone() } } else if a.way.is_empty() { .Window { pane: w.id.clone() } } else { .Sign { id: w.id.clone(), way: a.way.clone() } }) }
         // Hidden names are also in no link.
         let mine: Option<Report> = .None
         for r in state.reports { if r.provider == id { mine = .Some(r.clone()) } }
@@ -432,9 +432,9 @@ priv fn edit_menu(app: Obj) needs { Cocoa } {
     Cocoa.sub(Cocoa.add(bar, ns("Edit"), .None, ns("")), edit)
     Cocoa.main_menu(app, bar)
 }
-struct Asked { note: str = "", value: Option<str> = .None, stored: bool = false, gone: bool = false }
+struct Asked { note: str = "", value: Option<str> = .None, stored: bool = false, gone: bool = false, pending: bool = false }
 // Asks for a value in a small window. A secret goes straight to the Keychain; anything else is handed back.
-priv fn ask_value(home: str, app: Obj, w: Wiring, f: Field, s: Settings) -> Asked needs { Cocoa, Security, std.sys.Fs } {
+priv fn ask_value(home: str, app: Obj, w: Wiring, f: Field, s: Settings) -> Asked needs { Cocoa, KeychainItems, std.sys.Fs } {
     let place = secret_name(w.id, f.name)
     let alert = Cocoa.new_obj(Cocoa.alert())
     defer Cocoa.release(alert)
@@ -449,17 +449,21 @@ priv fn ask_value(home: str, app: Obj, w: Wiring, f: Field, s: Settings) -> Aske
     Cocoa.accessory(alert, field)
     Cocoa.activate(app, true)
     let answer = Cocoa.run_modal(alert)
-    if answer == 1002 { let gone = forget_secret(home, place); return Asked { gone, note: if gone { "${w.name}: deleted" } else { "macOS did not delete the key" } } }
+    if answer == 1002 {
+        if keychain_is_off(s) { return Asked { pending: true, note: "${w.name}: Keychain access is off. The key stays and is deleted when you turn access back on." } }
+        let gone = forget_secret(home, place); return Asked { gone, note: if gone { "${w.name}: deleted" } else { "macOS did not delete the key" } }
+    }
     if answer != 1000 { return Asked {} }
     let value = trim(Cocoa.chars(Cocoa.value(field)).to_str() ?? "")
     if !f.secret { return Asked { note: "${w.name}: saved", value: .Some(value) } }
     if value.is_empty() { return Asked {} }
+    if keychain_is_off(s) { return Asked { note: "${w.name}: Keychain access is off. Turn it on under Settings, Advanced to save a key." } }
     let stored = save_secret(home, place, value)
     Asked { stored, note: if stored { "${w.name}: saved" } else { "macOS did not save the key" } }
 }
 
 // Does what a menu item says. True when the providers have to be asked again.
-pub fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Cocoa, Security } {
+pub fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Cocoa, KeychainItems } {
     state.note = ""
     let asked = Asked {}
     match act {
@@ -476,7 +480,7 @@ pub fn change(mut state: State, app: Obj, act: Act, at: Place) -> bool needs { s
             let w = veil_of(state.settings).wiring(id) ?? return false
             for f in w.fields { if f.name == name { asked = ask_value(at.home, app, w, f, state.settings) } }
             state.note = asked.note.clone()
-            if asked.value.is_none() && !asked.stored && !asked.gone { return !state.note.is_empty() }
+            if asked.value.is_none() && !asked.stored && !asked.gone && !asked.pending { return !state.note.is_empty() }
         }
         .Cookies(_) => ()
         _ => return false
@@ -491,9 +495,10 @@ priv fn settle(mut state: State, act: Act, asked: Asked, at: Place) -> bool need
     let .Some(next) = load_settings(at.folder) else { state.note = DAMAGED; return false }
     if act is .Cookies(id) { if wiring(id) is .Some(w) { next.cookies.insert(id.clone(), if cookies_on(w, next) { "off" } else { "on" }) } }
     if act is .Ask { id, name } {
-        if asked.stored { select_saved(mut next, id, name); bind_key(mut next, id, name, at) }
-        if asked.stored || asked.gone { turn_key(mut next, id) }
         let place = secret_name(id, name)
+        if asked.stored { select_saved(mut next, id, name); bind_key(mut next, id, name, at); next.keysToDelete.retain { x => x != place } }
+        if asked.stored || asked.gone { turn_key(mut next, id) }
+        if asked.pending && !next.keysToDelete.contains(place.clone()) { next.keysToDelete.push(place.clone()) }
         if asked.value is .Some(v) { if v.is_empty() { let _ = next.values.remove(place) } else { next.values.insert(place, v.clone()) } }
     }
     if !save_settings(at.folder, next) { state.note = "Could not save the settings"; return false }
@@ -597,7 +602,7 @@ pub fn next_retry(reports: Vec<Report>, ids: Vec<str>, now: f64, due: f64) -> Op
     best
 }
 
-pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa, Canvas, Security, LocalAgents, Power, AgentDesk, Family, HotKeys, KeyEvents, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa, Canvas, KeychainItems, LocalAgents, Power, AgentDesk, Family, HotKeys, KeyEvents, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let outer = Cocoa.pool()
     defer Cocoa.drain(outer)
     let app = Cocoa.shared(Cocoa.application())
@@ -718,6 +723,8 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         if written != stamp {
             stamp = written
             widget_due = widget
+            // When access is back on, keys of accounts that were removed meanwhile can go.
+            if load_settings(at.folder) is .Some(before) { if !keychain_is_off(before) && before.keysToDelete.len() > 0 { let _ = sweep_keys(at.home, at.folder) } }
             if load_settings(at.folder) is .Some(s) {
                 if s.updates != state.settings.updates { plan = AutoPlan { next: now, asked: plan.asked && s.updates != UPDATES_OFF }; if s.updates == UPDATES_OFF { auto.drain_with { move c => std.sys.IoChild.abort(move c) }; auto = Vec.new_linear<std.sys.IoChild>(); forget_update(at.folder) } }
                 // An identical file with a new stamp signals a completed sign-in or Keychain change.

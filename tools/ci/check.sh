@@ -19,6 +19,7 @@ build/Preview.app/Contents/MacOS/preview tools/samples.json fail 3
 tools/check-logins.sh build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-agents.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-cli.py build/BloodBar.app/Contents/MacOS/BloodBar
+python3 -I tools/check-keychain.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-plugins.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-details.py build/BloodBar.app/Contents/MacOS/BloodBar
 python3 -I tools/check-web.py build/BloodBar.app/Contents/MacOS/BloodBar
@@ -36,7 +37,7 @@ blood build settings_preview.main -o "$desk/MacOS/preview"
 python3 -I tools/desk_home.py "$temp/home"
 "$desk/MacOS/preview" "$temp/home" fill dark
 "$desk/MacOS/preview" "$temp/home" drive 2>&1 | tee "$temp/controls"
-awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 76)}' "$temp/controls"
+awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n < 78)}' "$temp/controls"
 "$desk/MacOS/preview" "$temp/home" banner "$temp/banner.png" dark "Claude: Session is running low" "12% left." "Codex: Weekly will not last" "At this speed it runs out in 18h, 3d 6h before the reset." 2>&1 | tee "$temp/banner"
 awk '/^ok / {n++} /^FAIL/ {bad=1} END {exit (bad || n != 4)}' "$temp/banner"
 git diff --exit-code -- package.lock

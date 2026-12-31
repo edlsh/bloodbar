@@ -1,0 +1,411 @@
+namespace bloodbar
+
+// The switch that keeps BloodBar out of the Keychain. Every name, key and answer is invented, and the stand-in for the Keychain
+// never touches a real item.
+
+priv const KOFF_NOW: f64 = 1798468200000.0
+priv const KOFF_ENCRYPTED: str = "7631308e1837a21f2ebb042d127e16264b9932e2f3a50b3d5eb4fb82d6e96fa16f5fe7d954ee1e93047089d94608282ff8d2d0"
+
+/// The Keychain answers only that access is off.
+layer Keys.Koff(): Keys {
+    fn password(service: str, account: str, prompt: bool) -> Secret { .Off }
+    fn internet(server: str, prompt: bool) -> Secret { .Off }
+}
+layer Http.Koff(folder: str, replies: Vec<CaseReply>): Http needs { std.sys.Fs } {
+    fn send(a: Ask) -> Reply fails { Failure } {
+        let line = "${a.method} ${a.url}"
+        for h in a.headers { line.push(" | ${h.name}: ${h.value}") }
+        let _ = try std.sys.write_text("$folder/sent.txt", "${std.sys.Fs.read_text("$folder/sent.txt") ?? ""}$line\n")
+        return koff_reply(a, replies)?
+    }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { let out: Vec<Result<Reply, Failure>> = []; for a in all { out.push(try koff_reply(a, replies)) }; out }
+}
+priv fn koff_reply(a: Ask, replies: Vec<CaseReply>) -> Reply fails { Failure } {
+    let all = a.url.clone()
+    for h in a.headers { all.push(" ${h.value}") }
+    for r in replies {
+        let fits = true
+        for word in r.matches.split(" ") { if !all.contains(word) { fits = false } }
+        if !fits { continue }
+        if !r.error.is_empty() { fail offline(r.error) }
+        let out = Reply { status: r.status, body: r.body.clone(), url: a.url.clone() }
+        for h in r.headers { out.headers.push(header(h.name, h.value)) }
+        return out
+    }
+    Reply { status: 404, body: "{}", url: a.url.clone() }
+}
+priv fn koff_answer(matches: str, status: u64, body: str) -> CaseReply { CaseReply { matches: matches.clone(), status: status, body: body.clone() } }
+priv fn koff_check(f: str, id: str, s: Settings, env: Vec<str>, files: Vec<CaseHeader>, replies: Vec<CaseReply>) -> (Report, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, Crypt } {
+    let _ = try std.sys.write_text("$f/sent.txt", "")
+    let at = Place { home: f.clone(), folder: "$f/data", env: env.clone() }
+    let r = provide { Http.Koff(f, replies), Keys.Koff(), Tool.Fixed(files, []), Memory.File("$f/data", account_of(id)) } { let k = BrowserKeys {}; fetch_report(id, s, at, "", false, mut k) }
+    (r, std.sys.Fs.read_text("$f/sent.txt") ?? "")
+}
+priv fn koff_folder(path: str) needs { std.sys.Fs } { std.sys.Fs.make_dir_all(path) catch { _ => { assert false } } }
+// A pretend Chrome with one profile's cookie file. The rows use sqlite like the real browser.
+priv fn koff_chrome(home: str, rows: str) needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/Library/Application Support/Google/Chrome/Default"
+    koff_folder("$home/Applications/Google Chrome.app")
+    koff_folder(dir)
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = ["-init", "/dev/null", "$dir/Cookies", "CREATE TABLE meta(key TEXT, value TEXT); CREATE TABLE cookies(host_key TEXT, name TEXT, path TEXT, expires_utc INTEGER, value TEXT, encrypted_value BLOB, top_frame_site_key TEXT DEFAULT ''); INSERT INTO meta VALUES('version','24'); $rows"]
+    let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { assert false; return }
+    assert r.status is .Code(0)
+}
+priv fn koff_sealed(host: str, name: str) -> str { "INSERT INTO cookies(host_key,name,path,expires_utc,value,encrypted_value) VALUES('$host','$name','/',15746918400000000,'',x'$KOFF_ENCRYPTED');" }
+
+test "with access off the gate refuses every item call" {
+    provide { Security, std.sys.Host, KeychainGate.Fixed(false) } {
+        let service = "BloodBar tests off ${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        assert keychain_get(service.clone(), "invented", false) is .Off
+        assert keychain_get(KEYCHAIN_SERVICE, "Saved keys", false) is .Off
+        assert keychain_internet("koff.invalid", false) is .Off
+        assert !keychain_write(service.clone(), "invented", "invented-value", true)
+        assert !keychain_delete(service.clone(), "invented")
+        provide { Keys.Login("/nonexistent") } {
+            assert Keys.password(KEYCHAIN_OPEN, "", false) is .Off
+            assert Keys.password(KEYCHAIN_SERVICE, "saved/invented", false) is .Off
+            assert Keys.internet("koff.invalid", false) is .Off
+        }
+    }
+}
+test "the switch stays out of config.json while it is off, so older versions read the same file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff json")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let plain = std.json.encode(Settings {})
+        assert !plain.contains("keychainOff") && !plain.contains("keysToDelete")
+        assert save_settings(f, Settings { providers: ["zai"] })
+        assert !std.sys.Fs.read_text("$f/config.json")?.contains("keychainOff")
+        // A file without them means access is on, as before.
+        let old = std.json.decode<Settings>("{\"providers\":[\"zai\"]}") ?? return assert false
+        assert !keychain_is_off(old) && old.keysToDelete.is_empty()
+        // With access off it is written, and an older version ignores what it does not know.
+        assert save_settings(f, Settings { providers: ["zai"], keychainOff: .Some(true) })
+        assert std.sys.Fs.read_text("$f/config.json")?.contains("\"keychainOff\": true")
+        let stored = load_settings(f) ?? return assert false
+        assert stored.keychainOff is .Some(true) && keychain_is_off(stored) == (std.os.target_os() != 0u8)
+        let pending = Settings { providers: ["zai"], keysToDelete: ["zai/Z_AI_API_KEY"] }
+        assert std.json.encode(pending).contains("\"keysToDelete\":[\"zai/Z_AI_API_KEY\"]") && !std.json.encode(pending).contains("keychainOff")
+        // A hand-edited false means the same as no choice, and does not stay in the file.
+        assert save_settings(f, Settings { providers: ["zai"], keychainOff: .Some(false) })
+        assert !std.sys.Fs.read_text("$f/config.json")?.contains("keychainOff")
+        std.sys.write_text("$f/config.json", "{\"providers\":[\"zai\"],\"keychainOff\":false}")?
+        let hand = load_settings(f) ?? return assert false
+        assert hand.keychainOff is .None && !keychain_is_off(hand)
+        assert save_settings(f, hand) && !std.sys.Fs.read_text("$f/config.json")?.contains("keychainOff")
+    }
+}
+test "the Keychain switch only applies on the Mac" {
+    let off = Settings { keychainOff: .Some(true) }
+    assert keychain_is_off(off) == (std.os.target_os() != 0u8)
+    assert keychain_off_on(off, true) && !keychain_off_on(off, false)
+    assert !keychain_off_on(Settings { keychainOff: .Some(false) }, true)
+}
+test "the gate reads the switch from the settings, and a file it cannot read says off" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff gate")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let mac = std.os.target_os() == 1u8
+        assert save_settings(f, Settings { keychainOff: .Some(true) })
+        // Linux has no switch and keeps using its desktop keyring.
+        provide { KeychainGate.Mine(f.clone()) } { assert KeychainGate.open() == !mac }
+        assert save_settings(f, Settings {})
+        provide { KeychainGate.Mine(f.clone()) } { assert KeychainGate.open() }
+        std.sys.write_text("$f/config.json", "{ broken")?
+        provide { KeychainGate.Mine(f.clone()) } { assert KeychainGate.open() == !mac }
+        // No file at all has not turned anything off.
+        let fresh = "$f/fresh"
+        std.sys.Fs.make_dir_all(fresh)?
+        provide { KeychainGate.Mine(fresh) } { assert KeychainGate.open() }
+    }
+}
+@target(os: "macos")
+test "a provider that needs a saved key, Claude Code's sign-in or a browser says Keychain access is off" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff check")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        std.sys.Fs.make_dir_all("$f/data")?
+        // z.ai with its key in the saved book: it is not read, and nobody asks the service either.
+        let zai = Settings { providers: ["zai"] }
+        let (r, sent) = koff_check(f, "zai", zai.clone(), [], [], [])
+        assert r.kind == KEYCHAIN_OFF && r.error == KEYCHAIN_OFF_WORDS && r.remedy == "keychain" && r.usage.is_none() && sent.is_empty()
+        // The same provider with its key in the environment answers, as providers that read a variable go on.
+        let credits = "{\"credits\":{\"monthlyCredits\":20},\"windowLimits\":{\"fiveHour\":{\"cap\":10,\"used\":4}}}"
+        let s = Settings { providers: ["commandcode"] }
+        let credit_replies: Vec<CaseReply> = [koff_answer("/billing/credits", 200, credits)]
+        let (env, sent_env) = koff_check(f, "commandcode", s, ["COMMAND_CODE_API_KEY=invented-key"], [], credit_replies)
+        assert env.usage.is_some() && env.kind.is_empty() && env.error.is_empty() && sent_env.contains("api.commandcode.ai")
+
+        // Claude Code: without its sign-in file, the Keychain would be the only place.
+        let claude = Settings { providers: ["claude"] }
+        let (c1, sent1) = koff_check(f, "claude", claude.clone(), ["CLAUDE_CONFIG_DIR=/claude"], [], [])
+        assert c1.kind == KEYCHAIN_OFF && c1.error == KEYCHAIN_OFF_WORDS && c1.remedy == "keychain" && c1.usage.is_none() && sent1.is_empty()
+        // With its sign-in file, Claude reads the file and answers.
+        let login = "{\"claudeAiOauth\":{\"accessToken\":\"invented\",\"expiresAt\":9000000000000,\"scopes\":[\"user:profile\"]}}"
+        let files: Vec<CaseHeader> = [CaseHeader { name: "/claude/.credentials.json", value: login }]
+        let replies: Vec<CaseReply> = [koff_answer("/api/oauth/usage", 200, "{\"five_hour\":{\"utilization\":21,\"resets_at\":\"2026-12-28T18:00:00Z\"}}")]
+        let (c2, sent2) = koff_check(f, "claude", claude.clone(), ["CLAUDE_CONFIG_DIR=/claude"], files, replies)
+        assert c2.usage.is_some() && c2.kind.is_empty() && c2.error.is_empty() && sent2.contains("/api/oauth/usage")
+
+        // claude.ai with a sealed cookie: the browser's key is in the Keychain, so nobody opened it.
+        koff_chrome(f, koff_sealed(".claude.ai", "sessionKey"))
+        let web = Settings { providers: ["claude"] }
+        assert set_mode(mut web, wiring("claude") ?? return assert false, "web")
+        let (w, sentw) = koff_check(f, "claude", web, [], [], [])
+        assert w.kind == KEYCHAIN_OFF && w.error == KEYCHAIN_OFF_WORDS && w.remedy == "keychain" && w.usage.is_none() && sentw.is_empty()
+    }
+}
+test "old figures stay with access off and say why" {
+    let old = Report { provider: "zai", at: KOFF_NOW - 600000.0, usage: .Some(Snapshot { primary: .Some(Limit { usedPercent: 42.0, windowMinutes: .Some(300.0) }) }) }
+    let fresh = Report { provider: "zai", at: KOFF_NOW, kind: KEYCHAIN_OFF, error: KEYCHAIN_OFF_WORDS, remedy: "keychain" }
+    let all: Vec<Report> = [old]
+    merge(mut all, [fresh], KOFF_NOW)
+    assert all.len() == 1 && all[0].usage.is_some() && all[0].kind == KEYCHAIN_OFF && all[0].error == KEYCHAIN_OFF_WORDS && all[0].remedy == "keychain"
+    assert on_hold(all[0]) && trouble_word(all[0].kind) == "Keychain access is off"
+    assert failure_text(all[0], KOFF_NOW).contains("Keychain access is off") && failure_text(all[0], KOFF_NOW).contains("These figures are from")
+}
+@target(os: "macos")
+test "the switch is in Advanced, says what stops, and a provider page offers the way to it" {
+    provide { std.sys.Host } {
+        let s = Settings { providers: ["zai"] }
+        let d = Desk { settings: s.clone(), at: Place { home: "/nonexistent", folder: "/nonexistent" }, pane: "advanced" }
+        let sw: Option<DeskLine> = .None
+        for g in desk_page(d, KOFF_NOW).groups { for l in g.lines { if l.key == "keychain" { sw = .Some(l.clone()) } } }
+        let line = sw ?? return assert false
+        assert line.title == "Keychain access"
+        for part in ["Saved keys stay where they are", "saved keys", "Claude Code's sign-in from the Keychain", "browser sign-ins that need the Keychain", "Cursor and Devin Safe Storage", "Zed", "Muse", "Keychain password", "Providers that read a file or a variable go on"] { assert line.note.contains(part) }
+        if line.control is .Switch { on } { assert on } else { assert false }
+        // Turning the switch off saves it, and turning it back on undoes it.
+        let .Some(.Edit(c)) = wanted("keychain", false, "") else { return assert false }
+        let off = s.clone()
+        assert apply_change(mut off, c) == "" && keychain_is_off(off)
+        let .Some(.Edit(c2)) = wanted("keychain", true, "") else { return assert false }
+        assert apply_change(mut off, c2) == "" && !keychain_is_off(off) && keychain_is_off(off) == keychain_is_off(s)
+        // A provider that needs the Keychain says so, with a button to the switch, and not "Sign-in needed".
+        let report = Report { provider: "zai", at: KOFF_NOW, kind: KEYCHAIN_OFF, error: KEYCHAIN_OFF_WORDS, remedy: "keychain" }
+        let d2 = Desk { settings: Settings { providers: ["zai"], keychainOff: .Some(true) }, at: Place { home: "/nonexistent", folder: "/nonexistent" }, pane: "zai", reports: [report.clone()] }
+        let err: Option<DeskLine> = .None
+        for g in desk_page(d2, KOFF_NOW).groups { for l in g.lines { if l.key == "error" { err = .Some(l.clone()) } } }
+        let e = err ?? return assert false
+        assert e.title == "Keychain access is off" && e.problem == KEYCHAIN_OFF_WORDS && e.title != trouble_word("missing-credential")
+        if e.control is .Buttons { list, .. } {
+            assert list.len() == 1 && list[0].key == "keychain-settings" && list[0].title == "Open Advanced…"
+            let .Some(.Pane(key)) = wanted(list[0].key, false, "") else { return assert false }
+            assert key == "advanced"
+        } else { assert false }
+        // A secret field does not claim to be empty while access is off.
+        let keyline: Option<DeskLine> = .None
+        for g in desk_page(d2, KOFF_NOW).groups { for l in g.lines { if l.key == "keep/zai/Z_AI_API_KEY" { keyline = .Some(l.clone()) } } }
+        let kl = keyline ?? return assert false
+        assert kl.note.contains("Keychain access is off")
+        if kl.control is .Secret { hint, .. } { assert hint == "Keychain access is off" } else { assert false }
+        // The menu offers the same way.
+        let back = ways_back([report], d2.settings, Place { home: "/nonexistent", folder: "/nonexistent" })
+        assert back.len() == 1 && back[0].id == "zai" && back[0].pane == "advanced" && back[0].way.is_empty() && back[0].title == "Turn Keychain access on"
+    }
+}
+@target(os: "macos")
+test "removing an account, clearing a key or resetting with access off waits, and deletes once it is back on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff desk")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: "$f/home", folder: f.clone(), env: ["HOME=$f/home"] }
+        let place = secret_name("zai@Work", "Z_AI_API_KEY")
+        let s = Settings { providers: ["zai", "zai@Work"], accounts: ["zai@Work"], keychainOff: .Some(true) }
+        assert save_settings(f, s)
+        provide { Hands.Noted(f, true), Keys.Koff() } {
+            // Removing the account keeps its key for the time access is back on.
+            let d = Desk { settings: s.clone(), at: at.clone(), pane: "zai@Work" }
+            let _ = perform(mut d, .Drop { id: "zai@Work" }, "")
+            let saved = load_settings(f) ?? return assert false
+            assert !saved.accounts.contains("zai@Work") && !saved.providers.contains("zai@Work")
+            assert saved.keysToDelete.contains(place.clone()) && d.note.contains("turn Keychain access back on")
+            assert !(std.sys.Fs.read_text("$f/hands.txt") ?? "").contains("forget")
+            // The switch back on deletes it.
+            let _ = perform(mut d, wanted("keychain", true, "") ?? return assert false, "")
+            let later = load_settings(f) ?? return assert false
+            assert !keychain_is_off(later) && later.keysToDelete.is_empty()
+            assert (std.sys.Fs.read_text("$f/hands.txt") ?? "").contains("forget $place")
+
+            // Clearing a saved key with access off does the same.
+            let s2 = Settings { providers: ["zai"], keychainOff: .Some(true) }
+            assert save_settings(f, s2)
+            let d2 = Desk { settings: s2, at: at.clone(), pane: "zai" }
+            let _ = perform(mut d2, .Forget { id: "zai", name: "Z_AI_API_KEY" }, "")
+            let saved2 = load_settings(f) ?? return assert false
+            assert saved2.keysToDelete.contains(secret_name("zai", "Z_AI_API_KEY")) && d2.note.contains("turn access back on")
+
+            // A reset while access is off keeps the switch off and the keys waiting. Turning it on deletes them.
+            let s3 = Settings { providers: ["zai"], keychainOff: .Some(true) }
+            s3.keysToDelete.push(place.clone())
+            assert save_settings(f, s3)
+            let d3 = Desk { settings: s3, at: at.clone(), pane: "advanced" }
+            let _ = perform(mut d3, .Reset, "")
+            let after = load_settings(f) ?? return assert false
+            assert keychain_is_off(after) && after.keysToDelete == [place.clone()] && d3.note.contains("turn Keychain access back on")
+            let _ = perform(mut d3, wanted("keychain", true, "") ?? return assert false, "")
+            let opened = load_settings(f) ?? return assert false
+            assert !keychain_is_off(opened) && opened.keysToDelete.is_empty() && (std.sys.Fs.read_text("$f/hands.txt") ?? "").contains("forget $place")
+        }
+    }
+}
+@target(os: "macos")
+test "keys of removed accounts are deleted from the saved book once access is on, and not while it is off" {
+    provide { Security, std.sys.Host, KeychainGate.Fixed(true) } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff sweep")?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        let folder = "$home/config"
+        let service = "BloodBar tests sweep ${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { for account in ["Saved keys", "zai@Work/Z_AI_API_KEY", "zai@Work/OTHER"] { let _ = keychain_delete(service, account) } }
+        assert keychain_write(service.clone(), "Saved keys", "{\"version\":1,\"values\":{\"zai@Work/Z_AI_API_KEY\":\"invented-one\",\"zai@Work/OTHER\":\"invented-two\"}}", true)
+        assert keychain_write(service.clone(), "zai@Work/Z_AI_API_KEY", "older-value", true)
+        let s = Settings { providers: ["zai"], keychainOff: .Some(true) }
+        s.keysToDelete = [secret_name("zai@Work", "Z_AI_API_KEY"), secret_name("zai@Work", "OTHER")]
+        assert save_settings(folder, s)
+        // While it is off, nothing is deleted.
+        assert !sweep_keys_in(home, folder, service.clone())
+        let still = load_settings(folder) ?? return assert false
+        assert still.keysToDelete.len() == 2 && (keychain_get(service.clone(), "Saved keys", false) is .Found { .. })
+        // Once it is on, both leave the book and the old item is gone.
+        assert save_settings(folder, Settings { providers: ["zai"], keysToDelete: still.keysToDelete })
+        assert sweep_keys_in(home, folder, service.clone())
+        let after = load_settings(folder) ?? return assert false
+        assert after.keysToDelete.is_empty()
+        let .Found(text) = keychain_get(service.clone(), "Saved keys", false) else { return assert false }
+        assert !text.contains("invented-one") && !text.contains("invented-two")
+        assert keychain_get(service.clone(), "zai@Work/Z_AI_API_KEY", false) is .Missing
+        assert !sweep_keys_in(home, folder, service)
+    }
+}
+
+test "plugins neither read nor save keys while Keychain access is off" {
+    provide { std.sys.Host, Security, KeychainGate.Fixed(false), Keys.Fixed(Map.new()) } {
+        let p = Plugin {
+            id: "unit", name: "Meter", endpoints: ["https://example.invalid"], digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            auth: .Some(PluginAuth { header: "Authorization", prefix: "Bearer ", secret: "SERVICE_KEY" })
+            readableKeys: ["SPARE_KEY"]
+        }
+        let got = plugin_secrets(p)
+        assert got is .Err(why) && why == KEYCHAIN_OFF_WORDS
+        assert plugin_credential("plugin/unit/SERVICE_KEY") is .None
+        let set = plugin_keys("/nonexistent", "/nonexistent", p, ["plugins", "secret", "set", "unit", "SERVICE_KEY"])
+        let unset = plugin_keys("/nonexistent", "/nonexistent", p, ["plugins", "secret", "unset", "unit", "SERVICE_KEY"])
+        assert set == 1 && unset == 1
+    }
+}
+test "a reset of a damaged config keeps Keychain access off and keeps recoverable keys waiting" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff damaged")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let bad = "{\"providers\":[\"zai\",\"zai@Work\"],\"accounts\":[\"zai@Work\"],\"keysToDelete\":[\"zai@Work/Z_AI_API_KEY\",\"zai/OTHER\"],\"keychainOff\":true,"
+        std.sys.write_text("$f/config.json", bad)?
+        let (fresh, note) = reset_settings(f)
+        let s = fresh ?? return assert false
+        assert s.keychainOff is .Some(true) && keychain_off_on(s, true) && keychain_is_off(s) == (std.os.target_os() != 0u8)
+        assert s.accounts == ["zai@Work"] && s.keysToDelete == ["zai@Work/Z_AI_API_KEY"]
+        assert note.contains("config-damaged.json") && note.contains("Keychain access are off")
+        let saved = load_settings(f) ?? return assert false
+        assert saved.keychainOff is .Some(true) && saved.accounts == ["zai@Work"] && saved.keysToDelete == ["zai@Work/Z_AI_API_KEY"]
+        assert std.sys.Fs.read_text("$f/config-damaged.json")? == bad
+    }
+}
+test "saving a key again keeps it from a sweep that was waiting" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff saved")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["HOME=$f"] }
+        let place = secret_name("zai", "Z_AI_API_KEY")
+        assert save_settings(f, Settings { providers: ["zai"], keysToDelete: [place.clone()] })
+        // A sweep while the login Keychain is locked cannot delete it and keeps it waiting.
+        provide { Hands.Noted(f.clone(), false), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: load_settings(f) ?? return assert false, at: at.clone(), pane: "zai" }
+            sweep_desk_keys(mut d)
+            assert d.settings.keysToDelete == [place.clone()]
+        }
+        assert (load_settings(f) ?? return assert false).keysToDelete == [place.clone()]
+        std.sys.write_text("$f/hands.txt", "")?
+        // Saving a new value through Settings clears the waiting deletion, so the next sweep keeps it.
+        provide { Hands.Noted(f.clone(), true), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: load_settings(f) ?? return assert false, at: at.clone(), pane: "zai" }
+            let step = perform(mut d, wanted("keep/$place", false, "") ?? return assert false, "invented-value")
+            assert step is .Ask { .. }
+            assert !(load_settings(f) ?? return assert false).keysToDelete.contains(place.clone())
+            sweep_desk_keys(mut d)
+        }
+        let log = std.sys.Fs.read_text("$f/hands.txt") ?? ""
+        assert log.contains("keep $place 14") && !log.contains("forget $place")
+        // The menu stores a new key in the same way.
+        assert save_settings(f, Settings { providers: ["zai"], keysToDelete: [place.clone()] })
+        let state = State { settings: Settings {} }
+        assert settle(mut state, .Ask { id: "zai", name: "Z_AI_API_KEY" }, Asked { stored: true }, at.clone())
+        assert !state.settings.keysToDelete.contains(place.clone())
+        // And so does the command line.
+        let cli = Settings { providers: ["zai"], keysToDelete: [place.clone()] }
+        let _ = key_changed(mut cli, wiring("zai") ?? return assert false, at.clone(), Options { command: "key", verb: "set" })
+        assert !cli.keysToDelete.contains(place.clone())
+        // A plugin key saved again leaves the waiting list too.
+        let plugin = "plugin/unit/SERVICE_KEY"
+        let folder2 = "$f/plugin"
+        assert save_settings(folder2, Settings { providers: ["zai"], keysToDelete: [plugin.clone(), place.clone()] })
+        assert clear_pending_key(folder2, plugin)
+        let after = load_settings(folder2) ?? return assert false
+        assert after.keysToDelete == [place.clone()]
+    }
+}
+test "resetting with Keychain access on deletes waiting keys without a stall and invalidates old Claude API figures" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff reset")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["HOME=$f"] }
+        let place = secret_name("claudeapi", "ANTHROPIC_ADMIN_KEY")
+        let before = Settings { providers: ["claudeapi"], keysToDelete: [place.clone()] }
+        assert save_settings(f, before)
+        let old_turn = key_turn(before, "claudeapi")
+        let old_report = Report { provider: "claudeapi", at: KOFF_NOW, turn: old_turn.clone(), usage: .Some(Snapshot { cost: .Some(Cost { used: 5.0 }) }) }
+        provide { Hands.Noted(f.clone(), true), Keys.Fixed(Map.new()) } {
+            let d = Desk { settings: before.clone(), at: at.clone(), pane: "advanced", reports: [old_report.clone()] }
+            let started = now_ms()
+            let _ = perform(mut d, .Reset, "")
+            let took = now_ms() - started
+            assert took < 1500.0
+            let after = load_settings(f) ?? return assert false
+            assert after.keysToDelete.is_empty() && after.keychainOff is .None && !keychain_is_off(after)
+            assert key_turn(after, "claudeapi") != old_turn && !in_space(old_report, after)
+            assert (std.sys.Fs.read_text("$f/hands.txt") ?? "").contains("forget $place")
+        }
+    }
+}
+@target(os: "macos")
+test "a provider page with Keychain access off keeps Remove for its saved key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar koff remove")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let at = Place { home: f.clone(), folder: f.clone(), env: ["HOME=$f"] }
+        let place = secret_name("zai", "Z_AI_API_KEY")
+        let s = Settings { providers: ["zai"], keychainOff: .Some(true) }
+        assert save_settings(f, s)
+        provide { Hands.Noted(f.clone(), true), Keys.Koff() } {
+            let d = Desk { settings: s.clone(), at: at.clone(), pane: "zai" }
+            let line: Option<DeskLine> = .None
+            for g in desk_page(d, KOFF_NOW).groups { for l in g.lines { if l.key == "keep/$place" { line = .Some(l.clone()) } } }
+            let l = line ?? return assert false
+            if l.control is .Secret { removable, forget, hint } {
+                assert removable && forget == "forget/$place" && hint == "Keychain access is off"
+                assert wanted(forget, false, "") is .Some(.Forget { .. })
+            } else { assert false }
+            let _ = perform(mut d, wanted("forget/$place", false, "") ?? return assert false, "")
+            let saved = load_settings(f) ?? return assert false
+            assert saved.keysToDelete == [place.clone()] && d.note.contains("turn access back on")
+        }
+    }
+}

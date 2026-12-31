@@ -1,0 +1,97 @@
+namespace bloodbar
+
+// Foundry identifies the user and enrollment from the same bearer token. The AIP usage report is a read, sent as JSON.
+priv fn foundry_check(r: Reply, now: f64) fails { Failure } {
+    if r.ok() { return }
+    if r.status == 401 { fail expired("Foundry didn't accept the access token. Update it in Settings.") }
+    if r.status == 403 { fail denied("This Foundry account needs permission to read its enrollment and AIP usage.") }
+    if r.status == 404 { fail api("Check the Foundry URL and whether AIP usage is available on this enrollment.") }
+    if r.status == 429 {
+        let f = limited("Foundry is limiting requests. Try again later.")
+        fail if r.wait(now) is .Some(seconds) { f.after(seconds) } else { f }
+    }
+    if r.status >= 500 { fail down("Foundry is unavailable (HTTP ${r.status}).") }
+    fail api("Foundry couldn't read usage (HTTP ${r.status}).")
+}
+
+priv fn foundry_tokens(sum: J) -> Option<f64> {
+    let input = sum.get("inputTokens").count() ?? return .None
+    let output = sum.get("outputTokens").count() ?? return .None
+    if input + output > MAX_SAFE { .None } else { .Some(input + output) }
+}
+
+// Only draw days the service reported. The bars' sum must agree with the displayed total.
+priv fn foundry_days(days: J, start: f64, end: f64, total: f64) -> Option<Chart> {
+    if days.len() == 0 || days.len() > 31 { return .None }
+    let values: Map<str, f64> = Map.new()
+    let counted = 0.0
+    for day in days.list() {
+        let at = timestamp(day.get("attributedTimestamp").str() ?? "") ?? return .None
+        if at < start || at >= end { return .None }
+        let key = iso_day(at)
+        if values.contains(key) { return .None }
+        let n = foundry_tokens(day.get("data").get("sum")) ?? return .None
+        values.insert(key, n)
+        counted += n
+    }
+    if counted != total { return .None }
+    let chart = Chart { title: .Some("Daily tokens"), unit: .Some("tokens") }
+    let day = start
+    while day < end {
+        if values.lookup(iso_day(day)) is .Some(n) { chart.points.push(Point { label: month_day(day), value: n }) }
+        day += DAY
+    }
+    .Some(chart)
+}
+
+pub fn foundry(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
+    let base = bare_origin(ctx.setting("FOUNDRY_BASE_URL"))
+    if base.is_empty() { fail missing("Enter the HTTPS address of your Foundry platform without a path.") }
+    let budget = ctx.setting("FOUNDRY_MONTHLY_TOKEN_BUDGET")
+    let cap = (std.num.parse_u64(budget) ?? 0).to_f64()
+    if !budget.is_empty() && (cap <= 0.0 || cap > MAX_SAFE) { fail missing("Enter a positive whole number for the monthly token budget, or leave it blank.") }
+    let auth = ctx.send_all([ask("$base/api/v2/admin/users/getCurrent"), ask("$base/api/v2/admin/enrollments/getCurrent?preview=true")])
+    let me = auth[0].clone()?
+    foundry_check(me, ctx.now)?
+    let org = auth[1].clone()?
+    foundry_check(org, ctx.now)?
+    let bad = unrecognized("Palantir Foundry")
+    let md = me.json(bad)?
+    let od = org.json(bad)?
+    let user = J.of(md).get("id").text() ?? fail bad
+    let rid = J.of(od).get("rid").text() ?? fail bad
+    if !rid.starts_with("ri.control-panel.") || !has(r"^[A-Za-z0-9._-]+$", rid) { fail bad }
+    let today = civil(ctx.now)
+    let start = utc(today.year, today.month, 1)
+    let end = utc(today.year, today.month, today.day + 1)
+    let range = "{\"bucketPeriod\":\"DAY\",\"periodStart\":\"${iso_day(start)}T00:00:00Z\",\"periodEnd\":\"${iso_day(end)}T00:00:00Z\"}"
+    let body = "{\"attributionLevel\":\"USER\",\"attributionRid\":${std.json.encode(user)},\"dateRange\":$range}"
+    let r = ctx.send(post_json("$base/language-model-service/api/llm/usage/$rid/language-models", body))?
+    foundry_check(r, ctx.now)?
+    let doc = r.json(bad)?
+    let j = J.of(doc)
+    for x in j.get("usage").list() { if x.get("attributionRid").text() != .Some(user.clone()) { fail bad } }
+    let sum = j.get("aggregatedUsage").get("sum")
+    let total = foundry_tokens(sum) ?? fail bad
+    let requests = sum.get("requests").count() ?? fail bad
+    let rows: Vec<Row> = [text_row("Total", "${number(total)} tokens", total), text_row("Requests", number(requests), requests)]
+    for (key, label) in [("inputTokens", "Input tokens"), ("outputTokens", "Output tokens"),
+        ("userLevelTpmRateLimitHits", "Token rate limit hits"), ("userLevelRpmRateLimitHits", "Request rate limit hits")] {
+        if sum.get(key).count() is .Some(n) { rows.push(text_row(label, number(n), n)) }
+    }
+    let who = Identity { email: J.of(md).get("email").text(), organization: J.of(od).get("name").text(), accountID: .Some(user), loginMethod: .Some("AIP") }
+    let month = MONTHS[(today.month - 1).to_u64()]
+    let out = Snapshot { identity: .Some(who), dataConfidence: EXACT, via: .Some("api"), details: [
+        Section { title: .Some("$month (UTC)"), rows, chart: foundry_days(j.get("aggregatedUsageTimeseries"), start, end, total) }
+    ] }
+    // This optional budget is set by the user. Foundry's limits on requests and tokens per minute are separate.
+    if cap > 0.0 {
+        let reset = utc(today.year, today.month + 1, 1)
+        out.primary = .Some(Limit {
+            usedPercent: pct(total, cap), resetsAt: .Some(reset), windowMinutes: .Some((reset - start) / 60000.0)
+            quotaUsed: .Some(total), quotaLimit: .Some(cap), quotaUnit: .Some("tokens")
+            resetDescription: .Some("${number(total)} of ${number(cap)} tokens")
+        })
+    }
+    out
+}

@@ -1,0 +1,62 @@
+namespace bloodbar
+
+// Only the authenticated user's AIP usage. A different address, scope or date range cannot answer the test.
+layer Http.FoundryTest(usage: Reply): Http {
+    fn send(a: Ask) -> Reply fails { Failure } { foundry_test_reply(a, usage) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { a => .Ok(foundry_test_reply(a, usage)) } }
+}
+priv fn foundry_test_reply(a: Ask, usage: Reply) -> Reply {
+    let no = Reply { status: 403, body: "private response" }
+    if !a.headers.any({ h => h.name == "Authorization" && h.value == "Bearer sample" }) { return no }
+    let base = "https://platform.example.test"
+    if a.method == "GET" && a.url == "$base/api/v2/admin/users/getCurrent" {
+        return Reply { status: 200, body: r#"{"id":"person","email":"person@example.test"}"# }
+    }
+    if a.method == "GET" && a.url == "$base/api/v2/admin/enrollments/getCurrent?preview=true" {
+        return Reply { status: 200, body: r#"{"rid":"ri.control-panel.main.customer.demo","name":"Sample"}"# }
+    }
+    if a.method != "POST" || a.url != "$base/language-model-service/api/llm/usage/ri.control-panel.main.customer.demo/language-models" { return no }
+    let .Ok(d) = try std.json.Doc.parse(a.body) else { return no }
+    let j = J.of(d)
+    let dates = j.get("dateRange")
+    if j.get("attributionLevel").text() != .Some("USER") || j.get("attributionRid").text() != .Some("person") ||
+        dates.get("bucketPeriod").text() != .Some("DAY") || dates.get("periodStart").text() != .Some("2026-12-01T00:00:00Z") ||
+        dates.get("periodEnd").text() != .Some("2026-12-29T00:00:00Z") { return no }
+    usage.clone()
+}
+priv fn foundry_test(usage: Reply, budget: str = "", base: str = "https://platform.example.test/") -> Result<Snapshot, Failure> needs { std.sys.Clock } {
+    provide { Http.FoundryTest(usage.clone()), Tool.Fixed([], []), Memory.Fixed([]) } {
+        try run_provider("foundry", ACC_NOW, "UTC", set_of([("FOUNDRY_BASE_URL", base.clone()), ("FOUNDRY_TOKEN", "sample"), ("FOUNDRY_MONTHLY_TOKEN_BUDGET", budget.clone())]), [])
+    }
+}
+test "Foundry shows the signed-in user's monthly totals and days without inventing a quota" {
+    provide { std.sys.Host } {
+        let data = Reply { status: 200, body: r#"{"aggregatedUsage":{"sum":{"requests":3.0,"inputTokens":1200,"outputTokens":50,"attemptedInputTokens":5000,"userLevelTpmRateLimitHits":2,"userLevelRpmRateLimitHits":0}},"aggregatedUsageTimeseries":[{"attributedTimestamp":"2026-12-27T00:00:00Z","data":{"sum":{"inputTokens":1200,"outputTokens":50}}}],"usage":[{"attributionRid":"person"}]}"# }
+        let .Ok(u) = foundry_test(data) else { assert false; return }
+        assert (u.identity ?? Identity {}).email == .Some("person@example.test") && u.primary.is_none() && u.cost.is_none()
+        assert row_of(u, "Total") == "1,250 tokens" && row_of(u, "Requests") == "3" && row_of(u, "Token rate limit hits") == "2"
+        let .Some(chart) = u.details[0].chart else { assert false; return }
+        assert chart.points.len() == 1 && chart.points[0].value == 1250.0
+        let feed = feed_accounts(Settings { providers: ["foundry"] }, [Report { provider: "foundry", at: ACC_NOW, usage: .Some(u.clone()) }], ACC_NOW)
+        let entry = feed.accounts[0].clone()
+        assert entry.windows.is_empty() && entry.label.contains("1,250 tokens") && entry.label.contains("3 requests") && !entry.label.contains("person")
+        let .Ok(chosen) = foundry_test(data, "5000") else { assert false; return }
+        let .Some(l) = chosen.primary else { assert false; return }
+        assert l.usedPercent == 25.0 && l.quotaUsed == .Some(1250.0) && l.resetsAt == .Some(1798761600000.0)
+    }
+}
+test "Foundry distinguishes a quiet month from a refused, incomplete or misattributed report" {
+    provide { std.sys.Host } {
+        let empty = Reply { status: 200, body: r#"{"aggregatedUsage":{"sum":{"requests":0.0,"inputTokens":0,"outputTokens":0}},"usage":[]}"# }
+        let .Ok(zero) = foundry_test(empty) else { assert false; return }
+        assert row_of(zero, "Total") == "0 tokens"
+        for address in ["http://localhost", "https://person@platform.example.test", "https://platform.example.test/path"] {
+            assert acc_kind(foundry_test(empty, "", address)) == "missing-credential"
+        }
+        for raw in [r#"{"aggregatedUsage":{"sum":{"requests":0,"inputTokens":0}}}"#, r#"{"aggregatedUsage":{"sum":{"requests":5,"inputTokens":100,"outputTokens":10}},"usage":[{"attributionRid":"another"}]}"#] {
+            assert acc_kind(foundry_test(Reply { status: 200, body: raw.clone() })) == "parse-failure"
+        }
+        let .Err(f) = foundry_test(Reply { status: 403, body: "private response" }) else { assert false; return }
+        assert f.kind == "permission-denied" && !f.message.contains("private")
+    }
+}

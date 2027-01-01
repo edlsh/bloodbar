@@ -195,11 +195,14 @@ run_spending_drive() {
 case $lane in
     tests)
         run_static_checks
-        start_lane blood-test with_default_signals tools/test.sh
+        # Run timing-sensitive suites (stop_test, node tests spawning tools/test.sh) before
+        # blood test saturates all cores and spawns its internal test workers.
         start_lane node-test with_default_signals node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/clipboard.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
         start_lane stop-test run_stop_test
         start_lane widget-test with_default_signals tools/widget.sh test
         wait_lanes
+        echo "=== blood-test ==="
+        with_default_signals tools/test.sh
         ;;
     app)
         ensure_plugins_ready
@@ -222,12 +225,13 @@ case $lane in
     all)
         run_static_checks
         ensure_plugins_ready
-        start_lane blood-test with_default_signals tools/test.sh
         start_lane node-test with_default_signals node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/clipboard.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
         start_lane stop-test run_stop_test
         start_lane widget-test with_default_signals tools/widget.sh test
         start_lane desk-build run_desk_build
         start_lane intel-package run_intel_package
+        wait_lanes
+        start_lane blood-test with_default_signals tools/test.sh
         start_lane arm64-checks run_arm64_and_checks
         wait_lanes
         start_lane update-check with_default_signals tools/check-update.sh

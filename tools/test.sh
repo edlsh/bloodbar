@@ -182,9 +182,20 @@ def running():
             found[int(pid)] = found[int(pid)] or name
     return found
 
-def stop(how, seconds):
+compiler_bin = os.path.join(os.environ["PATH"].split(":")[0], "blood")
+
+def is_blood_worker(name):
+    parts = name.split()
+    return (
+        len(parts) >= 2
+        and os.path.realpath(parts[0]) == os.path.realpath(compiler_bin)
+        and parts[1].startswith("--internal-")
+        and parts[1].endswith("-test-worker")
+    )
+
+def stop(how, seconds, predicate=None):
     until = time.monotonic() + seconds
-    while (left := running()) and time.monotonic() < until:
+    while (left := {pid: name for pid, name in running().items() if predicate is None or predicate(name)}) and time.monotonic() < until:
         for pid in left if how else ():
             try:
                 os.kill(pid, how)
@@ -222,6 +233,10 @@ except Stopped:
     if tests:
         tests.kill()
         tests.wait()
+# Blood 0.0.30 keeps an idle `--internal-*-test-worker` alive across runs when the cache is writable.
+# End Blood's own worker cleanly first so it is neither left behind nor mistaken for a test leak.
+if not interrupted and stop(signal.SIGTERM, 1, is_blood_worker):
+    stop(signal.SIGKILL, 2, is_blood_worker)
 # What is just about to end is not left behind. But whoever interrupts the tests may send a KILL soon, so nothing waits then.
 if left := running() if interrupted else stop(0, 2):
     for pid in left if interrupted else ():

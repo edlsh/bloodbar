@@ -238,7 +238,7 @@ new one starts.
 <details>
 <summary><strong>Build it yourself</strong></summary>
 
-Build on an Apple silicon Mac with [Blood](https://blood-lang.org) 0.0.26, Node 22+ with npm, and Xcode Command Line Tools. To cross-compile for Intel, run `tools/package.sh build/intel/BloodBar.app x86_64` with Rosetta available for the checks.
+Build on an Apple silicon Mac with [Blood](https://blood-lang.org) 0.0.30, Node 22+ with npm, and Xcode Command Line Tools with Apple Clang 17+. To cross-compile for Intel, run `tools/package.sh build/intel/BloodBar.app x86_64` with Rosetta available for the checks.
 
 ```sh
 git clone https://github.com/edlsh/bloodbar && cd bloodbar

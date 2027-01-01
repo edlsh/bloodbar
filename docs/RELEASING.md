@@ -58,5 +58,5 @@ The signing certificate must be renewed before expiry. Do not revoke an old cert
   **Actions → BloodBar → Run workflow** on main with the exact current version.
 - If a draft was left after a partial upload, inspect it before taking any action. Never overwrite a published
   release or retarget a tag. For a code correction or rollback, ship a new, higher patch version.
-- To run the checks yourself on an Apple silicon Mac with Blood 0.0.26, Node 22+ and Xcode tools,
+- To run the checks yourself on an Apple silicon Mac with Blood 0.0.30, Node 22+ and Xcode tools with Apple Clang 17+,
   use `tools/ci/check.sh`. It does not request signing credentials.

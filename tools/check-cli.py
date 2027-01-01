@@ -513,6 +513,26 @@ def check_first_start_and_help(h):
     assert text.startswith("bloodbar usage ") and "--account-index" in text and "bloodbar hooks" not in text
 
 
+def _is_usage_timeout(x):
+    return x[0]["error"] == "No answer in time."
+
+
+def _is_guard_timeout(x):
+    return x["unavailableReason"] == "timeout"
+
+
+def _is_guard_fail_open(x):
+    return x["decision"] == "unknown"
+
+
+def _is_dashboard_timeout(x):
+    return x["providers"][0]["error"]["message"] == "No answer in time."
+
+
+def _is_cards_timeout(x):
+    return "No answer in time." in x
+
+
 def run_scenario(cli_src, fn, *args):
     with tempfile.TemporaryDirectory(prefix="bloodbar cli ") as folder:
         h = Harness(cli_src, Path(folder).resolve())
@@ -522,11 +542,11 @@ def run_scenario(cli_src, fn, *args):
 def check(cli, _home=None):
     asking = ["--provider", "amp", "--source", "cli"]
     hang_calls = [
-        (["usage", *asking, "--no-cost", "--json"], 3, lambda x: x[0]["error"] == "No answer in time."),
-        (["guard", *asking, "--json"], 69, lambda x: x["unavailableReason"] == "timeout"),
-        (["guard", *asking, "--json", "--fail-open"], 0, lambda x: x["decision"] == "unknown"),
-        (["dashboard", "--provider", "amp", "--no-cost"], 0, lambda x: x["providers"][0]["error"]["message"] == "No answer in time."),
-        (["cards", *asking, "--no-cost"], 3, lambda x: "No answer in time." in x),
+        (["usage", *asking, "--no-cost", "--json"], 3, _is_usage_timeout),
+        (["guard", *asking, "--json"], 69, _is_guard_timeout),
+        (["guard", *asking, "--json", "--fail-open"], 0, _is_guard_fail_open),
+        (["dashboard", "--provider", "amp", "--no-cost"], 0, _is_dashboard_timeout),
+        (["cards", *asking, "--no-cost"], 3, _is_cards_timeout),
     ]
     tasks = [
         (check_accounts_and_formats, ()),
@@ -542,7 +562,8 @@ def check(cli, _home=None):
         (check_first_start_and_help, ()),
     ]
     workers = min(len(tasks), max(4, os.cpu_count() or 4))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    # Separate processes keep fd tables isolated so Linux never hits ETXTBSY when copying/writing executables.
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(run_scenario, cli, fn, *args) for fn, args in tasks]
         for fut in futures:
             fut.result()

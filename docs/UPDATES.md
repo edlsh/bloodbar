@@ -48,15 +48,17 @@ The bottom line of the menu stays as it is until there is something to say.
 
 | Text | Meaning |
 |---|---|
-| **Update to X** | A click installs it now. Without one, **Install when idle** waits for a quiet moment |
-| **Updating…** | The drop is as full as the download. It then stays full while BloodBar verifies and installs |
+| **Update to X** | A click starts the update right inside the menu without closing it or opening Settings. Without a click, **Install when idle** waits for a quiet moment |
+| **Checking…** | BloodBar is checking for a release inside the menu with a sweeping crimson progress pill |
+| **Updating… / Updating N%** | The drop and progress pill fill live inside the menu as the download runs, then show **Verifying…** and **Restarting…** |
 | **Update waiting** | You clicked, but Settings, the spending window, a sign-in or a Keychain request is open. BloodBar installs once it is closed |
+| **Up to date** | Shown inside the menu after a manual check finds no newer release |
 | **Updated to X** | Shown until you have opened the menu once |
-| **Update failed** | Opens Settings with the reason and **Try Again** |
-| **Update check failed** | Checks that used to work have failed for three days, at least three in a row |
+| **Update failed** | A click retries the update right inside the menu without opening Settings |
+| **Update check failed** | Checks that used to work have failed for three days, or a manual check failed. A click checks again inside the menu |
 
-A Mac on which the checks never worked, for example behind a firewall, shows that only in Settings. **More** has the same
-commands. **Check for Updates…** opens Settings, because a click closes the menu.
+A Mac on which automatic checks never worked, for example behind a firewall, shows that only in Settings. **More** has the same
+commands (**Check for Updates**, **Update to X**, **Retry Update**), and every one of them stays inside the menu instead of opening Settings.
 
 If something else replaced the app after your click, the top of the menu asks you to quit BloodBar and open it again.
 

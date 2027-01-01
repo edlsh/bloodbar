@@ -11,6 +11,12 @@ pub const UPDATE_MODES: [(str, str); 3] = [(UPDATES_OFF, "Off"), (UPDATES_CHECK,
 pub const AUTO_READY: u8 = 0
 pub const AUTO_NOTHING: u8 = 3
 pub const AUTO_BUSY: u8 = 23
+pub const PHASE_CHECKING: str = "checking"
+pub const PHASE_DOWNLOADING: str = "downloading"
+pub const PHASE_VERIFYING: str = "verifying"
+pub const PHASE_WAITING: str = "waiting"
+pub const PHASE_INSTALLING: str = "installing"
+pub const PHASE_RESTARTING: str = "restarting"
 
 /// Only the app in Applications looks for updates by itself. Not a build, a preview, the command line or a folder for trying.
 pub fn updates_itself(program: str, own_folder: str) -> bool { program == "$INSTALLED_APP/Contents/MacOS/BloodBar" && own_folder.is_empty() }
@@ -40,6 +46,8 @@ pub struct AutoState {
     misses: u64 = 0
     // The version whose menu was last open.
     seen: str = ""
+    // What a running update worker is doing right now, or "".
+    phase: str = ""
 }
 /// The file can be changed by others, and its folder gets deleted. Accept only one that BloodBar could have made.
 pub fn staged_folder(s: str) -> bool { has("^/private/tmp/bloodbar-[0-9]{1,10}-[0-9]{1,20}$", s) }
@@ -80,10 +88,11 @@ priv fn clear_stage(mut k: AutoState) needs { std.sys.Fs } {
 /// Automatic updates were turned off: deletes what was prepared, and what went wrong with it.
 pub fn forget_update(folder: str) needs { std.sys.Fs } {
     let k = load_auto(folder)
-    if k.folder.is_empty() && k.looking.is_empty() && k.problem.is_empty() { return }
+    if k.folder.is_empty() && k.looking.is_empty() && k.problem.is_empty() && k.phase.is_empty() { return }
     clear_stage(mut k)
     clear_look(mut k)
     k.problem = ""
+    k.phase = ""
     k.failed = false
     k.failing = 0.0
     k.misses = 0
@@ -158,6 +167,17 @@ priv fn auto_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f
 
 /// `BloodBar update stage`: looks for a release and, when updates may be installed, downloads and verifies it.
 /// `clicked`: a person asked for it, whatever the setting is.
+/// `BloodBar update check`: checks for a release on demand from the menu, without installing or opening Settings.
+pub fn check_update(at: Place, program: str) -> u8 needs { Machine } {
+    match try std.sys.Fs.try_lock_path("${at.folder}/automatic-update.lock") {
+        .Ok(.Some(lock)) => {
+            defer std.sys.Fs.Lock.release(move lock)
+            prepare_update(at, program, false, true)
+        }
+        .Ok(.None) => AUTO_BUSY
+        .Err(_) => 1
+    }
+}
 pub fn stage_update(at: Place, program: str, mode: str, clicked: bool) -> u8 needs { Machine } {
     if !clicked && !checks(mode) { return AUTO_NOTHING }
     match try std.sys.Fs.try_lock_path("${at.folder}/automatic-update.lock") {
@@ -169,13 +189,48 @@ pub fn stage_update(at: Place, program: str, mode: str, clicked: bool) -> u8 nee
         .Err(_) => AUTO_NOTHING
     }
 }
+priv fn set_phase(folder: str, phase: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.try_lock_path("$folder/automatic-update.lock") {
+        .Ok(.Some(lock)) => {
+            defer std.sys.Fs.Lock.release(move lock)
+            let k = load_auto(folder)
+            k.phase = phase.clone()
+            let _ = save_auto(folder, k)
+        }
+        .Ok(.None) => ()
+        .Err(_) => ()
+    }
+}
+/// `BloodBar update apply`: runs check, download, verify, swap and restart in one worker for an in-menu update.
+pub fn apply_update(at: Place, program: str, mode: str, parent: u32) -> u8 needs { Machine } {
+    if parent <= 1 || program != "$INSTALLED_APP/Contents/MacOS/BloodBar" { return AUTO_NOTHING }
+    let staged = stage_update(at, program, mode, true)
+    let wait_lock: u64 = 0
+    while staged == AUTO_BUSY && wait_lock < 15 {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        wait_lock += 1
+        staged = stage_update(at, program, mode, true)
+    }
+    if staged != AUTO_READY { return staged }
+    let tries: u64 = 0
+    while tries < 28 {
+        let done = finish_update(at, program, mode, parent, true)
+        if done != AUTO_BUSY { return done }
+        set_phase(at.folder, PHASE_WAITING)
+        std.sys.Clock.sleep(std.time.seconds(2))
+        tries += 1
+    }
+    set_phase(at.folder, "")
+    AUTO_BUSY
+}
 priv fn prepare_update(at: Place, program: str, install: bool, clicked: bool) -> u8 needs { Machine } {
     let k = load_auto(at.folder)
-    if !k.ready || !install { clear_stage(mut k) }
+    if !k.ready || (!install && !clicked) { clear_stage(mut k) }
     clear_look(mut k)
     let u = Update {}
     u.begin(auto_now())
     k.looking = u.folder.clone()
+    k.phase = if clicked { PHASE_CHECKING.clone() } else { "" }
     if !save_auto(at.folder, k) { u.discard(); return 1 }
     if !(u.phase is .Failed) { let _ = finish_step(mut u, program, at) }
     // From here on it is `folder`, or gone.
@@ -186,6 +241,7 @@ priv fn prepare_update(at: Place, program: str, install: bool, clicked: bool) ->
         // Why a version could not be installed matters more than a check that did not get through.
         if clicked || !k.failed { k.problem = u.problem.clone() }
         k.failed = k.failed || clicked
+        k.phase = ""
         if k.failing == 0.0 { k.failing = k.at }
         k.misses += 1
         let _ = save_auto(at.folder, k)
@@ -201,14 +257,22 @@ priv fn prepare_update(at: Place, program: str, install: bool, clicked: bool) ->
         return AUTO_NOTHING
     }
     // What went wrong with it stays known.
-    if k.refused == u.version && !clicked { u.discard(); clear_stage(mut k); let _ = save_auto(at.folder, k); return AUTO_NOTHING }
+    if k.refused == u.version && !clicked { u.discard(); clear_stage(mut k); k.phase = ""; let _ = save_auto(at.folder, k); return AUTO_NOTHING }
     let same = u.version == k.version
     k.version = u.version.clone()
     k.problem = ""
     k.failed = false
-    if !install { u.discard(); clear_stage(mut k); let _ = save_auto(at.folder, k); return AUTO_NOTHING }
+    if !install {
+        u.discard()
+        if !k.ready || !same { clear_stage(mut k) }
+        k.phase = ""
+        let _ = save_auto(at.folder, k)
+        return if clicked { AUTO_READY } else { AUTO_NOTHING }
+    }
     if k.ready && same {
         // It waited for a quiet moment. The files may have changed since.
+        k.phase = PHASE_VERIFYING.clone()
+        let _ = save_auto(at.folder, k)
         let kept = Update { phase: .Installing, folder: k.folder.clone(), version: k.version.clone() }
         let check = kept.command(program, at.home)
         if check is .Some(cmd) {
@@ -216,6 +280,7 @@ priv fn prepare_update(at: Place, program: str, install: bool, clicked: bool) ->
             if (try std.sys.Process.run_status(cmd)) is .Ok(out) { if out.status is .Code(0) {
                 u.discard()
                 k.at = auto_now()
+                k.phase = ""
                 return if save_auto(at.folder, k) { AUTO_READY } else { 1 }
             } }
         }
@@ -224,14 +289,20 @@ priv fn prepare_update(at: Place, program: str, install: bool, clicked: bool) ->
     // Saved first, so that a stopped download is found and deleted next time.
     k.folder = u.folder.clone()
     k.size = u.size
+    k.phase = PHASE_DOWNLOADING.clone()
     if !save_auto(at.folder, k) { u.discard(); return 1 }
     u.begin(auto_now())
     let code = finish_step(mut u, program, at)
     let setup = code == NEEDS_TOOLS || code == NEEDS_ACCESS
-    let macos = if u.phase is .Verifying { finish_step(mut u, program, at) == NEEDS_MACOS } else { false }
+    let macos = if u.phase is .Verifying {
+        k.phase = PHASE_VERIFYING.clone()
+        let _ = save_auto(at.folder, k)
+        finish_step(mut u, program, at) == NEEDS_MACOS
+    } else { false }
     k.at = auto_now()
     k.ready = u.phase is .Ready
     k.problem = u.problem.clone()
+    k.phase = ""
     if !k.ready {
         // What this Mac lacks is no failure to announce, unless a person is waiting for the update.
         k.failed = clicked || !(setup || macos)
@@ -305,11 +376,18 @@ priv fn install_prepared(at: Place, program: str, parent: u32, clicked: bool) ->
     // Never take a ready flag in JSON as permission to swap in unchecked code.
     // Verify the exact staged bundle again under both locks, immediately before exchange.
     if !clicked && (load_settings(at.folder) ?? return AUTO_NOTHING).updates != UPDATES_INSTALL { return AUTO_NOTHING }
+    k.phase = PHASE_INSTALLING.clone()
+    let _ = save_auto(at.folder, k)
     let good = finish_step(mut u, program, at) == 0
-    if u.swapped { let _ = finish_step(mut u, program, at) }
+    if u.swapped {
+        k.phase = PHASE_RESTARTING.clone()
+        let _ = save_auto(at.folder, k)
+        let _ = finish_step(mut u, program, at)
+    }
     if u.phase is .Failed {
         k.problem = u.problem.clone()
         k.failed = true
+        k.phase = ""
         // It did not start, or macOS did not let it replace the app. Never download and try the same one again by itself.
         if good { k.refused = k.version.clone() }
         // A rollback that failed leaves the only good copy there.
@@ -332,6 +410,10 @@ pub struct AutoPlan {
     verified: f64 = 0.0
     // A person wants it now. That stays so until it is installed or fails.
     asked: bool = false
+    // A person asked to check for updates from the menu.
+    checking: bool = false
+    // A manual check just found that this version is up to date.
+    current: bool = false
     // It is ready, but the settings window, a sign-in or a Keychain request is open.
     blocked: bool = false
     // What a person asked for ended without an update, even if the copy could not write down why.
@@ -344,7 +426,13 @@ pub const QUIET: f64 = 600000.0
 pub fn first_plan(k: AutoState, now: f64) -> AutoPlan {
     AutoPlan { next: if k.ready || k.at > now { now + 60000.0 } else { most(now + 60000.0, k.at + DAY) } }
 }
-pub fn AutoPlan.ask(mut p: AutoPlan, now: f64) { p.asked = true; p.blocked = false; p.broke = false; p.replaced = false; p.next = now }
+pub fn AutoPlan.ask(mut p: AutoPlan, now: f64) { p.asked = true; p.checking = false; p.current = false; p.blocked = false; p.broke = false; p.replaced = false; p.next = now }
+pub fn AutoPlan.check_now(mut p: AutoPlan, now: f64) { p.checking = true; p.current = false; p.broke = false; p.replaced = false; p.next = now }
+pub fn AutoPlan.checked(mut p: AutoPlan, code: u8, now: f64) {
+    p.checking = false
+    p.current = code == AUTO_NOTHING
+    p.next = now + DAY
+}
 /// Something is open that a restart would cut off. Looks again soon.
 pub fn AutoPlan.hold(mut p: AutoPlan, now: f64) { p.blocked = true; p.next = now + RETRY }
 pub fn AutoPlan.step(p: AutoPlan, mode: str, quiet: bool, now: f64) -> AutoStep {
@@ -378,29 +466,42 @@ priv const RETRY: f64 = 3000.0
 
 /// Nothing, most of the time. `kind` is one of these.
 @derive(std.Json)
-pub struct UpdateNote { kind: str = "", version: str = "", level: f64 = 1.0 }
+pub struct UpdateNote { kind: str = "", version: str = "", level: f64 = 1.0, phase: str = "", pulse: f64 = 0.0, problem: str = "" }
 pub const NOTE_FOUND: str = "found"
+pub const NOTE_CHECKING: str = "checking"
 pub const NOTE_WORKING: str = "working"
 pub const NOTE_WAITING: str = "waiting"
+pub const NOTE_CURRENT: str = "current"
 pub const NOTE_DONE: str = "done"
 pub const NOTE_FAILED: str = "failed"
 pub const NOTE_OVERDUE: str = "overdue"
 /// `updated`: this version is new, and its menu was not open yet.
 pub fn update_note(k: AutoState, p: AutoPlan, mode: str, updated: bool) -> UpdateNote {
-    if p.asked { return UpdateNote { kind: if p.blocked { NOTE_WAITING } else { NOTE_WORKING } } }
+    if p.checking { return UpdateNote { kind: NOTE_CHECKING, level: 0.0, phase: PHASE_CHECKING.clone() } }
+    if p.asked { return UpdateNote { kind: if p.blocked || k.phase == PHASE_WAITING { NOTE_WAITING } else { NOTE_WORKING }, version: k.newer(), phase: k.phase.clone() } }
     if p.replaced { return UpdateNote {} }
     let version = k.newer()
-    if (k.failed || p.broke) && !version.is_empty() { return UpdateNote { kind: NOTE_FAILED } }
+    if (k.failed || p.broke) && !version.is_empty() { return UpdateNote { kind: NOTE_FAILED, version, problem: k.problem.clone() } }
+    if k.failed && version.is_empty() && !k.problem.is_empty() { return UpdateNote { kind: NOTE_OVERDUE, problem: k.problem.clone() } }
+    if p.current { return UpdateNote { kind: NOTE_CURRENT, version: VERSION.clone() } }
     if updated { return UpdateNote { kind: NOTE_DONE, version: VERSION.clone() } }
     if !checks(mode) { return UpdateNote {} }
-    if k.overdue() { return UpdateNote { kind: NOTE_OVERDUE } }
+    if k.overdue() { return UpdateNote { kind: NOTE_OVERDUE, problem: k.problem.clone() } }
     if version.is_empty() || k.refused == version { UpdateNote {} } else { UpdateNote { kind: NOTE_FOUND, version } }
 }
 pub fn UpdateNote.words(n: UpdateNote) -> str {
     match n.kind {
         "found" => "Update to ${n.version}"
-        "working" => "Updating…"
+        "checking" => "Checking…"
+        "working" => match n.phase {
+            "checking" => "Checking…"
+            "downloading" => if n.level >= 0.01 && n.level < 1.0 { "Updating ${std.f64.floor(n.level * 100.0).to_u64()}%" } else { "Updating…" }
+            "verifying" => "Verifying…"
+            "installing" | "restarting" => "Restarting…"
+            _ => "Updating…"
+        }
         "waiting" => "Update waiting"
+        "current" => "Up to date"
         "done" => "Updated to ${n.version}"
         "failed" => "Update failed"
         "overdue" => "Update check failed"

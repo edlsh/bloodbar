@@ -6,45 +6,75 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Retry the current main release (e.g. 0.5.0)'
-        required: true
+        description: 'Optional version override (e.g. 0.13.0); leave blank to auto-bump from latest tag'
+        required: false
         type: string
 
 permissions:
   contents: read
 
 jobs:
-  checks:
-    name: macOS checks
-    # Trusted same-repo runs use the local Tart macOS VM runner when enabled; fork PRs always stay on GitHub-hosted macOS.
-    runs-on: >-
-      ${{ fromJSON(
-        vars.USE_LOCAL_MACOS_RUNNER != 'false' &&
-        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && '["self-hosted", "macOS", "ARM64", "tart"]'
-        || '"macos-15"'
-      ) }}
-    timeout-minutes: 35
-    env:
-      # Keep Blood's cache outside $HOME so tools/test.sh's Seatbelt sandbox can use the shared object & verdict cache.
-      BLOOD_CACHE_DIR: ${{ runner.environment == 'self-hosted' && '/Users/Shared/blood-cache' || format('{0}/blood-cache', runner.temp) }}
-      BLOOD_TOOLCHAIN_CACHE: ${{ runner.environment == 'self-hosted' && '/Users/Shared/blood-toolchains' || '' }}
-      REQUIRE_WIDGET_CHOICES: ${{ runner.environment == 'github-hosted' && '1' || '0' }}
+  plan:
+    name: Plan release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
+      macos_runner: ${{ steps.plan.outputs.macos_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Validate release version
+      - name: Plan release version and runner
         id: plan
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           REQUESTED_VERSION: ${{ inputs.version }}
-        run: node tools/version.mjs --plan | tee -a "$GITHUB_OUTPUT"
+          USE_LOCAL_MACOS_RUNNER: ${{ vars.USE_LOCAL_MACOS_RUNNER }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          node tools/version.mjs --plan | tee -a "$GITHUB_OUTPUT"
+          # Trusted same-repo runs use the local Tart macOS VM runner when enabled; fork PRs always stay on GitHub-hosted macOS.
+          if [[ "$USE_LOCAL_MACOS_RUNNER" != "false" && ( "$GITHUB_EVENT_NAME" != "pull_request" || "$PR_HEAD_REPO" == "$GITHUB_REPOSITORY" ) ]]; then
+            echo 'macos_runner=["self-hosted","macOS","ARM64","tart"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'macos_runner=["macos-15"]' >> "$GITHUB_OUTPUT"
+          fi
         shell: bash
+
+  checks:
+    name: macOS checks
+    needs: [plan]
+    runs-on: ${{ fromJSON(needs.plan.outputs.macos_runner) }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Configure runner environment
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          # Keep Blood's cache outside $HOME so tools/test.sh's Seatbelt sandbox can use the shared object & verdict cache.
+          if [[ "$RUNNER_ENVIRONMENT" == "self-hosted" ]]; then
+            echo "BLOOD_CACHE_DIR=/Users/Shared/blood-cache" >> "$GITHUB_ENV"
+            echo "BLOOD_TOOLCHAIN_CACHE=/Users/Shared/blood-toolchains" >> "$GITHUB_ENV"
+            echo "REQUIRE_WIDGET_CHOICES=0" >> "$GITHUB_ENV"
+          else
+            echo "BLOOD_CACHE_DIR=${RUNNER_TEMP_DIR}/blood-cache" >> "$GITHUB_ENV"
+            echo "BLOOD_TOOLCHAIN_CACHE=" >> "$GITHUB_ENV"
+            echo "REQUIRE_WIDGET_CHOICES=1" >> "$GITHUB_ENV"
+          fi
+        shell: bash
+      - name: Apply planned release version
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: node tools/version.mjs --set "$RELEASE_VERSION"
       - name: Cache Blood build store (GitHub-hosted)
         if: runner.environment == 'github-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -60,6 +90,7 @@ jobs:
 
   linux:
     name: Linux (${{ matrix.arch }})
+    needs: [plan]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -72,6 +103,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Apply planned release version
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: node tools/version.mjs --set "$RELEASE_VERSION"
       - name: Cache Blood build store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -117,8 +153,8 @@ jobs:
 
   release:
     name: Sign, notarize and publish
-    needs: [checks, linux]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.checks.outputs.publish == 'true'
+    needs: [plan, checks, linux]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true'
     runs-on: macos-15
     timeout-minutes: 55
     permissions:
@@ -128,20 +164,23 @@ jobs:
       cancel-in-progress: false
     environment:
       name: release
-      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ needs.checks.outputs.version }}
+      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ needs.plan.outputs.version }}
     env:
-      RELEASE_VERSION: ${{ needs.checks.outputs.version }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Apply planned release version
+        run: node tools/version.mjs --set "$RELEASE_VERSION"
       - name: Install Blood
         run: tools/ci/bootstrap.sh
       - name: Rebuild the exact checked revision
         run: |
           tools/package.sh
+          tools/widget.sh choices
           tools/package.sh build/intel/BloodBar.app x86_64
       - name: Sign with Developer ID and notarize
         env:
@@ -163,12 +202,12 @@ jobs:
   # Its own job: it can run again by itself, and no build code runs next to the key.
   homebrew:
     name: Update the Homebrew tap
-    needs: [checks, release]
+    needs: [plan, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: release
     env:
-      RELEASE_VERSION: ${{ needs.checks.outputs.version }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

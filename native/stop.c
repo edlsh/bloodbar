@@ -311,6 +311,15 @@ int64_t bb_hear(int32_t ear, uint8_t *to, uint64_t size, int32_t wait_ms) {
     return n < 0 ? (errno == EAGAIN || errno == EINTR ? -1 : 0) : n;
 }
 void bb_hang_up(int32_t end) { close(end); }
+// Collects one direct child without waiting. -1 while it still runs, or its exit status once it ends.
+int32_t bb_reap(uint32_t pid) {
+    if (pid <= 1) return 1;
+    int status = 0;
+    pid_t done = waitpid((pid_t)pid, &status, WNOHANG);
+    if (done == 0) return -1;
+    if (done < 0) return 1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
 
 // The same for one program that this process started itself, in a group of its own, and does not want to wait for any longer. It is not
 // halted. `ears` are the ends from bb_pipe in which it writes. 0 when nothing runs any more, or when nobody could see to it later.

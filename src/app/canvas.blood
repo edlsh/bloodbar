@@ -239,6 +239,32 @@ priv const FOLDER_OF: std.ffi.CStr = c"bloodbarFolder"
 priv const FRAME_AT: std.ffi.CStr = c"bloodbarFrame"
 priv const SINCE: std.ffi.CStr = c"bloodbarSince"
 priv const KEEPS: std.ffi.CStr = c"bloodbarKeeps"
+priv const UPDATE_HOST: std.ffi.CStr = c"bloodbarUpdateHost"
+priv const WORKER_PID: std.ffi.CStr = c"bloodbarWorkerPid"
+priv const WORKER_KIND: std.ffi.CStr = c"bloodbarWorkerKind"
+priv const ANIM_START: std.ffi.CStr = c"bloodbarAnimStart"
+priv const OWN_TIMER: std.ffi.CStr = c"bloodbarOwnTimer"
+priv const LAST_PCT: std.ffi.CStr = c"bloodbarLastPct"
+priv const SEEN_ACTIVE: std.ffi.CStr = c"bloodbarSeenActive"
+
+@derive(std.Json)
+pub struct UpdateHost { program: str, home: str, folder: str, env: Vec<str> = [] }
+pub fn set_update_host(v: Obj, host: UpdateHost) needs { Cocoa, Canvas } { attach_bytes(v, UPDATE_HOST, std.json.encode(host)) }
+pub fn stop_view_timer(v: Obj) needs { Cocoa, Canvas } {
+    if Canvas.attached(v, Cocoa.selector(OWN_TIMER)) is .Some(timer) {
+        Canvas.stop_timer(timer)
+        Canvas.attach(v, Cocoa.selector(OWN_TIMER), .None, 1)
+    }
+}
+pub fn take_worker(v: Obj) -> (u32, u64) needs { Cocoa, Canvas } {
+    let pid = get_number(v, WORKER_PID)
+    let kind = get_number(v, WORKER_KIND)
+    if pid != 0 {
+        set_number(v, WORKER_PID, 0)
+        set_number(v, WORKER_KIND, 0)
+    }
+    (pid.to_u32(), kind)
+}
 
 priv fn set_number(v: Obj, name: std.ffi.CStr, n: u64) needs { Cocoa, Canvas } { Canvas.attach(v, Cocoa.selector(name), .Some(Canvas.number(Canvas.number_class(), n)), 1) }
 priv fn get_number(v: Obj, name: std.ffi.CStr) -> u64 needs { Cocoa, Canvas } { if Canvas.attached(v, Cocoa.selector(name)) is .Some(n) { Canvas.number_value(n) } else { 0 } }
@@ -464,7 +490,7 @@ pub fn mouse_moved(v: Obj, _cmd: Obj, event: Obj) { provide { Cocoa, Canvas } { 
 pub fn mouse_left(v: Obj, _cmd: Obj, _event: Obj) { provide { Cocoa, Canvas } { tidily() { hover(v, 0) } } }
 @c_fn("bloodbar_clicked")
 pub fn mouse_clicked(v: Obj, _cmd: Obj, event: Obj) {
-    provide { Cocoa, Canvas } {
+    provide { Cocoa, Canvas, std.sys.Host } {
         tidily() {
             let p = Canvas.local(v, Canvas.location(event), .None)
             click_at(v, p.x, p.y)
@@ -472,20 +498,24 @@ pub fn mouse_clicked(v: Obj, _cmd: Obj, event: Obj) {
     }
 }
 /// The view owns the menu snapshot until AppKit returns control to the main loop.
-pub fn click_at(v: Obj, x: f64, y: f64) needs { Cocoa, Canvas } { click_with(v, x, y, .None) }
+pub fn click_at(v: Obj, x: f64, y: f64) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Process, std.sys.Clock } { click_with(v, x, y, .None) }
 /// `board` stands in for the clipboard, for checks.
-pub fn click_with(v: Obj, x: f64, y: f64, board: Option<Obj>) needs { Cocoa, Canvas } {
+pub fn click_with(v: Obj, x: f64, y: f64, board: Option<Obj>) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let current = shown_scene(v) ?? return
     let zone = current.zone_at(x, y)
     if zone == 0 { return }
     if click_zone(v, current, zone) is .Some(text) { copy_text(board ?? Canvas.clipboard(Canvas.board_class()), text) }
 }
 /// Does what a click in this zone does, also for VoiceOver. Returns the text that the caller has to copy, if there is one.
-pub fn click_zone(v: Obj, current: Scene, zone: u64) -> Option<str> needs { Cocoa, Canvas } {
+pub fn click_zone(v: Obj, current: Scene, zone: u64) -> Option<str> needs { Cocoa, Canvas, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let hit = current.zones[zone - 1]
     if hit.page == 0 && hit.turn is .Open { return .None }
     if get_number(v, KEEPS) != 0 { set_number(v, KEEPS, zone + 1); return .None }
-    if hit.turn is .Do(act) { act_on(v, act); return .None }
+    if hit.turn is .Do(act) {
+        if (act == DO_UPDATE || act == DO_TROUBLE) && start_in_menu_update(v, act) { return .None }
+        act_on(v, act)
+        return .None
+    }
     let bytes = view_bytes(v, DECK) ?? return .None
     let deck = std.json.decode_bytes<Deck>(bytes) ?? return .None
     let text: Option<str> = if hit.turn is .Copy { .Some(deck.failure(shown_page(v))) } else { .None }
@@ -513,12 +543,59 @@ pub fn copy_text(board: Obj, text: str) needs { Cocoa, Canvas } {
     let _ = Canvas.clear_board(board)
     let _ = Canvas.put_string(board, ns(text), ns("public.utf8-plain-text"))
 }
-/// Lets the drop fill while the menu is open. The main loop stands still then, so this is a timer that runs only in the mode
+// Starts an update or check right inside the open menu without closing it or opening Settings.
+priv fn start_in_menu_update(v: Obj, act: u64) -> bool needs { Cocoa, Canvas, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_bytes = view_bytes(v, UPDATE_HOST) ?? return false
+    let host = std.json.decode_bytes<UpdateHost>(host_bytes) ?? return false
+    let deck_bytes = view_bytes(v, DECK) ?? return false
+    let deck = std.json.decode_bytes<Deck>(deck_bytes) ?? return false
+    if get_number(v, WORKER_PID) != 0 { return true }
+    let check_only = act == DO_TROUBLE && deck.update.kind == NOTE_OVERDUE
+    let cmd = std.sys.command(host.program)
+    cmd.args = if check_only { ["update", "check"] } else { ["update", "apply", "--value", "${std.sys.Process.pid()}"] }
+    cmd.env = .Some(host.env.clone())
+    let started: u32 = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) {
+        .Ok(c) => match move std.sys.IoChild.detach(move c) {
+            .Ok(pid) => pid
+            .Err(std.sys.IoDetachError { child, .. }) => { std.sys.IoChild.abort(move child); 0 }
+        }
+        .Err(_) => 0
+    }
+    if started == 0 {
+        deck.update = UpdateNote { kind: if check_only { NOTE_OVERDUE } else { NOTE_FAILED }, version: deck.update.version.clone(), problem: "Could not start the update." }
+        attach_bytes(v, DECK, std.json.encode(deck))
+        show_view(v, deck, menu_state(v))
+        return true
+    }
+    attach_bytes(v, FOLDER_OF, std.bytes.of_str(host.folder).view_of())
+    set_number(v, SINCE, stamp_of(load_auto(host.folder)))
+    set_number(v, WORKER_PID, started.to_u64())
+    set_number(v, WORKER_KIND, if check_only { 1 } else { 2 })
+    set_number(v, ANIM_START, std.sys.Clock.wall().ns.to_u64() / 1000000)
+    set_number(v, FRAME_AT, 0)
+    set_number(v, LAST_PCT, 999)
+    set_number(v, SEEN_ACTIVE, 0)
+    let reduced = Canvas.reduce_motion(Canvas.workspace(Canvas.workspace_class()))
+    deck.update = if check_only { UpdateNote { kind: NOTE_CHECKING, level: 0.0, phase: PHASE_CHECKING.clone(), pulse: if reduced { 0.0 } else { 0.001 } } }
+    else { UpdateNote { kind: NOTE_WORKING, version: deck.update.version.clone(), level: 0.0, phase: PHASE_CHECKING.clone(), pulse: if reduced { 0.0 } else { 0.001 } } }
+    attach_bytes(v, DECK, std.json.encode(deck))
+    show_view(v, deck, menu_state(v))
+    if Canvas.attached(v, Cocoa.selector(OWN_TIMER)) is .None {
+        let timer = Canvas.timer(Canvas.timer_class(), 0.033, v, Cocoa.selector(c"bloodbarRising:"), .None, true)
+        Canvas.add_timer(Canvas.main_loop(Canvas.loop_class()), timer, ns("NSEventTrackingRunLoopMode"))
+        Canvas.attach(v, Cocoa.selector(OWN_TIMER), .Some(timer), 1)
+    }
+    true
+}
+/// Lets the update animate while the menu is open. The main loop stands still then, so this is a timer that runs only in the mode
 /// of an open menu. Until `stop_rising`.
 pub fn start_rising(v: Obj, folder: str) -> Obj needs { Cocoa, Canvas, std.sys.Fs } {
     attach_bytes(v, FOLDER_OF, std.bytes.of_str(folder).view_of())
     set_number(v, SINCE, stamp_of(load_auto(folder)))
-    let timer = Cocoa.retain(Canvas.timer(Canvas.timer_class(), 0.04, v, Cocoa.selector(c"bloodbarRising:"), .None, true))
+    set_number(v, ANIM_START, 0)
+    set_number(v, LAST_PCT, 999)
+    set_number(v, SEEN_ACTIVE, 0)
+    let timer = Cocoa.retain(Canvas.timer(Canvas.timer_class(), 0.033, v, Cocoa.selector(c"bloodbarRising:"), .None, true))
     Canvas.add_timer(Canvas.main_loop(Canvas.loop_class()), timer, ns("NSEventTrackingRunLoopMode"))
     timer
 }
@@ -528,20 +605,59 @@ priv fn stamp_of(k: AutoState) -> u64 { clamp(k.at, 0.0, 9000000000000.0).to_u64
 pub fn drop_level(v: Obj) -> f64 needs { Cocoa, Canvas } { (shown_scene(v) ?? return -1.0).level() ?? -1.0 }
 pub fn stop_rising(timer: Obj) needs { Cocoa, Canvas } { Canvas.stop_timer(timer); Cocoa.release(timer) }
 @c_fn("bloodbar_rising")
-pub fn rising(v: Obj, _cmd: Obj, timer: Obj) { provide { Cocoa, Canvas, std.sys.Host } { tidily() { rise_now(v, timer) } } }
-priv fn rise_now(v: Obj, timer: Obj) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
+pub fn rising(v: Obj, _cmd: Obj, timer: Obj) { provide { Cocoa, Canvas, Family, std.sys.Host } { tidily() { rise_now(v, timer) } } }
+priv fn finish_rising(v: Obj, timer: Obj, mut deck: Deck, note: UpdateNote) needs { Cocoa, Canvas } {
+    Canvas.stop_timer(timer)
+    Canvas.attach(v, Cocoa.selector(OWN_TIMER), .None, 1)
+    deck.update = note.clone()
+    attach_bytes(v, DECK, std.json.encode(deck))
+    show_view(v, deck, menu_state(v))
+}
+priv fn rise_now(v: Obj, timer: Obj) needs { Cocoa, Canvas, Family, std.sys.Fs, std.sys.Clock } {
     let s = shown_scene(v) ?? return
-    let was = s.level() ?? return
-    if was >= 1.0 { Canvas.stop_timer(timer); return }
     let folder = (view_bytes(v, FOLDER_OF) ?? return).to_str() ?? return
+    let deck = std.json.decode_bytes<Deck>(view_bytes(v, DECK) ?? return) ?? return
+    let pid = get_number(v, WORKER_PID)
+    let kind = get_number(v, WORKER_KIND)
+    if pid != 0 {
+        let code = Family.reap(pid.to_u32())
+        if code >= 0 {
+            set_number(v, WORKER_PID, 0)
+            set_number(v, WORKER_KIND, 0)
+            let k = load_auto(folder)
+            let note = if kind == 1 {
+                if code == AUTO_READY.to_i32() && !k.newer().is_empty() { UpdateNote { kind: NOTE_FOUND, version: k.newer(), level: 1.0 } }
+                else if code == AUTO_NOTHING.to_i32() { UpdateNote { kind: NOTE_CURRENT, version: VERSION.clone(), level: 1.0 } }
+                else { UpdateNote { kind: NOTE_OVERDUE, problem: k.problem.clone(), level: 1.0 } }
+            } else {
+                if code == AUTO_BUSY.to_i32() { UpdateNote { kind: NOTE_WAITING, version: k.newer(), level: 1.0 } }
+                else if code == AUTO_NOTHING.to_i32() { UpdateNote { kind: NOTE_CURRENT, version: VERSION.clone(), level: 1.0 } }
+                else { UpdateNote { kind: NOTE_FAILED, version: k.newer(), problem: k.problem.clone(), level: 1.0 } }
+            }
+            finish_rising(v, timer, mut deck, note)
+            return
+        }
+    }
     let k = load_auto(folder)
-    // The copy wrote down a result, and there is no download any more.
-    if k.folder.is_empty() && stamp_of(k) != get_number(v, SINCE) {
+    if !k.phase.is_empty() { set_number(v, SEEN_ACTIVE, 1) }
+    let settled = stamp_of(k) != get_number(v, SINCE) || get_number(v, SEEN_ACTIVE) == 1
+    if pid == 0 && k.phase.is_empty() && settled {
+        if deck.update.kind == NOTE_CHECKING {
+            let note = if k.failed { UpdateNote { kind: NOTE_OVERDUE, problem: k.problem.clone(), level: 1.0 } }
+            else if !k.newer().is_empty() { UpdateNote { kind: NOTE_FOUND, version: k.newer(), level: 1.0 } }
+            else { UpdateNote { kind: NOTE_CURRENT, version: VERSION.clone(), level: 1.0 } }
+            finish_rising(v, timer, mut deck, note)
+            return
+        } else if k.folder.is_empty() {
+            finish_rising(v, timer, mut deck, update_note(k, AutoPlan { next: 0.0 }, UPDATES_OFF, false))
+            return
+        }
+    }
+    let next_phase = if !k.phase.is_empty() { k.phase.clone() } else { deck.update.phase.clone() }
+    let was = if deck.update.kind == NOTE_CHECKING || next_phase == PHASE_CHECKING { 0.0 } else { s.level() ?? deck.update.level }
+    if pid == 0 && deck.update.kind == NOTE_WORKING && k.phase.is_empty() && was >= 1.0 {
         Canvas.stop_timer(timer)
-        let deck = std.json.decode_bytes<Deck>(view_bytes(v, DECK) ?? return) ?? return
-        deck.update = update_note(k, AutoPlan { next: 0.0 }, UPDATES_OFF, false)
-        attach_bytes(v, DECK, std.json.encode(deck))
-        show_view(v, deck, menu_state(v))
+        Canvas.attach(v, Cocoa.selector(OWN_TIMER), .None, 1)
         return
     }
     let now = std.sys.Clock.wall().ns.to_u64() / 1000000
@@ -549,10 +665,30 @@ priv fn rise_now(v: Obj, timer: Obj) needs { Cocoa, Canvas, std.sys.Fs, std.sys.
     set_number(v, FRAME_AT, now)
     // The menu just opened: start at the real level.
     let opened = last == 0 || now < last || now - last > 400
-    let next = rise(was, k.level(), if opened { 0.0 } else { (now - last).to_f64() }, opened || Canvas.reduce_motion(Canvas.workspace(Canvas.workspace_class())))
-    if next == was { return }
-    keep_drawing(v, s.filled(next))
-    renew_voices(v, false)
+    let reduced = Canvas.reduce_motion(Canvas.workspace(Canvas.workspace_class()))
+    let start = get_number(v, ANIM_START)
+    if start == 0 || opened { start = now; set_number(v, ANIM_START, now) }
+    let target = if deck.update.kind == NOTE_CHECKING || next_phase == PHASE_CHECKING { 0.0 }
+    else if next_phase == PHASE_VERIFYING || next_phase == PHASE_INSTALLING || next_phase == PHASE_RESTARTING { 1.0 }
+    else { k.level() }
+    let next = if deck.update.kind == NOTE_CHECKING || next_phase == PHASE_CHECKING { 0.0 }
+    else { rise(was, target, if opened { 0.0 } else { (now - last).to_f64() }, opened || reduced) }
+    let next_kind = if next_phase == PHASE_WAITING { NOTE_WAITING }
+    else if deck.update.kind == NOTE_CHECKING { NOTE_CHECKING }
+    else { NOTE_WORKING }
+    let pulse = if reduced { 0.0 } else { ((now - start).to_f64() / 1350.0) + 0.001 }
+    let changed_state = next_kind != deck.update.kind || next_phase != deck.update.phase || next != was
+    if reduced && !changed_state { return }
+    let pct = std.f64.floor(next * 100.0).to_u64()
+    let voice_changed = next_kind != deck.update.kind || next_phase != deck.update.phase || pct != get_number(v, LAST_PCT)
+    deck.update.kind = next_kind
+    deck.update.phase = next_phase
+    deck.update.level = next
+    deck.update.pulse = pulse
+    if changed_state { attach_bytes(v, DECK, std.json.encode(deck)) }
+    let next_scene = provide { Ruler.System } { deck.scene(menu_state(v)) }
+    keep_drawing(v, next_scene)
+    if voice_changed { set_number(v, LAST_PCT, pct); renew_voices(v, false) }
 }
 priv fn keep_drawing(v: Obj, s: Scene) needs { Cocoa, Canvas } {
     let packed = std.buf.new<u8>()

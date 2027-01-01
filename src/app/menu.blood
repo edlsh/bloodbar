@@ -97,7 +97,9 @@ pub enum Act {
     Window { pane: str }
     // Opens the window with all spending.
     Spending
-    // Installs the newer version now.
+    // Checks for a newer version inside the menu.
+    CheckUpdate
+    // Installs the newer version now, inside the menu.
     Update
     // Starts claude-swap.
     Swap { wish: SwapWish }
@@ -261,15 +263,16 @@ priv fn draw_app(mut m: Menu, menu: Obj, state: State, now: f64) needs { Cocoa, 
     if state.busy { m.text(menu, "Refreshing…") } else { Canvas.identify(m.item(menu, "Refresh Now", "r", false, .Refresh), ns(act_name(0, DO_REFRESH))) }
     Canvas.identify(m.item(menu, "Spending…", "", false, .Spending), ns(act_name(0, DO_SPENDING)))
     Canvas.identify(m.item(menu, "Settings…", ",", false, .Window { pane: "" }), ns(act_name(0, DO_SETTINGS)))
-    if state.update.kind == NOTE_FAILED || state.update.kind == NOTE_OVERDUE { Canvas.identify(m.item(menu, "${state.update.words()}…", "", false, .Window { pane: UPDATE_FAILED.clone() }), ns(act_name(0, DO_TROUBLE))) }
-    if state.update.kind == NOTE_WORKING {
-        // For the drawing, when the download fails while the menu is open.
-        let item = m.item(menu, "Update failed…", "", false, .Window { pane: UPDATE_FAILED.clone() })
+    if state.update.kind == NOTE_FAILED { Canvas.identify(m.item(menu, "Retry Update", "", false, .Update), ns(act_name(0, DO_TROUBLE))) }
+    else if state.update.kind == NOTE_OVERDUE { Canvas.identify(m.item(menu, "Check for Updates", "", false, .CheckUpdate), ns(act_name(0, DO_TROUBLE))) }
+    if state.update.kind == NOTE_WORKING || state.update.kind == NOTE_CHECKING {
+        // For the drawing, when the check or download fails while the menu is open.
+        let item = m.item(menu, if state.update.kind == NOTE_CHECKING { "Check for Updates" } else { "Retry Update" }, "", false, if state.update.kind == NOTE_CHECKING { .CheckUpdate } else { .Update })
         Canvas.identify(item, ns(act_name(0, DO_TROUBLE)))
         Canvas.hide(item, true)
     }
-    if state.update.kind == NOTE_WORKING || state.update.kind == NOTE_WAITING { m.text(menu, state.update.words()) }
-    else if state.newer.is_empty() { m.act(menu, "Check for Updates…", "", false, .Window { pane: UPDATES_PANE.clone() }) }
+    if state.update.kind == NOTE_WORKING || state.update.kind == NOTE_WAITING || state.update.kind == NOTE_CHECKING { m.text(menu, state.update.words()) }
+    else if state.newer.is_empty() { m.act(menu, "Check for Updates", "", false, .CheckUpdate) }
     else { Canvas.identify(m.item(menu, "Update to ${state.newer}", "", false, .Update), ns(act_name(0, DO_UPDATE))) }
     m.line(menu)
     m.act(menu, "Quit BloodBar", "q", false, .Quit)
@@ -295,10 +298,11 @@ pub fn preview_menu(canvas: Obj, deck: Deck, page: u64, settings: Settings) -> O
 priv struct Bar { status: Obj, name: str, shows: Option<bool> = .None, group: str = "", pages: Vec<str> = [], card: Option<Obj> = .None, rising: Option<Obj> = .None }
 priv fn remove_bar(bar: Bar) needs { Cocoa, Canvas } {
     if bar.rising is .Some(timer) { stop_rising(timer) }
+    if bar.card is .Some(v) { stop_view_timer(v) }
     keeping_place(bar.name) { Cocoa.remove_item(Cocoa.system(Cocoa.status_bar()), bar.status) }
     Cocoa.release(bar.status)
 }
-priv fn render(mut bars: Vec<Bar>, mut m: Menu, state: State, folder: str, now: f64) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
+priv fn render(mut bars: Vec<Bar>, mut m: Menu, state: State, program: str, at: Place, own: bool, now: f64) needs { Cocoa, Canvas, std.sys.Fs, std.sys.Clock } {
     let groups = status_groups(state.settings)
     // An item belongs to its provider, so it stays in its place when the order of the list changes.
     let names = groups.map { g => bar_name(g, state.settings) }
@@ -341,9 +345,12 @@ priv fn render(mut bars: Vec<Bar>, mut m: Menu, state: State, folder: str, now: 
         } }
         m.pages = pages
         m.card = .None
+        if bar.card is .Some(old_v) { stop_view_timer(old_v) }
         render_one(bar.status, mut m, state, now, view, group)
+        if own { if m.card is .Some(v) { set_update_host(v, UpdateHost { program: program.clone(), home: at.home.clone(), folder: at.folder.clone(), env: at.env.clone() }) } }
         if bar.rising is .Some(timer) { stop_rising(timer) }
-        let rising: Option<Obj> = if state.update.kind == NOTE_WORKING && state.update.level < 1.0 { if m.card is .Some(v) { .Some(start_rising(v, folder)) } else { .None } } else { .None }
+        let animates = state.update.kind == NOTE_WORKING || state.update.kind == NOTE_CHECKING || state.update.kind == NOTE_WAITING
+        let rising: Option<Obj> = if animates { if m.card is .Some(v) { .Some(start_rising(v, at.folder)) } else { .None } } else { .None }
         bars[i] = Bar { status: bar.status, name, shows: .Some(shows), group, pages: m.pages.clone(), card: m.card, rising }
     }
     if old { note_named() }
@@ -670,6 +677,12 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
     let auto = Vec.new_linear<std.sys.IoChild>()
     let auto_since: f64 = 0.0
     let auto_clicked = false
+    // 0: background stage, 1: manual check, 2: manual apply.
+    let auto_kind: u64 = 0
+    let in_menu_pid: u32 = 0
+    let in_menu_kind: u64 = 0
+    let in_menu_since: f64 = 0.0
+    let reopen_bar = false
     let own = updates_itself(program, at.var("BLOODBAR_HOME"))
     let auto_file = "${at.folder}/automatic-update.json"
     let auto_stamp = file_stamp(auto_file)
@@ -693,6 +706,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             grant_since -= back
             sync_since -= back
             auto_since -= back
+            in_menu_since -= back
             plan.next -= back
             redraw = 0.0
         }
@@ -715,7 +729,24 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                     if start_refresh(program, at, item, false, [id.clone()]) is .Some(c) { granting.push_linear(move c); state.asking = id.clone() } else { state.note = "BloodBar could not ask macOS. Try again." }
                 }
             } else if act is .Agent(id) { state.note = focus_agent(id, at, state.settings, now, mut agents.names)
-            } else if act is .Update { plan.ask(now)
+            } else if act is .CheckUpdate {
+                if !own { state.note = "Open BloodBar from Applications to check for updates."; reopen_bar = true }
+                else if auto.len() == 0 && in_menu_pid == 0 {
+                    plan.check_now(now)
+                    if start_copy(program, at, ["update", "check"]) is .Some(c) {
+                        auto.push_linear(move c); auto_since = now; auto_kind = 1; auto_clicked = true
+                    } else { plan.checked(1, now) }
+                    reopen_bar = true
+                } else { reopen_bar = true }
+            } else if act is .Update {
+                if !own { state.note = "Open BloodBar from Applications to update."; reopen_bar = true }
+                else if auto.len() == 0 && in_menu_pid == 0 {
+                    plan.ask(now)
+                    if start_copy(program, at, ["update", "apply", "--value", "${std.sys.Process.pid()}"]) is .Some(c) {
+                        auto.push_linear(move c); auto_since = now; auto_kind = 2; auto_clicked = true
+                    } else { plan.staged(1, true, now) }
+                    reopen_bar = true
+                } else { reopen_bar = true }
             } else if act is .Spending { if start_copy(program, at, ["spending"]) is .Some(c) { sheets.push_linear(move c) }
             } else if act is .Sign { id, way } { if start_copy(program, at, ["start-sign-in", "--provider", id.clone(), "--with", way.clone()]) is .Some(c) { copies.push_linear(move c) }
             } else if act is .Copy(text) { copy_text(Canvas.clipboard(Canvas.board_class()), text)
@@ -732,7 +763,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             // When access is back on, keys of accounts that were removed meanwhile can go.
             if load_settings(at.folder) is .Some(before) { if !keychain_is_off(before) && before.keysToDelete.len() > 0 { let _ = sweep_keys(at.home, at.folder) } }
             if load_settings(at.folder) is .Some(s) {
-                if s.updates != state.settings.updates { plan = AutoPlan { next: now, asked: plan.asked && s.updates != UPDATES_OFF }; if s.updates == UPDATES_OFF { auto.drain_with { move c => std.sys.IoChild.abort(move c) }; auto = Vec.new_linear<std.sys.IoChild>(); forget_update(at.folder) } }
+                if s.updates != state.settings.updates { plan = AutoPlan { next: now, asked: plan.asked && s.updates != UPDATES_OFF }; if s.updates == UPDATES_OFF { auto.drain_with { move c => std.sys.IoChild.abort(move c) }; auto = Vec.new_linear<std.sys.IoChild>(); auto_kind = 0; forget_update(at.folder) } }
                 // An identical file with a new stamp signals a completed sign-in or Keychain change.
                 rounds.replan(s, asks_again(state.settings, s) || std.json.encode(state.settings) == std.json.encode(s), now)
                 let gone = gone_items(state.settings, s)
@@ -842,8 +873,25 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             state.update = if own { update_note(known, plan, state.settings.updates, updated) } else { UpdateNote {} }
             if state.update.kind == NOTE_WORKING { state.update.level = known.level() }
             if plan.replaced && state.note.is_empty() { state.note = REPLACED.clone() }
-            render(mut bars, mut m, state, at.folder, now)
+            render(mut bars, mut m, state, program, at, own, now)
             renew_keys(keys, bars, state.settings, at.folder)
+            if reopen_bar {
+                reopen_bar = false
+                if !bars.is_empty() {
+                    click_status(bars[0].status)
+                    for bar in bars { if bar.card is .Some(v) {
+                        let (pid, kind) = take_worker(v)
+                        if pid != 0 && in_menu_pid == 0 {
+                            let t = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+                            in_menu_pid = pid
+                            in_menu_kind = kind
+                            in_menu_since = t
+                            if kind == 1 { plan.check_now(t) } else { plan.ask(t) }
+                            redraw = 0.0
+                        }
+                    } }
+                }
+            }
             // Only now, because an item that goes away writes its place back.
             forget_places(left)
             left = []
@@ -855,13 +903,43 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
             let status = try c.try_wait()
             if status is .Ok(.None) && now - auto_since < 600000.0 { auto.push_linear(move c) } else {
                 std.sys.IoChild.abort(move c)
-                let asked = plan.asked
-                plan.staged(match status { .Ok(.Some(.Code(n))) => n, _ => 1 }, auto_clicked, now)
-                plan.look_around(asked, INSTALLED_APP)
+                let code = match status { .Ok(.Some(.Code(n))) => n, _ => 1 }
+                let kind = auto_kind
+                auto_kind = 0
+                if kind == 1 {
+                    plan.checked(code, now)
+                } else if kind == 2 {
+                    if code == AUTO_BUSY { plan.waiting = true; plan.verified = now; plan.hold(now) }
+                    else { plan.staged(code, true, now); plan.look_around(true, INSTALLED_APP) }
+                } else {
+                    let asked = plan.asked
+                    plan.staged(code, auto_clicked, now)
+                    plan.look_around(asked, INSTALLED_APP)
+                }
+                known = load_auto(at.folder)
                 redraw = 0.0
             }
         }
-        if auto.len() == 0 && own && (plan.asked || !Power.saving()) {
+        if in_menu_pid != 0 {
+            let done = Family.reap(in_menu_pid)
+            if done >= 0 || now - in_menu_since >= 600000.0 {
+                let code = if done >= 0 { done.to_u8() } else { 1 }
+                let kind = in_menu_kind
+                in_menu_pid = 0
+                in_menu_kind = 0
+                if kind == 1 {
+                    plan.checked(code, now)
+                } else if code == AUTO_BUSY {
+                    plan.waiting = true; plan.verified = now; plan.hold(now)
+                } else {
+                    plan.staged(code, true, now)
+                    plan.look_around(true, INSTALLED_APP)
+                }
+                known = load_auto(at.folder)
+                redraw = 0.0
+            }
+        }
+        if auto.len() == 0 && in_menu_pid == 0 && own && (plan.asked || !Power.saving()) {
             let free = granting.len() == 0 && copies.len() == 0 && sheets.len() == 0
             let done = rounds.rests(swap, running.len() + syncing.len() + jobs.len())
             // A click does not wait for ten idle minutes, only for what a restart would cut off.
@@ -875,6 +953,7 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
                 .Wait => ()
                 .Stage => {
                     auto_clicked = plan.asked
+                    auto_kind = 0
                     if start_copy(program, at, if auto_clicked { ["update", "stage", "--with", "click"] } else { ["update", "stage"] }) is .Some(c) { auto.push_linear(move c); auto_since = now } else { plan.staged(1, auto_clicked, now) }
                 }
                 .Finish => {
@@ -888,12 +967,24 @@ pub fn menu_app(at: Place, program: str, settings: Settings) -> u8 needs { Cocoa
         }
         if plan.broke { plan.broke = false; note_broken(at.folder) }
         if running.len() > 0 { running = check_hooks(move running) }
-        let used = pump(app, rest_beside(plugging.len(), if jobs.len() > 0 || search.open() || granting.len() > 0 || running.len() > 0 { 0.1 } else if redraw == 0.0 { 0.0 } else if swap.run.is_some() || remote.busy() { 1.0 } else if plan.asked { if plan.blocked { 1.0 } else { 0.1 } } else { rest_for(least(redraw, rounds.wake(state, now)) - now, copies) }))
+        let used = pump(app, rest_beside(plugging.len(), if jobs.len() > 0 || search.open() || granting.len() > 0 || running.len() > 0 || in_menu_pid != 0 || plan.checking { 0.1 } else if redraw == 0.0 { 0.0 } else if swap.run.is_some() || remote.busy() { 1.0 } else if plan.asked { if plan.blocked { 1.0 } else { 0.1 } } else { rest_for(least(redraw, rounds.wake(state, now)) - now, copies) }))
+        for bar in bars { if bar.card is .Some(v) {
+            let (pid, kind) = take_worker(v)
+            if pid != 0 && in_menu_pid == 0 {
+                let t = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+                in_menu_pid = pid
+                in_menu_kind = kind
+                in_menu_since = t
+                if kind == 1 { plan.check_now(t) } else { plan.ask(t) }
+                redraw = 0.0
+            }
+        } }
         let asked_for = follow_keys(keys, mut state, bars, at.folder) { status => click_status(status) }
         if asked_for == ICON_KEYS { redraw = 0.0 }
         if used || asked_for == OPEN_KEYS {
             rounds.used(state.settings, now_ms())
             if updated { updated = false; redraw = 0.0 }
+            if plan.current && !plan.checking { plan.current = false; redraw = 0.0 }
             if state.settings.barSource == "chosen" { redraw = 0.0 }
             if swap.run.is_none() && state.swap.over(0.0, true) { state.swap = SwapNote {}; redraw = 0.0 }
         }

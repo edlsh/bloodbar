@@ -216,11 +216,11 @@ Terminal, iTerm, Ghostty, Warp or Rex.
 <details>
 <summary><strong>Update</strong></summary>
 
-BloodBar updates itself in a quiet moment: after ten minutes without the menu, and never while Settings, a sign-in or a permission prompt is open. The bottom line of the menu says **Update to X** before that. Click it to install the update now. A drop next to it fills as the download runs. Afterwards the line says **Updated to X** once, or **Update failed** in orange, which opens Settings with the reason.
+BloodBar updates itself in a quiet moment: after ten minutes without the menu, and never while Settings, a sign-in or a permission prompt is open. The bottom line of the menu says **Update to X** before that. Click it to update right inside the menu without opening Settings — the menu stays open with a live filling drop and progress animation through **Checking…**, **Updating…**, **Verifying…** and **Restarting…**. Afterwards the line says **Updated to X** once, or **Update failed** in orange, which retries right inside the menu.
 
 In **Settings → General → Automatic updates** you can choose **Check daily** or **Off** instead of **Install when idle**. A choice that you saved earlier stays. Only the app in Applications updates itself.
 
-To look yourself, choose **Check for Updates…** in the menu or **Settings → General → Check Now**.
+To look yourself, choose **More → Check for Updates** in the menu (stays right in the menu) or **Settings → General → Check Now**.
 One click on **Update** downloads, verifies and restarts. It needs Apple's Command Line Tools (`xcode-select --install`), but no
 GitHub account. Versions up to 0.11.0 also need [GitHub CLI](https://cli.github.com/), signed in, to update themselves.
 You can cancel during the download. BloodBar is replaced only when the download matches GitHub’s SHA-256,

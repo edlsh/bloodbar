@@ -1,15 +1,16 @@
 # Release BloodBar
 
-1. Update the stable `MAJOR.MINOR.PATCH` constant in [src/host/http.blood](../src/host/http.blood).
-   Use a patch for fixes, minor for features, major for incompatible changes.
-2. Open a PR. Two Ubuntu jobs check and package the Linux CLI and desktop. The macOS job checks generated files, tests, lint, memory, CLI sign-ins and native controls.
+1. Open a PR and let checks pass. Two Ubuntu jobs check and package the Linux CLI and desktop. The macOS job checks generated files, tests, lint, memory, CLI sign-ins and native controls.
    Review **all** build and workflow code before merging. The release runs trusted code from main.
-3. Merge after checks pass. GitHub rebuilds that commit, signs with Developer ID and hardened runtime,
+2. Merge to `main`. Every merge to `main` automatically plans the next release version:
+   - If `VERSION` in [src/host/http.blood](../src/host/http.blood) was bumped above the latest `vX.Y.Z` tag (for a minor or major release), CI uses that exact version.
+   - Otherwise CI automatically increments the patch number from the latest `vX.Y.Z` tag and stamps `src/host/http.blood` during the build.
+3. After checks pass on `main`, GitHub rebuilds that commit with the planned version, signs with Developer ID and hardened runtime,
    submits to Apple, staples the accepted ticket and checks the extracted ZIP with Gatekeeper.
-   Only then does it create the annotated `vMAJOR.MINOR.PATCH` tag and publish the ZIP and its SHA-256
-   on [Releases](https://github.com/edlsh/bloodbar/releases). The deployment is recorded in the
+   Only then does it create the annotated `vMAJOR.MINOR.PATCH` tag, publish the ZIP and Linux archives with SHA-256 files
+   on [Releases](https://github.com/edlsh/bloodbar/releases), and update the Homebrew tap. The deployment is recorded in the
    [release environment](https://github.com/edlsh/bloodbar/deployments).
-   A PR or ordinary main commit doesn't publish anything.
+   PR runs never publish.
 
 The CLI, Info.plist, tag, ZIPs and Linux archives all use the same version. Both Mac architectures are built separately, including [the widget](WIDGET.md). Both go in one notarization submission and each extracted ZIP must pass verification. The Linux archives and their checksums come from this run’s two Linux jobs; the signing job does not execute Linux code. The build number is the commit count with full history.
 An ad-hoc build from `tools/package.sh` is for local development only. Never publish one.

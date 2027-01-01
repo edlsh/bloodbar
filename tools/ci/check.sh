@@ -3,10 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 lane=all
+shard=
 while [[ $# -gt 0 ]]; do
     case $1 in
         --lane)
-            [[ $# -ge 2 ]] || { echo "usage: $0 [--lane all|tests|app|intel]" >&2; exit 2; }
+            [[ $# -ge 2 ]] || { echo "usage: $0 [--lane all|tests|tools|blood-tests|app|intel|tools-intel] [--shard I/N]" >&2; exit 2; }
             lane=$2
             shift 2
             ;;
@@ -14,17 +15,33 @@ while [[ $# -gt 0 ]]; do
             lane=${1#--lane=}
             shift
             ;;
+        --shard)
+            [[ $# -ge 2 ]] || { echo "usage: $0 [--lane ...] [--shard I/N]" >&2; exit 2; }
+            shard=$2
+            shift 2
+            ;;
+        --shard=*)
+            shard=${1#--shard=}
+            shift
+            ;;
         *)
-            echo "usage: $0 [--lane all|tests|app|intel]" >&2
+            echo "usage: $0 [--lane all|tests|tools|blood-tests|app|intel|tools-intel] [--shard I/N]" >&2
             exit 2
             ;;
     esac
 done
 
 case $lane in
-    all|tests|app|intel) ;;
-    *) echo "unknown lane: $lane (expected all, tests, app, or intel)" >&2; exit 2 ;;
+    all|tests|tools|blood-tests|app|intel|tools-intel) ;;
+    *) echo "unknown lane: $lane" >&2; exit 2 ;;
 esac
+
+if [[ -n $shard ]]; then
+    if [[ ! $shard =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+        echo "invalid shard: $shard (expected I/N with 1 <= I <= N)" >&2
+        exit 2
+    fi
+fi
 
 # Place Blood's cache outside $HOME by default on macOS so tools/test.sh's Seatbelt sandbox
 # can open Blood's shared object and verdict caches without traversing the denied $HOME folder.
@@ -103,9 +120,31 @@ run_stop_test() {
     with_default_signals build/stop_test
 }
 
+run_blood_tests() {
+    if [[ -z $shard ]]; then
+        with_default_signals tools/test.sh
+        return
+    fi
+    local idx=${shard%/*} total=${shard#*/}
+    local all_files=() selected=() i
+    while IFS= read -r f; do
+        all_files+=("$f")
+    done < <(git grep -l '^test ' src/ | sort)
+    for i in "${!all_files[@]}"; do
+        if (( i % total == idx - 1 )); then
+            selected+=("${all_files[$i]}")
+        fi
+    done
+    echo "blood-test shard $idx/$total: ${#selected[@]} of ${#all_files[@]} test files"
+    BLOOD_TEST_ALL_REACHING=1 with_default_signals tools/test.sh "${selected[@]}"
+}
+
 run_intel_package() {
+    local intel_home
+    intel_home=$(mktemp -d)
     BLOODBAR_SKIP_MEMORY=1 tools/package.sh build/intel/BloodBar.app x86_64
-    build/intel/BloodBar.app/Contents/MacOS/BloodBar providers --json | jq -e 'any(.[]; .provider == "codex")'
+    HOME="$intel_home" build/intel/BloodBar.app/Contents/MacOS/BloodBar providers --json | jq -e 'any(.[]; .provider == "codex")'
+    rm -rf "$intel_home"
 }
 
 run_desk_build() {
@@ -116,7 +155,9 @@ run_desk_build() {
 }
 
 run_arm64_and_checks() {
-    tools/package.sh
+    start_lane desk-build run_desk_build
+    start_lane arm64-package tools/package.sh
+    wait_lanes
 
     local sub_pids=() sub_names=() sub_failed=0 i p name rc
     launch() {
@@ -140,13 +181,19 @@ run_arm64_and_checks() {
         python3 -I tools/check-details.py build/BloodBar.app/Contents/MacOS/BloodBar
         python3 -I tools/check-web.py build/BloodBar.app/Contents/MacOS/BloodBar
     '
-    # Keep Preview.app GUI checks serialized so windows do not fight over focus.
-    launch preview bash -euo pipefail -c '
+    # Keep all macOS focus/frontmost-app UI checks serialized in one sub-lane (Preview.app then
+    # DeskPreview.app) while running concurrently with check-cli.py and check-plugins.py.
+    (
+        set -euo pipefail
         build/Preview.app/Contents/MacOS/preview tools/samples.json tabs
         build/Preview.app/Contents/MacOS/preview tools/samples.json look
         build/Preview.app/Contents/MacOS/preview tools/samples.json front
         build/Preview.app/Contents/MacOS/preview tools/samples.json fail 3
-    '
+        run_desk_settings
+        run_spending_drive
+    ) >"$logs/arm64-ui.log" 2>&1 &
+    sub_pids+=("$!")
+    sub_names+=("ui")
 
     for i in "${!sub_pids[@]}"; do
         p=${sub_pids[i]}
@@ -193,6 +240,17 @@ run_spending_drive() {
 }
 
 case $lane in
+    tools)
+        run_static_checks
+        start_lane node-test with_default_signals node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/clipboard.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
+        start_lane stop-test run_stop_test
+        start_lane widget-test with_default_signals tools/widget.sh test
+        wait_lanes
+        ;;
+    blood-tests)
+        echo "=== blood-test ==="
+        run_blood_tests
+        ;;
     tests)
         run_static_checks
         # Run timing-sensitive suites (stop_test, node tests spawning tools/test.sh) before
@@ -202,20 +260,25 @@ case $lane in
         start_lane widget-test with_default_signals tools/widget.sh test
         wait_lanes
         echo "=== blood-test ==="
-        with_default_signals tools/test.sh
+        run_blood_tests
+        ;;
+    tools-intel)
+        run_static_checks
+        ensure_plugins_ready
+        start_lane node-test with_default_signals node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/clipboard.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
+        start_lane stop-test run_stop_test
+        start_lane widget-test with_default_signals tools/widget.sh test
+        start_lane intel-package run_intel_package
+        wait_lanes
+        check_widget_choices build/intel/BloodBar.app
         ;;
     app)
         ensure_plugins_ready
-        start_lane desk-build run_desk_build
-        start_lane arm64-checks run_arm64_and_checks
-        wait_lanes
-        # check-update.sh uses pgrep for BloodBar login/allow/settings/spending, so it runs after Stage 1
-        # and before DeskPreview spending-drive, in parallel with DeskPreview's non-BloodBar UI checks.
-        start_lane update-check with_default_signals tools/check-update.sh
-        start_lane desk-settings run_desk_settings
-        wait_lanes
+        run_arm64_and_checks
+        # check-update.sh uses pgrep for BloodBar login/allow/settings/spending, so it runs after
+        # all BloodBar CLI/UI checks finish.
+        with_default_signals tools/check-update.sh
         check_widget_choices build/BloodBar.app
-        run_spending_drive
         ;;
     intel)
         ensure_plugins_ready
@@ -228,17 +291,13 @@ case $lane in
         start_lane node-test with_default_signals node --test tools/version.test.mjs tools/programs.test.mjs tools/leftovers.test.mjs tools/clipboard.test.mjs tools/page.test.mjs tools/plugins.test.mjs tools/folders.test.mjs
         start_lane stop-test run_stop_test
         start_lane widget-test with_default_signals tools/widget.sh test
-        start_lane desk-build run_desk_build
         start_lane intel-package run_intel_package
         wait_lanes
-        start_lane blood-test with_default_signals tools/test.sh
+        start_lane blood-test run_blood_tests
         start_lane arm64-checks run_arm64_and_checks
         wait_lanes
-        start_lane update-check with_default_signals tools/check-update.sh
-        start_lane desk-settings run_desk_settings
-        wait_lanes
+        with_default_signals tools/check-update.sh
         check_widget_choices build/BloodBar.app build/intel/BloodBar.app
-        run_spending_drive
         ;;
 esac
 

@@ -6,6 +6,16 @@ case $(uname -m) in
     aarch64) arch=arm64 ;;
     *) exit 1 ;;
 esac
+
+# Non-interactive shells set SIGINT/SIGQUIT to SIG_IGN for background (&) jobs; restore
+# SIG_DFL before exec so signal tests (check-cli.py, stop_test) work identically in parallel.
+with_default_signals() {
+    python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+
 out=$(mktemp -d)
 logs="$out/logs"
 mkdir -p "$out/BloodBar" "$logs" build
@@ -36,7 +46,7 @@ cp -a "$out/BloodBar" "$out/BloodBar-cli"
 start_lane() {
     local name=$1
     shift
-    ("$@") >"$logs/$name.log" 2>&1 &
+    with_default_signals "$@" >"$logs/$name.log" 2>&1 &
     pids+=("$!")
     names+=("$name")
 }

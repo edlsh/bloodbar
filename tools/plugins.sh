@@ -6,7 +6,9 @@ mkdir -p "$dest"
 dest=$(cd "$dest" && pwd)
 cd "$(dirname "$0")/../plugins"
 # The CLI does not need npm once the package is built. No install scripts.
-npm ci --ignore-scripts --no-audit --no-fund --no-progress
+if [[ ${BLOODBAR_PLUGINS_READY:-} != 1 || ! -d node_modules/quickjs-emscripten-core ]]; then
+    npm ci --ignore-scripts --no-audit --no-fund --no-progress
+fi
 cp host.mjs manifest.mjs answer.mjs calc.mjs svg.mjs guest.js "$dest/"
 for name in quickjs-emscripten-core @jitl/quickjs-ffi-types @jitl/quickjs-singlefile-mjs-release-sync; do
     root=node_modules/$name

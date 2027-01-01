@@ -1,11 +1,11 @@
 #!/bin/bash
 # Install the pinned compiler in this runner only. Cross-compile the Intel Mac build on Apple silicon.
 set -euo pipefail
-version=0.0.26
+version=0.0.30
 case "$(uname -sm)" in
-    'Darwin arm64') target=macos-arm64; sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
-    'Linux x86_64') target=linux-x86_64; sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
-    'Linux aarch64') target=linux-arm64; sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+    'Darwin arm64') target=macos-arm64; sha=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed ;;
+    'Linux x86_64') target=linux-x86_64; sha=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;;
+    'Linux aarch64') target=linux-arm64; sha=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 ;;
     *) exit 1 ;;
 esac
 dir=$(mktemp -d "${RUNNER_TEMP:?}/blood.XXXXXXXX")

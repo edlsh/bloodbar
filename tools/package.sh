@@ -16,7 +16,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.4 BLOOD_CPU=generic
 version=$(node tools/version.mjs)
 build=$(git rev-list --count HEAD)
 node tools/abi.mjs
-sh tools/memory.sh
+[ "${BLOODBAR_SKIP_MEMORY:-}" = 1 ] || sh tools/memory.sh
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -R assets/icons "$app/Contents/Resources/"

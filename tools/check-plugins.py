@@ -1,5 +1,6 @@
 """Check the bundled host through the public CLI. No live accounts or external HTTP."""
 import base64
+import concurrent.futures
 import hashlib
 import http.server
 import json
@@ -795,15 +796,24 @@ def verify_proxy(p):
     del p.env["https_proxy"]
 
 
-if __name__ == "__main__":
+def run_one(binary, check):
     with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Data) as server:
         server.received, server.requests = [], []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            plugins = Plugins(os.path.abspath(sys.argv[1]), home, server)
-            for check in [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names, verify_proxy, verify_menu]:
-                plugins.settings(TENANT="usage")
-                check(plugins)
+            plugins = Plugins(binary, home, server)
+            plugins.settings(TENANT="usage")
+            check(plugins)
         finally:
             server.shutdown()
+
+
+if __name__ == "__main__":
+    binary = os.path.abspath(sys.argv[1])
+    checks = [verify_isolation, verify_helpers, verify_figures, verify_address_and_keys, verify_storage, verify_limits, verify_end, verify_names, verify_proxy, verify_menu]
+    workers = min(len(checks), max(2, os.cpu_count() or 4))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_one, binary, check) for check in checks]
+        for fut in futures:
+            fut.result()
     print("Plugin isolation, approval, functions, figures, addresses, keys, stored values, limits, proxies and menu passed.")

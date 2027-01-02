@@ -26,7 +26,9 @@ priv fn ClaudeTry.at(c: ClaudeTry, folder: str, hours: f64) -> Result<Snapshot, 
     let _ = try std.sys.write_text("$folder/sent.txt", "")
     let login = "{\"claudeAiOauth\":{\"accessToken\":\"${c.token}\",\"expiresAt\":${fixed(CLAUDE_NOW + c.ends, 0)},\"scopes\":[\"user:profile\"],\"subscriptionType\":\"max\"}}"
     let files: Vec<CaseHeader> = [CaseHeader { name: "/claude/.credentials.json", value: login }, CaseHeader { name: "/line.json", value: c.line.clone() }]
+    let line_fields: Vec<(str, str)> = if c.line.is_empty() { [] } else { [("STATUSLINE_OWNER", "claude"), ("STATUSLINE_ACCOUNT", "claude"), ("STATUSLINE_AT", show_num(CLAUDE_NOW + hours * 3600000.0 - 60000.0))] }
     let settings = set_of([("SOURCE_MODE", c.mode.clone()), ("CLAUDE_CONFIG_DIR", "/claude"), ("STATUSLINE_FILE", "/line.json"), ("CLAUDE_CODE_VERSION", c.version.clone()), ("OPTIONAL_USAGE", c.extra.clone()), ("BY_HAND", if c.hand { "1" } else { "" })])
+    for (name, value) in line_fields { settings.push(Setting { name: name.clone(), value: value.clone() }) }
     provide { Http.Named(folder, c.replies), Tool.Fixed(files, []), Memory.File(folder, "") } { try run_provider("claude", CLAUDE_NOW + hours * 3600000.0, "UTC", settings, []) }
 }
 priv fn claude_sent(folder: str, part: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/sent.txt") ?? "").lines().filter { x => x.contains(part) }.len() }
@@ -274,5 +276,106 @@ test "a limit that Claude set while the clock was ahead does not last until the 
             std.sys.write_text("$f/state.json", "{\"claude.blocked\":\"${fixed(CLAUDE_NOW + hours * 3600000.0, 0)}\"}")?
             assert ClaudeTry { ends: far, replies: good_reply.clone() }.at(f, 0.0).is_err() == waits
         }
+    }
+}
+
+priv const CLAUDE_LINE_OK: str = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20,\"resets_at\":\"2100-01-01T00:00:00Z\"},\"seven_day\":{\"used_percentage\":40,\"resets_at\":\"2100-01-08T00:00:00Z\"}}}"
+priv const CLAUDE_LINE_OLD: str = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20,\"resets_at\":\"2020-01-01T00:00:00Z\"}}}"
+priv const CLAUDE_LINE_BAD: str = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":\"bad\"}}}"
+priv const CLAUDE_CREDS_DEAD: str = "{\"claudeAiOauth\":{\"accessToken\":\"invented-token\",\"expiresAt\":1,\"scopes\":[\"user:profile\"]}}"
+priv const CLAUDE_CREDS_LIVE: str = "{\"claudeAiOauth\":{\"accessToken\":\"invented-token\",\"expiresAt\":9000000000000,\"scopes\":[\"user:profile\"],\"subscriptionType\":\"max\"}}"
+priv fn claude_with(folder: str, fields: Vec<(str, str)>, files: Vec<CaseHeader>, replies: Vec<CaseReply>, now: f64) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let settings = set_of(fields)
+    provide { Http.Named(folder, replies), Tool.Fixed(files, []), Memory.File(folder, "") } { try run_provider("claude", now, "UTC", settings, []) }
+}
+priv fn claude_line_try(folder: str, mode: str, creds: str, owner: str, account: str, at: f64, line: str) -> Result<Snapshot, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let fields: Vec<(str, str)> = [("SOURCE_MODE", mode.clone()), ("CLAUDE_CONFIG_DIR", "/claude"), ("STATUSLINE_FILE", "/line.json"), ("CLAUDE_CREDENTIALS", creds.clone()), ("STATUSLINE_OWNER", owner.clone()), ("STATUSLINE_ACCOUNT", account.clone()), ("STATUSLINE_AT", show_num(at))]
+    claude_with(folder, fields, [CaseHeader { name: "/line.json", value: line.clone() }], [claude_usage("")], CLAUDE_NOW)
+}
+test "Claude Automatic prefers a fresh marked status line, keeps its age, and falls back safely" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude line")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = try std.sys.write_text("$f/sent.txt", "")
+        // Fresh marked status line wins before any OAuth request, and keeps the real capture time.
+        let fresh = claude_line_try(f, "auto", CLAUDE_CREDS_LIVE, "claude", "claude", CLAUDE_NOW - 180000.0, CLAUDE_LINE_OK)?
+        assert (if fresh.primary is .Some(w) { w.usedPercent } else { -1.0 }) == 20.0
+        assert (fresh.seenAt ?? -1.0) == CLAUDE_NOW - 180000.0 && claude_sent(f, "/usage") == 0
+        // A wrong account, reset windows, and malformed percentages are not used by Automatic.
+        assert claude_line_try(f, "auto", CLAUDE_CREDS_DEAD, "claude@Work", "claude", CLAUDE_NOW - 180000.0, CLAUDE_LINE_OK).is_err()
+        assert claude_line_try(f, "auto", CLAUDE_CREDS_DEAD, "claude", "claude", CLAUDE_NOW - 180000.0, CLAUDE_LINE_OLD).is_err()
+        assert claude_line_try(f, "auto", CLAUDE_CREDS_DEAD, "claude", "claude", CLAUDE_NOW - 180000.0, CLAUDE_LINE_BAD).is_err()
+        // A stale marked status line may stand in with its true age, unless fresh OAuth figures are available.
+        let _ = try std.sys.write_text("$f/sent.txt", "")
+        let stale = claude_line_try(f, "auto", CLAUDE_CREDS_DEAD, "claude", "claude", CLAUDE_NOW - 7200000.0, CLAUDE_LINE_OK)?
+        assert (if stale.primary is .Some(w) { w.usedPercent } else { -1.0 }) == 20.0 && (stale.seenAt ?? -1.0) == CLAUDE_NOW - 7200000.0
+        let _ = try std.sys.write_text("$f/sent.txt", "")
+        let oauth_first = claude_line_try(f, "auto", CLAUDE_CREDS_LIVE, "claude", "claude", CLAUDE_NOW - 7200000.0, CLAUDE_LINE_OK)?
+        assert (if oauth_first.primary is .Some(w) { w.usedPercent } else { -1.0 }) == 21.0 && claude_sent(f, "/usage") > 0
+        // Explicit statusline keeps that source, with its real age; explicit oauth never uses the line.
+        let chosen = claude_line_try(f, "statusline", CLAUDE_CREDS_DEAD, "claude", "claude", CLAUDE_NOW - 7200000.0, CLAUDE_LINE_OK)?
+        assert (if chosen.primary is .Some(w) { w.usedPercent } else { -1.0 }) == 20.0 && (chosen.seenAt ?? -1.0) == CLAUDE_NOW - 7200000.0
+        let _ = try std.sys.write_text("$f/sent.txt", "")
+        let oauth = claude_line_try(f, "oauth", CLAUDE_CREDS_LIVE, "claude", "claude", CLAUDE_NOW - 60000.0, CLAUDE_LINE_OK)?
+        assert (if oauth.primary is .Some(w) { w.usedPercent } else { -1.0 }) == 21.0 && claude_sent(f, "/usage") > 0
+    }
+}
+
+priv layer Keys.GrantTest(dir: str, creds: str): Keys needs { std.sys.Fs } {
+    fn password(service: str, account: str, prompt: bool) -> Secret {
+        noted(dir, "password $service $account ${if prompt { "prompt" } else { "quiet" }}")
+        if service == KEYCHAIN_SERVICE { return .Found { value: "" } }
+        if service == "Claude Code-credentials" {
+            if prompt { return .Found { value: creds.clone() } }
+            return .Locked
+        }
+        .Missing
+    }
+    fn internet(server: str, prompt: bool) -> Secret { noted(dir, "internet $server"); .Missing }
+}
+
+test "a silent check begun before an explicit Claude grant cannot overwrite it, and a later loss stays with Reconnect" {
+    provide { std.sys.Host, Crypt } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar claude grant")?
+        defer t.close_quiet()
+        let f = t.path().clone()
+        let _ = try std.sys.write_text("$f/hands.txt", "")
+        let s = Settings { providers: ["claude"] }
+        let at = Place { home: f.clone(), folder: f.clone() }
+        let k = BrowserKeys {}
+        let allow = provide { Http.Named(f, [claude_usage(""), claude_profile(ADA, "ada@x.test")]), Keys.GrantTest(f, CLAUDE_CREDS_LIVE), Tool.Fixed([], []), Memory.File(f, "") } {
+            fetch_report("claude", s.clone(), at, "claude-code", false, mut k)
+        }
+        assert allow.usage.is_some() && allow.approvals.is_empty() && file_text("$f/hands.txt").contains("  prompt")
+        // A silent check that started before or during the prompt arrives late and must not hide the fresh grant.
+        let silent = Report { provider: "claude", at: allow.at, kind: "missing-credential", error: "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code.", approvals: ["claude-code"] }
+        let reports = [allow.clone()].to_vec()
+        merge(mut reports, [silent].to_vec(), allow.at + 1000.0)
+        assert reports[0].usage.is_some() && reports[0].approvals.is_empty()
+        // An in-flight silent answer that arrived while the prompt was open and began just after the grant report was stamped.
+        let during = Report { provider: "claude", at: allow.at + 0.001, kind: "missing-credential", error: "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code.", approvals: ["claude-code"] }
+        let raced = [during.clone()].to_vec()
+        merge(mut raced, [allow.clone()].to_vec(), allow.at + 1000.0)
+        assert raced[0].usage.is_some() && raced[0].approvals.is_empty()
+        // The menu and Settings take reports from the file through put_report; it follows the same rule.
+        let shared = [during].to_vec()
+        assert put_report(mut shared, allow, allow.at + 1000.0) && shared[0].usage.is_some() && shared[0].approvals.is_empty()
+        // A genuine later loss keeps the last reading with its age and becomes a per-item Reconnect.
+        let later = Report { provider: "claude", at: allow.at + 1000000.0, kind: "missing-credential", error: "Choose Allow Keychain Access in BloodBar to read the sign-in of Claude Code.", approvals: ["claude-code"] }
+        merge(mut reports, [later].to_vec(), allow.at + 2000000.0)
+        assert reports[0].usage.is_some() && reports[0].at == allow.at && reports[0].approvals == ["claude-code"] && reports[0].error.contains("no longer has access")
+        let deck = menu_deck(["claude"].to_vec(), reports, [], allow.at + 2000000.0, Settings { providers: ["claude"] }, false)
+        let scene = provide { Ruler.Even } { deck.scene(View { page: 1 }) }
+        let words: Vec<str> = []
+        for i in scene.items { if i.shape is .Words { text, .. } { words.push(text.clone()) } }
+        assert words.contains("Reconnect Keychain Access") && words.contains("Claude · Claude Code")
+        // Recovery clears the lost state.
+        let back = [reports[0].clone()].to_vec()
+        let fresh = allow.clone()
+        fresh.at = allow.at + 3000000.0
+        fresh.approvals = []
+        merge(mut back, [fresh].to_vec(), allow.at + 4000000.0)
+        assert pending_items(back, ["claude"].to_vec(), Settings { providers: ["claude"] }).is_empty()
     }
 }

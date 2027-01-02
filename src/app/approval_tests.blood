@@ -88,3 +88,137 @@ test "the global Keychain button cannot start an approval sweep" {
         assert d.asking.is_empty() && d.approving.is_empty() && d.allowed.contains("Still locked")
     }
 }
+
+priv layer Keys.Logged(dir: str, book_state: str, token: str, creds: str): Keys needs { std.sys.Fs } {
+    fn password(service: str, account: str, prompt: bool) -> Secret {
+        noted(dir, "password $service $account ${if prompt { "prompt" } else { "quiet" }}")
+        if service == KEYCHAIN_SERVICE {
+            if book_state == "locked" { return .SavedLocked }
+            if book_state == "open" {
+                if account == "Saved keys" { return .Found { value: "{\"version\":1,\"values\":{}}" } }
+                if account.ends_with("BLOODBAR_CLAUDE_OAUTH_TOKEN") && !token.is_empty() { return .Found { value: token.clone() } }
+            }
+            return .Missing
+        }
+        if service == "Claude Code-credentials" {
+            if prompt { return .Found { value: creds.clone() } }
+            return .Locked
+        }
+        .Missing
+    }
+    fn internet(server: str, prompt: bool) -> Secret {
+        noted(dir, "internet $server ${if prompt { "prompt" } else { "quiet" }}")
+        .Missing
+    }
+}
+
+test "Claude Automatic never probes optional Saved keys and explicit oauth keeps saved tokens" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-approval")?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        let .Some(w) = wiring("claude") else { assert false; return }
+        let d = Place { home: dir.clone(), folder: dir.clone() }
+        let _ = try std.sys.write_text("$dir/hands.txt", "")
+        provide { Keys.Logged(dir, "locked", "", "{}"), Tool.Fixed([], []) } {
+            let _ = resolve(w, Settings {}, d, "")
+        }
+        let log = file_text("$dir/hands.txt")
+        assert !log.contains("password BloodBar") && log.contains("Claude Code-credentials")
+        let s = Settings {}
+        s.modes.insert("claude", "oauth")
+        let _ = try std.sys.write_text("$dir/hands.txt", "")
+        provide { Keys.Logged(dir, "open", "saved-token", "{}"), Tool.Fixed([], []) } {
+            let r = resolve(w, s, d, "")
+            assert r.get("BLOODBAR_CLAUDE_OAUTH_TOKEN") == "saved-token"
+        }
+    }
+}
+
+test "Claude Automatic reads a fresh owned status line without touching Keychain" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-approval")?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        let .Some(w) = wiring("claude") else { assert false; return }
+        let line = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20,\"resets_at\":4102444800}}}"
+        let _ = try std.sys.write_text("$dir/claude-statusline.json", line)
+        let _ = try std.sys.write_text("$dir/claude-statusline.json.owner", "claude\n")
+        let _ = try std.sys.write_text("$dir/hands.txt", "")
+        let files = [CaseHeader { name: "$dir/claude-statusline.json", value: line.clone() }, CaseHeader { name: "$dir/claude-statusline.json.owner", value: "claude\n" }].to_vec()
+        provide { Keys.Logged(dir, "locked", "", "{}"), Tool.Fixed(files, []) } {
+            let r = resolve(w, Settings {}, Place { home: dir.clone(), folder: dir.clone() }, "")
+            assert r.get("STATUSLINE_FILE") == "$dir/claude-statusline.json" && file_text("$dir/hands.txt").is_empty()
+        }
+    }
+}
+
+test "an explicit Claude approval still asks macOS when a fresh status line exists" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodbar-approval")?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        let .Some(w) = wiring("claude") else { assert false; return }
+        let line = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20,\"resets_at\":4102444800}}}"
+        let _ = try std.sys.write_text("$dir/claude-statusline.json", line)
+        let _ = try std.sys.write_text("$dir/claude-statusline.json.owner", "claude\n")
+        let _ = try std.sys.write_text("$dir/hands.txt", "")
+        let files = [CaseHeader { name: "$dir/claude-statusline.json", value: line }, CaseHeader { name: "$dir/claude-statusline.json.owner", value: "claude\n" }].to_vec()
+        provide { Keys.Logged(dir, "open", "", "{}"), Tool.Fixed(files, []) } {
+            let r = resolve(w, Settings {}, Place { home: dir.clone(), folder: dir.clone() }, "claude-code")
+            assert file_text("$dir/hands.txt").contains("  prompt") && r.items.is_empty() && !r.get("CLAUDE_CREDENTIALS").is_empty()
+        }
+    }
+}
+
+test "each pending Keychain item names its account and its own menu action grants only it" {
+    provide { std.sys.Host } {
+        let s = Settings { providers: ["claude", "claude@Work"], accounts: ["claude@Work"] }
+        let reports: Vec<Report> = [
+            Report { provider: "claude", at: 1000.0, approvals: ["saved", "claude-code"] }
+            Report { provider: "claude@Work", at: 1000.0, approvals: ["claude-code"] }
+        ].to_vec()
+        let pages: Vec<str> = ["claude", "claude@Work"].to_vec()
+        let d = menu_deck(pages, reports, [], 1000.0, s.clone(), false)
+        assert d.locked.len() == 3
+        let one = provide { Ruler.Even } { d.scene(View { page: 1 }) }
+        let texts: Vec<str> = []
+        for i in one.items { if i.shape is .Words { text, .. } { texts.push(text.clone()) } }
+        assert texts.contains("BloodBar · Saved keys") && texts.contains("Claude · Claude Code")
+        let acts: Vec<u64> = []
+        for z in one.zones { if z.turn is .Do(act) { if act >= DO_ACCESS && act < DO_UPDATE { acts.push(act) } } }
+        assert acts.len() == 2
+        let two = provide { Ruler.Even } { d.scene(View { page: 2 }) }
+        let more: Vec<str> = []
+        for i in two.items { if i.shape is .Words { text, .. } { more.push(text.clone()) } }
+        assert more.contains("Claude (Work) · Claude Code")
+        let work_acts: Vec<u64> = []
+        for z in two.zones { if z.turn is .Do(act) { if act >= DO_ACCESS && act < DO_UPDATE { work_acts.push(act) } } }
+        assert work_acts.len() == 1
+        provide { Cocoa, Canvas } {
+            let pool = Cocoa.pool()
+            defer Cocoa.drain(pool)
+            let _ = Cocoa.shared(Cocoa.application())
+            let menu = Cocoa.new_obj(Cocoa.menu())
+            defer Cocoa.release(menu)
+            let m = Menu { target: menu, canvas: menu, pages: pages.clone() }
+            draw_provider(mut m, menu, 1, d, State { settings: s.clone(), reports: reports.clone() })
+            let pairs: Vec<str> = []
+            for act in acts {
+                let (from, i) = act_item(menu, act, 1) ?? return assert false
+                let got = m.acts.get_cloned(Cocoa.tag(Canvas.item_at(from, i)).to_u64() - 1) ?? .Quit
+                if got is .Allow { id, item } { pairs.push("$id/$item") } else { return assert false }
+            }
+            assert pairs.contains("claude/saved") && pairs.contains("claude/claude-code")
+            let menu2 = Cocoa.new_obj(Cocoa.menu())
+            defer Cocoa.release(menu2)
+            let m2 = Menu { target: menu2, canvas: menu2, pages: pages }
+            draw_provider(mut m2, menu2, 2, d, State { settings: s, reports: reports })
+            for act in work_acts {
+                let (from, i) = act_item(menu2, act, 2) ?? return assert false
+                let got = m2.acts.get_cloned(Cocoa.tag(Canvas.item_at(from, i)).to_u64() - 1) ?? .Quit
+                if got is .Allow { id, item } { assert id == "claude@Work" && item == "claude-code" } else { return assert false }
+            }
+        }
+    }
+}

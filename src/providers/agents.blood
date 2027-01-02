@@ -778,24 +778,76 @@ priv fn claude_figures(j: J, plan: str, now: f64, web: bool) -> Snapshot needs {
     out
 }
 priv fn claude_token(text: str) -> str { let .Ok(d) = try std.json.Doc.parse(text) else { return "" }; trim(J.of(d).get("claudeAiOauth").get("accessToken").str() ?? "") }
+/// How old a Claude Code status-line reading may be before Automatic prefers the sign-in instead.
+pub const CLAUDE_LINE_FRESH: f64 = 1800000.0
+priv fn claude_line_limit(j: J, minutes: f64) -> Option<Limit> fails { Failure } {
+    if !j.is_obj() { if j.absent() { return .None }; fail garbled("Claude Code's status line has an invalid limit.") }
+    let raw_used = j.get("used_percentage")
+    if raw_used.absent() { return .None }
+    let used = raw_used.num() ?? fail garbled("Claude Code's status line has an invalid limit.")
+    if !(used >= 0.0 && used <= 100.0) { fail garbled("Claude Code's status line has an invalid limit.") }
+    let raw = j.get("resets_at")
+    let reset: Option<f64> = if raw.absent() { .None } else if raw.is_num() {
+        let sec = raw.num() ?? 0.0
+        if !(sec >= 0.0) { fail garbled("Claude Code's status line has an invalid reset time.") }
+        .Some(sec * 1000.0)
+    } else {
+        .Some(timestamp(raw.str() ?? "") ?? fail garbled("Claude Code's status line has an invalid reset time."))
+    }
+    .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: reset })
+}
 /// What Claude Code last told BloodBar through its status line.
 pub fn claude_line(text: str) -> Snapshot fails { Failure } {
     let d = read(text, unset("Waiting for Claude Code's status line. Set it to `bloodbar claude-statusline`."))?
     let limits = J.of(d).get("rate_limits")
-    let out = Snapshot { dataConfidence: EXACT }
-    for (name, minutes) in [("five_hour", 300.0f64), ("seven_day", 10080.0)] {
-        let used = limits.get(name).get("used_percentage").num() ?? continue
-        let raw = limits.get(name).get("resets_at")
-        let w: Option<Limit> = .Some(Limit { usedPercent: used, windowMinutes: .Some(minutes), resetsAt: if raw.is_num() { .Some((raw.num() ?? 0.0) * 1000.0) } else { timestamp(raw.str() ?? "") } })
-        if minutes == 300.0 { out.primary = w } else { out.secondary = w }
-    }
+    let primary = claude_line_limit(limits.get("five_hour"), 300.0)?
+    let secondary = claude_line_limit(limits.get("seven_day"), 10080.0)?
+    let out = Snapshot { primary, secondary, dataConfidence: EXACT }
     if out.primary.is_none() && out.secondary.is_none() { fail unset("Claude Code's status line has not reported limits yet.") }
+    out
+}
+/// A status-line reading that is well formed, for this account when marked, and not past its windows.
+/// `owned` requires the provider sidecar written by `bloodbar claude-statusline`; `fresh` also requires a recent capture.
+pub fn claude_line_for(text: str, owner: str, expected: str, seen_at: f64, now: f64, owned: bool, fresh: bool) -> Snapshot fails { Failure } {
+    if !owner.is_empty() && !expected.is_empty() && owner != expected {
+        fail unset("This Claude Code status line belongs to $owner, not $expected. Use `bloodbar claude-statusline --provider '$expected'` for this account.")
+    }
+    if owned {
+        if expected.is_empty() || owner.is_empty() || owner != expected {
+            let who = if expected.is_empty() { "this account" } else { expected }
+            fail unset("This Claude Code status line is not marked for $who. Set the command to `bloodbar claude-statusline`${if expected.is_empty() { "" } else { " --provider '$expected'" }}.")
+        }
+    }
+    if fresh {
+        if seen_at <= 0.0 || now - least(seen_at, now) > CLAUDE_LINE_FRESH {
+            fail unset("Claude Code's status line is older than 30 minutes. Open Claude Code to refresh it.")
+        }
+    }
+    let parsed = claude_line(text)?
+    let primary = parsed.primary.clone()
+    let secondary = parsed.secondary.clone()
+    if primary is .Some(w) { if w.resetsAt is .Some(t) { if t <= now { primary = .None } } }
+    if secondary is .Some(w) { if w.resetsAt is .Some(t) { if t <= now { secondary = .None } } }
+    if primary.is_none() && secondary.is_none() { fail unset("Claude Code's status line windows have reset. Open Claude Code to refresh it.") }
+    let seen: Option<f64> = if seen_at > 0.0 { .Some(least(seen_at, now)) } else { .None }
+    let out = Snapshot { primary, secondary, ..parsed.clone() }
+    out.seenAt = seen
     out
 }
 pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
     let mode = ctx.setting("SOURCE_MODE")
     let line = Tool.read(ctx.setting("STATUSLINE_FILE"), 1048576)
-    if mode == "statusline" { return claude_line(line)?.by("statusline") }
+    let seen_at = to_number(ctx.setting("STATUSLINE_AT"))
+    let owner = trim(ctx.setting("STATUSLINE_OWNER"))
+    let account = trim(ctx.setting("STATUSLINE_ACCOUNT"))
+    if mode == "statusline" { return claude_line_for(line, owner, account, seen_at, ctx.now, false, false)?.by("statusline") }
+    // Automatic prefers a fresh status line for this account, before any sign-in secret is read.
+    if mode == "auto" && !line.is_empty() {
+        match try claude_line_for(line, owner, account, seen_at, ctx.now, true, true) {
+            .Ok(s) => return s.by("statusline"),
+            .Err(_) => ()
+        }
+    }
     let text = Tool.read("${ctx.setting("CLAUDE_CONFIG_DIR")}/.credentials.json", 1048576)
     if text.is_empty() { text = ctx.setting("CLAUDE_CREDENTIALS") }
     let own = trim(ctx.setting("BLOODBAR_CLAUDE_OAUTH_TOKEN"))
@@ -819,8 +871,15 @@ pub fn claude(ctx: Ctx) -> Snapshot needs { Net } fails { Failure } {
         }
     }
     if mode == "oauth" || line.is_empty() { fail first }
-    // It does not say whose figures these are: a session that began before another sign-in still writes it.
-    match try claude_line(line) { .Ok(s) => s.by("statusline"), .Err(_) => fail first }
+    // A stale status line may stand in only for this account; its age is its capture time, and the failure stays as a setback.
+    match try claude_line_for(line, owner, account, seen_at, ctx.now, mode == "auto", false) {
+        .Ok(s) => {
+            let out = s.by("statusline")
+            out.setback = .Some(Setback { kind: first.kind.clone(), message: first.message.clone() })
+            out
+        }
+        .Err(_) => fail first
+    }
 }
 
 // --- Factory ---

@@ -207,7 +207,9 @@ Or download the [latest release](https://github.com/edlsh/bloodbar/releases/late
    Codex, Claude, Gemini and Antigravity that it finds on your Mac. **Settings → General → Find installed providers** looks again and
    asks before it turns one on.
 
-If an item is locked, click **Allow Keychain Access…** in the menu, and macOS asks you. For the `bloodbar` command, open
+If an item is locked, click **Allow Keychain Access** for that item in the menu, and macOS asks you. Each row names the account and the
+exact Keychain item, and only that item is requested. If an item that worked before is locked again, BloodBar keeps its last figures with
+their age and offers **Reconnect** for that item instead; no background check prompts macOS by itself. For the `bloodbar` command, open
 **Settings → Advanced** and link it.
 
 Sign-ins with a command line tool open in your Mac's default terminal, or in the one you choose in **Settings → General → Terminal**:
@@ -347,11 +349,15 @@ an update of it. Claude Code is not started: its version comes from its files.
 
 | Source | What it uses |
 | --- | --- |
-| Automatic | Claude Code's sign-in, else its status line. Never a browser. |
+| Automatic | A fresh, marked status line for this account first; else Claude Code's sign-in; else a stale marked status line with its real age. Never a browser. |
 | OAuth sign-in | Only Claude Code's sign-in |
 | Status line | Only what Claude Code last told its status line |
 | Browser session | Only claude.ai, with the sign-in of your browser |
 
+- **Automatic** uses Claude Code's status line before reading any sign-in secret only when the file is well formed, came from
+  `bloodbar claude-statusline --provider` for this account, is at most 30 minutes old, and its windows have not reset. Otherwise it
+  uses Claude Code's sign-in and keeps a stale status line only as a marked fallback with its true capture age. Malformed, expired or
+  wrong-account status lines are never shown as current figures. **OAuth sign-in** and **Status line** respect the source you chose.
 - **Browser session** also shows the balance of bought credit, when the plan renews or ends, the weekly Duet credit, and whether a team seat
   is Standard or Premium. BloodBar then doesn't look at Claude Code's sign-in.
 - **Add balance and plan from claude.ai** is off by default. It adds the balance, the renewal or end date and the kind of team seat to
@@ -508,9 +514,10 @@ day. Saved keys go in the Mac login Keychain or Linux Secret Service. The Mac ap
 - For Claude, BloodBar asks Anthropic whose sign-in it is, to show the email. It asks once for each token, and Claude Code gets a new
   one every few hours. BloodBar also names the version of the installed Claude Code. It reads that from file names and `package.json`,
   and never starts Claude Code for it.
-- Background reads are noninteractive. **Allow Keychain Access…** in the menu has macOS ask at once, for that one item. Only the named
-  **Allow…** or **Import…** action can request an interactive read. For the CLI, use
-  `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
+- Background reads are noninteractive. **Allow Keychain Access** and **Reconnect** name the exact account and item and request only that
+  item. A silent check that began before an explicit approval finished cannot overwrite it; a genuine later failure can. An item that
+  worked before and is locked again keeps its last figures with their age and offers **Reconnect** until it is recovered.
+  For the CLI, use `bloodbar allow --provider ID --name ITEM` with an item from `bloodbar usage`.
 - **Settings → Advanced → Keychain access** can be turned off. BloodBar then reads, saves and deletes nothing in the login Keychain, also
   not in its helpers, plugins, the command line, the web server or notices. Saved keys stay where they are and work again when it is
   turned back on. Stops: saved keys, Claude Code's sign-in from the Keychain, browser sign-ins that need the Keychain, and app or editor

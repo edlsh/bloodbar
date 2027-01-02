@@ -1,11 +1,11 @@
 <div align="center">
   <img src="docs/images/icon.png" alt="BloodBar icon: two quota bars, the lower one dripping" width="168" height="168">
   <h1>BloodBar</h1>
-  <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 122 AI services. On your desktop or in your terminal.</p>
+  <p><strong>Know when your AI runs dry.</strong><br>Quotas, reset times and spending for 123 AI services. On your desktop or in your terminal.</p>
   <p>
     <a href="https://github.com/edlsh/bloodbar/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/download-macOS%2014.4%2B-e5343d?style=for-the-badge&logo=apple&logoColor=white"></a>
     <a href="docs/LINUX.md"><img alt="Linux build guide" src="https://img.shields.io/badge/Linux-desktop%20%26%20CLI-111?style=for-the-badge&logo=linux&logoColor=white"></a>
-    <a href="#122-providers"><img alt="122 providers" src="https://img.shields.io/badge/providers-122-111?style=for-the-badge"></a>
+    <a href="#123-providers"><img alt="123 providers" src="https://img.shields.io/badge/providers-123-111?style=for-the-badge"></a>
     <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-7a0f1a?style=for-the-badge"></a>
   </p>
   <p>
@@ -22,7 +22,7 @@
 
 <img src="docs/images/menu.png" alt="Three BloodBar menus: a tile for every provider, the same with Codex open, and Claude open in the Color theme">
 
-BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 116 other AI quotas is left, when they
+BloodBar shows how much of your Codex, Claude, Droid, Cursor, Copilot, Gemini and 117 other AI quotas is left, when they
 reset, and what you spend. Red figures and bars mean one thing only: a quota is nearly used up, or will run out before it
 resets. The small drop next to an update is the only other red.
 
@@ -181,14 +181,14 @@ The [GTK desktop](docs/LINUX.md) uses the same providers as the CLI. You can swi
 
 </details>
 
-## 122 providers
+## 123 providers
 
 <img src="docs/images/providers.png" alt="The icons of the providers that BloodBar supports">
 
 <details>
 <summary><strong>All of them by name</strong></summary>
 
-Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba Token Plan · Amp · Antigravity · Atlas Cloud · Augment · AWS Bedrock · Azure OpenAI · Bifrost · Charm Hyper · Chatbox AI · Chutes · Claude · Claude API · Claude Platform · ClawRouter · ClinePass · Cloudflare AI Gateway · Codebuff · CodeRabbit · Codex · Command Code · Copilot · Cosmic AI · Deepgram · DeepInfra · DeepSeek · Devin · DevPass · Doubao · Droid · ElevenLabs · Exa · fal · Fireworks · FLORA · Future AGI · Gemini · GitKraken AI · Google AI Ultra · Google Developer Program · Grok · Grok Build · Groq · Helmcode · Higgsfield · Hugging Face · IBM Bob · JetBrains AI · Kilo · Kimi Code · Kiro · Langdock · Linkup · LiteLLM · LithosAI · LLM Proxy · llmman · LongCat · Manus · Meshy · MiniMax · Mistral · Moonshot / Kimi Open Platform · Morse · Munito · Muse (muse.ai) · Muse Code · Neuralwatt · Notion AI · Nous Portal · Ollama · OpenAI · OpenCode · OpenCode Go · OpenDesign · OpenRouter · Parallel · Perplexity · Pi · Poe · Proton Lumo · Qoder · Qwen Cloud · Raycast · Replicate · Sail Research · Sakana AI · SiliconFlow · Sofya · Soniox · StepFun · sub2api · Synthetic · T3 Chat · Tavily · TinyApi · Trae CN · Tripo · TrustedRouter · TypeSafe · v0 · Venice · Vercel AI Gateway · Vertex AI · Warp · Wayfinder · Windsurf · WorkBuddy · X API · xAI · Xiaomi MiMo · xKiro · z.ai / GLM · Zed · ZenMux · ZoomMate
+Abacus AI · abliteration.ai · Aerostack · ai& · Aixy · Alibaba · Alibaba Token Plan · Amp · Antigravity · Atlas Cloud · Augment · AWS Bedrock · Azure OpenAI · Bifrost · Charm Hyper · Chatbox AI · Chutes · Claude · Claude API · Claude Platform · ClawRouter · ClinePass · Cloudflare AI Gateway · Codebuff · CodeRabbit · Codex · Command Code · Copilot · Cosmic AI · Deepgram · DeepInfra · DeepSeek · Devin · DevPass · Doubao · Droid · ElevenLabs · Exa · fal · Fireworks · FLORA · Future AGI · Gemini · GitKraken AI · Google AI Ultra · Google Developer Program · Grok · Grok Build · Groq · Helmcode · Higgsfield · Hugging Face · IBM Bob · JetBrains AI · Kilo · Kimi Code · Kiro · Langdock · Linkup · LiteLLM · LithosAI · LLM Proxy · llmman · LongCat · Manus · Meshy · MiniMax · Mistral · Moonshot / Kimi Open Platform · Morse · Munito · Muse (muse.ai) · Muse Code · Neuralwatt · Notion AI · Nous Portal · Ollama · OpenAI · OpenCode · OpenCode Go · OpenDesign · OpenRouter · Palantir Foundry · Parallel · Perplexity · Pi · Poe · Proton Lumo · Qoder · Qwen Cloud · Raycast · Replicate · Sail Research · Sakana AI · SiliconFlow · Sofya · Soniox · StepFun · sub2api · Synthetic · T3 Chat · Tavily · TinyApi · Trae CN · Tripo · TrustedRouter · TypeSafe · v0 · Venice · Vercel AI Gateway · Vertex AI · Warp · Wayfinder · Windsurf · WorkBuddy · X API · xAI · Xiaomi MiMo · xKiro · z.ai / GLM · Zed · ZenMux · ZoomMate
 
 </details>
 
@@ -288,6 +288,28 @@ For Groq, **Automatic** uses the browser when there is no key or the key gives n
 already reads your browsers, or you turn on **Use browser sign-in** for Groq. Command Code and Xiaomi MiMo count only with
 **Browser session** as their source, because with a key they read no browser. Only Enterprise keys give live rates; the browser session
 shows spend, tokens and models of the last 30 days (UTC) for every account.
+
+**Palantir Foundry.** In **Settings → Providers → Palantir Foundry**, enter your platform's HTTPS address and an
+access token for your account. BloodBar asks Foundry directly for the signed-in user's AIP usage. You can also set
+`FOUNDRY_BASE_URL` and `FOUNDRY_TOKEN` in the environment.
+
+The card shows this month's input and output tokens, requests and rate limit hits in UTC. T3 Code shows the token and
+request counts under **Usage → Limits**. Set a monthly token budget if you want a progress bar. The budget is local to
+BloodBar and leaves [Foundry's rate limits](https://www.palantir.com/docs/foundry/aip/llm-capacity-management) alone.
+
+For dollar amounts, enter the resource ID (RID) of your [Granular Usage Data export](https://www.palantir.com/docs/foundry/administration/internal-dataset-export)
+in Settings or set `FOUNDRY_USAGE_DATASET_RID`. With **Show extra usage** on, BloodBar runs a
+[read-only SQL query](https://www.palantir.com/docs/foundry/api/sql-queries-v2-resources/sql-queries/execute-sql-query)
+against that dataset. Your token needs permission to query it. Both apps show this month's USD charges attributed
+to your user ID, with the latest charge date. Foundry bills some [AIP usage](https://www.palantir.com/docs/foundry/aip/aip-compute-usage)
+to projects or resources. Those charges stay out of your total.
+
+The export can lag behind live usage. BloodBar reuses a bill for six hours. Choose **Check Now** for a fresh read.
+If the export is missing or has incomplete prices, you can still see your token counts.
+
+Your account needs permission to read its enrollment and AIP usage. The enrollment API is in preview and the internal
+usage endpoint can change. Follow [Palantir's authentication guidance](https://www.palantir.com/docs/foundry/platform-security-third-party/user-generated-tokens)
+when choosing an access token.
 
 Kilo's settings list your organizations after **Check Now**. Turn one on to see its credits next to your personal account.
 

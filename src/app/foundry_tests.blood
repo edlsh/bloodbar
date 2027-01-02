@@ -1,0 +1,145 @@
+namespace bloodbar
+
+// Only the authenticated user's AIP usage. A different address, scope or date range cannot answer the test.
+layer Http.FoundryTest(usage: Reply): Http {
+    fn send(a: Ask) -> Reply fails { Failure } { foundry_test_reply(a, usage) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { a => .Ok(foundry_test_reply(a, usage)) } }
+}
+priv fn foundry_test_reply(a: Ask, usage: Reply) -> Reply {
+    let no = Reply { status: 403, body: "private response" }
+    if !a.headers.any({ h => h.name == "Authorization" && h.value == "Bearer sample" }) { return no }
+    let base = "https://platform.example.test"
+    if a.method == "GET" && a.url == "$base/api/v2/admin/users/getCurrent" {
+        return Reply { status: 200, body: r#"{"id":"person","email":"person@example.test"}"# }
+    }
+    if a.method == "GET" && a.url == "$base/api/v2/admin/enrollments/getCurrent?preview=true" {
+        return Reply { status: 200, body: r#"{"rid":"ri.control-panel.main.customer.demo","name":"Sample"}"# }
+    }
+    if a.method != "POST" || a.url != "$base/language-model-service/api/llm/usage/ri.control-panel.main.customer.demo/language-models" { return no }
+    let .Ok(d) = try std.json.Doc.parse(a.body) else { return no }
+    let j = J.of(d)
+    let dates = j.get("dateRange")
+    if j.get("attributionLevel").text() != .Some("USER") || j.get("attributionRid").text() != .Some("person") ||
+        dates.get("bucketPeriod").text() != .Some("DAY") || dates.get("periodStart").text() != .Some("2026-12-01T00:00:00Z") ||
+        dates.get("periodEnd").text() != .Some("2026-12-29T00:00:00Z") { return no }
+    usage.clone()
+}
+priv fn foundry_test(usage: Reply, budget: str = "", base: str = "https://platform.example.test/") -> Result<Snapshot, Failure> needs { std.sys.Clock } {
+    provide { Http.FoundryTest(usage.clone()), Tool.Fixed([], []), Memory.Fixed([]) } {
+        try run_provider("foundry", ACC_NOW, "UTC", set_of([("FOUNDRY_BASE_URL", base.clone()), ("FOUNDRY_TOKEN", "sample"), ("FOUNDRY_MONTHLY_TOKEN_BUDGET", budget.clone())]), [])
+    }
+}
+test "Foundry shows the signed-in user's monthly totals and days without inventing a quota" {
+    provide { std.sys.Host } {
+        let data = Reply { status: 200, body: r#"{"aggregatedUsage":{"sum":{"requests":3.0,"inputTokens":1200,"outputTokens":50,"attemptedInputTokens":5000,"userLevelTpmRateLimitHits":2,"userLevelRpmRateLimitHits":0}},"aggregatedUsageTimeseries":[{"attributedTimestamp":"2026-12-27T00:00:00Z","data":{"sum":{"inputTokens":1200,"outputTokens":50}}}],"usage":[{"attributionRid":"person"}]}"# }
+        let .Ok(u) = foundry_test(data) else { assert false; return }
+        assert (u.identity ?? Identity {}).email == .Some("person@example.test") && u.primary.is_none() && u.cost.is_none()
+        assert row_of(u, "Total") == "1,250 tokens" && row_of(u, "Requests") == "3" && row_of(u, "Token rate limit hits") == "2"
+        let .Some(chart) = u.details[0].chart else { assert false; return }
+        assert chart.points.len() == 1 && chart.points[0].value == 1250.0
+        let feed = feed_accounts(Settings { providers: ["foundry"] }, [Report { provider: "foundry", at: ACC_NOW, usage: .Some(u.clone()) }], ACC_NOW)
+        let entry = feed.accounts[0].clone()
+        assert entry.windows.is_empty() && entry.label.contains("1,250 tokens") && entry.label.contains("3 requests") && !entry.label.contains("person")
+        let .Ok(chosen) = foundry_test(data, "5000") else { assert false; return }
+        let .Some(l) = chosen.primary else { assert false; return }
+        assert l.usedPercent == 25.0 && l.quotaUsed == .Some(1250.0) && l.resetsAt == .Some(1798761600000.0)
+    }
+}
+test "Foundry distinguishes a quiet month from a refused, incomplete or misattributed report" {
+    provide { std.sys.Host } {
+        let empty = Reply { status: 200, body: r#"{"aggregatedUsage":{"sum":{"requests":0.0,"inputTokens":0,"outputTokens":0}},"usage":[]}"# }
+        let .Ok(zero) = foundry_test(empty) else { assert false; return }
+        assert row_of(zero, "Total") == "0 tokens"
+        for address in ["http://localhost", "https://person@platform.example.test", "https://platform.example.test/path"] {
+            assert acc_kind(foundry_test(empty, "", address)) == "missing-credential"
+        }
+        for raw in [r#"{"aggregatedUsage":{"sum":{"requests":0,"inputTokens":0}}}"#, r#"{"aggregatedUsage":{"sum":{"requests":5,"inputTokens":100,"outputTokens":10}},"usage":[{"attributionRid":"another"}]}"#] {
+            assert acc_kind(foundry_test(Reply { status: 200, body: raw.clone() })) == "parse-failure"
+        }
+        let .Err(f) = foundry_test(Reply { status: 403, body: "private response" }) else { assert false; return }
+        assert f.kind == "permission-denied" && !f.message.contains("private")
+    }
+}
+
+const DEMO_METRICS: str = "ri.foundry.main.dataset.example"
+const DEMO_DOLLARS: str = "through_day,entries,priced,usd_entries,usd\n\"2026-12-27\",3,3,3,123.456\n"
+
+// The statement returns one aggregate for this user. The handle can change between the submission and the answer.
+layer Http.FoundryBill(csv: str): Http {
+    fn send(a: Ask) -> Reply fails { Failure } { foundry_bill_reply(a, csv) }
+    fn send_all(all: Vec<Ask>) -> Vec<Result<Reply, Failure>> { all.map { a => .Ok(foundry_bill_reply(a, csv)) } }
+}
+priv fn foundry_bill_reply(a: Ask, csv: str) -> Reply {
+    if !a.url.contains("/sqlQueries/") {
+        return foundry_test_reply(a, Reply { status: 200, body: r#"{"aggregatedUsage":{"sum":{"requests":3,"inputTokens":20,"outputTokens":30}},"usage":[{"attributionRid":"person"}]}"# })
+    }
+    assert csv != "no billing request"
+    let no = Reply { status: 403, body: "private billing error" }
+    let root = "https://platform.example.test/api/v2/sqlQueries"
+    if !a.headers.any({ h => h.name == "Authorization" && h.value == "Bearer sample" }) || csv.is_empty() { return no }
+    if a.method == "POST" && a.url == "$root/execute" {
+        let .Ok(doc) = try std.json.Doc.parse(a.body) else { return no }
+        let query = J.of(doc).get("query").text() ?? return no
+        if J.of(doc).get("serializationFormat").text() != .Some("CSV") || !query.starts_with("SELECT ") ||
+            !query.contains("FROM `$DEMO_METRICS`") || !query.contains("granular_resource_rid = 'ri.usage-aggregator.main.user-token-attribution.person'") ||
+            !query.contains("ARRAY_CONTAINS(grouped_sources, 'ALL_LLMS')") || !query.contains("SUM(currency_usage)") ||
+            !query.contains("date >= DATE '2026-12-01'") || !query.contains("date < DATE '2026-12-29'") { return no }
+        return Reply { status: 200, body: r#"{"type":"running","queryId":"private-first"}"# }
+    }
+    if a.method == "GET" && a.url == "$root/private-first/getStatus" { return Reply { status: 200, body: r#"{"type":"succeeded","queryId":"private-second"}"# } }
+    if a.method == "GET" && a.url == "$root/private-second/getResults" { return Reply { status: 200, body: csv.clone() } }
+    no
+}
+priv fn foundry_billed(csv: str, dataset: str = DEMO_METRICS, budget: str = "", extra: str = "true", hand: str = "") -> Snapshot needs { Memory, std.sys.Clock } fails { Failure } {
+    provide { Http.FoundryBill(csv.clone()), Tool.Fixed([], []), std.sys.Clock.Eager } {
+        run_provider("foundry", ACC_NOW, "UTC", set_of([("FOUNDRY_BASE_URL", "https://platform.example.test"), ("FOUNDRY_TOKEN", "sample"),
+            ("FOUNDRY_USAGE_DATASET_RID", dataset.clone()), ("FOUNDRY_MONTHLY_TOKEN_BUDGET", budget.clone()), ("OPTIONAL_USAGE", extra.clone()), ("BY_HAND", hand.clone())]), [])?
+    }
+}
+test "Foundry adds the user's posted USD spend to both forms of the T3 feed without losing tokens or requests" {
+    provide { std.sys.Host, Memory.Fixed([]) } {
+        for budget in ["", "100"] {
+            let u = foundry_billed(DEMO_DOLLARS, DEMO_METRICS, budget)?
+            let .Some(c) = u.cost else { assert false; return }
+            assert c.used == 123.456 && c.currency == "USD" && c.period == .Some("AIP spend through Dec 27")
+            let feed = feed_accounts(Settings { providers: ["foundry"] }, [Report { provider: "foundry", at: ACC_NOW, usage: .Some(u.clone()) }], ACC_NOW)
+            let entry = feed.accounts[0].clone()
+            assert entry.windows.is_empty() == budget.is_empty()
+            let line = if budget.is_empty() { entry.label } else { entry.windows[0].label }
+            assert line.contains("$$123.46") && line.contains("Dec 27") && line.contains("50 tokens") && line.contains("3 requests")
+            assert !line.contains("private") && !line.contains("person") && !line.contains("example")
+        }
+    }
+}
+test "Foundry keeps token usage on refused, incomplete, outdated or non-USD bills" {
+    provide { std.sys.Host, Memory.Fixed([]) } {
+        for csv in ["", DEMO_DOLLARS.replace("3,3,3", "3,2,3"), DEMO_DOLLARS.replace("3,3,3", "3,3,2"), DEMO_DOLLARS.replace("12-27", "11-30"),
+            DEMO_DOLLARS.replace("12-27", "12-29"), DEMO_DOLLARS.replace("123.456", "NaN"), "$DEMO_DOLLARS$DEMO_DOLLARS", "through_day,entries,priced,usd_entries,usd\n,0,0,0,\n"] {
+            let u = foundry_billed(csv)?
+            assert u.cost.is_none() && row_of(u, "Total") == "50 tokens"
+        }
+        let free = foundry_billed(DEMO_DOLLARS.replace("123.456", "0.0"))?
+        assert (free.cost ?? Cost { used: -1.0 }).used == 0.0
+        assert (foundry_billed("no billing request", DEMO_METRICS, "", "false")?).cost.is_none()
+        for id in ["", "ri.foundry.main.dataset.sample/data", "ri.foundry.main.dataset.sample` other"] {
+            assert (foundry_billed("no billing request", id)?).cost.is_none()
+        }
+    }
+}
+test "Foundry reuses posted spend only for the same export and never caches a query handle" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bloodbar foundry")?
+        defer folder.close_quiet()
+        provide { Memory.File(folder.path(), "foundry") } {
+            let live = foundry_billed(DEMO_DOLLARS)?
+            assert live.cost.is_some()
+            let state = std.sys.Fs.read_text("${folder.path()}/state.json")?
+            assert !state.contains("private") && !state.contains("person") && !state.contains("sample") && !state.contains(DEMO_METRICS)
+            let cached = foundry_billed("no billing request")?
+            assert (cached.cost ?? Cost { used: -1.0 }).used == 123.456
+            let manual = foundry_billed(DEMO_DOLLARS.replace("123.456", "150"), DEMO_METRICS, "", "true", "1")?
+            assert (manual.cost ?? Cost { used: -1.0 }).used == 150.0
+            assert (foundry_billed("", "ri.foundry.main.dataset.another")?).cost.is_none()
+        }
+    }
+}

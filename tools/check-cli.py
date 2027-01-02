@@ -165,7 +165,11 @@ def check(cli, home):
         assert [r["id"] for r in json.loads(run("hooks", "test", "usage_updated", "--provider", typed, "--json"))] == [known]
     run("hooks", "disable")
 
-    # The formats, and what the text shows. No service is asked: the sandbox has no network.
+    # Linux runners can reach live status pages. Keep incidents out of the formatting checks.
+    kept = (folder / "config.json").read_text()
+    settings = json.loads(kept)
+    settings["incidents"] = False
+    (folder / "config.json").write_text(json.dumps(settings))
     shown = ["usage", "--provider", "claude", "--source", "statusline", "--no-cost"]
     text = run(*shown)
     assert "80% left" in text and "[=========---]" in text and "Status" not in text, text
@@ -183,10 +187,6 @@ def check(cli, home):
                 ["cost", "--provider", "codex", "--format", "json"], ["dashboard", "--format", "json"]):
         assert "is only for" in run(*bad, expected=64), bad
     # --status asks even when incidents are off, in usage and in non-brief cards.
-    kept = (folder / "config.json").read_text()
-    settings = json.loads(kept)
-    settings["incidents"] = False
-    (folder / "config.json").write_text(json.dumps(settings))
     try:
         assert "Status" not in run(*shown)
         assert "Status: " in run(*shown, "--status")

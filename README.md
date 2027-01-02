@@ -114,8 +114,14 @@ A sum such as "over $5.00" leaves out requests without a known price or that nev
 **Several accounts.** Up to 100 more across providers, each with its own sign-in and history. An account that you aren't
 looking at still shows up when it runs out early.
 
-**Droid plans.** Which plan you are on (Pro, Plus, Max $200, Business, Enterprise), Droid Computer hours, and the limit your
-company set for you.
+**Droid plans.** See your plan, Droid Computer hours and how much of your Standard allowance you've used. Add a separate
+account for each Factory service key and choose **API**. Turn on **Show extra usage** to see Factory Standard Credits (FSC)
+in BloodBar and T3 Code's **Usage → Limits**.
+
+**FSC used** comes from Factory's [credit report](https://docs.factory.com/api-reference/analytics) for the current
+UTC month. The quota bar follows the subscription's billing period. On individual plans, **Session FSC** adds up the
+credits Factory reports for [sessions](https://docs.factory.com/api-reference/sessions) opened this month (UTC).
+It skips child sessions because their parent includes them. If a page or credit count is missing, BloodBar leaves out the total.
 
 **Notices.** When a session runs out or is back. BloodBar can also warn you when a quota falls to 50% and 20% left, or to
 percentages you choose, for sessions and weeks and for each provider. Other notices tell you when Codex or Claude won't last until
